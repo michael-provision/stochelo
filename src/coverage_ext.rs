@@ -5689,7 +5689,9 @@ pub fn find_sqlite_compile_error_in_filter(node: &FilterNode) -> Option<SqliteCo
             .or_else(|| find_sqlite_compile_error_in_subquery(subq)),
         FilterNode::And(l, r) | FilterNode::Or(l, r) => find_sqlite_compile_error_in_filter(l)
             .or_else(|| find_sqlite_compile_error_in_filter(r)),
-        FilterNode::Not(inner) => find_sqlite_compile_error_in_filter(inner),
+        FilterNode::Not(inner) | FilterNode::TrimmedJoin { inner, .. } => {
+            find_sqlite_compile_error_in_filter(inner)
+        }
         FilterNode::Atom { .. } | FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => None,
     }
 }
@@ -6057,7 +6059,9 @@ pub(crate) fn function_flags_in_filter(node: &FilterNode) -> u8 {
         FilterNode::And(a, b) | FilterNode::Or(a, b) => {
             function_flags_in_filter(a) | function_flags_in_filter(b)
         }
-        FilterNode::Not(inner) => function_flags_in_filter(inner),
+        FilterNode::Not(inner) | FilterNode::TrimmedJoin { inner, .. } => {
+            function_flags_in_filter(inner)
+        }
         FilterNode::CombinatorSubquery { subplan, .. } => function_flags_in_combinator(subplan),
         FilterNode::Atom { .. } | FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => 0,
     }
@@ -6267,7 +6271,9 @@ pub fn rewrite_uuid4_pg_legacy_in_filter(node: &mut FilterNode) {
             rewrite_uuid4_pg_legacy_in_filter(a);
             rewrite_uuid4_pg_legacy_in_filter(b);
         }
-        FilterNode::Not(inner) => rewrite_uuid4_pg_legacy_in_filter(inner),
+        FilterNode::Not(inner) | FilterNode::TrimmedJoin { inner, .. } => {
+            rewrite_uuid4_pg_legacy_in_filter(inner)
+        }
         FilterNode::Atom { .. }
         | FilterNode::CombinatorSubquery { .. }
         | FilterNode::AlwaysTrue

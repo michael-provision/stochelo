@@ -264,7 +264,9 @@ pub fn bind_outer_cols_in_filter(
         FilterNode::And(l, r) | FilterNode::Or(l, r) => {
             bind_outer_cols_in_filter(l, mapping) && bind_outer_cols_in_filter(r, mapping)
         }
-        FilterNode::Not(inner) => bind_outer_cols_in_filter(inner, mapping),
+        FilterNode::Not(inner) | FilterNode::TrimmedJoin { inner, .. } => {
+            bind_outer_cols_in_filter(inner, mapping)
+        }
         FilterNode::AggCmp { .. }
         | FilterNode::Exists(_)
         | FilterNode::InSubquery { .. }

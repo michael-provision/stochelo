@@ -2590,6 +2590,10 @@ def _filter_or_exclude_inplace_materialized(
             sticky_multi_valued_joins=sticky_used_mv,
             allow_split_mv=not sticky_used_mv,
         )
+        if where_filter is not None and self._native_select_related and any(
+            where_filter.has_trimmed_join(key) for key in self._native_select_related
+        ):
+            reason = "has_joins_or_relations"
         if reason is None and sticky_used_mv and _mv_edges_overlap(
             tuple(required_joins.values()), sticky_used_mv
         ):
@@ -4262,6 +4266,11 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
                     tuple(added_names),
                     tuple(_weakref_ref(e.target_schema) for e in edges_t),
                 )
+
+    if plan.has_filters() and any(plan.has_trimmed_join(key) for key in new_joins):
+        clone = self._chain()
+        _materialize_django_query(clone, "has_joins_or_relations")
+        return _ORIG_METHODS["select_related"](clone, *fields)
 
     existing_mv = self._native_multi_valued_joins
     plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(

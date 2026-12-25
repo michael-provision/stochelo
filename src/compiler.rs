@@ -388,6 +388,9 @@ pub fn compile_filter(
             Box::new(compile_filter(schema, joins, under_negation, left)),
             Box::new(compile_filter(schema, joins, under_negation, right)),
         ),
+        FilterNode::TrimmedJoin { inner, .. } => {
+            compile_filter(schema, joins, under_negation, inner)
+        }
         FilterNode::Not(inner) => {
             SqlExpr::Not(Box::new(compile_filter(schema, joins, true, inner)))
         }
@@ -2908,6 +2911,15 @@ fn rewrite_qualify_filter(
             Box::new(rewrite_qualify_filter(l, alias_map)),
             Box::new(rewrite_qualify_filter(r, alias_map)),
         ),
+        FilterNode::TrimmedJoin {
+            key,
+            is_null,
+            inner,
+        } => FilterNode::TrimmedJoin {
+            key: key.clone(),
+            is_null: *is_null,
+            inner: Box::new(rewrite_qualify_filter(inner, alias_map)),
+        },
         FilterNode::Not(inner) => {
             FilterNode::Not(Box::new(rewrite_qualify_filter(inner, alias_map)))
         }

@@ -350,6 +350,11 @@ impl Lookup {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterNode {
+    TrimmedJoin {
+        key: String,
+        is_null: bool,
+        inner: Box<FilterNode>,
+    },
     Atom {
         col_ref: ColRef,
         lookup: Lookup,
@@ -636,7 +641,7 @@ impl FilterNode {
             Self::AggCmp { agg, .. } => agg.subquery_depth(),
             Self::CoverageExt(c) => c.subquery_depth(),
             Self::And(l, r) | Self::Or(l, r) => l.subquery_depth().max(r.subquery_depth()),
-            Self::Not(inner) => inner.subquery_depth(),
+            Self::Not(inner) | Self::TrimmedJoin { inner, .. } => inner.subquery_depth(),
             Self::Atom { .. } | Self::AlwaysTrue | Self::AlwaysFalse => 0,
         }
     }
@@ -654,7 +659,7 @@ impl FilterNode {
             Self::ExprInSubquery { lhs, .. } => lhs.contains_agg(),
             Self::CoverageExt(ext) => ext.contains_agg(),
             Self::And(l, r) | Self::Or(l, r) => l.contains_agg() || r.contains_agg(),
-            Self::Not(inner) => inner.contains_agg(),
+            Self::Not(inner) | Self::TrimmedJoin { inner, .. } => inner.contains_agg(),
             Self::Atom { .. }
             | Self::Exists(_)
             | Self::InSubquery { .. }
@@ -680,7 +685,7 @@ impl FilterNode {
             Self::And(l, r) | Self::Or(l, r) => {
                 l.contains_json_object() || r.contains_json_object()
             }
-            Self::Not(inner) => inner.contains_json_object(),
+            Self::Not(inner) | Self::TrimmedJoin { inner, .. } => inner.contains_json_object(),
             Self::Atom { .. } | Self::AlwaysTrue | Self::AlwaysFalse => false,
         }
     }
@@ -706,7 +711,9 @@ impl FilterNode {
                 l.collect_ungrouped_col_refs(out);
                 r.collect_ungrouped_col_refs(out);
             }
-            Self::Not(inner) => inner.collect_ungrouped_col_refs(out),
+            Self::Not(inner) | Self::TrimmedJoin { inner, .. } => {
+                inner.collect_ungrouped_col_refs(out)
+            }
             Self::AggCmp { .. } | Self::Exists(_) | Self::AlwaysTrue | Self::AlwaysFalse => {}
         }
     }
@@ -725,7 +732,7 @@ impl FilterNode {
                     || l.needs_simplify()
                     || r.needs_simplify()
             }
-            Self::Not(inner) => {
+            Self::Not(inner) | Self::TrimmedJoin { inner, .. } => {
                 matches!(**inner, Self::AlwaysTrue | Self::AlwaysFalse) || inner.needs_simplify()
             }
             Self::Exists(_)
@@ -812,6 +819,18 @@ impl FilterNode {
                     (a, b) => Self::Or(Box::new(a), Box::new(b)),
                 }
             }
+            Self::TrimmedJoin {
+                key,
+                is_null,
+                inner,
+            } => match inner.simplify() {
+                constant @ (Self::AlwaysTrue | Self::AlwaysFalse) => constant,
+                other => Self::TrimmedJoin {
+                    key,
+                    is_null,
+                    inner: Box::new(other),
+                },
+            },
             Self::Not(inner) => match inner.simplify() {
                 Self::AlwaysFalse => Self::AlwaysTrue,
                 Self::AlwaysTrue => Self::AlwaysFalse,
@@ -822,8 +841,39 @@ impl FilterNode {
         }
     }
 
+    pub fn has_trimmed_join(&self, name: &str) -> bool {
+        match self {
+            Self::TrimmedJoin { key, .. } => key == name,
+            Self::Not(inner) => inner.has_trimmed_join(name),
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.has_trimmed_join(name) || right.has_trimmed_join(name)
+            }
+            _ => false,
+        }
+    }
+
+    fn negated_join_strict(&self, fk_name: &str) -> bool {
+        match self {
+            Self::TrimmedJoin { key, is_null, .. } => key == fk_name && *is_null,
+            Self::Not(inner) => inner.join_strict(fk_name),
+            Self::And(left, right) => {
+                left.negated_join_strict(fk_name) && right.negated_join_strict(fk_name)
+            }
+            Self::Or(left, right) => {
+                left.negated_join_strict(fk_name) || right.negated_join_strict(fk_name)
+            }
+            _ => false,
+        }
+    }
+
     pub fn join_strict(&self, fk_name: &str) -> bool {
         match self {
+            Self::TrimmedJoin {
+                key,
+                is_null,
+                inner,
+            } => (key == fk_name && !is_null) || inner.join_strict(fk_name),
+            Self::Not(inner) => inner.negated_join_strict(fk_name),
             Self::Atom { col_ref, lookup } => {
                 col_ref.join_key.as_deref() == Some(fk_name) && lookup.rejects_null()
             }
@@ -1233,6 +1283,14 @@ pub fn rename_join_keys_in_filter(
             rename_join_keys_in_filter(left, remap, subq_depth);
             rename_join_keys_in_filter(right, remap, subq_depth);
         }
+        FilterNode::TrimmedJoin { key, inner, .. } => {
+            if subq_depth == 0
+                && let Some(new_key) = remap.get(key)
+            {
+                key.clone_from(new_key);
+            }
+            rename_join_keys_in_filter(inner, remap, subq_depth);
+        }
         FilterNode::Not(inner) => {
             rename_join_keys_in_filter(inner, remap, subq_depth);
         }
@@ -1616,6 +1674,36 @@ mod tests {
             }
             other => panic!("expected and, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn trimmed_join_preserves_alias_requirements_without_rewriting_local_columns() {
+        let predicate = |is_null| FilterNode::TrimmedJoin {
+            key: "user".into(),
+            is_null,
+            inner: Box::new(FilterNode::Atom {
+                col_ref: ColRef::base("tenant_id"),
+                lookup: Lookup::IsNull(is_null),
+            }),
+        };
+        let mut filter = predicate(false);
+        assert!(filter.join_strict("user"));
+        assert!(!predicate(true).join_strict("user"));
+        assert!(FilterNode::Not(Box::new(predicate(true))).join_strict("user"));
+        assert!(!FilterNode::Not(Box::new(predicate(false))).join_strict("user"));
+        let aliases = HashMap::from([("user".into(), "user#1".into())]);
+        rename_join_keys_in_filter(&mut filter, &aliases, 0);
+        assert!(!filter.join_strict("user"));
+        assert!(filter.join_strict("user#1"));
+        let mut columns = Vec::new();
+        filter.collect_ungrouped_col_refs(&mut columns);
+        assert_eq!(columns, vec![ColRef::base("tenant_id")]);
+        let other = predicate(false);
+        let either = FilterNode::Or(Box::new(filter.clone()), Box::new(other.clone()));
+        assert!(!either.join_strict("user#1"));
+        assert!(either.has_trimmed_join("user#1"));
+        let both = FilterNode::And(Box::new(filter), Box::new(other));
+        assert!(both.join_strict("user#1"));
     }
 
     #[test]

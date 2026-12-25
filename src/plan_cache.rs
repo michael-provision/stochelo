@@ -697,6 +697,7 @@ fn hash_filter(
             hash_filter(h, schema, joins, inner, true)
         }
         FilterNode::Exists(_)
+        | FilterNode::TrimmedJoin { .. }
         | FilterNode::InSubquery { .. }
         | FilterNode::CombinatorSubquery { .. }
         | FilterNode::ExprInSubquery { .. }
