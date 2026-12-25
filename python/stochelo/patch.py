@@ -243,6 +243,7 @@ from stochelo.telemetry import (
 from stochelo.upserts import (
     _execute_native_insert,
     _has_standard_qs_methods,
+    _has_standard_read_methods,
     _is_nested_fallback,
     execute_bulk_create_returning_group,
     native_bulk_create_with_conflicts,
@@ -5250,6 +5251,8 @@ def _patched_getitem(self: QuerySet, k: int | slice) -> Any:
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
         return _ORIG_METHODS["__getitem__"](target, k)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, ("_chain", "_clone")):
+        return _ORIG_METHODS["__getitem__"](self, k)
     if not isinstance(k, (int, slice)):
         raise TypeError(f"QuerySet indices must be integers or slices, not {type(k).__name__}.")
     if (isinstance(k, int) and k < 0) or (
@@ -7024,6 +7027,8 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["get"](self, *args, **kwargs)
+    if type(self) is not QuerySet and not _has_standard_qs_methods(self, ("filter", "order_by")):
+        return _ORIG_METHODS["get"](self, *args, **kwargs)
 
     is_probe = False
     if not _FAST_NATIVE_OK:
@@ -7309,7 +7314,14 @@ def _patched_get_impl(
     if not clone._native_plan.is_sliced():
         if not clone._native_plan.has_distinct_on():
             clone = clone.order_by()
-        clone = clone[:MAX_GET_RESULTS]
+        if clone._native_plan is not None:
+            clone = _clone_native_queryset(
+                clone,
+                clone._native_plan.with_slice(0, MAX_GET_RESULTS),
+                _push_op(clone._native_ops, "slice", (0, MAX_GET_RESULTS)),
+            )
+        else:
+            clone.query.set_limits(high=MAX_GET_RESULTS)
         limit: int | None = MAX_GET_RESULTS
     else:
         limit = None
@@ -7467,6 +7479,8 @@ def _patched_first(self: QuerySet) -> Any:
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["first"](self)
+    if type(self) is not QuerySet and not _has_standard_read_methods(self, "first"):
+        return _ORIG_METHODS["first"](self)
 
     is_probe = False
     if not _FAST_NATIVE_OK:
@@ -7550,6 +7564,8 @@ def _patched_last(self: QuerySet) -> Any:
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["last"](self)
+    if type(self) is not QuerySet and not _has_standard_read_methods(self, "last"):
+        return _ORIG_METHODS["last"](self)
 
     is_probe = False
     if not _FAST_NATIVE_OK:
@@ -7618,6 +7634,8 @@ def _patched_earliest(self: QuerySet, *fields) -> Any:
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["earliest"](self, *fields)
+    if type(self) is not QuerySet and not _has_standard_read_methods(self, "earliest"):
+        return _ORIG_METHODS["earliest"](self, *fields)
 
     is_probe = False
     if not _FAST_NATIVE_OK:
@@ -7678,6 +7696,8 @@ def _patched_latest(self: QuerySet, *fields) -> Any:
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["latest"](self, *fields)
+    if type(self) is not QuerySet and not _has_standard_read_methods(self, "latest"):
         return _ORIG_METHODS["latest"](self, *fields)
 
     is_probe = False
@@ -8121,6 +8141,8 @@ def _patched_in_bulk(
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
+        return _ORIG_METHODS["in_bulk"](self, id_list=id_list, field_name=field_name)
+    if type(self) is not QuerySet and not _has_standard_read_methods(self, "in_bulk"):
         return _ORIG_METHODS["in_bulk"](self, id_list=id_list, field_name=field_name)
 
     is_probe = False
