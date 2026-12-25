@@ -5679,7 +5679,7 @@ def build_standard_lookup_filter(
                 return None, "has_annotations_or_expressions"
             prepped_items.append(pv)
         bridge._record_edges(required_joins, list(local_joins.values()))
-        return NativeFilter.expr_in_list(lhs_meta.native_expr, prepped_items, guard_lhs_null=True), None
+        return NativeFilter.expr_in_list(lhs_meta.native_expr, prepped_items, guard_lhs_null=False), None
 
     if lkp_type in _STD_EXPR_TEXT_LOOKUP_MAP:
         txt_op = _STD_EXPR_TEXT_LOOKUP_MAP[lkp_type]
@@ -5714,8 +5714,8 @@ def build_standard_lookup_filter(
                     lhs_meta.native_expr,
                     txt_op,
                     rhs_meta.native_expr,
-                    guard_lhs_null=True,
-                    guard_rhs_null=True,
+                    guard_lhs_null=False,
+                    guard_rhs_null=False,
                 ),
                 None,
             )
@@ -5727,7 +5727,7 @@ def build_standard_lookup_filter(
                 lhs_meta.native_expr,
                 txt_op,
                 str(rhs),
-                guard_lhs_null=True,
+                guard_lhs_null=False,
             ),
             None,
         )
@@ -5766,8 +5766,8 @@ def build_standard_lookup_filter(
                 lhs_meta.native_expr,
                 cmp_op,
                 rhs_meta.native_expr,
-                guard_lhs_null=True,
-                guard_rhs_null=True,
+                guard_lhs_null=False,
+                guard_rhs_null=False,
             ),
             None,
         )
@@ -5785,7 +5785,7 @@ def build_standard_lookup_filter(
             lhs_meta.native_expr,
             cmp_op,
             rhs_lit,
-            guard_lhs_null=True,
+            guard_lhs_null=False,
             guard_rhs_null=False,
         ),
         None,
