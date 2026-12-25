@@ -6656,6 +6656,8 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
 
 
 async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs: Any) -> Any:
+    if not _has_standard_qs_methods(self, ("get",)):
+        return await orig_aget(self, *args, **kwargs)
     _flush_async_deferred_filter(self)
     if _is_async_wire_active():
         comb_plan = getattr(self, "_native_combinator_plan", None)
@@ -6714,6 +6716,8 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
 
 
 async def patched_acount_impl(self: QuerySet, orig_acount: Any) -> int:
+    if not _has_standard_qs_methods(self, ("count",)):
+        return await orig_acount(self)
     if self._result_cache is not None:
         return len(self._result_cache)
     if _is_async_wire_active():
@@ -6724,6 +6728,8 @@ async def patched_acount_impl(self: QuerySet, orig_acount: Any) -> int:
 
 
 async def patched_aexists_impl(self: QuerySet, orig_aexists: Any) -> bool:
+    if not _has_standard_qs_methods(self, ("exists",)):
+        return await orig_aexists(self)
     if self._result_cache is not None:
         return bool(self._result_cache)
     if _is_async_wire_active():
@@ -6745,6 +6751,8 @@ def _async_first_last_preserves_ordering(qs: QuerySet) -> bool:
 
 
 async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
+    if not _has_standard_qs_methods(self, ("first",)):
+        return await orig_afirst(self)
     _flush_async_deferred_filter(self)
     if _is_async_wire_active():
         preserves_order = _async_first_last_preserves_ordering(self)
@@ -6772,6 +6780,8 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
 
 
 async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
+    if not _has_standard_qs_methods(self, ("last",)):
+        return await orig_alast(self)
     _flush_async_deferred_filter(self)
     if _is_async_wire_active():
         preserves_order = _async_first_last_preserves_ordering(self)

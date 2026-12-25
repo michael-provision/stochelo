@@ -726,6 +726,50 @@ def test_async_upsert_rolls_back_callable_writes(pg_unified_alias, operation, pa
     assert not rows.filter(code=code).exists()
 
 
+@pytest.mark.parametrize("cached", [False, True])
+def test_async_reads_honor_queryset_overrides(pg_unified_alias, cached):
+    from django.db import NotSupportedError
+
+    alias, seeded = pg_unified_alias
+    north, south, _ = seeded["publishers"]
+
+    class BritishPublishers(QuerySet):
+        def get(self, *args, **kwargs):
+            return super().get(*args, country="UK", **kwargs)
+
+        def count(self):
+            return sum(row.country == "UK" for row in self)
+
+        def exists(self):
+            return any(row.country == "UK" for row in self)
+
+        def first(self):
+            return next((row for row in self if row.country == "UK"), None)
+
+        def last(self):
+            return next((row for row in self.reverse() if row.country == "UK"), None)
+
+    async def read(publishers, excluded):
+        with pytest.raises(W15Publisher.DoesNotExist):
+            await publishers.aget(pk=north.pk)
+        assert await publishers.afirst() == south
+        assert await publishers.alast() == south
+        assert await publishers.acount() == 1
+        assert not await excluded.aexists()
+        async with stochelo.aatomic(using=alias):
+            for method in ("aget", "afirst", "alast", "acount", "aexists"):
+                with pytest.raises(NotSupportedError, match="separate connection"):
+                    await getattr(publishers, method)()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        publishers = BritishPublishers(W15Publisher, using=alias).order_by("pk")
+        excluded = publishers.filter(pk=north.pk)
+        if cached:
+            list(publishers)
+            list(excluded)
+        asyncio.run(read(publishers, excluded))
+
+
 def test_aatomic_resolves_callable_only_after_finding_locked_row(pg_unified_alias):
     alias, _ = pg_unified_alias
     item = W15StandaloneItem.objects.using(alias).create(code="lock-default", score=1)
