@@ -1371,9 +1371,13 @@ def _supports_combinator(plan: NativeCombinatorPlan, conn: Any) -> bool:
     )
 
 
-def _pack_combinator_rows(qs: QuerySet, rows: list[Any]) -> list[Any]:
+def _pack_projection_rows(qs: QuerySet, rows: list[Any]) -> list[Any]:
     if qs._iterable_class is FlatValuesListIterable:
-        return rows
+        indices = qs._native_tuple_packs[0][1]
+        if indices == tuple(range(len(qs._native_select_items))):
+            return rows
+        get = itemgetter(*indices) if isinstance(indices, tuple) else itemgetter(indices)
+        return [get(row) for row in rows]
     getters = tuple(
         itemgetter(*indices) if isinstance(indices, tuple) else itemgetter(indices)
         for _, indices in qs._native_tuple_packs
@@ -1477,7 +1481,7 @@ def execute_combinator_fetch(
                 if qs._known_related_objects:
                     _apply_known_related_objects(qs, wire_rows)
             if qs._native_tuple_packs:
-                wire_rows = _pack_combinator_rows(qs, wire_rows)
+                wire_rows = _pack_projection_rows(qs, wire_rows)
             qs._result_cache = wire_rows
             record_native_execution(empty_short_circuit=False)
             return
@@ -1535,7 +1539,7 @@ def execute_combinator_fetch(
         if qs._known_related_objects:
             _apply_known_related_objects(qs, qs._result_cache)
     elif qs._native_tuple_packs:
-        qs._result_cache = _pack_combinator_rows(qs, hydrate_values_list(bool_mask, False, rows))
+        qs._result_cache = _pack_projection_rows(qs, hydrate_values_list(bool_mask, False, rows))
     elif iterable_cls is ValuesIterable:
         qs._result_cache = hydrate_values(qs._native_select_keys, bool_mask, rows)
     elif iterable_cls is FlatValuesListIterable:

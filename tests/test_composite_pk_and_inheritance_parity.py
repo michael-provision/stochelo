@@ -1468,6 +1468,47 @@ def test_combined_composite_projections(request, fixture):
             assert stochelo.get_telemetry().fallback_executions == 0
 
 
+@pytest.mark.parametrize("projection", ["flat", "tuple", "named", "values", "related", "annotated"])
+def test_async_composite_projection(pg_read_env, projection):
+    stock, native, _ = pg_read_env
+
+    def project(alias):
+        rows = CpiComment.objects.using(alias).filter(score__gte=1).order_by("tenant_id", "id")
+        if projection == "flat":
+            return rows.values_list("pk", flat=True)
+        if projection == "related":
+            return rows.values("pk", "user", "user__pk")
+        if projection == "annotated":
+            return rows.values_list("pk", flat=True).annotate(next_score=F("score") + 1)
+        if projection == "tuple":
+            return rows.values_list("pk", "score")
+        if projection == "named":
+            return rows.values_list("pk", "score", named=True)
+        return rows.values("pk", "score")
+
+    expected = list(project(stock))
+    latest = project(stock).latest("score")
+    assert expected
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            rows = project(alias)
+            assert [item async for item in rows] == expected
+            assert await stochelo.alist(project(alias)) == expected
+            assert await project(alias).aget(score=10) == expected[0]
+            assert await project(alias).afirst() == expected[0]
+            assert await project(alias).alast() == expected[-1]
+            assert await project(alias).aearliest("score") == expected[0]
+            assert await project(alias).alatest("score") == latest
+            assert [item async for item in project(alias).aiterator(chunk_size=2)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        for alias in (stock, native):
+            asyncio.run(read(alias))
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_combined_composite_projections_async(pg_read_env):
     stock, native, _ = pg_read_env
     expected = sorted(CpiUser.objects.using(stock).values_list("pk", "email"))
