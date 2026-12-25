@@ -2097,7 +2097,21 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
                 match el {
                     WireParam::Null => elems.push(None),
                     other => {
-                        let bound_el = bind_pg_param_one(other, elem_ty)?;
+                        let bound_el = match bind_pg_param_one(other, elem_ty) {
+                            Err(WireError::UnsupportedParam)
+                                if matches!(*elem_ty, Type::INT2 | Type::INT4)
+                                    && matches!(
+                                        other,
+                                        WireParam::Int(_)
+                                            | WireParam::PgInt4(_)
+                                            | WireParam::PgInt8(_)
+                                    ) =>
+                            {
+                                let text = format_pg_array_text_literal_wire(items)?;
+                                return Ok(PgBoundParam::TextFmt(text));
+                            }
+                            result => result?,
+                        };
                         let mut buf = BytesMut::new();
                         match bound_el
                             .to_sql(elem_ty, &mut buf)
@@ -7071,7 +7085,6 @@ mod tests {
             ]
         );
 
-        // Reject jagged/mixed arrays, non-array non-text target columns, and int2 overflow inside array
         assert_eq!(
             bind_pg_params(
                 &[WireParam::Array(vec![
@@ -7096,11 +7109,24 @@ mod tests {
             bind_pg_params(&[WireParam::Array(vec![WireParam::Int(1)])], &[Type::INT4]),
             Err(WireError::UnsupportedParam)
         );
+    }
+
+    #[test]
+    fn pg_integer_array_overflow_keeps_the_original_value_for_postgres() {
+        for (ty, n) in [
+            (Type::INT2_ARRAY, 100_000_i64),
+            (Type::INT2_ARRAY, -32_769),
+            (Type::INT4_ARRAY, i64::from(i32::MAX) + 1),
+            (Type::INT4_ARRAY, i64::from(i32::MIN) - 1),
+        ] {
+            let values = WireParam::Array(vec![WireParam::Null, WireParam::Int(n)]);
+            assert_eq!(
+                bind_pg_params(&[values], &[ty]).unwrap(),
+                vec![PgBoundParam::TextFmt(format!("{{NULL,{n}}}"))]
+            );
+        }
         assert_eq!(
-            bind_pg_params(
-                &[WireParam::Array(vec![WireParam::Int(100_000)])],
-                &[Type::INT2_ARRAY]
-            ),
+            bind_pg_params(&[WireParam::Int(100_000)], &[Type::INT2]),
             Err(WireError::UnsupportedParam)
         );
     }
