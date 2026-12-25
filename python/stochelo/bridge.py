@@ -11615,6 +11615,7 @@ def validate_pg_integer_bindings(
     values: tuple[Any, ...],
     *,
     async_tx: Any = None,
+    mark_rollback: bool = True,
 ) -> None:
     """Let psycopg reject values outside the field's signed wire width."""
     maximum = spec.int_max if spec.int_max is not None else I64_MAX
@@ -11629,6 +11630,8 @@ def validate_pg_integer_bindings(
                 typed = spec.field.get_db_prep_save(value, connection=conn)
                 Transformer().dump_sequence([typed], [PyFormat.AUTO])
         except Exception as exc:
+            if not mark_rollback:
+                raise
             if conn.in_atomic_block:
                 conn.needs_rollback = True
                 conn.rollback_exc = exc
