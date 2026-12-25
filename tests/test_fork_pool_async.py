@@ -6,7 +6,7 @@ import select
 import sqlite3
 import time
 
-from asgiref.sync import async_to_sync
+from asgiref.sync import async_to_sync, sync_to_async
 from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
@@ -500,6 +500,7 @@ def test_postgres_prefork_safety_sync_wire_and_async_pool(pg_setup):
 
         # 4. Populate ASYNC_PG_RUNTIME + ASYNC_PG_POOLS before fork.
         async def _parent_async_warmup() -> tuple[int, list[str]]:
+            assert await sync_to_async(os.getpid)() == parent_pid
             async_pids = await asyncio.get_running_loop().run_in_executor(
                 None,
                 async_wire_exec_values_list,
