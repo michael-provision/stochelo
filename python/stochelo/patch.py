@@ -1869,7 +1869,7 @@ def _patched_ordered_get(self: QuerySet) -> bool:
         return _ORIG_METHODS["ordered"].fget(target)
     comb_plan = _ensure_native_combinator_plan(self)
     if comb_plan is not None:
-        return comb_plan.is_ordered()
+        return self._native_combinator_default_order_error or comb_plan.is_ordered()
     plan = _ensure_native_plan(self)
     schema = self._native_schema
     if plan is None:

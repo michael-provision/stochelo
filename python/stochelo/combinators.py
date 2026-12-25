@@ -517,19 +517,11 @@ def _combinator_default_order_terms(
             except ValueError:
                 return None, True
         return terms, False
-    keys: tuple[str, ...] = qs._native_select_keys or ()
     for jk, col, desc in schema.default_ordering:
         if jk is not None:
             return None, True
         spec = schema.fields_by_column.get(col)
-        idx: int | None = None
-        if spec is not None:
-            for cand in (spec.name, spec.attname):
-                if cand in keys:
-                    idx = keys.index(cand)
-                    break
-        elif col in keys:
-            idx = keys.index(col)
+        idx = _resolve_combinator_order_index(qs, spec.name if spec is not None else col)
         if idx is None:
             return None, True
         terms.append((idx, desc))
@@ -589,7 +581,7 @@ def _init_combinator_queryset(
     qs._native_has_agg_annotations = False
     qs._native_has_expr_order = False
     qs._native_has_outer_ref = False
-    qs._native_order_explicit = False
+    qs._native_order_explicit = bool(ops) and any(op == "order_by" for op, _ in ops)
     qs._native_deferred = (frozenset(), True)
     qs._native_for_update = None
     qs._native_distinct_fields = ()

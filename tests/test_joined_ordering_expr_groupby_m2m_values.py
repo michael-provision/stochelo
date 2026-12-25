@@ -1722,6 +1722,69 @@ def test_projected_combination_default_ordering_async_pg_wire(pg_db):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_combined_first_last_ordering(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        rows = JogInvoice.objects.using(alias).order_by()
+        keys = rows.values_list("pk", flat=True)
+        all_keys = sorted(keys)
+        union = keys.union(keys)
+        assert union.first() == all_keys[0]
+        assert union.last() == all_keys[-1]
+        if django.VERSION >= (6, 1):
+            assert list(union.reverse()) == all_keys[::-1]
+            assert union[1:4].count() == 3
+        statuses = rows.filter(status="open").values_list("status", flat=True)
+        combined = statuses.union(statuses)
+        cleared = combined.order_by()
+        assert not cleared.ordered
+        assert combined.ordered == (django.VERSION >= (6, 1))
+        with pytest.raises(DatabaseError):
+            combined.first()
+        with pytest.raises(TypeError):
+            cleared[:1].last()
+        projected = rows.intersection(rows).order_by().values_list("id", flat=True)
+        if django.VERSION < (6, 1):
+            with pytest.raises(DatabaseError):
+                cleared.first()
+            with pytest.raises(DatabaseError):
+                cleared.last()
+            with pytest.raises(TypeError):
+                projected[1:3].first()
+        else:
+            assert cleared.first() == "open"
+            assert cleared.last() == "open"
+            assert cleared[:1].first() == "open"
+            assert projected[1:3].first() in set(projected)
+            assert combined.ordered
+
+    scenario()
+    with stochelo.patch_django():
+        scenario()
+        with stochelo.direct_driver():
+            stochelo.reset_telemetry()
+            scenario()
+            if django.VERSION >= (6, 1):
+                assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.skipif(django.VERSION < (6, 1), reason="Cleared ordering affects first and last in Django 6.1")
+def test_combined_first_last_ordering_async_pg_wire(pg_db):
+    async def scenario():
+        with stochelo.patch_django(), stochelo.direct_driver():
+            rows = JogInvoice.objects.using(pg_db).filter(status="open").order_by()
+            statuses = rows.values_list("status", flat=True)
+            cleared = statuses.union(statuses).order_by()
+            stochelo.reset_async_wire_telemetry()
+            assert await cleared[:1].afirst() == "open"
+            assert await cleared.alast() == "open"
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 2
+
+    asyncio.run(scenario())
+
+
 def test_union_exists_async_pg_wire(pg_db):
     async def scenario():
         with stochelo.patch_django(), stochelo.direct_driver():
