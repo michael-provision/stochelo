@@ -476,6 +476,31 @@ def test_proxy_models_native_hydration_writes_and_multitable_fallback():
         assert stochelo.get_telemetry().fallback_executions == 0
 
 
+@pytest.mark.parametrize("compound", [False, True])
+@pytest.mark.parametrize("bounds", [(0, 0), (2, 2), (3, 1), (5, None)])
+def test_empty_slice_preserves_queryset_state_sqlite(compound, bounds):
+    def results():
+        rows = S9Widget.objects.order_by()
+        source = rows.filter(num__lte=2).union(rows.filter(num=4)) if compound else rows
+        limited = source[:3]
+        start, stop = bounds
+        empty = limited[start:stop]
+        tail = rows.filter(num=8)
+        return (
+            limited.ordered,
+            empty.ordered,
+            empty.first(),
+            list(empty.union(tail).values_list("num", flat=True)),
+            list(tail.intersection(empty)),
+            list(empty.difference(tail)),
+        )
+
+    expected = results()
+    assert expected == (False, True, None, [8], [], [])
+    with stochelo.patch_django():
+        assert results() == expected
+
+
 def test_query_combinators_union_intersection_difference_sqlite():
     def qs_lo():
         return S9Widget.objects.filter(num__lte=2)
