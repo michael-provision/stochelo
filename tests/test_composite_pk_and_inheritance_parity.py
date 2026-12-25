@@ -1513,6 +1513,39 @@ def test_composite_in_subquery_nullable_relation(request, fixture):
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_composite_expression_exclusion(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def exclusions(alias):
+        rows = CpiComment.objects.using(alias).order_by("id")
+        key = (F("tenant_id"), F("user_id"))
+        return (
+            list(rows.exclude(pk=key).values_list("id", flat=True)),
+            list(rows.exclude(pk__gt=key).values_list("id", flat=True)),
+            list(rows.exclude(pk__in=[key]).values_list("id", flat=True)),
+            rows.exclude(pk__lte=(F("user_id"), F("id"))).count(),
+            list(rows.exclude(user__pk=key).values_list("id", flat=True)),
+            list(rows.exclude(user__pk__in=[key]).values_list("id", flat=True)),
+        )
+
+    expected = _assert_read_parity(exclusions, stock, native)
+    assert expected[:3] == ([2, 3, 4], [1], [2, 3, 4])
+    assert expected[4:] == ([5], [5])
+
+    def update(alias):
+        rows = CpiComment.objects.using(alias)
+        with transaction.atomic(using=alias):
+            changed = rows.exclude(pk=(F("tenant_id"), F("user_id"))).update(score=0)
+            orphan_score = rows.get(user_id=None).score
+            transaction.set_rollback(True, using=alias)
+        return changed, orphan_score
+
+    assert update(stock) == (3, 50)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert update(native) == (3, 50)
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
 def test_foreign_object_exclusion_null_guard(request, fixture):
     stock, native, _ = request.getfixturevalue(fixture)
 
