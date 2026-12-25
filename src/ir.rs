@@ -398,6 +398,7 @@ pub enum FilterNode {
     CoverageExt(Box<crate::coverage_ext::CoverageExtFilter>),
     And(Box<FilterNode>, Box<FilterNode>),
     Or(Box<FilterNode>, Box<FilterNode>),
+    Xor(Vec<FilterNode>),
     Not(Box<FilterNode>),
     AlwaysTrue,
     AlwaysFalse,
@@ -731,6 +732,7 @@ impl FilterNode {
                 .max(rhs.as_ref().map_or(0, ScalarExpr::subquery_depth)),
             Self::AggCmp { agg, .. } => agg.subquery_depth(),
             Self::CoverageExt(c) => c.subquery_depth(),
+            Self::Xor(nodes) => nodes.iter().map(Self::subquery_depth).max().unwrap_or(0),
             Self::And(l, r) | Self::Or(l, r) => l.subquery_depth().max(r.subquery_depth()),
             Self::Not(inner) | Self::TrimmedJoin { inner, .. } => inner.subquery_depth(),
             Self::Atom { .. } | Self::AlwaysTrue | Self::AlwaysFalse => 0,
@@ -749,6 +751,7 @@ impl FilterNode {
             }
             Self::ExprInSubquery { lhs, .. } => lhs.contains_agg(),
             Self::CoverageExt(ext) => ext.contains_agg(),
+            Self::Xor(nodes) => nodes.iter().any(Self::contains_agg),
             Self::And(l, r) | Self::Or(l, r) => l.contains_agg() || r.contains_agg(),
             Self::Not(inner) | Self::TrimmedJoin { inner, .. } => inner.contains_agg(),
             Self::Atom { .. }
@@ -773,6 +776,7 @@ impl FilterNode {
                 lhs.contains_json_object() || subq.contains_json_object()
             }
             Self::CoverageExt(ext) => ext.contains_json_object(),
+            Self::Xor(nodes) => nodes.iter().any(Self::contains_json_object),
             Self::And(l, r) | Self::Or(l, r) => {
                 l.contains_json_object() || r.contains_json_object()
             }
@@ -798,6 +802,7 @@ impl FilterNode {
             }
             Self::ExprInSubquery { lhs, .. } => lhs.collect_ungrouped_col_refs(out),
             Self::CoverageExt(ext) => ext.collect_ungrouped_col_refs(out),
+            Self::Xor(nodes) => nodes.iter().for_each(|n| n.collect_ungrouped_col_refs(out)),
             Self::And(l, r) | Self::Or(l, r) => {
                 l.collect_ungrouped_col_refs(out);
                 r.collect_ungrouped_col_refs(out);
@@ -821,6 +826,9 @@ impl FilterNode {
             } => !vals.iter().any(|v| !v.is_null()),
             Self::Atom { .. } | Self::AlwaysTrue | Self::AlwaysFalse => false,
             Self::ExprCmp { .. } | Self::AggCmp { .. } => false,
+            Self::Xor(nodes) => nodes
+                .iter()
+                .any(|n| matches!(n, Self::AlwaysTrue | Self::AlwaysFalse) || n.needs_simplify()),
             Self::And(l, r) | Self::Or(l, r) => {
                 matches!(**l, Self::AlwaysTrue | Self::AlwaysFalse)
                     || matches!(**r, Self::AlwaysTrue | Self::AlwaysFalse)
@@ -938,6 +946,28 @@ impl FilterNode {
                     inner: Box::new(other),
                 },
             },
+            Self::Xor(nodes) => {
+                let mut terms = Vec::with_capacity(nodes.len());
+                let mut odd = false;
+                for node in nodes {
+                    match node.simplify_for(dialect) {
+                        Self::AlwaysFalse => {}
+                        Self::AlwaysTrue => odd = !odd,
+                        term => terms.push(term),
+                    }
+                }
+                if terms.is_empty() {
+                    return if odd {
+                        Self::AlwaysTrue
+                    } else {
+                        Self::AlwaysFalse
+                    };
+                }
+                if odd {
+                    terms.push(Self::AlwaysTrue);
+                }
+                Self::Xor(terms)
+            }
             Self::Not(inner) => match inner.simplify_for(dialect) {
                 Self::AlwaysFalse => Self::AlwaysTrue,
                 Self::AlwaysTrue => Self::AlwaysFalse,
@@ -957,6 +987,7 @@ impl FilterNode {
                 }
             }
             Self::Not(inner) => inner.retain_trimmed_joins(keep),
+            Self::Xor(nodes) => nodes.iter_mut().for_each(|n| n.retain_trimmed_joins(keep)),
             Self::And(left, right) | Self::Or(left, right) => {
                 left.retain_trimmed_joins(keep);
                 right.retain_trimmed_joins(keep);
@@ -973,6 +1004,7 @@ impl FilterNode {
                 inner.visit_trimmed_joins(visit);
             }
             Self::Not(inner) => inner.visit_trimmed_joins(visit),
+            Self::Xor(nodes) => nodes.iter().for_each(|n| n.visit_trimmed_joins(visit)),
             Self::And(left, right) | Self::Or(left, right) => {
                 left.visit_trimmed_joins(visit);
                 right.visit_trimmed_joins(visit);
@@ -1005,6 +1037,9 @@ impl FilterNode {
                     || inner.requires_join(fk_name, joins, negated)
             }
             Self::Not(inner) => inner.requires_join(fk_name, joins, !negated),
+            Self::Xor(nodes) => {
+                !negated && nodes.iter().all(|n| n.requires_join(fk_name, joins, false))
+            }
             Self::And(left, right) | Self::Or(left, right) => {
                 if matches!(self, Self::And(..)) != negated {
                     left.requires_join(fk_name, joins, negated)
@@ -1433,6 +1468,11 @@ pub fn rename_join_keys_in_filter(
                 &mut |_| {},
             );
         }
+        FilterNode::Xor(nodes) => {
+            for node in nodes {
+                rename_join_keys_in_filter(node, remap, subq_depth);
+            }
+        }
         FilterNode::And(left, right) | FilterNode::Or(left, right) => {
             rename_join_keys_in_filter(left, remap, subq_depth);
             rename_join_keys_in_filter(right, remap, subq_depth);
@@ -1504,44 +1544,19 @@ pub fn combine_filters(lhs: FilterNode, rhs: FilterNode, op: BitwiseOp) -> Filte
             match (l, r) {
                 (FilterNode::AlwaysFalse, x) | (x, FilterNode::AlwaysFalse) => x,
                 (FilterNode::AlwaysTrue, FilterNode::AlwaysTrue) => FilterNode::AlwaysFalse,
-                (FilterNode::AlwaysTrue, x) | (x, FilterNode::AlwaysTrue) => {
-                    let case_x = ScalarExpr::Case {
-                        branches: vec![(x, ScalarExpr::Lit(SqlParam::Int(1)))],
-                        default: Box::new(ScalarExpr::Lit(SqlParam::Int(0))),
-                    };
-                    FilterNode::ExprCmp {
-                        lhs: case_x,
-                        op: ExprCmpOp::Eq,
-                        rhs: Some(ScalarExpr::Lit(SqlParam::Int(0))),
-                        guard_lhs_null: false,
-                        guard_rhs_null: false,
-                    }
+                (FilterNode::Xor(mut terms), FilterNode::Xor(other)) => {
+                    terms.extend(other);
+                    FilterNode::Xor(terms)
                 }
-                (a, b) => {
-                    let case_a = ScalarExpr::Case {
-                        branches: vec![(a.clone(), ScalarExpr::Lit(SqlParam::Int(1)))],
-                        default: Box::new(ScalarExpr::Lit(SqlParam::Int(0))),
-                    };
-                    let case_b = ScalarExpr::Case {
-                        branches: vec![(b.clone(), ScalarExpr::Lit(SqlParam::Int(1)))],
-                        default: Box::new(ScalarExpr::Lit(SqlParam::Int(0))),
-                    };
-                    let sum_eq_1 = FilterNode::ExprCmp {
-                        lhs: ScalarExpr::BinOp {
-                            op: ArithOp::Add,
-                            left: Box::new(case_a),
-                            right: Box::new(case_b),
-                        },
-                        op: ExprCmpOp::Eq,
-                        rhs: Some(ScalarExpr::Lit(SqlParam::Int(1))),
-                        guard_lhs_null: false,
-                        guard_rhs_null: false,
-                    };
-                    FilterNode::And(
-                        Box::new(FilterNode::Or(Box::new(a), Box::new(b))),
-                        Box::new(sum_eq_1),
-                    )
+                (FilterNode::Xor(mut terms), other) => {
+                    terms.push(other);
+                    FilterNode::Xor(terms)
                 }
+                (other, FilterNode::Xor(mut terms)) => {
+                    terms.insert(0, other);
+                    FilterNode::Xor(terms)
+                }
+                (a, b) => FilterNode::Xor(vec![a, b]),
             }
         }
     }
@@ -2043,8 +2058,9 @@ mod tests {
             combine_filters(FilterNode::AlwaysTrue, FilterNode::AlwaysTrue, BitwiseOp::Xor),
             FilterNode::AlwaysFalse
         );
-        let xor_both = combine_filters(f1, f2, BitwiseOp::Xor);
-        assert!(matches!(xor_both, FilterNode::And(_, _)));
+        let xor_both = combine_filters(f1.clone(), f2.clone(), BitwiseOp::Xor);
+        let xor_three = combine_filters(xor_both, f1.clone(), BitwiseOp::Xor);
+        assert_eq!(xor_three, FilterNode::Xor(vec![f1.clone(), f2, f1]));
     }
 
     #[test]

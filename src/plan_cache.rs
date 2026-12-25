@@ -703,9 +703,10 @@ fn hash_filter(
         }
         FilterNode::Not(inner) => {
             h.write_u8(8);
-            hash_filter(h, schema, joins, inner, true)
+            hash_filter(h, schema, joins, inner, !under_negation)
         }
-        FilterNode::Exists(_)
+        FilterNode::Xor(_)
+        | FilterNode::Exists(_)
         | FilterNode::TrimmedJoin { .. }
         | FilterNode::InSubquery { .. }
         | FilterNode::CombinatorSubquery { .. }

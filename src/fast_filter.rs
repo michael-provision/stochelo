@@ -262,6 +262,9 @@ pub fn bind_outer_cols_in_filter(
                 Some(other) => !scalar_contains_outer_ref(other),
             }
         }
+        FilterNode::Xor(nodes) => nodes
+            .iter_mut()
+            .all(|n| bind_outer_cols_in_filter(n, mapping)),
         FilterNode::And(l, r) | FilterNode::Or(l, r) => {
             bind_outer_cols_in_filter(l, mapping) && bind_outer_cols_in_filter(r, mapping)
         }

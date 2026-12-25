@@ -415,6 +415,11 @@ pub(crate) mod py_bindings {
                     &mut |p| map_opaque_param(p, map_idx),
                 );
             }
+            FilterNode::Xor(nodes) => {
+                for node in nodes {
+                    map_opaque_node(node, map_idx);
+                }
+            }
             FilterNode::And(l, r) | FilterNode::Or(l, r) => {
                 map_opaque_node(l, map_idx);
                 map_opaque_node(r, map_idx);
@@ -2413,6 +2418,22 @@ pub(crate) mod py_bindings {
         }
 
         #[staticmethod]
+        fn combine_xor(py: Python<'_>, filters: Vec<PyRef<'_, Self>>) -> Self {
+            let mut nodes = Vec::with_capacity(filters.len());
+            let mut opaque_values = Vec::new();
+            for filter in filters {
+                let mut term = filter.clone_with_py(py);
+                rebase_opaque_node(&mut term.node, opaque_values.len());
+                nodes.push(term.node);
+                opaque_values.extend(term.opaque_values);
+            }
+            Self {
+                node: FilterNode::Xor(nodes),
+                opaque_values,
+            }
+        }
+
+        #[staticmethod]
         fn negate(py: Python<'_>, inner: &Self) -> Self {
             let cloned = inner.clone_with_py(py);
             Self {
@@ -2842,6 +2863,7 @@ pub(crate) mod py_bindings {
                         _ => false,
                     },
                     FilterNode::Not(inner) => supported(inner),
+                    FilterNode::Xor(nodes) => nodes.iter().all(supported),
                     FilterNode::And(a, b) | FilterNode::Or(a, b) => supported(a) && supported(b),
                     _ => false,
                 }
@@ -5005,6 +5027,11 @@ pub(crate) mod py_bindings {
                     FilterNode::And(a, b) | FilterNode::Or(a, b) => {
                         add_having_expressions(a, terms);
                         add_having_expressions(b, terms);
+                    }
+                    FilterNode::Xor(nodes) => {
+                        for node in nodes {
+                            add_having_expressions(node, terms);
+                        }
                     }
                     FilterNode::Not(inner) => add_having_expressions(inner, terms),
                     FilterNode::ExprCmp { lhs, rhs, .. } => {

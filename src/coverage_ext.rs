@@ -5717,6 +5717,7 @@ pub fn find_sqlite_compile_error_in_filter(node: &FilterNode) -> Option<SqliteCo
         }
         FilterNode::ExprInSubquery { lhs, subq, .. } => find_sqlite_compile_error_in_scalar(lhs)
             .or_else(|| find_sqlite_compile_error_in_subquery(subq)),
+        FilterNode::Xor(nodes) => nodes.iter().find_map(find_sqlite_compile_error_in_filter),
         FilterNode::And(l, r) | FilterNode::Or(l, r) => {
             find_sqlite_compile_error_in_filter(l).or_else(|| {
                 let error = find_sqlite_compile_error_in_filter(r)?;
@@ -6101,6 +6102,9 @@ pub(crate) fn function_flags_in_filter(node: &FilterNode) -> u8 {
         FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
             function_flags_in_subquery(subq)
         }
+        FilterNode::Xor(nodes) => nodes
+            .iter()
+            .fold(0, |flags, n| flags | function_flags_in_filter(n)),
         FilterNode::And(a, b) | FilterNode::Or(a, b) => {
             function_flags_in_filter(a) | function_flags_in_filter(b)
         }
@@ -6313,6 +6317,7 @@ pub fn rewrite_uuid4_pg_legacy_in_filter(node: &mut FilterNode) {
         FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
             rewrite_uuid4_pg_legacy_in_subquery(subq);
         }
+        FilterNode::Xor(nodes) => nodes.iter_mut().for_each(rewrite_uuid4_pg_legacy_in_filter),
         FilterNode::And(a, b) | FilterNode::Or(a, b) => {
             rewrite_uuid4_pg_legacy_in_filter(a);
             rewrite_uuid4_pg_legacy_in_filter(b);
