@@ -769,6 +769,40 @@ def test_async_oversized_integer_writes(pg_unified, value):
         assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), "-Infinity"])
+def test_async_postgres_nonfinite_float_writes(pg_unified, value):
+    alias, _ = pg_unified
+    expected = float(value).hex()
+
+    class Rollback(Exception):
+        pass
+
+    async def write():
+        members = S13Member.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            obj = await members.acreate(name="nonfinite", ratio=value)
+            assert (await members.aget(pk=obj.pk)).ratio.hex() == expected
+            pair = [S13Member(name="finite", ratio=0.5), S13Member(name="nonfinite", ratio=value)]
+            await members.abulk_create(pair)
+            assert (await members.aget(pk=pair[1].pk)).ratio.hex() == expected
+            assert await members.filter(pk=obj.pk).aupdate(ratio=1.25) == 1
+            obj.ratio = value
+            await obj.asave(using=alias, update_fields=["ratio"])
+            assert (await members.aget(pk=obj.pk)).ratio.hex() == expected
+            pair[0].ratio = value
+            pair[1].ratio = 2.5
+            assert await members.abulk_update(pair, ["ratio"]) == 2
+            assert (await members.aget(pk=pair[0].pk)).ratio.hex() == expected
+            assert (await members.aget(pk=pair[1].pk)).ratio == 2.5
+            raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        with pytest.raises(Rollback):
+            asyncio.run(write())
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_postgres_live_concurrent_async_gather_parity(pg_unified):
     alias, seeded = pg_unified
     item_pks = [it.pk for it in seeded["items"][:20]]
