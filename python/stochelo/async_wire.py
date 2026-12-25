@@ -1034,6 +1034,108 @@ async def _async_m2m_write(
     return result
 
 
+async def _async_fk_write(
+    manager: Any, state: _AsyncTxState, name: str, *items: Any, **options: Any
+) -> Any:
+    if name == "remove" and not items:
+        return
+    alias = state.db_alias
+    field = manager.field
+    parent = manager.instance
+
+    async def load_key(obj: Model, attname: str) -> None:
+        if attname not in obj.__dict__ and obj._is_pk_set():
+            if not await _fetch_deferred_fields(obj, [attname], None):
+                _guard_fallback_alias(alias, "a" + name)
+
+    await load_key(parent, field.target_field.attname)
+    manager._check_fk_val()
+    if name in _RELATED_CREATE_METHODS:
+        if name == "create":
+            manager._remove_prefetched_objects()
+        options[field.name] = parent
+        return await getattr(manager.using(alias), "a" + name)(**options)
+
+    bulk = options["bulk"]
+    if name == "set":
+        objs = options["objs"]
+        if isinstance(objs, QuerySet):
+            objs = [obj async for obj in objs]
+        items = tuple(objs)
+
+    def require_child(obj: Any) -> None:
+        if not isinstance(obj, manager.model):
+            raise TypeError(f"'{manager.model._meta.object_name}' instance expected, got {obj!r}")
+
+    async def save_child(child: Model, *, detach: bool = False) -> None:
+        if type(child) is not manager.model or router.db_for_write(type(child), instance=child) != alias:
+            _guard_fallback_alias(alias, "a" + name)
+        fields = [field.name] if detach else None
+        await child.asave(using=alias, update_fields=fields)
+
+    async def attach(children: Sequence[Any]) -> None:
+        manager._remove_prefetched_objects()
+        keys = []
+        for child in children:
+            require_child(child)
+            setattr(child, field.name, parent)
+            if bulk:
+                if child._state.adding or child._state.db != alias:
+                    raise ValueError(
+                        f"{child!r} instance isn't saved. Use bulk=False or save the object first."
+                    )
+                keys.append(child.pk)
+            else:
+                await save_child(child)
+        if keys:
+            children_qs = manager.model._base_manager.using(alias).filter(pk__in=keys)
+            await children_qs.aupdate(**{field.name: parent})
+
+    async def detach(keys: set[Any] | None) -> None:
+        manager._remove_prefetched_objects()
+        rows = manager.using(alias)
+        if keys is not None:
+            rows = rows.filter(pk__in=keys)
+        if bulk:
+            await rows.aupdate(**{field.name: None})
+        else:
+            async for child in rows:
+                setattr(child, field.name, None)
+                await save_child(child, detach=True)
+
+    if name == "remove":
+        value = field.get_foreign_related_value(parent)
+        for child in items:
+            require_child(child)
+            await load_key(child, field.attname)
+            if field.get_local_related_value(child) != value:
+                raise field.remote_field.model.DoesNotExist(f"{child!r} is not related to {parent!r}.")
+    if bulk and (name == "add" or (name == "set" and not field.null)):
+        return await attach(items)
+    async with _related_write_scope(state):
+        if name == "remove":
+            await detach({child.pk for child in items})
+        elif name == "clear":
+            await detach(None)
+        elif name == "set" and field.null:
+            if options.get("clear"):
+                await detach(None)
+                await attach(items)
+            else:
+                removed = {obj async for obj in manager.using(alias)}
+                added = []
+                for child in items:
+                    if child in removed:
+                        removed.remove(child)
+                    else:
+                        added.append(child)
+                if removed:
+                    await detach({child.pk for child in removed})
+                await attach(added)
+        else:
+            await attach(items)
+
+
 def guard_related_manager_fallback(bridge: Any) -> Any:
     @functools.wraps(bridge)
     def guarded(method: Any = None, *args: Any, **kwargs: Any) -> Any:
@@ -1047,24 +1149,34 @@ def guard_related_manager_fallback(bridge: Any) -> Any:
                 through = getattr(manager, "through", None)
                 name = method.__name__
                 alias = router.db_for_write(through or manager.model, instance=instance)
-                if through is not None:
-                    if name in _RELATED_CREATE_METHODS:
-                        create_alias = router.db_for_write(type(instance), instance=instance)
-                        if create_alias != alias:
-                            _guard_fallback_alias(create_alias, "a" + name)
-                            _guard_fallback_alias(alias, "a" + name)
-                            return bridge(method, *args, **kwargs)
-                    state = _get_active_async_tx(alias)
+                if through is not None and name in _RELATED_CREATE_METHODS:
+                    create_alias = router.db_for_write(type(instance), instance=instance)
+                    if create_alias != alias:
+                        _guard_fallback_alias(create_alias, "a" + name)
+                        _guard_fallback_alias(alias, "a" + name)
+                        return bridge(method, *args, **kwargs)
+                state = _get_active_async_tx(alias)
+                if (
+                    state is not None
+                    and state.tx is not None
+                    and state.vendor == "postgresql"
+                    and (name in _RELATED_CREATE_METHODS or name in ("add", "remove", "clear", "set"))
+                    and type(manager).__bases__[0] is models.Manager
+                ):
                     if (
-                        state is not None
-                        and state.tx is not None
-                        and state.vendor == "postgresql"
-                        and (name in _RELATED_CREATE_METHODS or name in ("add", "remove", "clear", "set"))
-                        and type(manager).__bases__[0] is models.Manager
+                        through is not None
                         and through._meta.auto_created
                         and manager._get_add_plan(alias, manager.source_field_name)[2]
                     ):
                         return functools.partial(_async_m2m_write, manager, state, name)
+                    if (
+                        type(getattr(manager, "field", None)) is models.ForeignKey
+                        and is_standard_base_manager(manager.model)
+                        and manager.model.save is models.Model.save
+                        and manager.model.asave is models.Model.asave
+                        and not _has_any_save_signals(manager.model)
+                    ):
+                        return functools.partial(_async_fk_write, manager, state, name)
                 _guard_fallback_alias(alias, "a" + name)
         return bridge(method, *args, **kwargs)
 
@@ -9625,14 +9737,14 @@ async def _load_deferred_save_fields(
     if not missing or not instance._is_pk_set():
         return True
     try:
-        return await _fetch_deferred_save_fields(instance, missing, save_target)
+        return await _fetch_deferred_fields(instance, missing, save_target)
     except (FieldError, instance.DoesNotExist) as exc:
         if save_target is not None:
             save_target.mark_for_rollback(exc)
         raise
 
 
-async def _fetch_deferred_save_fields(
+async def _fetch_deferred_fields(
     instance: models.Model, missing: list[str], save_target: _AsyncExecTarget | None
 ) -> bool:
     cls = type(instance)
