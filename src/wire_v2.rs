@@ -11932,7 +11932,7 @@ mod py_wire_v2 {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (sql, params=None, use_tz=false, tz=None, text_loader=None, client_binding=false, nextsets=None))]
+        #[pyo3(signature = (sql, params=None, use_tz=false, tz=None, text_loader=None, client_binding=false, nextsets=None, many=false))]
         fn dbapi_execute<'py>(
             &self,
             py: Python<'py>,
@@ -11943,6 +11943,7 @@ mod py_wire_v2 {
             text_loader: Option<&Bound<'py, PyAny>>,
             client_binding: bool,
             nextsets: Option<&Bound<'py, PyList>>,
+            many: bool,
         ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -11973,6 +11974,7 @@ mod py_wire_v2 {
                         text_loader,
                         client_binding,
                         nextsets,
+                        many,
                     );
                 }
             }
@@ -12134,7 +12136,7 @@ mod py_wire_v2 {
                             .map_err(|_| PgExecErr::LockPoisoned)
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
-            if is_multi_stmt && !prepare_batch {
+            if is_multi_stmt && !prepare_batch && !many {
                 let clear_stmts = multi_stmt_invalidates_prepared(sql);
                 let ddl_changed = multi_stmt_may_change_ddl(sql);
                 let msgs = py
@@ -13277,6 +13279,7 @@ mod py_wire_v2 {
                         None,
                         client_binding,
                         None,
+                        true,
                     )?;
                 }
                 return Ok(0);
