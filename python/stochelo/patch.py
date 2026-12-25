@@ -2895,10 +2895,8 @@ def _apply_native_annotate(
     if not args and not kwargs:
         return _clone_native_queryset(self, plan, self._native_ops)
 
-    is_post_slice_or_qualify = plan.is_sliced() or plan.has_qualify()
-    if is_post_slice_or_qualify and (
-        self._native_has_agg_annotations or plan.has_group_by()
-    ):
+    restrict_annotations = plan.has_qualify() or (schema.is_composite_pk and plan.is_sliced())
+    if restrict_annotations and (self._native_has_agg_annotations or plan.has_group_by()):
         return _fallback("has_annotations_or_expressions")
 
     for val in (*args, *kwargs.values()):
@@ -2960,7 +2958,7 @@ def _apply_native_annotate(
                     clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
                     return clone
                 return _fallback(fr_reason or "has_annotations_or_expressions")
-            if is_post_slice_or_qualify and fr_meta.has_multi_valued:
+            if restrict_annotations and fr_meta.has_multi_valued:
                 return _fallback("has_annotations_or_expressions")
             merged_filtered_relations[alias] = fr_meta
             added_fr_aliases.add(alias)
@@ -2974,7 +2972,7 @@ def _apply_native_annotate(
             and not merged_annotations[alias].selected
         ):
             existing_ann = merged_annotations[alias]
-            if is_post_slice_or_qualify and (
+            if restrict_annotations and (
                 existing_ann.is_agg
                 or (
                     existing_ann.scalar is not None
@@ -3001,7 +2999,7 @@ def _apply_native_annotate(
 
         is_agg = type(expr) in SUPPORTED_AGG_TYPES
         if is_agg:
-            if is_post_slice_or_qualify:
+            if restrict_annotations:
                 return _fallback("has_annotations_or_expressions")
             agg_meta, reason = build_native_agg(
                 schema,
@@ -3052,7 +3050,7 @@ def _apply_native_annotate(
                     clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
                     return clone
                 return _fallback(reason or "has_annotations_or_expressions")
-            if is_post_slice_or_qualify and (
+            if restrict_annotations and (
                 scalar_meta.contains_agg
                 or scalar_meta.contains_window
                 or any(edge.is_multi_valued for edge in expr_joins.values())
