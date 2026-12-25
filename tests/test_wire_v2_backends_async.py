@@ -20,7 +20,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import IntegrityError, connections, models, transaction
+from django.db import DataError, IntegrityError, connections, models, transaction
 from django.db.models import (
     Avg,
     Case,
@@ -698,6 +698,37 @@ def test_async_wire_guards_fallback_cleanly(sqlite_file_unified, pg_unified):
             assert asnap_global_dbg.fallback_reasons.get("debug_cursor_or_queries_logged", 0) == 0
         finally:
             settings.DEBUG = prev_debug
+
+
+@pytest.mark.parametrize("field,value", [("rank", 32768), ("rank", -32769), ("score", 2**31)])
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_async_bulk_create_integer_array_overflow(pg_unified, field, value, batch_size):
+    alias, _ = pg_unified
+
+    class Rollback(Exception):
+        pass
+
+    async def write():
+        members = S13Member.objects.using(alias)
+        new = members.filter(name__in=["overflow-a", "overflow-b"])
+        objects = [S13Member(name="overflow-a"), S13Member(name="overflow-b", **{field: value})]
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(DataError) as failure:
+                async with stochelo.aatomic(using=alias):
+                    await members.abulk_create(objects, batch_size=batch_size)
+            assert failure.value.__cause__.sqlstate == "22003"
+            assert not await new.aexists()
+            assert all(obj._state.adding and obj.pk is None for obj in objects)
+            setattr(objects[1], field, 32767)
+            await members.abulk_create(objects, batch_size=batch_size)
+            assert getattr(await members.aget(pk=objects[1].pk), field) == 32767
+            raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        with pytest.raises(Rollback):
+            asyncio.run(write())
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
 def test_postgres_live_concurrent_async_gather_parity(pg_unified):
