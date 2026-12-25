@@ -1054,6 +1054,10 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         self._last_params = None
         self._last_query_cache = None
 
+    @property
+    def rownumber(self) -> int | None:
+        return self._idx if self._col_meta is not None else None
+
     def _check_result(self) -> None:
         self._check_open()
         if self._col_meta is None:
@@ -1147,10 +1151,12 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
 
     def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
         self._check_result()
-        n = self.arraysize if size is None else size
-        if n <= 0 or self._idx >= len(self._rows):
-            return []
+        n = size or self.arraysize
         end = min(self._idx + n, len(self._rows))
+        if end < 0:
+            raise psycopg.InterfaceError(f"rows must be included between 0 and {len(self._rows)}")
+        if end <= self._idx:
+            return []
         out = self._rows[self._idx : end]
         self._idx = end
         return out
@@ -1165,7 +1171,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
 
     def close(self) -> None:
         self._closed = True
-        self._rows = []
+        self._reset_result()
 
     def __iter__(self):
         return self
@@ -1211,6 +1217,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         self._last_sql: str | None = None
         self._last_params: Any = None
         self._last_query_cache: str | None = None
+        self._pos = 0
         self._declared: bool = False
         self._exhausted: bool = False
         self._closed: bool = False
@@ -1271,6 +1278,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         if self._declared:
             self._session.close_server_cursor(self.name, with_hold=self.withhold)
             self._declared = False
+        self._pos = 0
         self._exhausted = False
         self._iter_buf = []
         self._iter_idx = 0
@@ -1303,90 +1311,55 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         self.rowcount = -1
         return self
 
-    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+    @property
+    def rownumber(self) -> int | None:
+        return self._pos if self._declared else None
+
+    def _fetch(self, size: int | None) -> list[tuple[Any, ...]]:
         self._check_open()
         if not self._declared:
             return []
-        n = self.itersize if size is None else size
-        if n <= 0:
-            return []
-
-        out: list[tuple[Any, ...]] = []
-        if self._iter_idx < len(self._iter_buf):
-            take = min(n, len(self._iter_buf) - self._iter_idx)
-            out.extend(self._iter_buf[self._iter_idx : self._iter_idx + take])
-            self._iter_idx += take
-            if self._iter_idx >= len(self._iter_buf):
-                self._iter_buf = []
-                self._iter_idx = 0
-
-        remaining = n - len(out)
-        if remaining > 0 and not self._exhausted:
-            use_tz, tz = self._resolve_tz()
+        use_tz, tz = self._resolve_tz()
+        if size is None or (type(size) is int and size > 0):
             rows, col_meta = self._session.fetch_server_cursor(
-                self.name, remaining, use_tz=use_tz, tz=tz, text_loader=self.connection.load_text
+                self.name,
+                -1 if size is None else size,
+                use_tz=use_tz,
+                tz=tz,
+                text_loader=self.connection.load_text,
             )
-            record_server_side_cursor_fetch()
-            if col_meta is not None and self._col_meta is None:
-                self._col_meta = col_meta
-                self._description_cache = None
-            if len(rows) < remaining:
-                self._exhausted = True
-            if out:
-                out.extend(rows)
-            else:
-                out = rows
+        else:
+            query = psycopg_sql.SQL("FETCH FORWARD {} FROM {}").format(
+                psycopg_sql.Literal(size), psycopg_sql.Identifier(self.name)
+            )
+            rows, col_meta, _ = self._session.dbapi_execute(
+                self._to_query_text(query),
+                None,
+                use_tz=use_tz,
+                tz=tz,
+                text_loader=self.connection.load_text,
+            )
+        record_server_side_cursor_fetch()
+        if self._col_meta is None:
+            self._col_meta = col_meta
+        return rows
 
-        self.rowcount = len(out)
-        return out
+    def fetchmany(self, size: int | None = None) -> list[tuple[Any, ...]]:
+        rows = self._fetch(size or self.arraysize)
+        self._pos += len(rows)
+        return rows
 
     def fetchone(self) -> tuple[Any, ...] | None:
-        self._check_open()
-        if not self._declared:
-            return None
-        if self._iter_idx < len(self._iter_buf):
-            row = self._iter_buf[self._iter_idx]
-            self._iter_idx += 1
-            if self._iter_idx >= len(self._iter_buf):
-                self._iter_buf = []
-                self._iter_idx = 0
-            self.rowcount = 1
-            return row
-        if self._exhausted:
-            self.rowcount = 0
-            return None
-        use_tz, tz = self._resolve_tz()
-        rows, col_meta = self._session.fetch_server_cursor(
-            self.name, 1, use_tz=use_tz, tz=tz, text_loader=self.connection.load_text
-        )
-        record_server_side_cursor_fetch()
-        if col_meta is not None and self._col_meta is None:
-            self._col_meta = col_meta
-            self._description_cache = None
+        rows = self._fetch(1)
         if not rows:
-            self._exhausted = True
-            self.rowcount = 0
             return None
-        self.rowcount = 1
+        self._pos += 1
         return rows[0]
 
     def fetchall(self) -> list[tuple[Any, ...]]:
-        self._check_open()
-        if not self._declared:
-            return []
-        out: list[tuple[Any, ...]] = []
-        if self._iter_idx < len(self._iter_buf):
-            out.extend(self._iter_buf[self._iter_idx :])
-            self._iter_buf = []
-            self._iter_idx = 0
-        batch_size = max(int(self.itersize), 2000)
-        while not self._exhausted:
-            chunk = self.fetchmany(batch_size)
-            if not chunk:
-                break
-            out.extend(chunk)
-        self.rowcount = len(out)
-        return out
+        rows = self._fetch(None)
+        self._pos += len(rows)
+        return rows
 
     def close(self) -> None:
         if self._closed:
@@ -1418,32 +1391,18 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
 
     def __next__(self):
         self._check_open()
-        if self._iter_idx < len(self._iter_buf):
-            row = self._iter_buf[self._iter_idx]
-            self._iter_idx += 1
-            if self._iter_idx >= len(self._iter_buf):
-                self._iter_buf = []
-                self._iter_idx = 0
-            return row
-        if not self._declared or self._exhausted:
-            raise StopIteration
-        step = max(int(self.itersize), 1)
-        use_tz, tz = self._resolve_tz()
-        rows, col_meta = self._session.fetch_server_cursor(
-            self.name, step, use_tz=use_tz, tz=tz, text_loader=self.connection.load_text
-        )
-        record_server_side_cursor_fetch()
-        if col_meta is not None and self._col_meta is None:
-            self._col_meta = col_meta
-            self._description_cache = None
-        if not rows:
-            self._exhausted = True
-            raise StopIteration
-        if len(rows) < step:
-            self._exhausted = True
-        self._iter_buf = rows
-        self._iter_idx = 1
-        return rows[0]
+        if self._iter_idx >= len(self._iter_buf):
+            if self._exhausted:
+                raise StopIteration
+            self._iter_buf = self._fetch(self.itersize)
+            self._iter_idx = 0
+            self._exhausted = len(self._iter_buf) < self.itersize
+            if not self._iter_buf:
+                raise StopIteration
+        row = self._iter_buf[self._iter_idx]
+        self._iter_idx += 1
+        self._pos += 1
+        return row
 
     def __enter__(self):
         return self

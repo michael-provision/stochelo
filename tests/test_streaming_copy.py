@@ -272,6 +272,65 @@ def test_wire_telemetry_snapshot_has_streaming_copy_fields():
     assert snap_after.copy_bulk_inserts == 0
 
 
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("size", [None, 0, 2])
+def test_pg_fetchmany_uses_arraysize_and_reports_position(pg_ready, named, size):
+    def read(alias):
+        conn = connections[alias]
+        conn.ensure_connection()
+        options = {"name": "w16_batches", "withhold": True} if named else {}
+        with conn.connection.cursor(**options) as cur:
+            cur.execute("SELECT n FROM generate_series(1, 7) AS t(n)")
+            cur.arraysize = 3
+            if named:
+                cur.itersize = 5
+            first = cur.fetchmany() if size is None else cur.fetchmany(size)
+            assert len(first) == (size or cur.arraysize)
+            events = [(first, cur.rownumber, cur.rowcount)]
+            for fetch in (cur.fetchone, cur.fetchmany, cur.fetchall, cur.fetchone):
+                events.append((fetch(), cur.rownumber, cur.rowcount))
+            cur.execute("SELECT 42")
+            events.append((cur.rownumber, cur.fetchall(), cur.rownumber))
+        return events, cur.rownumber, cur.rowcount
+
+    unified, stock = pg_ready
+    assert read(unified) == read(stock)
+
+
+def test_pg_named_cursor_fetches_leave_iterator_page_intact(pg_ready):
+    def read(alias):
+        conn = connections[alias]
+        with transaction.atomic(using=alias):
+            with conn.connection.cursor(name="w16_paged") as cur:
+                cur.itersize = 3
+                cur.execute("SELECT n FROM generate_series(1, 8) AS t(n)")
+                return next(cur), cur.fetchmany(2), next(cur), cur.fetchall(), list(cur), cur.rownumber
+
+    unified, stock = pg_ready
+    assert read(unified) == read(stock)
+
+
+def test_pg_negative_client_fetch_is_not_end_of_results(pg_ready):
+    unified, _ = pg_ready
+    with connections[unified].cursor() as cur:
+        cur.execute("SELECT 1")
+        with pytest.raises(InterfaceError):
+            cur.fetchmany(-1)
+        assert cur.fetchone() == (1,)
+
+
+def test_pg_named_cursor_can_fetch_backwards(pg_ready):
+    def read(alias):
+        conn = connections[alias]
+        with transaction.atomic(using=alias):
+            with conn.connection.cursor(name='w16_"back', scrollable=True) as cur:
+                cur.execute("SELECT n FROM generate_series(1, 6) AS t(n)")
+                return cur.fetchmany(4), cur.fetchmany(-2), cur.fetchone(), cur.rownumber
+
+    unified, stock = pg_ready
+    assert read(unified) == read(stock)
+
+
 def test_named_server_side_cursor_lifecycle_and_pg_cursors(pg_ready):
     unified_alias, _ = pg_ready
     conn = connections[unified_alias]
@@ -311,11 +370,13 @@ def test_named_server_side_cursor_lifecycle_and_pg_cursors(pg_ready):
             assert len(chunk1) == 50
             assert chunk1[0] == (1, "S-0001")
             assert chunk1[-1] == (50, "S-0050")
-            assert raw_cur.rowcount == 50
+            assert raw_cur.rownumber == 50
+            assert raw_cur.rowcount == -1
 
             single = raw_cur.fetchone()
             assert single == (51, "S-0051")
-            assert raw_cur.rowcount == 1
+            assert raw_cur.rownumber == 51
+            assert raw_cur.rowcount == -1
 
             rest = raw_cur.fetchall()
             assert len(rest) == 149
