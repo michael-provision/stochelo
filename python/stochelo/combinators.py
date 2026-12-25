@@ -1411,6 +1411,34 @@ def execute_combinator_fetch(
     record_native_execution(empty_short_circuit=False)
 
 
+def _clear_count_branch_ordering(qs: QuerySet, plan: NativeCombinatorPlan) -> bool:
+    if not _DJANGO_61 or plan.is_sliced():
+        return False
+    if not qs._native_combinator_ops or not qs._native_select_items:
+        return True
+    first = qs._native_combinator_branches[0]
+    while first._native_combinator_op is not None:
+        first = first._native_combinator_branches[0]
+    if first._native_plan.has_group_by():
+        for op, payload in reversed(qs._native_combinator_ops):
+            if op != "order_by":
+                continue
+            for term in payload:
+                if isinstance(term, OrderBy):
+                    return False
+                name = term.name if type(term) is F else term.removeprefix("-")
+                idx = _resolve_combinator_order_index(qs, name)
+                if idx is None or idx >= len(qs._native_select_items):
+                    return build_combinator_django_query(qs).orderby_issubset_groupby
+                item = qs._native_select_items[idx]
+                if item[0] == "expr":
+                    return build_combinator_django_query(qs).orderby_issubset_groupby
+                if item not in first._native_group_by:
+                    return False
+            break
+    return True
+
+
 def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
     if (
@@ -1430,7 +1458,9 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
         record_fallback_execution("unsupported_vendor")
         return orig_count(qs)
 
-    err_code, is_empty, sql_str, params = comb_plan.compile_count(conn.vendor)
+    err_code, is_empty, sql_str, params = comb_plan.compile_count(
+        conn.vendor, _clear_count_branch_ordering(qs, comb_plan)
+    )
     if err_code is not None:
         _raise_combinator_compile_error(err_code)
 
@@ -1494,7 +1524,9 @@ def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
         materialize_combinator_query(qs, "has_annotations_or_expressions")
         record_fallback_execution("has_annotations_or_expressions")
         return orig_exists(qs)
-    err_code, is_empty, sql_str, params = comb_plan.compile_exists(conn.vendor, keep_projection)
+    err_code, is_empty, sql_str, params = comb_plan.compile_exists(
+        conn.vendor, keep_projection, _DJANGO_61
+    )
     if err_code is not None:
         _raise_combinator_compile_error(err_code)
 

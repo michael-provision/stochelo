@@ -41,7 +41,8 @@ pub(crate) mod py_bindings {
     };
 
     use crate::combinators::{
-        compile_combinator_count, compile_combinator_exists_with_projection, compile_combinator_select,
+        compile_combinator_count_with_ordering, compile_combinator_exists_with_projection,
+        compile_combinator_select,
         CombinatorBranch, CombinatorCompileError, CombinatorOp, CombinatorOrderTerm,
         CombinatorPlan,
     };
@@ -441,19 +442,7 @@ pub(crate) mod py_bindings {
         }
         plan.order_by.clear();
         plan.reversed = false;
-        for branch in &mut plan.branches {
-            match branch {
-                CombinatorBranch::Leaf(subq) => {
-                    if !subq.slice.is_sliced() {
-                        subq.order_by.clear();
-                        subq.reversed = false;
-                    }
-                }
-                CombinatorBranch::Compound(sub_comb) => {
-                    clear_combinator_ordering_recursive(sub_comb);
-                }
-            }
-        }
+        plan.clear_branch_ordering();
     }
 
     fn rebase_opaque_scalar(expr: &mut ScalarExpr, offset: usize) {
@@ -5214,32 +5203,40 @@ pub(crate) mod py_bindings {
             )
         }
 
+        #[pyo3(signature = (vendor, clear_branches=false))]
         fn compile_count<'py>(
             &self,
             py: Python<'py>,
             vendor: &str,
+            clear_branches: bool,
         ) -> PyResult<(Option<&'static str>, bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
             Self::compile_result_to_py(
                 py,
-                compile_combinator_count(&self.plan, dialect),
+                compile_combinator_count_with_ordering(&self.plan, dialect, clear_branches),
                 &self.opaque_values,
             )
         }
 
-        #[pyo3(signature = (vendor, keep_projection=false))]
+        #[pyo3(signature = (vendor, keep_projection=false, clear_branches=false))]
         fn compile_exists<'py>(
             &self,
             py: Python<'py>,
             vendor: &str,
             keep_projection: bool,
+            clear_branches: bool,
         ) -> PyResult<(Option<&'static str>, bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
             Self::compile_result_to_py(
                 py,
-                compile_combinator_exists_with_projection(&self.plan, dialect, keep_projection),
+                compile_combinator_exists_with_projection(
+                    &self.plan,
+                    dialect,
+                    keep_projection,
+                    clear_branches,
+                ),
                 &self.opaque_values,
             )
         }

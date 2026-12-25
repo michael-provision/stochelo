@@ -92,6 +92,23 @@ impl CombinatorPlan {
         !self.order_by.is_empty() || self.slice.is_sliced()
     }
 
+    pub(crate) fn clear_branch_ordering(&mut self) {
+        for branch in &mut self.branches {
+            match branch {
+                CombinatorBranch::Leaf(subq) if !subq.slice.is_sliced() => {
+                    subq.order_by.clear();
+                    subq.reversed = false;
+                }
+                CombinatorBranch::Compound(child) if !child.slice.is_sliced() => {
+                    child.order_by.clear();
+                    child.reversed = false;
+                    child.clear_branch_ordering();
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn is_statically_empty(&self) -> bool {
         if self.force_empty || self.slice.is_empty() || self.branches.is_empty() {
             return true;
@@ -328,6 +345,14 @@ pub fn compile_combinator_count(
     plan: &CombinatorPlan,
     dialect: Dialect,
 ) -> Result<CompiledQuery, CombinatorCompileError> {
+    compile_combinator_count_with_ordering(plan, dialect, false)
+}
+
+pub(crate) fn compile_combinator_count_with_ordering(
+    plan: &CombinatorPlan,
+    dialect: Dialect,
+    clear_branches: bool,
+) -> Result<CompiledQuery, CombinatorCompileError> {
     if plan.force_empty || plan.slice.is_empty() || plan.branches.is_empty() {
         return Ok(CompiledQuery {
             empty_result_set: true,
@@ -340,6 +365,9 @@ pub fn compile_combinator_count(
     if !inner_plan.slice.is_sliced() {
         inner_plan.order_by.clear();
         inner_plan.reversed = false;
+        if clear_branches {
+            inner_plan.clear_branch_ordering();
+        }
     }
     let inner = compile_combinator_internal(&inner_plan, dialect, false)?;
     if inner.empty_result_set {
@@ -372,13 +400,14 @@ pub fn compile_combinator_exists(
     plan: &CombinatorPlan,
     dialect: Dialect,
 ) -> Result<CompiledQuery, CombinatorCompileError> {
-    compile_combinator_exists_with_projection(plan, dialect, false)
+    compile_combinator_exists_with_projection(plan, dialect, false, false)
 }
 
 pub(crate) fn compile_combinator_exists_with_projection(
     plan: &CombinatorPlan,
     dialect: Dialect,
     keep_projection: bool,
+    clear_branches: bool,
 ) -> Result<CompiledQuery, CombinatorCompileError> {
     if plan.force_empty || plan.slice.is_empty() || plan.branches.is_empty() {
         return Ok(CompiledQuery {
@@ -390,6 +419,9 @@ pub(crate) fn compile_combinator_exists_with_projection(
 
     let mut exists_plan = plan.clone();
     clear_union_ordering(&mut exists_plan);
+    if clear_branches {
+        exists_plan.clear_branch_ordering();
+    }
     exists_plan.slice = plan.slice.compose(SliceSpec {
         start: 0,
         stop: Some(1),
@@ -700,7 +732,8 @@ mod tests {
         assert!(exists.sql.ends_with(" LIMIT 1 OFFSET 2"));
         assert_eq!(sliced.order_by.len(), 1);
         let projected =
-            compile_combinator_exists_with_projection(&sliced, Dialect::Postgres, true).unwrap();
+            compile_combinator_exists_with_projection(&sliced, Dialect::Postgres, true, false)
+                .unwrap();
         assert!(projected.sql.contains("\"id\" AS \"col1\""));
 
         let inter_plan = CombinatorPlan {
