@@ -2768,6 +2768,49 @@ pub(crate) mod py_bindings {
             self.node.contains_agg()
         }
 
+        fn qualify_columns(&self) -> Option<Vec<String>> {
+            fn simple(expr: &ScalarExpr) -> bool {
+                match expr {
+                    ScalarExpr::Col(_) | ScalarExpr::Lit(_) => true,
+                    ScalarExpr::CastNumeric(arg) | ScalarExpr::Neg(arg) => simple(arg),
+                    ScalarExpr::BinOp { left, right, .. } => simple(left) && simple(right),
+                    ScalarExpr::Coalesce(args) => args.iter().all(simple),
+                    ScalarExpr::CoverageExt(ext) => match ext.as_ref() {
+                        CoverageExtExpr::PgTypeCast { expr, .. }
+                        | CoverageExtExpr::DateExtract { expr, .. } => simple(expr),
+                        CoverageExtExpr::MathFunc { args, .. } => args.iter().all(simple),
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+            fn supported(node: &FilterNode) -> bool {
+                match node {
+                    FilterNode::Atom { .. } | FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => true,
+                    FilterNode::ExprCmp { lhs, rhs, .. } => {
+                        simple(lhs) && rhs.as_ref().is_none_or(simple)
+                    }
+                    FilterNode::CoverageExt(ext) => match ext.as_ref() {
+                        CoverageExtFilter::ExprInList { lhs, .. }
+                        | CoverageExtFilter::ExprRange { lhs, .. }
+                        | CoverageExtFilter::ExprTextLookup { lhs, .. } => simple(lhs),
+                        _ => false,
+                    },
+                    FilterNode::Not(inner) => supported(inner),
+                    FilterNode::And(a, b) | FilterNode::Or(a, b) => supported(a) && supported(b),
+                    _ => false,
+                }
+            }
+            if !supported(&self.node) {
+                return None;
+            }
+            let mut cols = Vec::new();
+            self.node.collect_ungrouped_col_refs(&mut cols);
+            cols.into_iter()
+                .map(|col| col.join_key.is_none().then_some(col.col))
+                .collect()
+        }
+
         fn ungrouped_col_refs(&self) -> Vec<(Option<String>, String)> {
             let mut cols = Vec::new();
             self.node.collect_ungrouped_col_refs(&mut cols);
@@ -4165,6 +4208,13 @@ pub(crate) mod py_bindings {
 
         fn has_group_by(&self) -> bool {
             !self.group_by.is_empty()
+        }
+
+        fn qualify_matches_all(&self) -> bool {
+            self.has_qualify()
+                && self.qualify.needs_simplify()
+                && matches!(self.qualify.clone().simplify(), FilterNode::AlwaysTrue)
+                && !self.is_known_empty()
         }
 
         fn has_qualify(&self) -> bool {
