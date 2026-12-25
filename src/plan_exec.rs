@@ -272,6 +272,7 @@ pub(crate) mod py_plan_exec {
 
     struct StandardFieldTypes {
         deferred_cls: Py<PyAny>,
+        deferred_float_cls: Py<PyAny>,
         uuid_field_cls: Py<PyAny>,
         date_field_cls: Py<PyAny>,
         datetime_field_cls: Py<PyAny>,
@@ -296,6 +297,7 @@ pub(crate) mod py_plan_exec {
                 let dec_mod = py.import("decimal")?;
                 Ok(StandardFieldTypes {
                     deferred_cls: bridge.getattr("DeferredDbPrep")?.unbind(),
+                    deferred_float_cls: bridge.getattr("DeferredFloat")?.unbind(),
                     uuid_field_cls: models.getattr("UUIDField")?.unbind(),
                     date_field_cls: models.getattr("DateField")?.unbind(),
                     datetime_field_cls: models.getattr("DateTimeField")?.unbind(),
@@ -526,6 +528,12 @@ pub(crate) mod py_plan_exec {
         sqlite_tz_is_utc: bool,
     ) -> Result<(), WireError> {
         if let Some(types) = get_std_field_types(py) {
+            if py_obj.get_type_ptr() as *mut ffi::PyObject == types.deferred_float_cls.as_ptr() {
+                let val = py_obj
+                    .getattr(intern!(py, "value"))
+                    .map_err(|_| WireError::UnsupportedParam)?;
+                return bind_sqlite_wire_param_one(py, stmt, bind_idx, &val);
+            }
             if py_obj.get_type_ptr() as *mut ffi::PyObject == types.deferred_cls.as_ptr() {
                 let field = py_obj
                     .getattr(intern!(py, "field"))
@@ -647,6 +655,18 @@ pub(crate) mod py_plan_exec {
             match param {
                 SqlParam::OpaqueIndex(idx) | SqlParam::DecimalDefault { index: idx, .. } => {
                     let py_obj = opaque_values.get(idx)?.bind(py);
+                    if let Some(types) = get_std_field_types(py)
+                        && py_obj.get_type_ptr() as *mut ffi::PyObject
+                            == types.deferred_float_cls.as_ptr()
+                    {
+                        let value = py_obj.getattr(intern!(py, "value")).ok()?;
+                        out.push(if dialect == WireDialect::Postgres {
+                            WireParam::Decimal(value.str().ok()?.to_str().ok()?.to_owned())
+                        } else {
+                            WireParam::Float(value.extract().ok()?)
+                        });
+                        continue;
+                    }
                     if let Ok(wp) = extract_wire_param_item(py, py_obj, allow_array) {
                         if dialect == WireDialect::Postgres && wire_param_has_naive_datetime(&wp) {
                             let reject = *cached_reject_naive

@@ -511,6 +511,11 @@ class DeferredDbPrep:
     for_save: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class DeferredFloat:
+    value: float
+
+
 @dataclass(frozen=True)
 class DeferredIExact:
     value: Any
@@ -571,6 +576,7 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
         tp = type(p)
         if (
             tp is DeferredDbPrep
+            or tp is DeferredFloat
             or tp is DeferredTzParam
             or tp is DeferredIExact
             or tp is DeferredYearBound
@@ -601,6 +607,8 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
                 out.append(p.field.get_db_prep_save(p.value, connection=conn))
             else:
                 out.append(p.field.get_db_prep_value(p.value, connection=conn, prepared=False))
+        elif tp is DeferredFloat:
+            out.append(Decimal(str(p.value)) if conn.vendor == "postgresql" else p.value)
         elif tp is DeferredIExact:
             value, = resolve_db_params((p.value,), conn)
             out.append(conn.ops.prep_for_iexact_query(value))
@@ -6339,6 +6347,8 @@ def build_native_agg(
                             return None, "has_annotations_or_expressions"
             else:
                 return None, "has_annotations_or_expressions"
+            if target_kind == "float" and src_meta.value_kind != "float" and type(def_param) is float:
+                def_param = DeferredFloat(def_param)
         output_type = (
             type(explicit_out)
             if explicit_out is not None
@@ -6400,7 +6410,10 @@ def build_native_agg(
                 return None, "has_annotations_or_expressions"
             if out_kind == "int" and type(def_val) is not int:
                 return None, "has_annotations_or_expressions"
-            def_val = prepped_def
+            if out_kind == "float" and src_meta.value_kind != "float":
+                def_val = DeferredFloat(prepped_def)
+            else:
+                def_val = prepped_def
         func_name = "min" if agg_type is Min else "max"
         if out_kind == "bool":
             coerce_kind = "bool_sqlite"
@@ -7469,6 +7482,9 @@ def _build_reverse_rel_in_subquery(
 def _prep_annotation_value(
     meta: ScalarExprMeta | AggMeta, value: Any, lookup_name: str
 ) -> tuple[bool, Any]:
+    if meta.value_kind == "float" and not (isinstance(meta, ScalarExprMeta) and meta.is_col):
+        ok, prepared = _prep_kind_value("float", value)
+        return (True, DeferredFloat(prepared)) if ok else (False, None)
     if meta.value_kind != "int":
         return _prep_kind_value(meta.value_kind, value)
     if type(value) is float and math.isfinite(value):

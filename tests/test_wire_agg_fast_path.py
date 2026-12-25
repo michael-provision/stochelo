@@ -423,6 +423,46 @@ def _assert_agg_parity(alias: str, data: dict) -> None:
     assert wire_telem.direct_wire_executions >= 11
 
 
+@pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
+@pytest.mark.parametrize("default", [None, 0, Value(0.5)])
+def test_fractional_average_filter_in_update(request, env, default):
+    alias = request.getfixturevalue(env)
+    _reset_and_seed(alias)
+    expected = ["E-002"]
+    if connections[alias].vendor == "postgresql":
+        expected = ["E-001", "E-002", "E-003", "E-004"]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        entries = W12LedgerEntry.objects.using(alias)
+        averages = entries.values("active").annotate(mean=Avg("qty", default=default))
+        groups = averages.filter(mean__gt=16 / 3).values("active")
+        selected = entries.filter(active__in=groups)
+        assert list(selected.order_by("code").values_list("code", flat=True)) == expected
+        with transaction.atomic(using=alias):
+            assert selected.update(qty=0) == len(expected)
+            assert list(entries.filter(qty=0).values_list("code", flat=True)) == expected
+            transaction.set_rollback(True, using=alias)
+
+
+@pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
+def test_integer_annotation_compared_with_float(request, env):
+    alias = request.getfixturevalue(env)
+    _reset_and_seed(alias)
+    boundary = 2**53
+    W12Note.objects.using(alias).filter(body="note-a").update(id=boundary + 1)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        notes = W12Note.objects.using(alias).annotate(
+            number=models.ExpressionWrapper(models.F("id"), output_field=models.FloatField())
+        )
+        large = notes.filter(number__gt=float(boundary))
+        assert list(large.values_list("body", flat=True)) == ["note-a"]
+        assert not large.filter(number__in=[float(boundary)]).exists()
+        assert not large.filter(number__range=(0.0, float(boundary))).exists()
+        groups = W12Note.objects.using(alias).values("body").annotate(
+            top=Max("id", output_field=models.FloatField(), default=0.0)
+        )
+        assert list(groups.filter(top__gt=boundary).values_list("body", flat=True)) == ["note-a"]
+
+
 def test_exec_plan_aggregate_parity_sqlite_unified(sqlite_unified_alias):
     data = _reset_and_seed(sqlite_unified_alias)
     _assert_agg_parity(sqlite_unified_alias, data)
