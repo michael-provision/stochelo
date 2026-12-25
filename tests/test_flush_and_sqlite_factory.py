@@ -1038,6 +1038,57 @@ def test_sqlite_returning_metadata_follows_fetch_progress(fetch):
         assert read(native) == read(stock)
 
 
+@pytest.mark.parametrize("condition, expected", [("1", 3), ("0", 0)])
+def test_sqlite_count_changes_rowcount_after_fetch(condition, expected):
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        conn.execute("CREATE TABLE t (x INTEGER)")
+        conn.execute("INSERT INTO t VALUES (1), (2), (3)")
+        sql = f"UPDATE t SET x = x + 1 WHERE {condition}"
+        assert conn.execute(sql).rowcount == expected
+        conn.execute("PRAGMA count_changes = ON")
+        cur = conn.execute(sql)
+        assert cur.rowcount == 0
+        assert cur.fetchall() == [(expected,)]
+        assert cur.rowcount == expected
+        conn.execute("PRAGMA count_changes = OFF")
+        cur = conn.execute(sql)
+        assert cur.description is None
+        assert cur.rowcount == expected
+
+
+def test_sqlite_returning_on_view_counts_direct_changes_only():
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        conn.execute("CREATE TABLE t (x INTEGER)")
+        conn.execute("INSERT INTO t VALUES (1), (2)")
+        conn.execute("CREATE VIEW v AS SELECT x FROM t")
+        conn.execute("CREATE TRIGGER d INSTEAD OF DELETE ON v BEGIN DELETE FROM t WHERE x = old.x; END")
+        cur = conn.execute("DELETE FROM v RETURNING x")
+        assert sorted(cur.fetchall()) == [(1,), (2,)]
+        assert cur.rowcount == 0
+        assert conn.execute("SELECT x FROM t").fetchall() == []
+
+
+def test_sqlite_direct_writes_with_count_changes_execute_once(tmp_path):
+    alias = "w20_count_changes"
+    _register_alias(alias, {"ENGINE": "stochelo.backends.sqlite3", "NAME": str(tmp_path / "count.db")})
+    conn = connections[alias]
+    try:
+        with conn.schema_editor() as editor:
+            editor.create_model(W20Item)
+        items = W20Item.objects.using(alias)
+        items.create(label="old")
+        with conn.cursor() as cursor:
+            cursor.execute("PRAGMA count_changes = ON")
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert items.update(id=models.F("id") + 1) == 0
+            assert list(items.values_list("pk", flat=True)) == [2]
+            assert items.delete() == (0, {})
+            assert not items.exists()
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
 @pytest.mark.parametrize("isolation", ["IMMEDIATE", None])
 def test_sqlite_tagged_executemany_respects_isolation_level(isolation):
     with closing(RustSqliteSession(":memory:")) as session:

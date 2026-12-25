@@ -325,6 +325,7 @@ pub(crate) fn is_cacheable_sqlite_dbapi_keyword(kw: &str) -> bool {
 #[cfg(any(feature = "python", test))]
 pub(crate) fn invalidates_sqlite_stmt_cache(kw: &str) -> bool {
     kw.eq_ignore_ascii_case("DROP")
+        || kw.eq_ignore_ascii_case("PRAGMA")
         || kw.eq_ignore_ascii_case("ALTER")
         || kw.eq_ignore_ascii_case("DETACH")
         || kw.eq_ignore_ascii_case("VACUUM")
@@ -6873,7 +6874,7 @@ mod py_wire_v2 {
                 drop(rows);
                 let col_meta = col_meta.unwrap_or_else(|| columns(stmt));
                 let rowcount = if is_dml_keyword(kw) {
-                    out_rows.len() as i64
+                    conn.changes() as i64
                 } else {
                     -1
                 };
@@ -7372,6 +7373,9 @@ mod py_wire_v2 {
                 .prepare_cached(sqlite_sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             drop(rewrites);
+            if !returning_single && stmt.column_count() > 0 {
+                return Ok(None);
+            }
             SqliteSessionCore::maybe_begin_implicit_tx(conn, isolation_level.as_deref(), sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             if params.is_empty() {
@@ -21198,6 +21202,7 @@ mod tests {
         assert!(!is_cacheable_sqlite_dbapi_keyword("CREATE"));
         assert!(invalidates_sqlite_stmt_cache("DROP"));
         assert!(invalidates_sqlite_stmt_cache("ALTER"));
+        assert!(invalidates_sqlite_stmt_cache("PRAGMA"));
         assert!(!invalidates_sqlite_stmt_cache("SELECT"));
     }
 
