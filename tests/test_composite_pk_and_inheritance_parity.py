@@ -1475,6 +1475,35 @@ def test_composite_in_subquery_validation(request, fixture):
     assert _assert_read_parity(valid_keys, stock, native) == (2, 2)
 
 
+@pytest.mark.parametrize("projection", ["pk", "columns", "subquery"])
+def test_correlated_composite_in_transaction(pg_read_env, projection):
+    stock, native, _ = pg_read_env
+
+    def matches(alias):
+        rows = CpiComment.objects.using(alias)
+        keys = rows.filter(pk=OuterRef("pk"), score__gt=15)
+        if projection == "columns":
+            return rows.filter(pk__in=keys.values("tenant_id", "id"))
+        if projection == "subquery":
+            return rows.exclude(pk__in=Subquery(keys.values("pk")))
+        return rows.filter(pk__in=keys.values("pk"))
+
+    expected = list(matches(stock).order_by("id").values_list("id", flat=True))
+    assert expected == ([1] if projection == "subquery" else [2, 3, 4, 5])
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            rows = matches(alias)
+            assert await rows.acount() == len(expected)
+            assert await rows.aexists()
+            assert await rows.aaggregate(n=Count("id")) == {"n": len(expected)}
+            assert [row.id async for row in rows.order_by("id")] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(read(alias))
+
+
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
 def test_composite_in_subquery_repeated_aliases(request, fixture):
     stock, native, _ = request.getfixturevalue(fixture)
