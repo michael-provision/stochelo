@@ -4692,7 +4692,7 @@ async def _prepare_async_prefetch_model_task(
     if kind == "reverse_fk":
         assert rev is not None
         skip_back_link = any(
-            (lkp.prefetch_through if isinstance(lkp, Prefetch) else lkp).split("__", 1)[0]
+            (lkp.prefetch_to if isinstance(lkp, Prefetch) else lkp).split("__", 1)[0]
             == rev.target_fk_name
             for lkp in extra_lookups
             if isinstance(lkp, (str, Prefetch))

@@ -1546,7 +1546,7 @@ def _prefetch_reverse_fk(
         return False, [], ()
 
     skip_back_link = any(
-        (lkp.prefetch_through if isinstance(lkp, Prefetch) else lkp).split("__", 1)[0]
+        (lkp.prefetch_to if isinstance(lkp, Prefetch) else lkp).split("__", 1)[0]
         == rev.target_fk_name
         for lkp in extra_lookups
         if isinstance(lkp, (str, Prefetch))
@@ -2689,7 +2689,7 @@ def _prepare_pipelined_reverse_fk(
         return None
 
     skip_back_link = any(
-        (lkp.prefetch_through if isinstance(lkp, Prefetch) else lkp).split("__", 1)[0]
+        (lkp.prefetch_to if isinstance(lkp, Prefetch) else lkp).split("__", 1)[0]
         == rev.target_fk_name
         for lkp in extra_lookups
         if isinstance(lkp, (str, Prefetch))
