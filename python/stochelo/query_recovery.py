@@ -688,16 +688,16 @@ def _apply_recovered_spec(
             return None
 
     if spec.select_related_paths:
-        from stochelo.patch import _patched_select_related
+        from stochelo.patch import _apply_select_related
 
-        cur = _patched_select_related(cur, *spec.select_related_paths)
+        cur = _apply_select_related(cur, spec.select_related_paths)
         if cur._native_plan is None or cur._query is not None:
             return None
 
     if spec.order_by_terms:
-        from stochelo.patch import _patched_order_by
+        from stochelo.patch import _apply_order_by
 
-        cur = _patched_order_by(cur, *spec.order_by_terms)
+        cur = _apply_order_by(cur, spec.order_by_terms)
         if cur._native_plan is None or cur._query is not None:
             return None
 

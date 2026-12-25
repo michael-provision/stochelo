@@ -586,6 +586,60 @@ def test_raw_delete_empty_predicate_preserves_no_statement_result(sqlite_data):
         assert W9CustomNote.objects.filter(body="missing")._raw_delete("default") == 0
 
 
+@pytest.mark.parametrize("hook", ["_clone", "_chain"])
+@pytest.mark.parametrize("prebuilt", [True, False])
+def test_builders_preserve_custom_query_scope(sqlite_data, hook, prebuilt):
+    included, excluded = sqlite_data["orgs"]
+
+    class ScopedOrgs(QuerySet):
+        pass
+
+    def scoped(self):
+        clone = getattr(QuerySet, hook)(self)
+        clone.query.add_q(Q(pk=included.pk))
+        return clone
+
+    setattr(ScopedOrgs, hook, scoped)
+    original = ScopedOrgs(W9Org) if prebuilt else None
+    with transaction.atomic(), stochelo.patch_django():
+        qs = original if prebuilt else ScopedOrgs(W9Org)
+        assert list(qs.values_list("pk", flat=True)) == [included.pk]
+        assert list(qs.values("pk")) == [{"pk": included.pk}]
+        assert list(qs.order_by()) == [included]
+        assert list(qs.reverse()) == [included]
+        assert list(qs.defer("name")) == [included]
+        assert list(qs.only("name")) == [included]
+        assert list(qs.distinct()) == [included]
+        assert list(qs.alias(total=Count("pk"))) == [included]
+        assert list(qs.annotate(total=Count("pk"))) == [included]
+        assert list(qs.select_for_update()) == [included]
+        assert list(qs & qs) == [included]
+        assert list(qs ^ qs) == [excluded]
+        assert qs.order_by("pk").update(name="edited") == 1
+        assert W9Org.objects.get(pk=included.pk).name == "edited"
+        assert W9Org.objects.get(pk=excluded.pk).name == excluded.name
+        transaction.set_rollback(True)
+
+
+def test_chained_builders_copy_custom_state_once_per_step(sqlite_data):
+    class TrackedOrgs(QuerySet):
+        depth = 0
+
+        def _clone(self):
+            clone = super()._clone()
+            clone.depth = self.depth + 1
+            return clone
+
+    def chain():
+        return TrackedOrgs(W9Org).order_by("pk").distinct().values_list("name", flat=True)
+
+    expected = chain()
+    with stochelo.patch_django():
+        actual = chain()
+        assert actual.depth == expected.depth == 3
+        assert list(actual) == list(expected)
+
+
 def test_mutated_pre_install_querysets_are_never_misrecovered(sqlite_data):
     assert not stochelo.is_installed()
     o1, o2 = sqlite_data["orgs"]
