@@ -33,7 +33,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldError
-from django.db import NotSupportedError, connections, models, transaction
+from django.db import NotSupportedError, ProgrammingError, connections, models, transaction
 from django.db.models import (
     CharField,
     Count,
@@ -1337,7 +1337,18 @@ def test_pg_datetime_in_async_transaction(pg_aliases, engine, use_tz, db_zone):
 
 
 @pytest.mark.parametrize(
-    "shape", ["window", "filtered", "subquery", "group", "slice", "distinct", "distinct_group"]
+    "shape",
+    [
+        "window",
+        "filtered",
+        "subquery",
+        "group",
+        "slice",
+        "distinct",
+        "distinct_group",
+        "group_alias",
+        "distinct_alias",
+    ],
 )
 def test_async_aggregate_over_subquery(pg_aliases, shape):
     standard, native = pg_aliases
@@ -1358,6 +1369,12 @@ def test_async_aggregate_over_subquery(pg_aliases, shape):
             return grouped, {"total": models.Sum("item", filter=Q(factor_int__gt=1), default=9)}
         if shape == "slice":
             return rows.order_by("id")[1:3], {"total": models.Sum("factor_dec", default=Decimal("3.50"))}
+        if shape == "group_alias":
+            grouped = rows.values("factor_int").annotate(item=Count("id"))
+            return grouped, {"total": models.Sum("item"), "factor_int": models.Max("factor_int")}
+        if shape == "distinct_alias":
+            grouped = rows.annotate(item=Window(Count("id"))).values("factor_int", "item")
+            return grouped.distinct(), {"factor_int": Count("*")}
         if shape == "distinct_group":
             grouped = rows.annotate(item=Count("id")).values("item").order_by("id").distinct()
             return grouped, {"rows": Count("*")}
@@ -1383,6 +1400,22 @@ def test_async_aggregate_over_subquery(pg_aliases, shape):
                 asyncio.run(read(alias))
             assert str(exc.value) == "rollback"
     _assert_equal(stock.aggregate(**metrics), expected)
+
+
+def test_async_aggregate_preserves_masked_projection_error(pg_aliases):
+    standard, native = pg_aliases
+    _seed_schedule_data(standard)
+
+    def masked(alias):
+        rows = W14Schedule.objects.using(alias).order_by()
+        return rows.values("factor_int").annotate(item=Count("id")).values("item")
+
+    with pytest.raises(ProgrammingError) as stock:
+        masked(standard).aggregate(total=models.Sum("factor_int"))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ProgrammingError) as patched:
+            asyncio.run(masked(native).aaggregate(total=models.Sum("factor_int")))
+    assert str(patched.value).splitlines()[0] == str(stock.value).splitlines()[0]
 
 
 def test_sliced_async_aggregate_preserves_field_errors(pg_aliases):

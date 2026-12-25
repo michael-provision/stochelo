@@ -3756,7 +3756,13 @@ def _aggregate_subquery_plan(
                 else:
                     items.append(("expr", (name, ann.scalar)))
     else:
-        items = list(qs._native_select_items)
+        if len(qs._native_select_keys) != len(qs._native_select_items):
+            return None
+        aliases = {meta.alias for meta in aggregates}
+        items = [
+            item for key, item in zip(qs._native_select_keys, qs._native_select_items)
+            if key not in aliases
+        ]
 
     names = set()
     for kind, payload in items:
@@ -3772,23 +3778,36 @@ def _aggregate_subquery_plan(
 
     groups = list(qs._native_group_by)
     shadowed = set()
+    referenced = set()
     for meta in aggregates:
         columns = meta.native_agg.subquery_columns()
         if columns is None or not shadowed.isdisjoint(columns):
             return None
+        referenced.update(columns)
         field = schema.fields_by_lookup_name.get(meta.alias)
         if field is not None:
             shadowed.add(field.column)
-        for column in columns:
-            if column in names:
-                continue
-            if column not in schema.fields_by_column:
+
+    if qs._fields and referenced and not plan.is_known_empty():
+        if not names:
+            return None
+        if (
+            (plan.is_sliced() or plan.has_group_by() or qs._native_has_agg_annotations)
+            and not (plan.is_distinct() or plan.has_qualify())
+            and names.issubset(qs._native_annotations)
+            and names.isdisjoint(referenced)
+        ):
+            query = _build_django_query_from_native(qs)
+            if not any(expr.get_group_by_cols() for expr in query.annotation_select.values()):
                 return None
-            item = ("col", (None, column))
-            items.append(item)
-            names.add(column)
-            if groups and item not in groups:
-                groups.append(item)
+
+    for column in sorted(referenced - names):
+        if column not in schema.fields_by_column:
+            return None
+        item = ("col", (None, column))
+        items.append(item)
+        if groups and item not in groups:
+            groups.append(item)
     if len(groups) != len(qs._native_group_by):
         plan = plan.with_group_by_items(_group_by_items_to_rust(groups))
 
@@ -3928,7 +3947,7 @@ def prepare_aggregate_for_async(
         annotations = _EMPTY_DICT
 
     if over_select:
-        if any(alias in all_annotations or alias in (qs._fields or ()) for alias in agg_kwargs):
+        if any(alias in all_annotations for alias in agg_kwargs):
             return None
         projected = {}
         for name, ann in annotations.items():
