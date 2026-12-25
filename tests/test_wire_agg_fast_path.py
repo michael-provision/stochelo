@@ -444,6 +444,30 @@ def test_fractional_average_filter_in_update(request, env, default):
 
 
 @pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
+def test_auto_field_result_types(request, env):
+    alias = request.getfixturevalue(env)
+    _reset_and_seed(alias)
+
+    def results():
+        notes = W12Note.objects.using(alias).annotate(
+            running=models.Window(Sum("id"), order_by="id")
+        )
+        scores = W12LedgerEntry.objects.using(alias).aggregate(
+            smallest=Min("score", output_field=models.AutoField()),
+            largest=Max("score", output_field=models.BigAutoField()),
+        )
+        return [*notes.order_by("id").values_list("running", flat=True), *scores.values()]
+
+    expected = results()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        actual = results()
+        assert stochelo.get_telemetry().fallback_executions == 0
+    assert actual == expected
+    assert list(map(type, actual)) == list(map(type, expected))
+
+
+@pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
 def test_integer_annotation_compared_with_float(request, env):
     alias = request.getfixturevalue(env)
     _reset_and_seed(alias)

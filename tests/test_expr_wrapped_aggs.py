@@ -30,8 +30,9 @@ from django.db.models import (
     Subquery,
     Sum,
     Value,
+    Window,
 )
-from django.db.models.functions import Abs, Cast, Coalesce, ExtractYear, Greatest, Least, NullIf
+from django.db.models.functions import Abs, Cast, Coalesce, ExtractYear, Greatest, Lag, Least, NullIf
 from django.test.utils import CaptureQueriesContext
 import pytest
 
@@ -733,6 +734,28 @@ def test_numeric_aggregate_default_in_updates(request, env, aggregate):
     )
     assert plain == [] and changed == 0
     assert explicit and explicit_changed == len(explicit)
+
+
+@pytest.mark.parametrize("env", ["sqlite_db", "sqlite_unified_db", "pg_db"])
+def test_nested_numeric_result_types(request, env):
+    alias = request.getfixturevalue(env)
+
+    def scenario():
+        entries = EwaLedgerEntry.objects.using(alias)
+        units = ExpressionWrapper(F("rate"), output_field=IntegerField())
+        projections = {
+            "magnitude": Abs(units),
+            "increased": units + 1,
+            "squared": F("qty") ** 2,
+            "previous": Window(Lag(units, default=0.5), order_by="id"),
+            "running": Window(Min(units), order_by="id"),
+            "next_year": ExtractYear("posted_on") + 1,
+        }
+        rows = entries.annotate(**projections).values_list(*projections)
+        totals = entries.aggregate(smallest=Min(units), largest=Max(Abs(units)))
+        return list(rows), totals
+
+    _assert_parity(scenario, use_direct_wire=env != "sqlite_db")
 
 
 @pytest.mark.parametrize("env", ["sqlite_unified_db", "pg_db"])

@@ -620,6 +620,11 @@ pub mod py_fast_agg {
             return Ok(None);
         };
         let col_expr = ScalarExpr::Col(col_ref);
+        let is_auto_field = output_field
+            .as_ref()
+            .map(|of| of.get_type_ptr() as usize)
+            .or(field_type)
+            .is_some_and(|t| agg_types.auto_field_types.contains(&t));
 
         match agg_kind {
             AggKind::Sum | AggKind::Avg => {
@@ -633,11 +638,6 @@ pub mod py_fast_agg {
                         src_kind
                     },
                 );
-                let is_auto_field = output_field
-                    .as_ref()
-                    .map(|of| of.get_type_ptr() as usize)
-                    .or(field_type)
-                    .is_some_and(|t| agg_types.auto_field_types.contains(&t));
                 let coerce_kind = match target_kind {
                     VAL_KIND_DECIMAL => "decimal",
                     VAL_KIND_INT if is_auto_field => "none",
@@ -787,6 +787,7 @@ pub mod py_fast_agg {
                     (None, py.None().into_bound(py))
                 };
                 let coerce_kind = match out_kind {
+                    VAL_KIND_INT if is_auto_field => "none",
                     VAL_KIND_BOOL => "bool_sqlite",
                     VAL_KIND_DECIMAL => "decimal",
                     VAL_KIND_DATE => "date",
