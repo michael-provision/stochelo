@@ -548,6 +548,53 @@ def test_async_upsert_converts_only_the_selected_defaults(pg_aliases, backend):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("mode", ["one", "peers", "raise"])
+@pytest.mark.parametrize("defaults", [{}, {"balance": 7}])
+def test_async_upsert_deferred_pre_save_fields(pg_aliases, backend, mode, defaults):
+    if mode != "one" and not hasattr(models, "FETCH_PEERS"):
+        pytest.skip("Fetch modes require Django 6.1")
+    alias = pg_aliases[backend]
+    rows = AsyncTxAccount.objects.using(alias)
+    rows.create(code="existing", created_at=_base_dt())
+
+    async def write():
+        conn = connections[alias]
+        conn.force_debug_cursor = True
+        source = rows.only("balance")
+        if mode == "peers":
+            source = source.fetch_mode(models.FETCH_PEERS)
+        if mode == "raise":
+            source = source.fetch_mode(models.FETCH_RAISE)
+        async with stochelo.aatomic(using=alias):
+            obj, created = await source.aupdate_or_create(
+                code="new", defaults=defaults, create_defaults={"created_at": _base_dt()}
+            )
+            assert created and obj.balance == 0
+            start = len(conn.queries)
+            if mode == "raise":
+                from django.core.exceptions import FieldFetchBlocked
+
+                with pytest.raises(FieldFetchBlocked, match="created_at"):
+                    await source.aupdate_or_create(code="existing", defaults=defaults)
+                assert (await rows.aget(code="existing")).balance == 0
+                obj, created = await source.aupdate_or_create(
+                    code="existing", defaults={**defaults, "created_at": _base_dt()}
+                )
+            else:
+                obj, created = await source.aupdate_or_create(code="existing", defaults=defaults)
+            assert not created and obj.balance == defaults.get("balance", 0)
+            assert "note" in obj.get_deferred_fields()
+            assert "created_at" not in obj.get_deferred_fields()
+            assert obj.created_at == _base_dt()
+            updates = [q["sql"] for q in conn.queries[start:] if q["sql"].startswith("UPDATE")]
+            assert len(updates) == 1 and '"created_at"' in updates[0]
+
+    asyncio.run(write())
+    assert rows.get(code="existing").balance == defaults.get("balance", 0)
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 @pytest.mark.parametrize("parent", [False, True])
 def test_async_upsert_recovers_from_failed_update(pg_aliases, parent):
     alias = pg_aliases["uni"]
