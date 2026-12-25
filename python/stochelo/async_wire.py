@@ -1,7 +1,7 @@
 from _thread import LockType
 import asyncio
 from collections import Counter
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager
 import contextvars
@@ -23,7 +23,7 @@ from asgiref.sync import AsyncToSync, sync_to_async
 import django
 from django.conf import settings
 from django.core.exceptions import FieldError, ValidationError
-from django.db import DEFAULT_DB_ALIAS, IntegrityError, NotSupportedError, connections, models, router
+from django.db import DEFAULT_DB_ALIAS, DataError, IntegrityError, NotSupportedError, connections, models, router
 from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
@@ -1517,7 +1517,9 @@ class _AsyncExecTarget:
         prepared = spec.field.get_db_prep_save(value, connection=self.conn)
         if spec.is_fast_int and prepared is not None:
             prepared = int(prepared)
-            if not I64_MIN <= prepared <= I64_MAX:
+            if not I64_MIN <= prepared <= I64_MAX and not self.conn.settings_dict["OPTIONS"].get(
+                "server_side_binding"
+            ):
                 return False, None
         return True, prepared
 
@@ -1538,11 +1540,16 @@ class _AsyncExecTarget:
                 return True, prepared
         return self.prepare_write_value(spec, value)
 
-    def prepare_insert_value(self, spec: FieldSpec, value: Any) -> tuple[bool, Any]:
-        ok, prepared = self.prepare_write_value(spec, value)
-        if ok and spec.is_fast_int and self.conn.settings_dict["OPTIONS"].get("server_side_binding"):
-            validate_pg_integer_bindings(self.conn, spec, (prepared,), async_tx=self.tx_state)
-        return ok, prepared
+    def validate_write_bindings(
+        self, specs: Sequence[FieldSpec], values: Sequence[Any], *, mark_rollback: bool = True
+    ) -> None:
+        if not self.conn.settings_dict["OPTIONS"].get("server_side_binding"):
+            return
+        for spec, value in zip(specs, values):
+            if spec.is_fast_int and isinstance(value, int):
+                validate_pg_integer_bindings(
+                    self.conn, spec, (value,), async_tx=self.tx_state, mark_rollback=mark_rollback
+                )
 
     def mark_for_rollback(self, exc: Exception | None = None) -> None:
         if self.conn.in_atomic_block:
@@ -7152,7 +7159,7 @@ async def _async_create_on_target(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
     *,
-    prepare_value: PrepareWriteValue | None = None,
+    upsert: bool = False,
 ) -> tuple[bool, Any, str | None]:
     conn = target.conn
     cls = schema.model
@@ -7171,6 +7178,8 @@ async def _async_create_on_target(
     if fast_res is not None:
         instance, db_params, include_pk, reverse_o2o = fast_res
         assert db_params is not None
+        specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
+        target.validate_write_bindings(specs, db_params, mark_rollback=not upsert)
         returning_pk = (not include_pk) and schema.pk_is_auto
         sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
         resolved_params = _resolve_wire_params(db_params, conn)
@@ -7196,6 +7205,9 @@ async def _async_create_on_target(
                 rel_obj._state.fields_cache[rev_name] = instance
         return True, instance, None
 
+    prepare_value = target.prepare_write_value
+    if upsert:
+        prepare_value = None if _can_delegate_upsert(target) else target.prepare_field_value
     (
         ok_payload,
         db_params,
@@ -7210,10 +7222,12 @@ async def _async_create_on_target(
 
     returning_pk = (not include_pk) and schema.pk_is_auto
 
-    if schema.allowed_db_returning_field_objs:
-        base_specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
+    active_specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
+    if omitted_entries:
         omitted_attnames = {s.attname for _, s in omitted_entries}
-        active_specs = tuple(s for s in base_specs if s.attname not in omitted_attnames)
+        active_specs = tuple(s for s in active_specs if s.attname not in omitted_attnames)
+    target.validate_write_bindings(active_specs, db_params, mark_rollback=not upsert)
+    if schema.allowed_db_returning_field_objs:
         returned = await _async_insert_returning(target, schema, active_specs, db_params)
         if returned is None:
             return False, None, "async_wire_exec_fallback"
@@ -7420,9 +7434,7 @@ async def patched_acreate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return await orig_acreate(self, **kwargs)
 
-    ok, instance, err_reason = await _async_create_on_target(
-        target, db_alias, schema, kwargs, prepare_value=target.prepare_insert_value
-    )
+    ok, instance, err_reason = await _async_create_on_target(target, db_alias, schema, kwargs)
     if not ok:
         _ASYNC_WIRE_TELEMETRY.record_fallback(err_reason or "async_wire_exec_fallback")
         return await orig_acreate(self, **kwargs)
@@ -7806,6 +7818,18 @@ async def _exec_bulk_create_groups(
         raise
 
 
+def _requires_scalar_insert_bindings(specs: tuple[FieldSpec, ...], conn: Any) -> bool:
+    placeholder = "get_placeholder_sql" if django.VERSION >= (6, 1) else "get_placeholder"
+    for spec in specs:
+        field = spec.field
+        if hasattr(field, placeholder):
+            return True
+        target = field.target_field if field.is_relation else field
+        if target.get_internal_type() not in conn.data_types:
+            return True
+    return False
+
+
 async def patched_abulk_create_impl(
     self: QuerySet,
     orig_abulk_create: Any,
@@ -7934,6 +7958,7 @@ async def patched_abulk_create_impl(
     update_cols = [f.column for f in resolved_update_fields] if resolved_update_fields else []
 
     can_roll_back = target.tx_state is not None or conn.in_atomic_block
+    server_binding = can_roll_back and conn.settings_dict["OPTIONS"].get("server_side_binding")
 
     async def insert_returning_groups() -> list[Any]:
         statements = []
@@ -7976,7 +8001,23 @@ async def patched_abulk_create_impl(
                         can_return=True,
                         prepare_value=target.prepare_field_value if can_roll_back else None,
                     )
-                except (TypeError, ValueError, OverflowError, ValidationError):
+                    if server_binding and plan is not None:
+                        if plan.mixed_col_indices and span > step:
+                            span = step
+                            continue
+                        if (
+                            len(batch) == 1
+                            or step == 1
+                            or plan.mixed_col_indices
+                            or _requires_scalar_insert_bindings(plan.active_specs, conn)
+                        ):
+                            for row in plan.row_values:
+                                target.validate_write_bindings(plan.active_specs, row, mark_rollback=False)
+                        elif len(batch) % step == 1:
+                            target.validate_write_bindings(
+                                plan.active_specs, plan.row_values[-1], mark_rollback=False
+                            )
+                except (TypeError, ValueError, OverflowError, ValidationError, DataError):
                     if can_roll_back and span > step:
                         span = step
                         continue
@@ -8015,6 +8056,16 @@ async def patched_abulk_create_impl(
 
     if needs_bulk_returning_plan(schema, objs_with_pk):
         return await insert_returning_groups()
+    if server_binding and len(objs_list) > 1:
+        for group, specs in (
+            (objs_with_pk, schema.insert_fields_with_pk),
+            (objs_without_pk, schema.insert_fields_without_pk),
+        ):
+            if not group:
+                continue
+            step = batch_size or len(group)
+            if step == 1 or len(group) % step == 1 or _requires_scalar_insert_bindings(specs, conn):
+                return await insert_returning_groups()
 
     has_non_unnest_field = any(
         s.is_json or s.is_binary or s.is_pg_array or s.is_custom_presave_ok
@@ -8091,6 +8142,14 @@ async def patched_abulk_create_impl(
             if can_roll_back:
                 return await insert_returning_groups()
             return await _fb("unsupported_filter_or_value")
+
+    if server_binding and len(objs_list) == 1:
+        if params_with_pk is not None:
+            target.validate_write_bindings(schema.insert_fields_with_pk, params_with_pk, mark_rollback=False)
+        elif params_without_pk is not None:
+            target.validate_write_bindings(
+                schema.insert_fields_without_pk, params_without_pk, mark_rollback=False
+            )
 
     ret_pk_coercions: list[int] | None = None
     ret_pk_converters: tuple[Any, ...] = ()
@@ -8664,11 +8723,7 @@ async def _insert_for_upsert(
 ) -> tuple[Any, bool]:
     async with _upsert_savepoint(target):
         ok, instance, reason = await _async_create_on_target(
-            target,
-            db_alias,
-            schema,
-            resolved,
-            prepare_value=None if _can_delegate_upsert(target) else target.prepare_field_value,
+            target, db_alias, schema, resolved, upsert=True
         )
         if not ok:
             raise _UpsertFallback(reason or "async_wire_exec_fallback")
@@ -8874,7 +8929,7 @@ def _prepare_async_uoc_update(
     schema: ModelNativeSchema,
     write_meta: Any,
     resolved_update_defaults: dict[str, Any],
-    conn: Any,
+    target: _AsyncExecTarget,
     preserved: tuple[FieldSpec, ...],
     *,
     prepare_value: PrepareWriteValue | None = None,
@@ -8885,6 +8940,7 @@ def _prepare_async_uoc_update(
     list[tuple[str, Any]],
     list[tuple[str, Any, bool]],
 ]:
+    conn = target.conn
     if not resolved_update_defaults and not write_meta.extra_uoc_specs:
         return True, None, None, [], []
     if any(
@@ -8949,6 +9005,12 @@ def _prepare_async_uoc_update(
         upd_params.append(db_param)
         attr_updates.append((spec.attname, raw_val))
 
+    try:
+        target.validate_write_bindings(update_specs, upd_params, mark_rollback=False)
+    except (DataError, OverflowError):
+        if prepare_value is None:
+            return False, None, None, [], []
+        raise
     resolved_prefix = _resolve_wire_params(tuple(upd_params), conn)
     if resolved_prefix is None:
         return False, None, None, [], []
@@ -9128,7 +9190,7 @@ async def patched_aupdate_or_create_impl(
         probe_rows = None
         prepared = None
         if not has_update_callables and blocked_field is None:
-            prepared = _prepare_async_uoc_update(schema, write_meta, update_defaults, conn, preserved)
+            prepared = _prepare_async_uoc_update(schema, write_meta, update_defaults, target, preserved)
         if prepared is None or not prepared[0]:
             if _can_delegate_upsert(target):
                 raise _UpsertFallback("async_wire_exec_fallback")
@@ -9148,7 +9210,7 @@ async def patched_aupdate_or_create_impl(
                 apply_fetch_mode_to_models(probe_rows, self._fetch_mode)
                 getattr(probe_rows[0], blocked_field)
             prepared = _prepare_async_uoc_update(
-                schema, write_meta, resolved_upd, conn, preserved, prepare_value=target.prepare_field_value
+                schema, write_meta, resolved_upd, target, preserved, prepare_value=target.prepare_field_value
             )
         ok_u, sql_upd, upd_prefix, attr_updates, fk_cache_updates = prepared
         if not ok_u:
@@ -9540,10 +9602,11 @@ async def patched_model_asave_impl(
         pending_ins_defaults: list[tuple[str, Any]] = []
         if schema.allowed_db_returning_field_objs:
             prepared = prepare_save_insert(
-                self, insert_specs, conn, pending_ins_defaults, prepare_value=target.prepare_insert_value
+                self, insert_specs, conn, pending_ins_defaults, prepare_value=target.prepare_write_value
             )
             if prepared is None:
                 return await _fb("unsupported_filter_or_value")
+            target.validate_write_bindings(*prepared)
             returned = await _async_insert_returning(target, schema, *prepared)
             if returned is None:
                 return await _fb("async_wire_exec_fallback")
@@ -9576,11 +9639,12 @@ async def patched_model_asave_impl(
             all_fast=ins_all_fast,
             load_deferred=True,
             pending_defaults=pending_ins_defaults,
-            prepare_value=target.prepare_insert_value,
+            prepare_value=target.prepare_write_value,
         )
         if ins_params is None:
             return await _fb("unsupported_filter_or_value")
 
+        target.validate_write_bindings(insert_specs, ins_params)
         resolved_ins = _resolve_wire_params(ins_params, conn)
         if resolved_ins is None:
             return await _fb("non_primitive_or_converter")

@@ -1006,6 +1006,86 @@ def test_async_bulk_create_conversion_error(pg_aliases, backend, shape):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("shape", ["one", "last", "mixed", "conflict"])
+@pytest.mark.parametrize("value", [2**31, "-2147483649", Decimal("2147483648.7")])
+def test_async_bulk_create_integer_binding(pg_aliases, monkeypatch, backend, shape, value):
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", True)
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await accounts.acreate(code="existing", created_at=_base_dt())
+            first = AsyncTxAccount(code="a", created_at=_base_dt())
+            bad = AsyncTxAccount(code="b", created_at=_base_dt(), balance=value)
+            objects = [bad]
+            if shape == "last":
+                objects = [first, AsyncTxAccount(code="c", created_at=_base_dt()), bad]
+            elif shape in ("mixed", "conflict"):
+                first.pk = 90
+                if shape == "conflict":
+                    first.code = "existing"
+                objects = [first, bad]
+            async with stochelo.aatomic(using=alias):
+                await accounts.aupdate(note="pending")
+                error = IntegrityError if shape == "conflict" else DataError
+                with pytest.raises(error) as failure:
+                    await accounts.abulk_create(objects, batch_size=2)
+                if shape != "conflict":
+                    assert "int out of range for int4" in str(failure.value)
+                if shape == "one":
+                    assert await accounts.acount() == 1
+                else:
+                    with pytest.raises(TransactionManagementError):
+                        await accounts.acount()
+            assert first._state.adding == (shape != "mixed")
+            assert bad._state.adding
+            assert (await accounts.aget()).note == ("pending" if shape == "one" else "")
+
+    asyncio.run(write())
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("value", [2**31, 2**63])
+def test_server_bound_async_inserts_validate_before_writing(pg_aliases, monkeypatch, backend, value):
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", True)
+    accounts = AsyncTxAccount.objects.using(alias)
+    error = DataError if value == 2**31 else (DataError, OverflowError)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await accounts.acreate(code="existing", created_at=_base_dt())
+            defaults = {"created_at": _base_dt(), "balance": value}
+            with pytest.raises(error):
+                await accounts.aget_or_create(code="new", defaults=defaults)
+            with pytest.raises(error):
+                await accounts.aupdate_or_create(code="new", create_defaults=defaults)
+            assert await accounts.acount() == 1
+            with pytest.raises(error):
+                await accounts.aupdate_or_create(code="existing", defaults=defaults)
+            obj, created = await accounts.aupdate_or_create(
+                code="other", defaults=defaults, create_defaults={"created_at": _base_dt()}
+            )
+            assert created and obj.balance == 0
+            for method in ("create", "save"):
+                async with stochelo.aatomic(using=alias):
+                    await accounts.aupdate(note="pending")
+                    with pytest.raises(error):
+                        if method == "create":
+                            await accounts.acreate(code="new", **defaults)
+                        else:
+                            await AsyncTxAccount(code="new", **defaults).asave(using=alias, force_insert=True)
+                    with pytest.raises(TransactionManagementError):
+                        await accounts.acount()
+                assert (await accounts.aget(code="existing")).note == ""
+
+    asyncio.run(write())
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 @pytest.mark.parametrize("balance", [3, Decimal("3.25"), "bad"])
 def test_async_bulk_create_conflict_in_sync_parent(pg_aliases, balance):
     alias = pg_aliases["uni"]
