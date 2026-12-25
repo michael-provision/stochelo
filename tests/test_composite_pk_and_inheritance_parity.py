@@ -24,7 +24,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.core.exceptions import FieldError, ObjectDoesNotExist
+from django.core.exceptions import FieldDoesNotExist, FieldError, ObjectDoesNotExist
 from django.db import ProgrammingError, connections, models, transaction
 from django.db.models.expressions import OutputFieldIsNoneError
 from django.db.models import Count, F, OuterRef, Subquery, Value
@@ -1473,6 +1473,36 @@ def test_composite_in_subquery_validation(request, fixture):
         )
 
     assert _assert_read_parity(valid_keys, stock, native) == (2, 2)
+
+
+def test_async_update_rejects_pk_alias(pg_read_env):
+    stock, native, _ = pg_read_env
+
+    class Rollback(Exception):
+        pass
+
+    async def update(alias):
+        tenants = CpiTenant.objects.using(alias)
+        users = CpiUser.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            tenant = await tenants.acreate(name="new")
+            row = tenants.filter(pk=tenant.pk)
+            with pytest.raises(FieldDoesNotExist, match="has no field named 'pk'"):
+                await row.aupdate(name="changed", pk=91)
+            with pytest.raises(FieldDoesNotExist):
+                await row.none().aupdate(unknown=2)
+            with pytest.raises(FieldError, match="updated individually"):
+                await users.aupdate(pk=(1, 42))
+            assert (await row.aget()).name == "new"
+            assert await row.aupdate(id=91) == 1
+            assert (await tenants.aget(pk=91)).name == "new"
+            raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            with pytest.raises(Rollback):
+                asyncio.run(update(alias))
+            assert not CpiTenant.objects.using(alias).filter(pk=91).exists()
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])

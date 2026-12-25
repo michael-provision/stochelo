@@ -105,6 +105,7 @@ from stochelo.bridge import (
     prepare_update_assignments,
     validate_bit_agg_features,
     validate_function_features,
+    validate_update_fields,
 )
 from stochelo.cascade import (
     _pk_is_supported_scalar,
@@ -7386,6 +7387,7 @@ async def patched_aupdate_impl(
     if plan.is_sliced():
         raise TypeError("Cannot update a query once a slice has been taken.")
 
+    validate_update_fields(schema, kwargs)
     update_annotations = getattr(self, "_native_annotations", {})
     has_blocking_annotations = bool(
         update_annotations

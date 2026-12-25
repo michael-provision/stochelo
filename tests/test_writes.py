@@ -156,6 +156,23 @@ def test_native_bulk_create_batches_mixed_pk_and_atomicity():
         assert LeafWidget.objects.filter(tag="rollback_test").count() == 0
 
 
+@pytest.mark.parametrize("rhs", [9, F("score")])
+def test_update_rejects_pk_alias(rhs):
+    with stochelo.patch_django():
+        row = LeafWidget.objects.create(name="original", score=7)
+        matches = LeafWidget.objects.filter(pk=row.pk)
+        with CaptureQueriesContext(connection) as queries:
+            for rows in (matches, matches.none()):
+                with pytest.raises(FieldDoesNotExist, match="has no field named 'pk'"):
+                    rows.update(name="changed", pk=rhs)
+            with pytest.raises(TypeError, match="slice"):
+                matches[:1].update(pk=rhs)
+        assert not queries
+        assert matches.get().name == "original"
+        assert matches.update(id=row.pk + 20) == 1
+        assert LeafWidget.objects.get(name="original").pk == row.pk + 20
+
+
 def test_native_update_with_null_exclude_guards_and_empty_short_circuit():
     with stochelo.patch_django():
         LeafWidget.objects.bulk_create(

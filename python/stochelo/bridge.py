@@ -20,7 +20,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.base import File
 from django.db import NotSupportedError, models, router
-from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
+from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value, sql
 from django.db.models.aggregates import (
     AggregateFilter,
     AggregateOrderBy,
@@ -11682,6 +11682,12 @@ def prepare_pg_update_binding(
             if number.adjusted() == limit - 1 and number.as_tuple().exponent < -field.decimal_places:
                 return True
     return False
+
+
+def validate_update_fields(schema: ModelNativeSchema, values: dict[str, Any]) -> None:
+    for name in values:
+        if name == "pk" or name not in schema.fields_by_lookup_name:
+            sql.UpdateQuery(schema.model).add_update_values({name: None})
 
 
 def prepare_update_assignments(
