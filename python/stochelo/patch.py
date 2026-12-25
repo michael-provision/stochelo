@@ -103,6 +103,7 @@ from stochelo.bridge import (
     _get_explicit_output_field,
     _group_by_identity_keys,
     _group_by_items_to_rust,
+    _validate_group_ordering,
     _lookup_class_is_standard,
     _mv_edge_entry,
     _mv_edges_overlap,
@@ -7597,15 +7598,7 @@ def _patched_first_impl(self: QuerySet) -> Any:
     is_ordered = self.ordered
     preserves_order = _first_last_preserves_ordering(self, is_ordered)
     if plan.has_group_by() and not preserves_order:
-        schema_fl = self._native_schema
-        pk_refs_fl = (
-            {(pks.parent_join_key, pks.column) for pks in schema_fl.pk_specs}
-            if schema_fl is not None
-            else set()
-        )
-        gb_refs_fl = {p for k, p in self._native_group_by if k == "col"}
-        if not pk_refs_fl or not pk_refs_fl.issubset(gb_refs_fl):
-            return _ORIG_METHODS["first"](self)
+        _validate_group_ordering(self, "first")
     if preserves_order and self._result_cache is not None:
         return self._result_cache[0] if self._result_cache else None
     queryset = self if preserves_order else self.order_by("pk")
@@ -7669,15 +7662,7 @@ def _patched_last_impl(self: QuerySet) -> Any:
     is_ordered = self.ordered
     preserves_order = _first_last_preserves_ordering(self, is_ordered)
     if plan.has_group_by() and not preserves_order:
-        schema_ll = self._native_schema
-        pk_refs_ll = (
-            {(pks.parent_join_key, pks.column) for pks in schema_ll.pk_specs}
-            if schema_ll is not None
-            else set()
-        )
-        gb_refs_ll = {p for k, p in self._native_group_by if k == "col"}
-        if not pk_refs_ll or not pk_refs_ll.issubset(gb_refs_ll):
-            return _ORIG_METHODS["last"](self)
+        _validate_group_ordering(self, "last")
     queryset = self.reverse() if preserves_order else self.order_by("-pk")
     for obj in queryset[:1]:
         return obj
