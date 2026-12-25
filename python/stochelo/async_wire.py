@@ -9151,6 +9151,7 @@ async def patched_model_arefresh_from_db_impl(
     inst_dict = self.__dict__
     deferred_fields = [s.attname for s in schema.concrete_fields if s.attname not in inst_dict]
     if fields is None:
+        self._prefetched_objects_cache = {}
         if deferred_fields:
             deferred_set = set(deferred_fields)
             target_specs = tuple(
@@ -9162,8 +9163,8 @@ async def patched_model_arefresh_from_db_impl(
             target_specs = schema.concrete_fields
         fields_set: set[str] | None = None
     else:
-        fields_list = list(fields)
-        fields_set = set(fields_list)
+        fields = tuple(fields)
+        fields_set = set(fields)
         prefetched_cache = getattr(self, "_prefetched_objects_cache", None)
         prefetched_hits: list[str] = []
         if prefetched_cache:
@@ -9187,7 +9188,7 @@ async def patched_model_arefresh_from_db_impl(
                 'Found "__" in fields argument. Relations and transforms '
                 "are not allowed in fields."
             )
-        wanted_attnames: set[str] = set()
+        wanted_attnames = {schema.pk_spec.attname}
         for fname in fields_set:
             spec = schema.fields_by_lookup_name.get(fname)
             if spec is None:
@@ -9244,7 +9245,6 @@ async def patched_model_arefresh_from_db_impl(
     apply_refresh_row(self, target_attnames, [False] * len(target_attnames), rows[0], db_alias)
 
     if fields is None:
-        self._prefetched_objects_cache = {}
         fields_cache = self._state.fields_cache
         if fields_cache:
             if not deferred_fields:

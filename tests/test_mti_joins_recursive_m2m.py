@@ -9,6 +9,7 @@ Runs across four backend modes:
 - Unified PostgreSQL 18 (`stochelo.backends.postgresql`)
 """
 
+import asyncio
 from contextlib import nullcontext
 import copy
 import datetime
@@ -899,6 +900,78 @@ def test_mti_update_prepares_every_key_before_writing(sqlite_aliases, direct, fi
             count = qs.update(points=F("points") + 1, total=F("total") + 1)
         saved = W14Entry.objects.using(stock).values_list("points", "total").get(pk=entry.pk)
         assert (count, saved) == (1, (11, 8))
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+def test_mti_refresh_fk_attname_evicts_cached_object(request, aliases):
+    stock, unified = request.getfixturevalue(aliases)
+    _clear_tables(stock)
+    old = W14Owner.objects.using(stock).create(handle="old")
+    new = W14Owner.objects.using(stock).create(handle="new")
+    venue = W14Venue.objects.using(stock).create(name="Cafe", city="Paris", owner=old)
+    loaded = W14Venue.objects.using(unified).select_related("owner").get(pk=venue.pk)
+    W14BasePlace.objects.using(stock).filter(pk=venue.pk).update(owner=new)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        loaded.refresh_from_db(fields=["owner_id"])
+        assert loaded.owner_id == new.pk
+        assert loaded.owner == new
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+def test_mti_refresh_drops_stale_prefetch(request, aliases):
+    stock, unified = request.getfixturevalue(aliases)
+    _clear_tables(stock)
+    venue = W14Venue.objects.using(stock).create(name="Cafe", city="Paris")
+    loaded = W14Venue.objects.using(unified).prefetch_related("bookings").get(pk=venue.pk)
+    W14Booking.objects.using(stock).create(code="new", venue=venue)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        loaded.refresh_from_db()
+        assert [b.code for b in loaded.bookings.all()] == ["new"]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_partial_refresh_loads_database_key(pg_aliases, use_async):
+    stock, unified = pg_aliases
+    owner = W14Owner.objects.using(stock).create(handle="stored")
+    obj = W14Owner(pk=str(owner.pk), handle="old")
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if use_async:
+            asyncio.run(obj.arefresh_from_db(using=unified, fields=["handle"]))
+        else:
+            obj.refresh_from_db(using=unified, fields=["handle"])
+    assert obj.pk == owner.pk and obj.handle == "stored"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_refresh_evicts_prefetch_even_if_row_is_gone(pg_aliases, use_async):
+    stock, unified = pg_aliases
+    owner = W14Owner.objects.using(stock).create(handle="gone")
+    W14BasePlace.objects.using(stock).create(owner=owner, name="old", city="Paris")
+    loaded = W14Owner.objects.using(unified).prefetch_related("places").get(pk=owner.pk)
+    W14Owner.objects.using(stock).filter(pk=owner.pk).delete()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(W14Owner.DoesNotExist):
+            if use_async:
+                asyncio.run(loaded.arefresh_from_db())
+            else:
+                loaded.refresh_from_db()
+        assert list(loaded.places.all()) == []
+
+
+@pytest.mark.parametrize("model", [W14BasePlace, W14Venue])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_refresh_keeps_generator_fields_on_fallback(pg_aliases, model, use_async):
+    stock, unified = pg_aliases
+    obj = model.objects.using(stock).create(name="stored", city="Paris")
+    obj.name = "old"
+    relation = "bookings" if model is W14Venue else "w14venue"
+    with stochelo.patch_django(), stochelo.direct_driver():
+        fields = iter([relation, "name"])
+        if use_async:
+            asyncio.run(obj.arefresh_from_db(using=unified, fields=fields))
+        else:
+            obj.refresh_from_db(using=unified, fields=fields)
+    assert obj.name == "stored"
 
 
 def test_mti_target_joins_sqlite(sqlite_aliases):
