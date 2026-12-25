@@ -53,7 +53,7 @@ from django.db.models.fields.tuple_lookups import (
     TupleLessThanOrEqual,
 )
 from django.db.models.functions import Cast, JSONObject, Lower
-from django.db.models.lookups import Exact, IStartsWith
+from django.db.models.lookups import Exact, GreaterThan, IExact, In, IStartsWith
 import pytest
 
 try:
@@ -1076,6 +1076,44 @@ def test_sqlite_iexact_coerces_integer_and_uuid_values(sqlite_env, rhs):
             assert stochelo.get_telemetry().fallback_executions == 0
     finally:
         row.delete()
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize(
+    "condition",
+    [
+        Exact(F("alias"), "alp"),
+        Exact(F("name"), F("alias")),
+        GreaterThan(F("alias"), "b"),
+        IExact(F("alias"), Value("ALP")),
+        In(F("alias"), ["alp", None]),
+    ],
+)
+def test_negated_explicit_lookups_preserve_sql_nulls(env, condition, request):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def read(alias):
+        items = ErpItem.objects.using(alias)
+        return (
+            list(items.exclude(condition).values_list("name", flat=True)),
+            list(items.filter(~condition).values_list("name", flat=True)),
+            list(items.exclude(alias__iexact="ALP").values_list("name", flat=True)),
+        )
+
+    with stochelo.direct_driver():
+        expected, _, by_keyword = _assert_parity(read, stock, unified)
+    assert "Beta" not in expected
+    assert "Beta" in by_keyword
+    items = ErpItem.objects.using(stock)
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            count = ErpItem.objects.using(unified).exclude(condition).update(
+                score=F("score") + 100
+            )
+        assert count == len(expected)
+        assert list(items.filter(score__gte=100).values_list("name", flat=True)) == expected
+    finally:
+        items.filter(score__gte=100).update(score=F("score") - 100)
 
 
 def test_postgres_raw_sql_preserves_naive_timestamp(pg_env):
