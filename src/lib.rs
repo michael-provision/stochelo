@@ -2297,10 +2297,6 @@ pub(crate) mod py_bindings {
             }
         }
 
-        fn has_trimmed_join(&self, key: &str) -> bool {
-            self.node.has_trimmed_join(key)
-        }
-
         fn with_trimmed_join(&self, py: Python<'_>, key: String, is_null: bool) -> Self {
             let mut next = self.clone_with_py(py);
             next.node = FilterNode::TrimmedJoin {
@@ -3920,10 +3916,6 @@ pub(crate) mod py_bindings {
 
         fn has_qualify(&self) -> bool {
             !matches!(self.qualify, FilterNode::AlwaysTrue)
-        }
-
-        fn has_trimmed_join(&self, key: &str) -> bool {
-            self.filter.has_trimmed_join(key)
         }
 
         fn has_filters(&self) -> bool {

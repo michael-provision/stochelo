@@ -2481,6 +2481,15 @@ def _attach_joins_local(
     return next_plan, merged, frozenset(mv_set)
 
 
+def attach_select_related_joins(
+    qs: QuerySet,
+    plan: NativeQueryPlan,
+    joins: dict[str, JoinEdge],
+) -> tuple[NativeQueryPlan, dict[str, JoinEdge]]:
+    plan, merged, _ = _attach_joins_local(plan, joins, qs._native_related_joins)
+    return plan, merged
+
+
 def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
     preserve_groups = (
         _DJANGO_61

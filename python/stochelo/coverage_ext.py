@@ -6090,6 +6090,8 @@ def native_queryset_iterator(
 
     if ok:
         plan_check: NativeQueryPlan = qs._native_plan
+        if select_related_keys:
+            plan_check, joins_by_key = patch_mod.attach_select_related_joins(qs, plan_check, joins_by_key)
         iterable_cls = qs._iterable_class
         schema = qs._native_schema
         if qs._prefetch_related_lookups and iterable_cls is not ModelIterable:
@@ -6138,6 +6140,7 @@ def native_queryset_iterator(
 
     return _stream_native_iterator(
         qs,
+        plan_check,
         conn,
         chunk_size,
         select_related_keys,
@@ -6153,6 +6156,7 @@ def native_queryset_iterator(
 
 def _stream_native_iterator(
     qs: QuerySet,
+    plan: NativeQueryPlan,
     conn: Any,
     chunk_size: int | None,
     select_related_keys: tuple[str, ...],
@@ -6164,7 +6168,6 @@ def _stream_native_iterator(
     for_update_args: tuple[bool, bool, bool, list[str | None]] | None,
     patch_mod: Any,
 ) -> Iterator[Any]:
-    plan: NativeQueryPlan = qs._native_plan
     schema = qs._native_schema
     iterable_cls = qs._iterable_class
     is_sqlite = conn.vendor == "sqlite"

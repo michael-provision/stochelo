@@ -105,6 +105,7 @@ from stochelo.bridge import (
     apply_row_coercions,
     apply_row_converters,
     attach_default_ordering_joins,
+    attach_select_related_joins,
     prepare_count_plan,
     build_native_agg,
     build_native_distinct_fields,
@@ -896,6 +897,7 @@ _QUERYSET_CLASS_DEFAULTS: dict[str, Any] = {
     "_native_tuple_packs": None,
     "_native_joins": _EMPTY_DICT,
     "_native_order_joins": _EMPTY_DICT,
+    "_native_related_joins": _EMPTY_DICT,
     "_native_filtered_relations": _EMPTY_DICT,
     "_native_multi_valued_joins": _EMPTY_FROZENSET,
     "_native_filter_is_sticky": False,
@@ -2590,10 +2592,6 @@ def _filter_or_exclude_inplace_materialized(
             sticky_multi_valued_joins=sticky_used_mv,
             allow_split_mv=not sticky_used_mv,
         )
-        if where_filter is not None and self._native_select_related and any(
-            where_filter.has_trimmed_join(key) for key in self._native_select_related
-        ):
-            reason = "has_joins_or_relations"
         if reason is None and sticky_used_mv and _mv_edges_overlap(
             tuple(required_joins.values()), sticky_used_mv
         ):
@@ -4144,18 +4142,12 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
             return _patched_select_related(recovered, *fields)
         return _ORIG_METHODS["select_related"](self, *fields)
 
-    if fields == (None,) and self._native_select_related:
-        clone = self._chain()
-        _materialize_django_query(clone, "direct_query_access")
-        cleared = _ORIG_METHODS["select_related"](clone, *fields)
-        recovered = _try_recover_clean_clone(cleared)
-        return cleared if recovered is None else recovered
-
     if fields == (None,):
         next_ops = _push_op(self._native_ops, "select_related", (None,))
         clone = _clone_native_queryset(self, plan, next_ops)
         clone._native_select_related = ()
         clone._native_select_related_restricted = True
+        clone._native_related_joins = _EMPTY_DICT
         return clone
 
     if not fields:
@@ -4173,16 +4165,9 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
                 category=RemovedInDjango2028Warning,
                 skip_name_prefixes=("django.db.models", "stochelo."),
             )
-        existing_mv: frozenset[str] = self._native_multi_valued_joins
-        plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
-            plan, self._native_joins, new_joins, existing_mv
-        )
         next_ops = _push_op(self._native_ops, "select_related", ())
-        clone = _clone_native_queryset(self, plan_with_joins, next_ops)
-        if merged_joins:
-            clone._native_joins = merged_joins
-            clone._native_state_mask |= _MASK_JOINS
-        clone._native_multi_valued_joins = merged_mv
+        clone = _clone_native_queryset(self, plan, next_ops)
+        clone._native_related_joins = new_joins
         clone._native_select_related = tuple(selected_names)
         clone._native_select_related_restricted = False
         return clone
@@ -4267,24 +4252,13 @@ def _patched_select_related(self: QuerySet, *fields) -> QuerySet:
                     tuple(_weakref_ref(e.target_schema) for e in edges_t),
                 )
 
-    if plan.has_filters() and any(plan.has_trimmed_join(key) for key in new_joins):
-        clone = self._chain()
-        _materialize_django_query(clone, "has_joins_or_relations")
-        return _ORIG_METHODS["select_related"](clone, *fields)
-
-    existing_mv = self._native_multi_valued_joins
-    plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
-        plan, self._native_joins, new_joins, existing_mv
-    )
     next_ops = _push_op(self._native_ops, "select_related", fields)
-    clone = _clone_native_queryset(self, plan_with_joins, next_ops)
-    if merged_joins:
-        clone._native_joins = merged_joins
-        clone._native_state_mask |= _MASK_JOINS
-    clone._native_multi_valued_joins = merged_mv
+    clone = _clone_native_queryset(self, plan, next_ops)
     if not self._native_select_related_restricted:
+        clone._native_related_joins = new_joins
         merged_sr = list(added_names)
     else:
+        clone._native_related_joins = self._native_related_joins | new_joins
         merged_sr = list(self._native_select_related)
         for name in added_names:
             if name not in merged_sr:
@@ -5449,6 +5423,7 @@ def _apply_debug_values_aliases(
 
 def _execute_native_fetch_results(
     self: QuerySet,
+    plan: NativeQueryPlan,
     conn: Any,
     base_specs: tuple[Any, ...] | None,
     rel_specs_by_key: dict[str, tuple[Any, ...]] | None,
@@ -5461,7 +5436,6 @@ def _execute_native_fetch_results(
     db_alias: str | None = None,
     limit_one_spec: tuple[tuple[str | None, str, bool] | None, bool] | None = None,
 ) -> list[Any]:
-    plan: NativeQueryPlan = self._native_plan
     schema = self._native_schema
     iterable_cls = self._iterable_class
     is_sqlite = conn.vendor == "sqlite"
@@ -5894,6 +5868,7 @@ def _execute_native_fetch_results(
 
 def _execute_native_fetch(
     self: QuerySet,
+    plan: NativeQueryPlan,
     conn: Any,
     base_specs: tuple[Any, ...] | None,
     rel_specs_by_key: dict[str, tuple[Any, ...]] | None,
@@ -5907,6 +5882,7 @@ def _execute_native_fetch(
 ) -> None:
     self._result_cache = _execute_native_fetch_results(
         self,
+        plan,
         conn,
         base_specs,
         rel_specs_by_key,
@@ -6052,6 +6028,8 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
 
     if ok:
         plan_check: NativeQueryPlan = self._native_plan
+        if select_related_keys:
+            plan_check, joins_by_key = attach_select_related_joins(self, plan_check, joins_by_key)
         iterable_cls = self._iterable_class
         schema: ModelNativeSchema = self._native_schema
         if plan_check.has_distinct_on():
@@ -6142,6 +6120,7 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
                     with _shadow.isolate_native_read(db_alias):
                         _execute_native_fetch(
                             native_qs,
+                            plan_check,
                             conn,
                             base_specs,
                             rel_specs_by_key,
@@ -6183,6 +6162,7 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
 
     _execute_native_fetch(
         self,
+        plan_check,
         conn,
         base_specs,
         rel_specs_by_key,
@@ -7102,6 +7082,8 @@ def _try_direct_first_or_last(
     iterable_cls = self._iterable_class
     select_related_keys: tuple[str, ...] = self._native_select_related
     joins_by_key: dict[str, JoinEdge] = self._native_joins
+    if select_related_keys:
+        plan, joins_by_key = attach_select_related_joins(self, plan, joins_by_key)
     annotations: dict[str, AnnotationMeta] = self._native_annotations
     selected_annotations = (
         {k: v for k, v in annotations.items() if v.selected} if annotations else _EMPTY_DICT
@@ -7173,6 +7155,7 @@ def _try_direct_first_or_last(
 
     results = _execute_native_fetch_results(
         self,
+        plan,
         conn,
         base_specs,
         rel_specs_by_key,
@@ -7522,6 +7505,7 @@ def _patched_contains_impl(self: QuerySet, obj: Any) -> bool:
 
 def _execute_native_explain(
     self: QuerySet,
+    plan: NativeQueryPlan,
     conn: Any,
     base_specs: tuple[Any, ...] | None,
     rel_specs_by_key: dict[str, tuple[Any, ...]] | None,
@@ -7533,7 +7517,6 @@ def _execute_native_explain(
     explain_format: str | None,
     options: dict[str, Any],
 ) -> str:
-    plan: NativeQueryPlan = self._native_plan
     schema = self._native_schema
     iterable_cls = self._iterable_class
     is_deferred_active = bool(deferred[0])
@@ -7756,6 +7739,8 @@ def _patched_explain_impl(
 
     if ok:
         plan_check: NativeQueryPlan = self._native_plan
+        if select_related_keys:
+            plan_check, joins_by_key = attach_select_related_joins(self, plan_check, joins_by_key)
         iterable_cls = self._iterable_class
         schema: ModelNativeSchema = self._native_schema
         if plan_check.has_distinct_on():
@@ -7823,6 +7808,7 @@ def _patched_explain_impl(
 
     exp_res = _execute_native_explain(
         self,
+        plan_check,
         conn,
         base_specs,
         rel_specs_by_key,
@@ -10494,6 +10480,7 @@ _NATIVE_ATTRS = frozenset(
         "_native_tuple_packs",
         "_native_joins",
         "_native_order_joins",
+        "_native_related_joins",
         "_native_filtered_relations",
         "_native_multi_valued_joins",
         "_native_filter_is_sticky",
@@ -10575,6 +10562,7 @@ _NATIVE_DEEPCOPY_SHALLOW_DICT_ATTRS = frozenset(
     {
         "_native_joins",
         "_native_filtered_relations",
+        "_native_related_joins",
         "_native_annotations",
     }
 )
