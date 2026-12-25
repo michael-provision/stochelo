@@ -1,0 +1,11 @@
+[package]
+name = "stochelo-sqlite-source"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+repository = "https://github.com/michael-provision/stochelo"
+description = "Locate the SQLite source bundled with libsqlite3-sys for Stochelo wheels"
+
+[dependencies]
+libsqlite3-sys = { version = "0.32", features = ["bundled"] }

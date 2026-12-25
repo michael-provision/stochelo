@@ -1,3 +1,4 @@
+from stochelo._sqlite_runtime import SHARED_SQLITE as _SHARED_SQLITE
 from stochelo._native import (
     clear_plan_cache,
     get_plan_cache_stats,

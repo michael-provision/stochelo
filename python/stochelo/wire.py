@@ -44,6 +44,7 @@ from django.utils import timezone
 from django.utils.connection import ConnectionProxy as _ConnectionProxy
 from django.utils.functional import empty as _EMPTY_SETTING
 
+from stochelo import _SHARED_SQLITE
 from stochelo._native import (
     RustPgSession,
     RustSqliteSession,
@@ -1808,6 +1809,8 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
             or path_str.startswith("file:")
         ):
             return None, None, "memory_sqlite"
+        if not _SHARED_SQLITE:
+            return None, None, "separate_sqlite_runtime"
         return "sqlite", path_str, None
 
     dsn, err = resolve_pg_pool_dsn(conn)

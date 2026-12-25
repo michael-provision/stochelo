@@ -1,0 +1,25 @@
+#define SQLITE_API static
+#define SQLITE_CORE 1
+#define SQLITE_THREADSAFE 1
+#define SQLITE_DEFAULT_FOREIGN_KEYS 1
+#define SQLITE_ENABLE_API_ARMOR 1
+#define SQLITE_ENABLE_COLUMN_METADATA 1
+#define SQLITE_ENABLE_DBSTAT_VTAB 1
+#define SQLITE_ENABLE_FTS3 1
+#define SQLITE_ENABLE_FTS3_PARENTHESIS 1
+#define SQLITE_ENABLE_FTS5 1
+#define SQLITE_ENABLE_JSON1 1
+#define SQLITE_ENABLE_LOAD_EXTENSION 1
+#define SQLITE_ENABLE_MEMORY_MANAGEMENT 1
+#define SQLITE_ENABLE_RTREE 1
+#define SQLITE_ENABLE_STAT4 1
+#define SQLITE_SOUNDEX 1
+#define SQLITE_USE_URI 1
+#define HAVE_USLEEP 1
+#define HAVE_ISNAN 1
+#define _POSIX_THREAD_SAFE_FUNCTIONS 1
+#include "sqlite3.c"
+
+const sqlite3_api_routines *stochelo_sqlite_api(void) {
+    return &sqlite3Apis;
+}

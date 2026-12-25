@@ -29,8 +29,13 @@ webpki-roots = "1"
 [features]
 default = ["python"]
 python = ["dep:pyo3", "dep:parking_lot", "dep:self_cell"]
+sqlite-extension = ["python", "rusqlite/loadable_extension", "dep:cc", "dep:stochelo-sqlite-source"]
 
 [profile.release]
 lto = true
 codegen-units = 1
 opt-level = 3
+
+[build-dependencies]
+stochelo-sqlite-source = { path = "build-support/sqlite-source", optional = true }
+cc = { version = "1", optional = true }
