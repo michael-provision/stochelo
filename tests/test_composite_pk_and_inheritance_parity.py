@@ -27,7 +27,7 @@ if not settings.configured:
 from django.core.exceptions import FieldDoesNotExist, FieldError, ObjectDoesNotExist
 from django.db import ProgrammingError, connections, models, transaction
 from django.db.models.expressions import OutputFieldIsNoneError
-from django.db.models import Count, F, OuterRef, Subquery, Value
+from django.db.models import Count, F, OuterRef, Subquery, Sum, Value
 import pytest
 
 import stochelo
@@ -1473,6 +1473,41 @@ def test_composite_in_subquery_validation(request, fixture):
         )
 
     assert _assert_read_parity(valid_keys, stock, native) == (2, 2)
+
+
+@pytest.mark.parametrize("shape", ["model", "pk", "tenant", "member"])
+def test_composite_aggregate_transaction(pg_read_env, shape):
+    stock, native, _ = pg_read_env
+
+    def selection(alias):
+        rows = CpiComment.objects.using(alias)
+        if shape == "tenant":
+            return rows.values("tenant_id").distinct()
+        if shape == "pk":
+            return rows.order_by("-id").values("pk")[1:3]
+        if shape == "member":
+            keys = rows.filter(pk=OuterRef("pk")).values("pk")
+            return rows.filter(pk__in=keys).order_by("id").values_list("id", flat=True)[1:4]
+        return rows.order_by("id")[1:4]
+
+    def totals():
+        if shape in ("tenant", "pk"):
+            return {"total": Count("*")}
+        return {"total": Count("id"), "score": Sum("score")}
+
+    expected = selection(stock).aggregate(**totals())
+    if shape in ("tenant", "pk"):
+        assert expected == {"total": 2}
+    else:
+        assert expected == {"total": 3, "score": 90}
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            assert await selection(alias).aaggregate(**totals()) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(read(alias))
 
 
 def test_async_update_rejects_pk_alias(pg_read_env):

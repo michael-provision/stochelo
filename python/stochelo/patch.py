@@ -3886,7 +3886,9 @@ def _aggregate_subquery_plan(
     aggregates: list[AggregateItemMeta],
 ) -> NativeQueryPlan | None:
     schema = qs._native_schema
-    if plan.has_distinct_on() or schema.is_mti or schema.is_composite_pk:
+    if plan.has_distinct_on() or schema.is_mti:
+        return None
+    if schema.is_composite_pk and (plan.has_group_by() or plan.has_qualify()):
         return None
     aliases = {meta.alias for meta in aggregates}
     replaced = aliases.intersection(qs._native_annotations)
@@ -3914,6 +3916,10 @@ def _aggregate_subquery_plan(
                     items.append(("agg", ann.agg))
                 else:
                     items.append(("expr", (name, ann.scalar)))
+    elif schema.is_composite_pk and qs._native_tuple_packs is not None:
+        if qs._native_select_keys != ("pk",) or "pk" in aliases:
+            return None
+        items = list(qs._native_select_items)
     else:
         if len(qs._native_select_keys) != len(qs._native_select_items):
             return None
