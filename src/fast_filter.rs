@@ -1143,7 +1143,7 @@ pub mod py_fast_filter {
     }
 
     pub(crate) enum QCompileResult<'py> {
-        Node(FilterNode, Option<Bound<'py, PyAny>>),
+        Node(FilterNode, Bound<'py, PyAny>),
         Empty,
         Fallback,
     }
@@ -1436,6 +1436,21 @@ pub mod py_fast_filter {
             val.is_instance(self.types.queryset_cls.bind(self.py))
         }
 
+        fn snapshot_negated_exists(
+            &self,
+            inner: &Bound<'py, PyAny>,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let snapshot = inner.call_method0(intern!(self.py, "copy"))?;
+            self.types.negated_expr_cls.bind(self.py).call1((snapshot,))
+        }
+
+        fn snapshot_queryset(&self, qs: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+            self.types
+                .queryset_cls
+                .bind(self.py)
+                .call_method1(intern!(self.py, "_clone"), (qs,))
+        }
+
         pub(crate) fn references_aggregate(&self, name: &str) -> bool {
             !self.aggregate_aliases.is_empty()
                 && (self.aggregate_aliases.contains(name)
@@ -1535,8 +1550,8 @@ pub mod py_fast_filter {
             field: &FastFieldMeta,
             raw_val: &Bound<'py, PyAny>,
             lookup: StdLookup,
+            snapshot: &mut Option<Bound<'py, PyAny>>,
         ) -> PyResult<Option<SqlParam>> {
-            let owned_unwrapped: Bound<'py, PyAny>;
             let raw_vt = raw_val.get_type_ptr() as usize;
             let val: &Bound<'py, PyAny> = if field.is_fk
                 && raw_vt != self.types.int_type_addr
@@ -1564,8 +1579,7 @@ pub mod py_fast_filter {
                     }
                     None => pk_val,
                 };
-                owned_unwrapped = target_val;
-                &owned_unwrapped
+                snapshot.insert(target_val)
             } else {
                 raw_val
             };
@@ -1708,12 +1722,12 @@ pub mod py_fast_filter {
             &mut self,
             target_meta: &RustSchemaMeta,
             raw_val: &Bound<'py, PyAny>,
+            snapshot: &mut Option<Bound<'py, PyAny>>,
         ) -> PyResult<Option<SqlParam>> {
             let Some(pk_field) = target_meta.pk_field() else {
                 return Ok(None);
             };
             let raw_vt = raw_val.get_type_ptr() as usize;
-            let owned_unwrapped: Bound<'py, PyAny>;
             let val: &Bound<'py, PyAny> = if raw_vt != self.types.int_type_addr
                 && raw_vt != self.types.str_type_addr
                 && raw_vt != self.types.uuid_type_addr
@@ -1726,12 +1740,11 @@ pub mod py_fast_filter {
                 if pk_val.is_none() {
                     return Ok(None);
                 }
-                owned_unwrapped = pk_val;
-                &owned_unwrapped
+                snapshot.insert(pk_val)
             } else {
                 raw_val
             };
-            self.prep_scalar(pk_field, val, StdLookup::Exact)
+            self.prep_scalar(pk_field, val, StdLookup::Exact, &mut None)
         }
 
         fn prep_text_value(
@@ -2373,7 +2386,7 @@ pub mod py_fast_filter {
                             guard_lhs_null: true,
                             guard_rhs_null,
                         },
-                        None,
+                        Some(val.call_method0(intern!(self.py, "copy"))?),
                     ));
                 }
 
@@ -2421,7 +2434,10 @@ pub mod py_fast_filter {
                         inner: Box::new(node),
                     };
                 }
-                return Ok(AtomCompileResult::Node(node, None));
+                return Ok(AtomCompileResult::Node(
+                    node,
+                    Some(val.call_method0(intern!(self.py, "copy"))?),
+                ));
             }
 
             if vt_addr == self.types.outer_ref_type_addr {
@@ -2452,7 +2468,7 @@ pub mod py_fast_filter {
                         guard_lhs_null: true,
                         guard_rhs_null: false,
                     },
-                    None,
+                    Some(val.call_method0(intern!(self.py, "copy"))?),
                 ));
             }
 
@@ -2794,7 +2810,10 @@ pub mod py_fast_filter {
             if subq.is_statically_empty()
                 && crate::coverage_ext::function_flags_in_subquery(&subq) == 0
             {
-                return Ok(AtomCompileResult::Node(FilterNode::AlwaysFalse, None));
+                return Ok(AtomCompileResult::Node(
+                    FilterNode::AlwaysFalse,
+                    Some(self.snapshot_queryset(inner_qs)?),
+                ));
             }
 
             let offset = self.opaque_offset + self.new_opaque_values.len();
@@ -2806,7 +2825,7 @@ pub mod py_fast_filter {
                     col_ref,
                     subq: Box::new(subq),
                 },
-                None,
+                Some(self.snapshot_queryset(inner_qs)?),
             ))
         }
 
@@ -2928,7 +2947,10 @@ pub mod py_fast_filter {
             if subplan.is_statically_empty()
                 && crate::coverage_ext::function_flags_in_combinator(&subplan) == 0
             {
-                return Ok(AtomCompileResult::Node(FilterNode::AlwaysFalse, None));
+                return Ok(AtomCompileResult::Node(
+                    FilterNode::AlwaysFalse,
+                    Some(self.snapshot_queryset(inner_qs)?),
+                ));
             }
 
             let offset = self.opaque_offset + self.new_opaque_values.len();
@@ -2942,7 +2964,10 @@ pub mod py_fast_filter {
             if crate::windows::filter_window_flags(&node).0 {
                 self.has_window = true;
             }
-            Ok(AtomCompileResult::Node(node, None))
+            Ok(AtomCompileResult::Node(
+                node,
+                Some(self.snapshot_queryset(inner_qs)?),
+            ))
         }
 
         fn compile_exists(
@@ -3188,10 +3213,12 @@ pub mod py_fast_filter {
                             val,
                         );
                     }
+                    let mut snapshot = None;
                     let compiled_lookup = if val.is_none() {
                         Lookup::IsNull(true)
                     } else {
-                        let Some(param) = self.prep_target_pk(target_meta, val)? else {
+                        let Some(param) = self.prep_target_pk(target_meta, val, &mut snapshot)?
+                        else {
                             return Ok(AtomCompileResult::Fallback);
                         };
                         Lookup::Exact(param)
@@ -3205,7 +3232,7 @@ pub mod py_fast_filter {
                             },
                             lookup: compiled_lookup,
                         },
-                        None,
+                        snapshot,
                     ))
                 }
                 "in" => {
@@ -3223,7 +3250,7 @@ pub mod py_fast_filter {
                             val,
                         );
                     }
-                    let Some((raw_items, needs_snapshot)) =
+                    let Some((mut raw_items, mut needs_snapshot)) =
                         self.extract_in_iterable_items(val, vt_addr)?
                     else {
                         return Ok(AtomCompileResult::Fallback);
@@ -3232,15 +3259,20 @@ pub mod py_fast_filter {
                     let mut params = Vec::with_capacity(raw_items.len());
                     let mut has_non_null = false;
                     let mut has_null = false;
-                    for item in &raw_items {
+                    for item in &mut raw_items {
                         if item.is_none() {
                             has_null = true;
                             params.push(SqlParam::Null);
                             continue;
                         }
-                        let Some(p) = self.prep_target_pk(target_meta, item)? else {
+                        let mut snapshot = None;
+                        let Some(p) = self.prep_target_pk(target_meta, item, &mut snapshot)? else {
                             return Ok(AtomCompileResult::Fallback);
                         };
+                        if let Some(value) = snapshot {
+                            *item = value;
+                            needs_snapshot = true;
+                        }
                         has_non_null = true;
                         params.push(p);
                     }
@@ -3412,10 +3444,13 @@ pub mod py_fast_filter {
 
             match lookup {
                 StdLookup::Exact => {
+                    let mut snapshot = None;
                     let compiled_lookup = if val.is_none() {
                         Lookup::IsNull(true)
                     } else {
-                        let Some(param) = self.prep_scalar(field, val, StdLookup::Exact)? else {
+                        let Some(param) =
+                            self.prep_scalar(field, val, StdLookup::Exact, &mut snapshot)?
+                        else {
                             return Ok(AtomCompileResult::Fallback);
                         };
                         Lookup::Exact(param)
@@ -3426,14 +3461,15 @@ pub mod py_fast_filter {
                             col_ref,
                             lookup: compiled_lookup,
                         },
-                        None,
+                        snapshot,
                     ))
                 }
                 StdLookup::Gt | StdLookup::Gte | StdLookup::Lt | StdLookup::Lte => {
                     if val.is_none() {
                         return Ok(AtomCompileResult::Fallback);
                     }
-                    let Some(param) = self.prep_scalar(field, val, lookup)? else {
+                    let mut snapshot = None;
+                    let Some(param) = self.prep_scalar(field, val, lookup, &mut snapshot)? else {
                         return Ok(AtomCompileResult::Fallback);
                     };
                     let compiled_lookup = match lookup {
@@ -3449,11 +3485,11 @@ pub mod py_fast_filter {
                             col_ref,
                             lookup: compiled_lookup,
                         },
-                        None,
+                        snapshot,
                     ))
                 }
                 StdLookup::In => {
-                    let (raw_items, needs_snapshot) =
+                    let (mut raw_items, mut needs_snapshot) =
                         if let Some(pair) = self.extract_in_iterable_items(val, vt_addr)? {
                             pair
                         } else if self.is_queryset(val)? {
@@ -3473,15 +3509,22 @@ pub mod py_fast_filter {
                     let mut params = Vec::with_capacity(raw_items.len());
                     let mut has_non_null = false;
                     let mut has_null = false;
-                    for item in &raw_items {
+                    for item in &mut raw_items {
                         if item.is_none() {
                             has_null = true;
                             params.push(SqlParam::Null);
                             continue;
                         }
-                        let Some(p) = self.prep_scalar(field, item, StdLookup::In)? else {
+                        let mut snapshot = None;
+                        let Some(p) =
+                            self.prep_scalar(field, item, StdLookup::In, &mut snapshot)?
+                        else {
                             return Ok(AtomCompileResult::Fallback);
                         };
+                        if let Some(value) = snapshot {
+                            *item = value;
+                            needs_snapshot = true;
+                        }
                         has_non_null = true;
                         params.push(p);
                     }
@@ -3558,14 +3601,21 @@ pub mod py_fast_filter {
                     if lo_raw.is_none() || hi_raw.is_none() {
                         return Ok(AtomCompileResult::Fallback);
                     }
-                    let Some(lo_p) = self.prep_scalar(field, &lo_raw, StdLookup::Range)? else {
+                    let mut lo = None;
+                    let mut hi = None;
+                    let Some(lo_p) = self.prep_scalar(field, &lo_raw, StdLookup::Range, &mut lo)?
+                    else {
                         return Ok(AtomCompileResult::Fallback);
                     };
-                    let Some(hi_p) = self.prep_scalar(field, &hi_raw, StdLookup::Range)? else {
+                    let Some(hi_p) = self.prep_scalar(field, &hi_raw, StdLookup::Range, &mut hi)?
+                    else {
                         return Ok(AtomCompileResult::Fallback);
                     };
-                    let snap_val = if needs_snapshot {
-                        Some(PyTuple::new(self.py, [&lo_raw, &hi_raw])?.into_any())
+                    let snap_val = if needs_snapshot || lo.is_some() || hi.is_some() {
+                        Some(
+                            PyTuple::new(self.py, [lo.unwrap_or(lo_raw), hi.unwrap_or(hi_raw)])?
+                                .into_any(),
+                        )
                     } else {
                         None
                     };
@@ -3867,38 +3917,22 @@ pub mod py_fast_filter {
             let children_any = q_obj.getattr(intern!(self.py, "children"))?;
 
             let mut compiled_nodes: Vec<FilterNode> = Vec::new();
-            let mut snap_children: Option<Vec<Bound<'py, PyAny>>> = None;
+            let mut snap_children = Vec::new();
 
             if let Ok(children_list) = children_any.cast::<PyList>() {
                 let len = children_list.len();
                 compiled_nodes.reserve(len);
+                snap_children.reserve(len);
                 for idx in 0..len {
                     let child = children_list.get_item(idx)?;
                     let c_addr = child.get_type_ptr() as usize;
                     if c_addr == self.types.q_type_addr {
                         match self.compile_q(&child, depth + 1, child_negated, child_cur_negated)? {
                             QCompileResult::Fallback => return Ok(QCompileResult::Fallback),
-                            QCompileResult::Empty => {
-                                if let Some(sc) = &mut snap_children {
-                                    sc.push(child);
-                                }
-                            }
+                            QCompileResult::Empty => {}
                             QCompileResult::Node(sub_node, snap_sub) => {
                                 compiled_nodes.push(sub_node);
-                                if let Some(ss) = snap_sub {
-                                    let sc = snap_children.get_or_insert_with(|| {
-                                        let mut v = Vec::with_capacity(len);
-                                        for prev in 0..idx {
-                                            if let Ok(p_item) = children_list.get_item(prev) {
-                                                v.push(p_item);
-                                            }
-                                        }
-                                        v
-                                    });
-                                    sc.push(ss);
-                                } else if let Some(sc) = &mut snap_children {
-                                    sc.push(child);
-                                }
+                                snap_children.push(snap_sub);
                             }
                         }
                     } else if c_addr == self.types.exists_type_addr {
@@ -3906,18 +3940,14 @@ pub mod py_fast_filter {
                             return Ok(QCompileResult::Fallback);
                         };
                         compiled_nodes.push(ex_node);
-                        if let Some(sc) = &mut snap_children {
-                            sc.push(child);
-                        }
+                        snap_children.push(child.call_method0(intern!(self.py, "copy"))?);
                     } else if c_addr == self.types.negated_expr_type_addr {
                         let inner_expr = child.getattr(intern!(self.py, "expression"))?;
                         let Some(ex_node) = self.compile_exists(&inner_expr, true)? else {
                             return Ok(QCompileResult::Fallback);
                         };
                         compiled_nodes.push(ex_node);
-                        if let Some(sc) = &mut snap_children {
-                            sc.push(child);
-                        }
+                        snap_children.push(self.snapshot_negated_exists(&inner_expr)?);
                     } else if let Ok(pair) = child.cast::<PyTuple>() {
                         if pair.len() != 2 {
                             return Ok(QCompileResult::Fallback);
@@ -3932,22 +3962,10 @@ pub mod py_fast_filter {
                             AtomCompileResult::Fallback => return Ok(QCompileResult::Fallback),
                             AtomCompileResult::Node(atom_node, snap_val) => {
                                 compiled_nodes.push(atom_node);
-                                if let Some(sv) = snap_val {
-                                    let new_pair =
-                                        PyTuple::new(self.py, [&k_obj, &sv])?.into_any();
-                                    let sc = snap_children.get_or_insert_with(|| {
-                                        let mut v = Vec::with_capacity(len);
-                                        for prev in 0..idx {
-                                            if let Ok(p_item) = children_list.get_item(prev) {
-                                                v.push(p_item);
-                                            }
-                                        }
-                                        v
-                                    });
-                                    sc.push(new_pair);
-                                } else if let Some(sc) = &mut snap_children {
-                                    sc.push(child);
-                                }
+                                snap_children.push(match snap_val {
+                                    Some(sv) => PyTuple::new(self.py, [&k_obj, &sv])?.into_any(),
+                                    None => child,
+                                });
                             }
                         }
                     } else {
@@ -3965,22 +3983,10 @@ pub mod py_fast_filter {
                 combined = FilterNode::Not(Box::new(combined));
             }
 
-            let snap_q = match snap_children {
-                Some(sc) => {
-                    let py_children = PyList::new(self.py, sc)?;
-                    let kw = PyDict::new(self.py);
-                    kw.set_item(intern!(self.py, "connector"), connector_obj)?;
-                    kw.set_item(intern!(self.py, "negated"), negated)?;
-                    Some(
-                        self.types
-                            .q_cls
-                            .bind(self.py)
-                            .call_method(intern!(self.py, "create"), (py_children,), Some(&kw))?,
-                    )
-                }
-                None => None,
-            };
-
+            let snap_q = self.types.q_cls.bind(self.py).call_method1(
+                intern!(self.py, "create"),
+                (snap_children, connector_obj, negated),
+            )?;
             Ok(QCompileResult::Node(combined, snap_q))
         }
 
@@ -4115,7 +4121,7 @@ pub mod py_fast_filter {
         let n_args = args_tup.len();
         let n_kwargs = kwargs_dict.len();
         let mut top_nodes: Vec<FilterNode> = Vec::with_capacity(n_args + n_kwargs);
-        let mut snap_args_vec: Option<Vec<Bound<'py, PyAny>>> = None;
+        let mut snap_args = Vec::with_capacity(n_args);
 
         for idx in 0..n_args {
             let arg = args_tup.get_item(idx)?;
@@ -4123,27 +4129,10 @@ pub mod py_fast_filter {
             if a_addr == types.q_type_addr {
                 match ctx.compile_q(&arg, 0, negate, negate)? {
                     QCompileResult::Fallback => return Ok(None),
-                    QCompileResult::Empty => {
-                        if let Some(sa) = &mut snap_args_vec {
-                            sa.push(arg);
-                        }
-                    }
+                    QCompileResult::Empty => {}
                     QCompileResult::Node(q_node, snap_q) => {
                         top_nodes.push(q_node);
-                        if let Some(sq) = snap_q {
-                            let sa = snap_args_vec.get_or_insert_with(|| {
-                                let mut v = Vec::with_capacity(n_args);
-                                for prev in 0..idx {
-                                    if let Ok(p_item) = args_tup.get_item(prev) {
-                                        v.push(p_item);
-                                    }
-                                }
-                                v
-                            });
-                            sa.push(sq);
-                        } else if let Some(sa) = &mut snap_args_vec {
-                            sa.push(arg);
-                        }
+                        snap_args.push(snap_q);
                     }
                 }
             } else if a_addr == types.exists_type_addr {
@@ -4151,18 +4140,14 @@ pub mod py_fast_filter {
                     return Ok(None);
                 };
                 top_nodes.push(ex_node);
-                if let Some(sa) = &mut snap_args_vec {
-                    sa.push(arg);
-                }
+                snap_args.push(arg.call_method0(intern!(py, "copy"))?);
             } else if a_addr == types.negated_expr_type_addr {
                 let inner_expr = arg.getattr(intern!(py, "expression"))?;
                 let Some(ex_node) = ctx.compile_exists(&inner_expr, true)? else {
                     return Ok(None);
                 };
                 top_nodes.push(ex_node);
-                if let Some(sa) = &mut snap_args_vec {
-                    sa.push(arg);
-                }
+                snap_args.push(ctx.snapshot_negated_exists(&inner_expr)?);
             } else {
                 return Ok(None);
             }
@@ -4220,9 +4205,10 @@ pub mod py_fast_filter {
             .into_iter()
             .map(|pj| pj.join_spec)
             .collect();
-        let snap_args = match snap_args_vec {
-            Some(v) => Some(PyTuple::new(py, v)?),
-            None => None,
+        let snap_args = if n_args == 0 {
+            None
+        } else {
+            Some(PyTuple::new(py, snap_args)?)
         };
 
         Ok(Some(FastFilterOutput {

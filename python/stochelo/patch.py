@@ -131,6 +131,7 @@ from stochelo.bridge import (
     mask_unselected_annotations,
     materialize_annotate_args_kwargs,
     materialize_filter_args_kwargs,
+    snapshot_filter_payload,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
     prepare_internal_update_assignments,
@@ -2632,7 +2633,9 @@ def _filter_or_exclude_inplace_materialized(
         if reason is not None:
             if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
                 op_kind = "filter_sticky" if sticky_used_mv else "filter"
-                self._native_ops = _push_op(self._native_ops, op_kind, (negate, args, kwargs))
+                self._native_ops = _push_op(
+                    self._native_ops, op_kind, snapshot_filter_payload(negate, args, kwargs)
+                )
                 self._native_has_outer_ref = True
                 self._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
                 return
@@ -2741,7 +2744,7 @@ def _filter_or_exclude_inplace_materialized(
             self._native_raw_sqls = self._native_raw_sqls + new_flt_raw_sqls
         op_kind = "filter_sticky" if sticky_used_mv else "filter"
         self._native_plan = next_plan
-        self._native_ops = _push_op(self._native_ops, op_kind, (negate, args, kwargs))
+        self._native_ops = _push_op(self._native_ops, op_kind, snapshot_filter_payload(negate, args, kwargs))
         if did_split_mv:
             if next_annotations is not annotations:
                 self._native_annotations = next_annotations
@@ -11145,7 +11148,7 @@ def _patched_subquery_init(self: Subquery, queryset, output_field=None, **extra)
             getattr(queryset, "_native_plan", None) is not None
             and not has_non_shadow_query(queryset)
         ):
-            self.__dict__["_native_subquery_qs"] = queryset._chain()
+            self.__dict__["_native_subquery_qs"] = QuerySet._clone(queryset)
             self.__dict__["_native_subquery_is_exists"] = False
             self.template = extra.pop("template", self.template)
             self.extra = extra
@@ -11225,7 +11228,7 @@ def _patched_subquery_copy(self: Subquery) -> Subquery:
     if "query" not in self.__dict__ and qs is not None:
         clone = self.__class__.__new__(self.__class__)
         clone.__dict__.update(self.__dict__)
-        clone.__dict__["_native_subquery_qs"] = qs._chain()
+        clone.__dict__["_native_subquery_qs"] = QuerySet._clone(qs)
         _LAZY_SUBQUERIES.add(clone)
         return clone
     return _ORIG_SUBQUERY_METHODS["Subquery.copy"](self)

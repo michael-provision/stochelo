@@ -680,6 +680,132 @@ def _build_all_native_parity_cases(data: dict):
     ]
 
 
+@pytest.mark.parametrize("relation", ["author", "author_by_code", "author_by_code__in"])
+def test_filter_replay_keeps_the_original_related_key_on_delete(relation):
+    data = _seed_dataset()
+    first, second = data["authors"][:2]
+    expected = [book.pk for book in data["books"][1:]]
+    with stochelo.patch_django():
+        value = (first,) if relation.endswith("__in") else first
+        books = W11Book.objects.filter(**{relation: value})
+        assert books._query is None
+        first.pk, first.code = second.pk, second.code
+        books.annotate(total=models.Count("tags")).delete()
+    assert list(W11Book.objects.values_list("pk", flat=True)) == expected
+
+
+def test_reverse_filter_replay_preserves_cascade_targets():
+    data = _seed_dataset()
+    first, second = data["books"][:2]
+    with stochelo.patch_django():
+        authors = W11Author.objects.filter(books=first)
+        first.pk = second.pk
+        authors.extra(where=["1=1"]).delete()
+    assert list(W11Author.objects.values_list("pk", flat=True)) == [
+        author.pk for author in data["authors"][1:]
+    ]
+    assert list(W11Book.objects.values_list("pk", flat=True)) == [
+        book.pk for book in data["books"][1:]
+    ]
+
+
+@pytest.mark.parametrize("kind", ["q", "nested", "subquery", "field", "value", "expression"])
+def test_filter_replay_keeps_the_original_predicate_on_update(kind):
+    from django.test.utils import CaptureQueriesContext
+
+    data = _seed_dataset()
+    first = data["books"][0]
+    condition = Q(score=10) | Q(score=100)
+    authors = W11Author.objects.filter(pk=first.author_id)
+    field = F("score")
+    value = Value(10)
+    with stochelo.patch_django():
+        with CaptureQueriesContext(connection) as queries:
+            if kind == "q":
+                books = W11Book.objects.filter(condition)
+            elif kind == "nested":
+                books = W11Book.objects.filter(condition & Q(published=True))
+            elif kind == "subquery":
+                books = W11Book.objects.filter(author__in=authors)
+            elif kind == "field":
+                books = W11Book.objects.filter(score=field, score__lt=15)
+            elif kind == "value":
+                books = W11Book.objects.filter(score=value)
+            else:
+                books = W11Book.objects.filter(score=field + 0, score__lt=15)
+            assert books._query is None
+            condition.negate()
+            authors.query.clear_where()
+            field.name = "small_rank"
+            value.value = 20
+            target = books.extra(where=["1=1"])
+        assert len(queries) == 0
+        assert target.update(title="changed") == 1
+    assert list(W11Book.objects.filter(title="changed").values_list("pk", flat=True)) == [first.pk]
+
+
+@pytest.mark.parametrize("kind", ["model", "list", "q"])
+def test_grouped_filter_replay_keeps_the_original_rows(kind):
+    data = _seed_dataset()
+    first, second = data["authors"][:2]
+    scores = [10]
+    predicate = Q(score=10)
+    with stochelo.patch_django():
+        books = W11Book.objects.annotate(total=models.Count("tags"))
+        if kind == "model":
+            books = books.filter(author=first, total__gte=0)
+        elif kind == "list":
+            books = books.filter(score__in=scores, total__gte=0)
+        else:
+            books = books.filter(predicate, total__gte=0)
+        first.pk = second.pk
+        scores[0] = 20
+        predicate.add(Q(score=20), Q.OR)
+        assert books.update(title="changed") == 1
+    assert list(W11Book.objects.filter(title="changed").values_list("pk", flat=True)) == [
+        data["books"][0].pk
+    ]
+
+
+@pytest.mark.parametrize("source", ["native", "query", "exists"])
+def test_filter_replay_preserves_subquery_scope_without_calling_custom_clone(source):
+    class CustomClone(models.QuerySet):
+        def _clone(self):
+            if getattr(self, "ready", False):
+                return self.model.objects.all()
+            return super()._clone()
+
+    data = _seed_dataset()
+    with stochelo.patch_django():
+        authors = CustomClone(W11Author).filter(pk=data["authors"][0].pk)
+        if source == "query":
+            authors = CustomClone(W11Author, query=authors.query)
+        if source == "exists":
+            authors = authors.filter(pk=OuterRef("author_id"))
+        authors.ready = True
+        if source == "exists":
+            books = W11Book.objects.filter(Exists(authors))
+        else:
+            books = W11Book.objects.filter(author__in=authors)
+        assert list(books.values_list("pk", flat=True)) == [data["books"][0].pk]
+        authors.query.clear_where()
+        assert books.extra(where=["1=1"]).update(title="changed") == 1
+    assert list(W11Book.objects.filter(title="changed").values_list("pk", flat=True)) == [
+        data["books"][0].pk
+    ]
+
+
+def test_negated_exists_filter_replay_copies_the_inner_query():
+    data = _seed_dataset()
+    with stochelo.patch_django():
+        first = data["authors"][0]
+        match = Exists(W11Author.objects.filter(pk=first.pk).filter(pk=OuterRef("author_id")))
+        books = W11Book.objects.filter(~match)
+        match.query.clear_where()
+        assert books.extra(where=["1=1"]).update(title="changed") == 3
+    assert W11Book.objects.get(pk=data["books"][0].pk).title == data["books"][0].title
+
+
 def test_rust_filter_parity_sqlite():
     data = _seed_dataset("default")
     for fn in _build_all_native_parity_cases(data):
