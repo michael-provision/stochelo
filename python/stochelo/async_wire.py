@@ -1717,6 +1717,7 @@ async def _run_async_wrapped_exec(
     rust_sync_fn: Callable[[str, tuple[Any, ...]], Any],
     *,
     fetch_mode: str,
+    mark_rollback: bool = False,
     rowcount_fn: Callable[[Any], int] | None = None,
     cancel_state: list[Any] | None = None,
     cancel_lock: LockType | None = None,
@@ -1969,7 +1970,12 @@ async def _run_async_wrapped_exec(
                     bridge_to_cancel.cancel()
 
         fut.add_done_callback(_on_done)
-    return await fut
+    try:
+        return await fut
+    except Exception as exc:
+        if mark_rollback:
+            target.mark_for_rollback(exc)
+        raise
 
 
 def _make_aatomic_sync_runner(
@@ -2897,6 +2903,7 @@ async def _target_exec_write(
     returning_single: bool = False,
     *,
     client_binding: bool = False,
+    mark_rollback: bool = True,
 ) -> tuple[int, Any] | None:
     target.last_short_circuited = False
     obs = target.obs
@@ -2929,6 +2936,7 @@ async def _target_exec_write(
             rowcount_fn=lambda r: int(r[0]) if r else -1,
             cancel_state=c_state,
             cancel_lock=c_lock,
+            mark_rollback=mark_rollback,
         )
         if status == "wire":
             target.wire_execs += 1
@@ -2995,6 +3003,7 @@ async def _target_exec_write_returning(
     coercions_b: bytes,
     *,
     client_binding: bool = False,
+    mark_rollback: bool = True,
 ) -> list[Any] | None:
     target.last_short_circuited = False
     obs = target.obs
@@ -3026,6 +3035,7 @@ async def _target_exec_write_returning(
             rowcount_fn=len,
             cancel_state=c_state,
             cancel_lock=c_lock,
+            mark_rollback=mark_rollback,
         )
         if status == "wire":
             target.wire_execs += 1
@@ -3107,13 +3117,15 @@ async def _exec_write_batch_sequential(
     out: list[tuple[int, Any]] = []
     for stmt_sql, stmt_params, coercions_list in statements:
         if coercions_list is None:
-            w_res = await _target_exec_write(exec_target, stmt_sql, stmt_params, False)
+            w_res = await _target_exec_write(
+                exec_target, stmt_sql, stmt_params, mark_rollback=False
+            )
             if w_res is None:
                 return None
             out.append(w_res)
         else:
             r_rows = await _target_exec_write_returning(
-                exec_target, stmt_sql, stmt_params, bytes(coercions_list)
+                exec_target, stmt_sql, stmt_params, bytes(coercions_list), mark_rollback=False
             )
             if r_rows is None:
                 return None
@@ -6110,7 +6122,7 @@ class _AsyncLockingCursor:
         if self.target is None:
             self.target = target
             result = await _target_exec_write(
-                target, f"DECLARE {self.name} NO SCROLL CURSOR FOR {sql}", params
+                target, f"DECLARE {self.name} NO SCROLL CURSOR FOR {sql}", params, mark_rollback=False
             )
             if result is None or target.last_short_circuited:
                 raise NotSupportedError("Could not open the select_for_update() cursor.")
@@ -6135,7 +6147,7 @@ class _AsyncLockingCursor:
         if exhausted or await _target_exec_exists(
             target, "SELECT 1 FROM pg_catalog.pg_cursors WHERE name = %s", (self.name,)
         ):
-            await _target_exec_write(target, f"CLOSE {self.name}", ())
+            await _target_exec_write(target, f"CLOSE {self.name}", (), mark_rollback=False)
 
 
 async def try_async_wire_select(
@@ -7823,7 +7835,11 @@ async def patched_adelete_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return await orig_adelete(self)
 
-    wire_res = await _target_exec_write(target, sql_str, resolved_params, False)
+    if target.kind == "pool" and target.obs.has_wrappers:
+        batch = await _exec_atomic_write_batch(target, [(sql_str, resolved_params, None)])
+        wire_res = batch[0] if batch else None
+    else:
+        wire_res = await _target_exec_write(target, sql_str, resolved_params, False)
     if wire_res is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return await orig_adelete(self)
@@ -8784,7 +8800,13 @@ async def _insert_for_upsert(
     resolved: dict[str, Any],
     qs: QuerySet,
 ) -> tuple[Any, bool]:
-    async with _upsert_savepoint(target):
+    wrapped_pool = target.kind == "pool" and target.obs.has_wrappers
+    scope = aatomic(using=db_alias) if wrapped_pool else _upsert_savepoint(target)
+    async with scope:
+        if wrapped_pool:
+            target, reason = await _resolve_async_pg_target_for_db(db_alias)
+            if target is None:
+                raise _UpsertFallback(reason or "guard_rejected")
         ok, instance, reason = await _async_create_on_target(
             target, db_alias, schema, resolved, upsert=True
         )
