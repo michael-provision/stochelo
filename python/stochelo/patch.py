@@ -2856,6 +2856,24 @@ def _with_correlated_groups(qs: QuerySet, previous: NativeQueryPlan) -> QuerySet
     return qs
 
 
+def _can_group_sliced_composite(qs: QuerySet, schema: ModelNativeSchema, plan: NativeQueryPlan) -> bool:
+    """Django groups a packed key by its first position in sliced count subqueries."""
+    if plan.is_distinct() or not qs._native_order_explicit:
+        return False
+    for op, fields in reversed(_iter_ops(qs._native_ops)):
+        if op == "order_by":
+            names = set()
+            for term in fields:
+                if isinstance(term, str):
+                    names.add(term.removeprefix("-"))
+                elif type(term) is F:
+                    names.add(term.name)
+                elif isinstance(term, models.OrderBy) and type(term.expression) is F:
+                    names.add(term.expression.name)
+            return all(key.attname in names for key in schema.pk_specs[1:])
+    return False
+
+
 def _apply_native_annotate(
     self: QuerySet,
     args: tuple[Any, ...],
@@ -2895,7 +2913,9 @@ def _apply_native_annotate(
     if not args and not kwargs:
         return _clone_native_queryset(self, plan, self._native_ops)
 
-    restrict_annotations = plan.has_qualify() or (schema.is_composite_pk and plan.is_sliced())
+    restrict_annotations = plan.has_qualify() or (
+        schema.is_composite_pk and plan.is_sliced() and not _can_group_sliced_composite(self, schema, plan)
+    )
     if restrict_annotations and (self._native_has_agg_annotations or plan.has_group_by()):
         return _fallback("has_annotations_or_expressions")
 
@@ -3052,7 +3072,7 @@ def _apply_native_annotate(
                 return _fallback(reason or "has_annotations_or_expressions")
             if restrict_annotations and (
                 scalar_meta.contains_agg
-                or scalar_meta.contains_window
+                or (scalar_meta.contains_window and (plan.has_qualify() or plan.is_distinct()))
                 or any(edge.is_multi_valued for edge in expr_joins.values())
             ):
                 return _fallback("has_annotations_or_expressions")
