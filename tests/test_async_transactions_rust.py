@@ -29,6 +29,7 @@ from django.db import (
     IntegrityError,
     NotSupportedError,
     OperationalError,
+    ProgrammingError,
     connections,
     models,
     transaction,
@@ -607,6 +608,38 @@ def test_async_duration_writes(pg_aliases, monkeypatch, backend, server_binding)
             with pytest.raises(DataError):
                 async with stochelo.aatomic(using=alias):
                     await items.acreate(elapsed="invalid duration")
+            assert await items.acount() == 8
+            for value, error in ((1, ProgrammingError), ({}, ProgrammingError), ("1\x00", DataError)):
+                with pytest.raises(error):
+                    async with stochelo.aatomic(using=alias):
+                        await items.acreate(elapsed=value)
+            inserts = []
+
+            def observe(execute, sql, params, many, context):
+                if sql.startswith("INSERT"):
+                    inserts.append((sql, params))
+                return execute(sql, params, many, context)
+
+            for batch_size, state in ((1, "42804"), (2, "42846")):
+                with pytest.raises(ProgrammingError) as exc, connections[alias].execute_wrapper(observe):
+                    async with stochelo.aatomic(using=alias):
+                        await items.abulk_create([Item(elapsed=1), Item(elapsed=2)], batch_size=batch_size)
+                assert exc.value.__cause__.sqlstate == state
+            sql, params = inserts[-1]
+            assert "%s" in sql and list(params[0]) == [1, 2]
+            with pytest.raises(ProgrammingError):
+                async with stochelo.aatomic(using=alias):
+                    await items.abulk_create(
+                        [Item(elapsed=values[0]), Item(elapsed=values[0]), Item(elapsed=1)], batch_size=2
+                    )
+            first = Item(pk=100, elapsed=values[0])
+            with pytest.raises(ProgrammingError):
+                async with stochelo.aatomic(using=alias):
+                    await items.abulk_create([first, Item(elapsed=1), Item(elapsed=2)])
+            assert not first._state.adding
+            with pytest.raises(DataError):
+                async with stochelo.aatomic(using=alias):
+                    await items.abulk_create([Item(elapsed=values[0]), Item(elapsed=1)])
             assert await items.acount() == 8
 
     with connections[alias].schema_editor() as editor:

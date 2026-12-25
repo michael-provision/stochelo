@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager
 import contextvars
 from dataclasses import dataclass, field
-from datetime import date, datetime, time as datetime_time
+from datetime import date, datetime, time as datetime_time, timedelta
 from decimal import Decimal
 import functools
 import itertools
@@ -17,13 +17,16 @@ import re
 import threading
 import time
 from typing import Any, Callable
+from uuid import UUID
 import weakref
 
 from asgiref.sync import AsyncToSync, sync_to_async
 import django
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet, FieldError, ValidationError
-from django.db import DEFAULT_DB_ALIAS, DataError, IntegrityError, NotSupportedError, connections, models, router
+from django.db import (
+    DEFAULT_DB_ALIAS, DataError, IntegrityError, NotSupportedError, ProgrammingError, connections, models, router,
+)
 from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
@@ -1538,18 +1541,22 @@ class _AsyncExecTarget:
             raise
 
     def prepare_field_value(self, spec: FieldSpec, value: Any) -> tuple[bool, Any]:
-        if (
-            type(value) not in (
-                str, bytes, int, float, bool, Decimal, date, datetime, datetime_time, list, tuple, dict
-            )
-            or spec.is_custom_presave_ok
-            or not (
-                _field_is_supported_scalar(spec)
-                or spec.is_boolean
-                or spec.is_fast_float
-                or (spec.is_duration and type(value) is str)
-            )
-        ):
+        if spec.is_custom_presave_ok:
+            return False, None
+        if spec.is_duration:
+            if type(value) not in (
+                str, bytes, int, float, bool, Decimal, date, datetime, datetime_time, UUID, dict
+            ):
+                return False, None
+            if type(value) is dict or (type(value) is str and "\x00" in value):
+                from psycopg.adapt import PyFormat, Transformer
+
+                server_binding = self.conn.settings_dict["OPTIONS"].get("server_side_binding")
+                with self.conn.wrap_database_errors:
+                    Transformer().dump_sequence([value], [PyFormat.AUTO if server_binding else PyFormat.TEXT])
+        elif type(value) not in (
+            str, bytes, int, float, bool, Decimal, date, datetime, datetime_time, list, tuple, dict
+        ) or not (_field_is_supported_scalar(spec) or spec.is_boolean or spec.is_fast_float):
             return False, None
         prepared = spec.field.get_db_prep_save(value, connection=self.conn)
         if spec.is_fast_int and prepared is not None:
@@ -3114,12 +3121,14 @@ async def _exec_write_batch_sequential(
     exec_target: _AsyncExecTarget,
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]],
     insert_groups: _InsertGroups | None,
+    *,
+    client_binding: bool = False,
 ) -> list[tuple[int, Any]] | None:
     if insert_groups is not None:
         end, apply_group = insert_groups
         results = []
         for with_pk, batch in ((True, statements[:end]), (False, statements[end:])):
-            part = await _target_exec_write_batch(exec_target, batch, False)
+            part = await _target_exec_write_batch(exec_target, batch, False, client_binding=client_binding)
             if part is None:
                 return None
             apply_group(with_pk, part)
@@ -3130,14 +3139,16 @@ async def _exec_write_batch_sequential(
     for stmt_sql, stmt_params, coercions_list in statements:
         if coercions_list is None:
             w_res = await _target_exec_write(
-                exec_target, stmt_sql, stmt_params, mark_rollback=False
+                exec_target, stmt_sql, stmt_params,
+                client_binding=client_binding, mark_rollback=False,
             )
             if w_res is None:
                 return None
             out.append(w_res)
         else:
             r_rows = await _target_exec_write_returning(
-                exec_target, stmt_sql, stmt_params, bytes(coercions_list), mark_rollback=False
+                exec_target, stmt_sql, stmt_params, bytes(coercions_list),
+                client_binding=client_binding, mark_rollback=False,
             )
             if r_rows is None:
                 return None
@@ -3152,8 +3163,12 @@ async def _target_exec_write_batch(
     atomic: bool,
     *,
     insert_groups: _InsertGroups | None = None,
+    client_binding: bool = False,
 ) -> list[tuple[int, Any]] | None:
     target.last_short_circuited = False
+    if client_binding:
+        assert target.in_transaction
+        return await _exec_write_batch_sequential(target, statements, insert_groups, client_binding=True)
     obs = target.obs
     if insert_groups is not None or not obs.is_plain_fast_path:
         if not obs.has_wrappers and len(statements) == 1:
@@ -7908,6 +7923,8 @@ async def _exec_bulk_create_groups(
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]],
     with_pk_end: int,
     apply_group: _ApplyInsertGroup,
+    *,
+    client_binding: bool = False,
 ) -> bool:
     mixed = 0 < with_pk_end < len(statements)
     atomic = len(statements) > 1
@@ -7917,6 +7934,7 @@ async def _exec_bulk_create_groups(
             statements,
             atomic,
             insert_groups=(with_pk_end, apply_group) if mixed else None,
+            client_binding=client_binding,
         )
         if results is None:
             return False
@@ -7941,24 +7959,27 @@ def _requires_scalar_insert_bindings(specs: tuple[FieldSpec, ...], conn: Any) ->
     return False
 
 
-def _validate_duration_batches(conn: Any, plan: _BulkCreatePlan, step: int) -> None:
+def _prepare_duration_bindings(conn: Any, plan: _BulkCreatePlan, step: int) -> bool:
+    """Validate mixed arrays and preserve the source type for PostgreSQL interval casts."""
     if step == 1 or len(plan.row_values) == 1 or plan.mixed_col_indices:
-        return
+        return False
+    client_binding = False
     for index, spec in enumerate(plan.active_specs):
         if not spec.is_duration:
             continue
-        values = [row[index] for row in plan.row_values]
-        if not any(isinstance(v, str) for v in values):
-            continue
         if _requires_scalar_insert_bindings(plan.active_specs, conn):
-            return
-        from psycopg.adapt import PyFormat, Transformer
+            return False
+        for start in range(0, len(plan.row_values), step):
+            batch = [row[index] for row in plan.row_values[start : start + step]]
+            types = {type(v) for v in batch if v is not None}
+            if len(types) > 1:
+                from psycopg.adapt import PyFormat, Transformer
 
-        with conn.wrap_database_errors:
-            for start in range(0, len(values), step):
-                batch = values[start : start + step]
-                if len({type(v) for v in batch if v is not None}) > 1:
+                with conn.wrap_database_errors:
                     Transformer().dump_sequence([batch], [PyFormat.AUTO])
+            if types.difference((str, timedelta)):
+                client_binding = True
+    return client_binding
 
 
 def _resolve_bulk_insert_params(
@@ -8106,6 +8127,7 @@ async def patched_abulk_create_impl(
 
     async def insert_returning_groups() -> list[Any]:
         statements = []
+        client_binding = False
         groups = {}
         with_pk_end = 0
 
@@ -8131,6 +8153,8 @@ async def patched_abulk_create_impl(
             ret_specs = ()
             meta = None
             span = len(group)
+            if span > step and (step == 1 or span % step == 1) and any(spec.is_duration for spec in specs):
+                span = step
             start = 0
             while start < len(group):
                 batch = group if span == len(group) else group[start : start + span]
@@ -8148,8 +8172,8 @@ async def patched_abulk_create_impl(
                     if plan is not None and plan.mixed_col_indices and span > step:
                         span = step
                         continue
-                    if plan is not None and can_roll_back:
-                        _validate_duration_batches(conn, plan, step)
+                    if plan is not None and can_roll_back and _prepare_duration_bindings(conn, plan, step):
+                        client_binding = True
                     if server_binding and plan is not None:
                         if (
                             len(batch) == 1
@@ -8163,7 +8187,7 @@ async def patched_abulk_create_impl(
                             target.validate_write_bindings(
                                 plan.active_specs, plan.row_values[-1], mark_rollback=False
                             )
-                except (TypeError, ValueError, OverflowError, ValidationError, DataError):
+                except (TypeError, ValueError, OverflowError, ValidationError, DataError, ProgrammingError):
                     if can_roll_back and span > step:
                         span = step
                         continue
@@ -8171,7 +8195,8 @@ async def patched_abulk_create_impl(
                         try:
                             if statements:
                                 await _exec_bulk_create_groups(
-                                    target, statements, with_pk_end, apply_returned_fields
+                                    target, statements, with_pk_end, apply_returned_fields,
+                                    client_binding=client_binding,
                                 )
                         finally:
                             target.mark_for_rollback()
@@ -8199,7 +8224,9 @@ async def patched_abulk_create_impl(
             if with_pk:
                 with_pk_end = len(statements)
 
-        if not await _exec_bulk_create_groups(target, statements, with_pk_end, apply_returned_fields):
+        if not await _exec_bulk_create_groups(
+            target, statements, with_pk_end, apply_returned_fields, client_binding=client_binding
+        ):
             return await _fb("async_wire_exec_fallback")
         _record_target_wire_execution(target)
         return objs_list
