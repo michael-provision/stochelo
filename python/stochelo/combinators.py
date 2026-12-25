@@ -884,6 +884,8 @@ def _resolve_combinator_order_index(
     keys: tuple[str, ...] = qs._native_select_keys or ()
     if raw_name in keys:
         return keys.index(raw_name)
+    if raw_name in (schema.pk_spec.name, schema.pk_spec.attname) and "pk" in keys:
+        return keys.index("pk")
     if raw_name == "pk":
         for cand in (schema.pk_spec.name, schema.pk_spec.attname):
             if cand in keys:
@@ -942,19 +944,19 @@ def _can_project_extra_order_cols(qs: QuerySet) -> bool:
     return True
 
 
-def _resolve_extra_order_field_name(schema: ModelNativeSchema, raw_name: str) -> str | None:
+def _resolve_extra_order_column(schema: ModelNativeSchema, raw_name: str) -> str | None:
     if raw_name == "pk":
-        return schema.pk_spec.attname
+        return schema.pk_spec.column
     fk_spec = schema.forward_fks_by_name.get(raw_name)
     if fk_spec is not None:
         t_schema = get_native_schema(fk_spec.target_model)
         if t_schema is None or t_schema.default_ordering or t_schema.has_unsupported_default_ordering:
             return None
-        return fk_spec.attname
+        return fk_spec.fk_col
     spec = schema.fields_by_lookup_name.get(raw_name)
     if spec is None or spec.parent_join_key is not None:
         return None
-    return spec.attname
+    return spec.column
 
 
 def _build_combinator_with_extra_order_cols(
@@ -965,10 +967,8 @@ def _build_combinator_with_extra_order_cols(
     if not _can_project_extra_order_cols(qs):
         return None
     schema: ModelNativeSchema = qs._native_schema
-    base_fields: tuple[str, ...] = tuple(qs._fields)
-    n_base = len(base_fields)
-    extra_fields: list[str] = []
-    extra_idx_by_name: dict[str, int] = {}
+    n_base = len(qs._fields)
+    extra_columns: list[str] = []
     terms: list[tuple[int, bool]] = []
 
     for raw, desc in parsed_terms:
@@ -976,37 +976,18 @@ def _build_combinator_with_extra_order_cols(
         if idx is not None:
             terms.append((idx, desc))
             continue
-        extra_name = _resolve_extra_order_field_name(schema, raw)
-        if extra_name is None:
+        column = _resolve_extra_order_column(schema, raw)
+        if column is None:
             return None
-        if extra_name in extra_idx_by_name:
-            terms.append((extra_idx_by_name[extra_name], desc))
-        else:
-            pos = n_base + len(extra_fields)
-            extra_fields.append(extra_name)
-            extra_idx_by_name[extra_name] = pos
-            terms.append((pos, desc))
+        terms.append((n_base + len(extra_columns), desc))
+        extra_columns.append(column)
 
     branches: tuple[QuerySet, ...] = qs._native_combinator_branches
-    full_fields = base_fields + tuple(extra_fields)
-    projected: list[QuerySet] = []
-    for br in branches:
-        p_br = br.values(*full_fields)
-        if getattr(p_br, "_native_plan", None) is None:
-            return None
-        projected.append(p_br)
-
-    next_plan = NativeCombinatorPlan.make(
-        qs._native_combinator_op,
-        qs._native_combinator_all,
-        [_get_branch_plan(b) for b in projected],
-        inherit_from=qs._native_combinator_plan,
-    )
-    if terms:
-        next_plan = next_plan.with_order_by(terms)
-
-    vis_cols = n_base if extra_fields else None
-    return _init_combinator_queryset(
+    next_plan = qs._native_combinator_plan.with_order_columns(terms, n_base, extra_columns)
+    if next_plan is None:
+        return None
+    vis_cols = n_base if extra_columns else None
+    result = _init_combinator_queryset(
         qs,
         qs._native_combinator_op,
         qs._native_combinator_all,
@@ -1015,6 +996,11 @@ def _build_combinator_with_extra_order_cols(
         next_ops,
         visible_cols=vis_cols,
     )
+    if qs._iterable_class in (ValuesListIterable, NamedValuesListIterable):
+        result._native_select_items = qs._native_select_items[:n_base] + tuple(
+            ("col", (None, col)) for col in extra_columns
+        )
+    return result
 
 
 def apply_combinator_order_by(
@@ -1082,7 +1068,9 @@ def _reapply_combinator_ordering(
             last_order = payload
             break
     if last_order is None:
-        return projected_qs
+        if not _DJANGO_61 or not projected_qs.model._meta.ordering:
+            return projected_qs
+        last_order = tuple(projected_qs.model._meta.ordering)
     parsed = _parse_combinator_order_items(last_order)
     if parsed is None:
         return None
@@ -1112,7 +1100,12 @@ def apply_combinator_values(
     materialize_fn: Callable[[QuerySet, str], Any],
 ) -> QuerySet:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
-    if expressions or comb_plan.is_sliced() or qs._fields is not None:
+    if (
+        expressions
+        or comb_plan.is_sliced()
+        or qs._fields is not None
+        or qs._native_combinator_default_order_error
+    ):
         clone = qs._chain()
         materialize_fn(clone, "has_annotations_or_expressions")
         return orig_values(clone, *fields, **expressions)
@@ -1164,7 +1157,13 @@ def apply_combinator_values_list(
     materialize_fn: Callable[[QuerySet, str], Any],
 ) -> QuerySet:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
-    if comb_plan.is_sliced() or qs._fields is not None:
+    if (
+        comb_plan.is_sliced()
+        or qs._fields is not None
+        or qs._native_combinator_default_order_error
+        or any(not isinstance(field, str) for field in fields)
+        or len(set(fields)) != len(fields)
+    ):
         clone = qs._chain()
         materialize_fn(clone, "has_annotations_or_expressions")
         return orig_values_list(clone, *fields, flat=flat, named=named)
@@ -1381,7 +1380,7 @@ def execute_combinator_fetch(
     else:
         wire_items = qs._native_select_items
     fetch_mode = getattr(qs, "_fetch_mode", None) if HAS_FETCH_MODES else None
-    if visible_cols is None:
+    if visible_cols is None or iterable_cls in (ValuesIterable, FlatValuesListIterable):
         wire_ok, wire_rows = try_execute_wire_select(
             qs,
             conn,
@@ -1407,7 +1406,7 @@ def execute_combinator_fetch(
         cursor.execute(sql_str, resolve_db_params(params, conn))
         rows = cursor.fetchall()
 
-    if visible_cols is not None:
+    if visible_cols is not None and iterable_cls in (ValuesIterable, FlatValuesListIterable):
         rows = [r[:visible_cols] for r in rows]
 
     is_sqlite = conn.vendor == "sqlite"
@@ -1418,9 +1417,12 @@ def execute_combinator_fetch(
         bool_mask = list(bool_mask_t)
         coercions: list[tuple[int, str]] = []
     else:
+        items = qs._native_select_items
         bool_mask, converters, coercions = resolve_items_converters_fn(
-            schema, qs._native_select_items, joins_by_key, conn
+            schema, items[:visible_cols], joins_by_key, conn
         )
+        if visible_cols is not None:
+            bool_mask.extend([False] * (len(items) - visible_cols))
 
     if converters:
         rows = apply_row_converters_fn(rows, converters, conn)
@@ -1499,18 +1501,13 @@ def _compile_combinator_count(qs: QuerySet, plan: NativeCombinatorPlan, vendor: 
         and not qs._native_schema.has_unsupported_default_ordering
     ):
         raise DatabaseError("ORDER BY term does not match any column in the result set.")
-    return plan.compile_count(vendor, _clear_count_branch_ordering(qs, plan))
+    return plan.compile_count(
+        vendor, _clear_count_branch_ordering(qs, plan), qs._native_combinator_visible_cols
+    )
 
 
 def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
-    if (
-        getattr(qs, "_native_combinator_visible_cols", None) is not None
-        and not comb_plan.is_sliced()
-    ):
-        rebuilt = _build_combinator_with_extra_order_cols(qs, [], qs._native_combinator_ops)
-        if rebuilt is not None and rebuilt._native_combinator_plan is not None:
-            comb_plan = rebuilt._native_combinator_plan
     db_alias = qs.db
     sub_dbs = getattr(qs, "_native_subquery_dbs", ())
     if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):

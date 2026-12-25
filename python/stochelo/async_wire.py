@@ -109,7 +109,6 @@ from stochelo.cascade import (
     supports_native_delete_pk,
 )
 from stochelo.combinators import (
-    _build_combinator_with_extra_order_cols,
     _combinator_exists_plan,
     _compile_combinator_count,
     _has_combinator_order_error,
@@ -5796,9 +5795,12 @@ async def _try_async_wire_combinator_select(
             apply_fetch_mode_to_models(result, getattr(qs, "_fetch_mode", None))
     else:
         exec_items = qs._native_select_items
+        visible_cols = qs._native_combinator_visible_cols
         v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
-            schema, exec_items, joins_by_key, conn
+            schema, exec_items[:visible_cols], joins_by_key, conn
         )
+        if visible_cols is not None:
+            coercions_b += bytes(len(exec_items) - visible_cols)
         if not v_eligible:
             _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
             return False, None
@@ -5839,7 +5841,7 @@ async def _try_async_wire_combinator_select(
                     raw_rows = _apply_row_converters_fast(raw_rows, custom_converters, conn)
                 tuple_cls = create_namedtuple_class(*qs._native_select_keys)
                 result = hydrate_named_values_list(
-                    tuple_cls, [False] * len(qs._native_select_keys), raw_rows
+                    tuple_cls, [False] * len(exec_items), raw_rows
                 )
         else:
             result = await _target_exec_values_list(
@@ -5864,14 +5866,6 @@ async def _try_async_wire_combinator_count(
     qs: QuerySet,
     comb_plan: Any,
 ) -> tuple[bool, int]:
-    if (
-        getattr(qs, "_native_combinator_visible_cols", None) is not None
-        and not comb_plan.is_sliced()
-    ):
-        rebuilt = _build_combinator_with_extra_order_cols(qs, [], qs._native_combinator_ops)
-        if rebuilt is not None and rebuilt._native_combinator_plan is not None:
-            comb_plan = rebuilt._native_combinator_plan
-
     target, reason = await _resolve_async_pg_target(qs)
     if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
