@@ -1,7 +1,7 @@
 """Run Django's whole test suite with and without stochelo and report tests that only stochelo breaks.
 
 Tests that also fail on stock Django, for example because an optional service is missing, are
-ignored. New failures are retried once on their own, so a slow machine cannot fail the run.
+ignored. Retry the original shard once so order-dependent failures retain their context.
 """
 
 import argparse
@@ -216,12 +216,21 @@ def main() -> int:
     suspects = result.failures - stock.failures - INTENTIONAL_DIFFERENCES.keys()
     new_failures: set[str] = set()
     if suspects:
-        retry_output = run_shard(
-            configuration.engine, configuration.mode, f"{slug}_retry", sorted(suspects)
-        )
-        retry = summarize_outputs([retry_output])
-        new_failures = suspects if retry.unfinished_output else suspects & retry.failures
-        outputs = [retry_output, *outputs]
+        for index, output in enumerate(outputs):
+            first = summarize_outputs([output])
+            affected = first.failures & suspects
+            if not affected:
+                continue
+            retry_output = run_shard(
+                configuration.engine, configuration.mode, f"{slug}_b{index}", shards[index]
+            )
+            retry = summarize_outputs([retry_output])
+            if retry.unfinished_output or retry.test_count != first.test_count:
+                new_failures.update(affected)
+                print(f"Incomplete retry of shard {index}, keeping its original failures")
+            else:
+                new_failures.update(retry.failures - stock.failures - INTENTIONAL_DIFFERENCES.keys())
+                outputs[index] = retry_output
 
     print(f"stock Django: {stock.test_count} tests, {len(stock.failures)} failing here")
     print(f"with stochelo: {result.test_count} tests, {len(new_failures)} new failures")
