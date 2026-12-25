@@ -3677,11 +3677,16 @@ struct AsyncPgClientEntry {
 
 impl AsyncPgClientEntry {
     async fn connect(dsn: &str, prepare_threshold: Option<usize>) -> Result<Self, WireError> {
-        let (client, conn_handle) = connect_tokio_postgres(dsn)
+        let (dsn, timezone) = crate::pg_tls::split_pool_dsn(dsn)
+            .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
+        let (client, conn_handle) = connect_tokio_postgres(&dsn)
             .await
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         client
-            .batch_execute("SET TIME ZONE 'UTC'")
+            .query_typed(
+                "SELECT set_config('TimeZone', $1, false)",
+                &[(&timezone, postgres::types::Type::TEXT)],
+            )
             .await
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         let now = Instant::now();

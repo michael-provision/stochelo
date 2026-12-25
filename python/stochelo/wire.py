@@ -449,6 +449,13 @@ def resolve_pg_prepare_threshold(
     return val, None
 
 
+def resolve_pg_pool_dsn(conn: Any) -> tuple[str | None, str | None]:
+    dsn, reason = resolve_pg_dsn(conn.settings_dict)
+    if dsn is not None and conn.timezone_name != "UTC":
+        dsn = f"stochelo_timezone={_quote_pg_dsn_value(conn.timezone_name)} {dsn}"
+    return dsn, reason
+
+
 def resolve_pg_dsn(settings_dict: dict[str, Any]) -> tuple[str | None, str | None]:
     options = settings_dict.get("OPTIONS") or {}
     if options and options.get("service"):
@@ -1789,7 +1796,7 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
             return None, None, "memory_sqlite"
         return "sqlite", path_str, None
 
-    dsn, err = resolve_pg_dsn(settings_dict)
+    dsn, err = resolve_pg_pool_dsn(conn)
     if err is not None or dsn is None:
         return None, None, err
     _, pt_err = resolve_pg_prepare_threshold(settings_dict)
@@ -2872,9 +2879,11 @@ def _resolve_wire_items_coercions(
 
 
 def _make_trunc_datetime_converter(tzinfo: Any) -> Any:
-    def _conv(val: Any, _expr: Any, _conn: Any) -> Any:
+    def _conv(val: Any, _expr: Any, conn: Any) -> Any:
         if val is None or not settings.USE_TZ:
             return val
+        if val.tzinfo is not None and conn.vendor == "postgresql":
+            val = val.astimezone(conn.timezone)
         return timezone.make_aware(val.replace(tzinfo=None), tzinfo)
 
     return _conv
@@ -2945,7 +2954,9 @@ def _resolve_wire_items_coercions_hybrid(
                     ):
                         coercions.append(COERCE_DATETIME_UTC)
                     else:
-                        coercions.append(COERCE_DATETIME_NAIVE)
+                        coercions.append(
+                            COERCE_DATETIME_UTC if conn.vendor == "postgresql" else COERCE_DATETIME_NAIVE
+                        )
                         converters.append((idx, None, [_make_trunc_datetime_converter(tz_ov)]))
                 else:
                     if eff_tz is None and (

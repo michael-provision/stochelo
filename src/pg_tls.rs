@@ -275,6 +275,21 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+pub(crate) fn split_pool_dsn(dsn: &str) -> Result<(std::borrow::Cow<'_, str>, String), PgTlsError> {
+    if !dsn.starts_with("stochelo_timezone=") {
+        return Ok((dsn.into(), "UTC".to_owned()));
+    }
+    let mut pairs = parse_kv_pairs(dsn)?.into_iter();
+    let (_, timezone) = pairs
+        .next()
+        .ok_or_else(|| PgTlsError::InvalidDsn("missing pool timezone".into()))?;
+    let clean = pairs
+        .map(|(key, value)| format!("{key}={}", quote_kv_value(&value)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok((clean.into(), timezone))
+}
+
 fn is_pg_url(dsn: &str) -> bool {
     dsn.starts_with("postgres://") || dsn.starts_with("postgresql://")
 }
@@ -801,6 +816,19 @@ mU0+of8vhFP5pQ==
             PgSslMode::parse("invalid-mode"),
             Err(PgTlsError::InvalidSslMode(_))
         ));
+    }
+
+    #[test]
+    fn pool_timezone_keeps_connection_options_intact() {
+        let dsn = r"host='/tmp' dbname='café' password='a\'b\\c' options='-c statement_timeout=15000'";
+        let (unchanged, default_zone) = split_pool_dsn(dsn).unwrap();
+        assert_eq!(default_zone, "UTC");
+        assert_eq!(unchanged, dsn);
+
+        let key = format!("stochelo_timezone='Asia/Kathmandu' {dsn}");
+        let (clean, zone) = split_pool_dsn(&key).unwrap();
+        assert_eq!(zone, "Asia/Kathmandu");
+        assert_eq!(parse_kv_pairs(&clean).unwrap(), parse_kv_pairs(dsn).unwrap());
     }
 
     #[test]

@@ -2851,10 +2851,15 @@ struct PgConnEntry {
 
 impl PgConnEntry {
     fn connect(dsn: &str, prepare_threshold: Option<usize>) -> Result<Self, WireError> {
+        let (dsn, timezone) = crate::pg_tls::split_pool_dsn(dsn)
+            .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         let mut client =
-            connect_sync_postgres(dsn).map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
+            connect_sync_postgres(&dsn).map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         client
-            .batch_execute("SET TIME ZONE 'UTC'")
+            .query_typed(
+                "SELECT set_config('TimeZone', $1, false)",
+                &[(&timezone, postgres::types::Type::TEXT)],
+            )
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         Ok(Self {
             client,
