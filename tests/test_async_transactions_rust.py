@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 import datetime
 from decimal import Decimal
 import inspect
@@ -362,6 +363,114 @@ def test_aatomic_commit_persists_all_async_writes_zero_fallbacks(pg_aliases):
         assert stats.in_use_connections == 0, stats
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("parent", [False, True])
+def test_async_upsert_recovers_from_failed_update(pg_aliases, parent):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    rows.create(slug="existing", title="unchanged")
+
+    async def write():
+        await rows.acreate(slug="before", title="before")
+        with pytest.raises(IntegrityError):
+            await rows.aupdate_or_create(slug="existing", defaults={"slug": "before"})
+        with pytest.raises(DataError):
+            await rows.aupdate_or_create(slug="existing", defaults={"title": "x" * 97})
+        await rows.acreate(slug="after", title="after")
+
+    if parent:
+        with transaction.atomic(using=alias):
+            async_to_sync(write)()
+    else:
+        asyncio.run(stochelo.aatomic(using=alias)(write)())
+
+    assert list(rows.order_by("slug").values_list("title", flat=True)) == [
+        "after", "before", "unchanged"
+    ]
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("parent", [False, True])
+@pytest.mark.parametrize("method", ["aget_or_create", "aupdate_or_create"])
+def test_concurrent_upserts_share_one_transaction(pg_aliases, parent, method):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+
+    async def write():
+        upsert = getattr(rows, method)
+        attempts = await asyncio.gather(
+            upsert(slug="first", defaults={"title": "one"}),
+            upsert(slug="invalid", defaults={"title": None}),
+            upsert(slug="last", defaults={"title": "two"}),
+            return_exceptions=True,
+        )
+        assert isinstance(attempts[1], IntegrityError), attempts
+        assert attempts[0][1] and attempts[2][1]
+        await rows.acreate(slug="after", title="after")
+
+    if parent:
+        with transaction.atomic(using=alias):
+            asyncio.run(write())
+    else:
+        asyncio.run(stochelo.aatomic(using=alias)(write)())
+
+    assert list(rows.order_by("slug").values_list("slug", flat=True)) == [
+        "after", "first", "last"
+    ]
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("parent", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_failed_upsert_does_not_roll_back_concurrent_insert(pg_aliases, parent, nested):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    rows.create(slug="existing", title="original")
+
+    async def insert():
+        async with stochelo.aatomic(using=alias) if nested else nullcontext():
+            return await rows.acreate(slug="sibling", title="saved")
+
+    async def write():
+        failure, inserted = await asyncio.gather(
+            rows.aupdate_or_create(slug="existing", defaults={"title": None}),
+            insert(),
+            return_exceptions=True,
+        )
+        assert isinstance(failure, IntegrityError)
+        assert inserted.title == "saved"
+
+    if parent:
+        with transaction.atomic(using=alias):
+            async_to_sync(write)()
+    else:
+        asyncio.run(stochelo.aatomic(using=alias)(write)())
+
+    assert rows.get(slug="sibling").title == "saved"
+    assert rows.get(slug="existing").title == "original"
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("method", ["aget_or_create", "aupdate_or_create"])
+def test_async_upsert_releases_lock_before_callable_fallback(pg_aliases, method):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+
+    async def count():
+        return await asyncio.wait_for(rows.acount(), timeout=2)
+
+    async def write():
+        field = "defaults" if method == "aget_or_create" else "create_defaults"
+        options = {field: {"title": lambda: str(async_to_sync(count)())}}
+        return await getattr(rows, method)(slug="new", **options)
+
+    with transaction.atomic(using=alias):
+        rows.create(slug="before", title="before")
+        obj, created = async_to_sync(write)()
+        assert created
+        assert obj.title == "1"
+        assert rows.get(slug="new").title == "1"
 
 
 def test_aatomic_warm_update_validates_values_on_the_pinned_connection(pg_aliases):
@@ -1202,7 +1311,8 @@ def test_aatomic_concurrent_8_tasks_strict_isolation(pg_aliases):
     asyncio.run(_run())
 
 
-def test_aatomic_cancellation_between_queries_and_mid_io_no_slot_leak(pg_aliases):
+@pytest.mark.parametrize("upsert", [False, True])
+def test_aatomic_cancellation_between_queries_and_mid_io_no_slot_leak(pg_aliases, upsert):
     alias = pg_aliases["uni"]
 
     async def _run():
@@ -1254,11 +1364,11 @@ def test_aatomic_cancellation_between_queries_and_mid_io_no_slot_leak(pg_aliases
                 )
                 waiter_started.set()
                 # Blocks inside PostgreSQL waiting for _locker's row lock
-                await (
-                    AsyncTxAccount.objects.using(alias)
-                    .select_for_update()
-                    .aget(pk=row.pk)
-                )
+                accounts = AsyncTxAccount.objects.using(alias)
+                if upsert:
+                    await accounts.aupdate_or_create(pk=row.pk, defaults={"balance": 20})
+                else:
+                    await accounts.select_for_update().aget(pk=row.pk)
 
         locker_task = asyncio.create_task(_locker())
         waiter_task = asyncio.create_task(_blocked_waiter())
@@ -1274,6 +1384,7 @@ def test_aatomic_cancellation_between_queries_and_mid_io_no_slot_leak(pg_aliases
 
         # Uncommitted write from cancelled mid-I/O task is rolled back and zero pool slots leaked
         assert not await AsyncTxAccount.objects.using(alias).filter(code="cancel-mid-io").aexists()
+        assert (await AsyncTxAccount.objects.using(alias).aget(pk=row.pk)).balance == 10
         stats = get_pool_stats()
         assert stats.in_use_connections == 0, stats
 
