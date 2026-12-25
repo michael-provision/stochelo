@@ -262,6 +262,7 @@ from stochelo.upserts import (
 )
 from stochelo.async_wire import (
     guard_async_fallback,
+    guard_related_manager_fallback,
     patched_aaggregate_impl,
     patched_abulk_create_impl,
     patched_abulk_update_impl,
@@ -432,6 +433,7 @@ _ASYNC_QS_FALLBACKS: dict[str, Any] = {}
 _ASYNC_MODEL_FALLBACKS: dict[str, Any] = {}
 _ORIG_SUBQUERY_METHODS: dict[str, Any] = {}
 _ORIG_PREFETCH_FUNCS: dict[str, Any] = {}
+_ORIG_RELATED_BRIDGES: dict[Any, Any] = {}
 _LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
 _INSTALLED = False
 _INSTALLED_MIGRATIONS_ACCEL = False
@@ -11656,6 +11658,11 @@ def install(
         _ORIG_PREFETCH_FUNCS["contenttypes_fields"] = _ct_fields_mod.prefetch_related_objects
         _ct_fields_mod.prefetch_related_objects = _patched_prefetch_related_objects_fn
 
+    for module in (_rel_desc_mod, _ct_fields_mod):
+        if module is not None and hasattr(module, "sync_to_async"):
+            _ORIG_RELATED_BRIDGES[module] = module.sync_to_async
+            module.sync_to_async = guard_related_manager_fallback(module.sync_to_async)
+
     if accelerate_post_migrate:
         install_post_migrate_accel()
         _INSTALLED_POST_MIGRATE_ACCEL = True
@@ -11718,6 +11725,9 @@ def uninstall() -> None:
         if _ct_fields_mod is not None:
             _ct_fields_mod.prefetch_related_objects = _ORIG_PREFETCH_FUNCS["contenttypes_fields"]
     _ORIG_PREFETCH_FUNCS.clear()
+    for module, bridge in _ORIG_RELATED_BRIDGES.items():
+        module.sync_to_async = bridge
+    _ORIG_RELATED_BRIDGES.clear()
 
     for name, original in _ORIG_MODEL_METHODS.items():
         setattr(models.Model, name, original)
