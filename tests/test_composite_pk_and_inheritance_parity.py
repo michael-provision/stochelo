@@ -1684,6 +1684,64 @@ def test_composite_locked_upsert(pg_read_env, deferred):
             assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("operation", ["save", "upsert", "callable"])
+def test_async_save_expressions(pg_read_env, operation):
+    stock, native, seed = pg_read_env
+    first, second = seed["tenants"]
+
+    class Rollback(Exception):
+        pass
+
+    async def update(alias):
+        entries = CpiComment.objects.using(alias)
+        key = (first.pk, 1)
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                await entries.filter(pk=key).aupdate(score=77)
+                await entries.acreate(pk=(second.pk, 1), text="other", score=33)
+                query = entries.only("score")
+                values = {"score": F("score") + 2, "text": models.functions.Upper("text")}
+                if operation == "save":
+                    obj = await query.aget(pk=key)
+                    for field, value in values.items():
+                        setattr(obj, field, value)
+                    await obj.asave(using=alias, update_fields=values)
+                else:
+                    if operation == "callable":
+                        values["score"] = lambda: F("score") + 2
+                    obj, created = await query.aupdate_or_create(pk=key, defaults=values)
+                    assert not created
+                assert (obj.score, obj.text) == (79, "FIRST")
+                await obj.asave(using=alias, update_fields=["score"])
+                assert (await entries.aget(pk=key)).score == 79
+                assert (await entries.aget(pk=(second.pk, 1))).score == 33
+                raise Rollback
+        assert (await entries.aget(pk=key)).score == 10
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            stochelo.reset_async_wire_telemetry()
+            asyncio.run(update(alias))
+            assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("expression", [F("missing"), Count("score"), models.Window(Sum("score"))])
+def test_async_save_expression_errors(pg_read_env, expression):
+    stock, native, seed = pg_read_env
+    key = seed["comments"][0].pk
+
+    async def update(alias):
+        entries = CpiComment.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(FieldError):
+                await entries.aupdate_or_create(pk=key, defaults={"score": expression})
+            assert (await entries.aget(pk=key)).score == 10
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(update(alias))
+
+
 def test_upsert_defaults_with_key(pg_read_env):
     stock, native, seed = pg_read_env
     first, second = seed["tenants"]

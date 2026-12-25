@@ -1442,7 +1442,8 @@ def test_pg_async_refreshes_generated_fields_after_update(pg_env, operation, mod
 
 
 @pytest.mark.parametrize("operation", ["asave", "aupdate_or_create"])
-def test_pg_async_generated_update_keeps_unrelated_fields_deferred(pg_env, operation):
+@pytest.mark.parametrize("value", [10, F("b") + 3])
+def test_pg_async_generated_update_keeps_unrelated_fields_deferred(pg_env, operation, value):
     alias = pg_env["stock"]
     original = W16GenStored.objects.using(alias).create(a=3, b=7)
 
@@ -1451,11 +1452,12 @@ def test_pg_async_generated_update_keeps_unrelated_fields_deferred(pg_env, opera
         async with stochelo.aatomic(using=alias):
             if operation == "asave":
                 obj = await rows.aget(pk=original.pk)
-                obj.b = 10
+                obj.b = value
                 await obj.asave(update_fields=["b"])
             else:
-                obj, created = await rows.aupdate_or_create(pk=original.pk, defaults={"b": 10})
+                obj, created = await rows.aupdate_or_create(pk=original.pk, defaults={"b": value})
                 assert not created
+            assert obj.b == 10
             assert obj.__dict__.get("total") == 13
             assert {"a", "doubled"} <= obj.get_deferred_fields()
 
