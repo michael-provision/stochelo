@@ -1001,6 +1001,80 @@ def test_full_async_orm_postgres_parity_and_concurrency(pg_unified_alias):
     assert asnap.async_wire_executions >= 50, asnap
 
 
+@pytest.mark.parametrize("operation", ["create", "update", "insert", "save", "instance", "queryset"])
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("backend", ["stock", "unified"])
+def test_async_caught_single_write_error(pg_unified_alias, pg_standard_alias, operation, after, backend):
+    alias = pg_standard_alias if backend == "stock" else pg_unified_alias[0]
+    code = f"single-{operation}-{after}-{backend}"
+    items = W15StandaloneItem.objects.using(alias)
+    row = items.create(code=code, name="before")
+
+    def interrupt(execute, sql, params, many, context):
+        if sql.startswith(("INSERT", "UPDATE", "DELETE")):
+            if after:
+                execute(sql, params, many, context)
+            raise ValueError("interrupted write")
+        return execute(sql, params, many, context)
+
+    async def write():
+        items = W15StandaloneItem.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            await items.filter(pk=row.pk).aupdate(score=1)
+            async with stochelo.aatomic(using=alias):
+                with connections[alias].execute_wrapper(interrupt):
+                    with pytest.raises(ValueError, match="interrupted write"):
+                        if operation == "create":
+                            await items.acreate(code=code + "-new", name="new")
+                        elif operation == "insert":
+                            await W15StandaloneItem(code=code + "-new", name="new").asave(using=alias)
+                        elif operation == "update":
+                            await items.filter(pk=row.pk).aupdate(name="after")
+                        elif operation == "save":
+                            row.name = "after"
+                            await row.asave(using=alias, update_fields=["name"])
+                        elif operation == "instance":
+                            await row.adelete(using=alias)
+                        else:
+                            await items.filter(pk=row.pk).adelete()
+                with pytest.raises(transaction.TransactionManagementError):
+                    await items.acount()
+            assert (await items.aget(code=code)).score == 1
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(write())
+    assert items.get(code=code).name == "before"
+    assert not items.filter(code=code + "-new").exists()
+
+
+@pytest.mark.parametrize("operation", ["delete", "get_or_create", "update_or_create"])
+@pytest.mark.parametrize("backend", ["stock", "unified"])
+def test_async_caught_pooled_write_error(pg_unified_alias, pg_standard_alias, operation, backend):
+    alias = pg_standard_alias if backend == "stock" else pg_unified_alias[0]
+    code = f"pool-{operation}-{backend}"
+    if operation == "delete":
+        W15StandaloneItem.objects.using(alias).create(code=code, name="keep")
+
+    def interrupt(execute, sql, params, many, context):
+        result = execute(sql, params, many, context)
+        if sql.startswith(("INSERT", "DELETE")):
+            raise ValueError("interrupted write")
+        return result
+
+    async def write():
+        items = W15StandaloneItem.objects.using(alias)
+        with connections[alias].execute_wrapper(interrupt):
+            with pytest.raises(ValueError, match="interrupted write"):
+                if operation == "delete":
+                    await items.filter(code=code).adelete()
+                else:
+                    await getattr(items, "a" + operation)(code=code, defaults={"name": "new"})
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(write())
+    assert W15StandaloneItem.objects.using(alias).filter(code=code).exists() == (operation == "delete")
+
+
 def test_async_soundness_guards_atomic_signals_custom_hooks_and_cascade(pg_unified_alias):
     alias, _ = pg_unified_alias
 
