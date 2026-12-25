@@ -3786,8 +3786,40 @@ pub(crate) mod py_bindings {
                 rename_join_keys_in_filter(&mut rhs_filter, &combined_joins.rhs_remap, 0);
                 rename_join_keys_in_order_terms(&mut rhs_order_by, &combined_joins.rhs_remap);
             }
+            let mut xor_inner = Vec::new();
+            match bitwise_op {
+                BitwiseOp::And => {
+                    let mut rhs_keys = HashSet::new();
+                    rhs_filter.retain_trimmed_joins(&mut |key| {
+                        rhs_keys.insert(key.to_owned());
+                        false
+                    });
+                    next.filter.retain_trimmed_joins(&mut |key| {
+                        self.joins.iter().any(|j| j.fk_name == key)
+                            || (!rhs_keys.contains(key)
+                                && !rhs_joins.iter().any(|j| j.fk_name == key))
+                    });
+                }
+                BitwiseOp::Xor => {
+                    next.filter.retain_trimmed_joins(&mut |key| {
+                        if self.filter.join_strict(key) && !xor_inner.iter().any(|k| k == key) {
+                            xor_inner.push(key.to_owned());
+                        }
+                        false
+                    });
+                    rhs_filter.retain_trimmed_joins(&mut |_| false);
+                }
+                BitwiseOp::Or => {}
+            }
             next.joins = combined_joins.joins;
             next.filter = combine_filters(next.filter, rhs_filter, bitwise_op);
+            for key in xor_inner {
+                next.filter = FilterNode::TrimmedJoin {
+                    key,
+                    is_null: false,
+                    inner: Box::new(next.filter),
+                };
+            }
 
             if other.order_by_explicit && !rhs_order_by.is_empty() {
                 next.order_by = rhs_order_by;

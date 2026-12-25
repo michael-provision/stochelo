@@ -8315,6 +8315,26 @@ def _build_atom_filter(
             path_nullable=path_nullable,
         )
 
+    def _build_local_filter(
+        spec: FieldSpec, name: str, lookup: str
+    ) -> tuple[NativeFilter | None, str | None]:
+        wf, reason = _build_field_filter(spec, name, lookup, spec.parent_join_key)
+        if wf is not None and spec.is_foreign_key and spec.name in schema.forward_fks_by_name:
+            wf = wf.with_trimmed_join(spec.name, _is_null_lookup(lookup, value))
+        return wf, reason
+
+    def _trim_lookup_column(
+        edges: list[JoinEdge] | tuple[JoinEdge, ...],
+        key: str,
+        target: FieldSpec,
+    ) -> tuple[list[JoinEdge] | tuple[JoinEdge, ...], str | None, FieldSpec]:
+        edges, parent_key, source = _trim_projected_column(schema, edges, key, target)
+        if source is not target and source.is_foreign_key:
+            source = replace(
+                target, column=source.column, nullable=source.nullable, parent_join_key=source.parent_join_key
+            )
+        return edges, parent_key, source
+
     def _finalize_joined_atom(
         edges: list[JoinEdge] | tuple[JoinEdge, ...],
         target_join_key: str | None,
@@ -8374,7 +8394,7 @@ def _build_atom_filter(
             return wf, None, None, reason
         spec = schema.fields_by_lookup_name.get(parts[0])
         if spec is not None:
-            wf, reason = _build_field_filter(spec, parts[0], "exact", spec.parent_join_key)
+            wf, reason = _build_local_filter(spec, parts[0], "exact")
             return wf, None, None, reason
         fo_spec = schema.forward_foreign_objects_by_name.get(parts[0])
         if fo_spec is not None:
@@ -8455,7 +8475,10 @@ def _build_atom_filter(
                 and fk_jk is not None
                 and part1 in target_schema.fields_by_lookup_name
             ):
-                target_spec = target_schema.fields_by_lookup_name[part1]
+                original_key = fk_jk
+                edges_fk, fk_jk, target_spec = _trim_lookup_column(
+                    edges_fk, fk_jk, target_schema.fields_by_lookup_name[part1]
+                )
                 eff_fk_jk = resolve_mti_join_key(fk_jk, target_spec.parent_join_key)
                 wf, reason = _build_field_filter(
                     target_spec,
@@ -8466,6 +8489,8 @@ def _build_atom_filter(
                 )
                 if reason is not None:
                     return None, None, None, reason
+                if wf is not None and original_key != fk_jk:
+                    wf = wf.with_trimmed_join(original_key, value is None)
                 _record_edges(required_joins, edges_fk)
                 return wf, None, None, None
             if (
@@ -8494,9 +8519,7 @@ def _build_atom_filter(
                 return wf, None, None, None
             base_fk_field_spec = schema.fields_by_lookup_name[part0]
             if not _field_name_exists_on_related(base_fk_field_spec, part1):
-                wf, reason = _build_field_filter(
-                    base_fk_field_spec, part0, part1, base_fk_field_spec.parent_join_key
-                )
+                wf, reason = _build_local_filter(base_fk_field_spec, part0, part1)
                 return wf, None, None, reason
         else:
             fo_spec = schema.forward_foreign_objects_by_name.get(part0)
@@ -8581,7 +8604,7 @@ def _build_atom_filter(
             if spec is not None and not (
                 spec.is_foreign_key and _field_name_exists_on_related(spec, part1)
             ):
-                wf, reason = _build_field_filter(spec, part0, part1, spec.parent_join_key)
+                wf, reason = _build_local_filter(spec, part0, part1)
                 return wf, None, None, reason
 
     # Base JSONField nested path (e.g. payload__nested__key=val, payload__arr__0=val, payload__k__isnull=True)
@@ -8669,8 +8692,8 @@ def _build_atom_filter(
     ):
         target_spec = target_schema1.fields_by_lookup_name[parts[-1]]
         original_key = join_key1
-        edges1, join_key1, target_spec = _trim_foreign_object_column(
-            schema, edges1, join_key1, target_spec
+        edges1, join_key1, target_spec = _trim_lookup_column(
+            edges1, join_key1, target_spec
         )
         return _finalize_joined_atom(
             edges1,
@@ -8848,8 +8871,8 @@ def _build_atom_filter(
                 and _field_name_exists_on_related(target_spec, lookup_name)
             ):
                 original_key = join_key2
-                edges2, join_key2, target_spec = _trim_foreign_object_column(
-                    schema, edges2, join_key2, target_spec
+                edges2, join_key2, target_spec = _trim_lookup_column(
+                    edges2, join_key2, target_spec
                 )
                 in_antijoin2 = not for_join_on and has_mv2 and under_negation
                 path_null2 = any(e.nullable for e in edges2)

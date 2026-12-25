@@ -839,6 +839,118 @@ def test_select_related_only_joins_when_fetching_models(legacy_nodes):
         assert stochelo.get_telemetry().fallback_executions == 0
 
 
+def test_foreign_key_filter_targets(legacy_nodes):
+    def scenario():
+        rows = legacy_nodes
+        return (
+            list(rows.filter(parent__pk=99).values_list("id", flat=True)),
+            list(rows.filter(reference__slug__in=["unknown"]).values_list("id", flat=True)),
+            list(rows.exclude(parent__id=99).values_list("id", flat=True)),
+            list(rows.filter(parent__pk__isnull=True).values_list("id", flat=True)),
+            list(rows.filter(parent=F("parent__pk")).values_list("id", flat=True)),
+            list(rows.filter(parent_id=99).exclude(parent__slug="missing").values_list("id", flat=True)),
+            list(rows.exclude(parent__slug="missing").filter(parent__pk=99).values_list("id", flat=True)),
+            list(
+                rows.alias(active=FilteredRelation("reference", condition=Q(reference__slug="root")))
+                .filter(parent__exact=99)
+                .exclude(parent__slug="missing")
+                .values_list("id", flat=True)
+            ),
+        )
+
+    expected = scenario()
+    assert expected == ([3], [3], [1, 2], [1], [2, 3], [], [], [])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+def test_foreign_key_filter_writes(legacy_nodes):
+    def scenario():
+        rows = legacy_nodes
+        with transaction.atomic(using=rows.db):
+            targets = rows.filter(parent__pk=99)
+            joined = targets.select_related("parent")
+            prejoined = rows.select_related("parent").filter(parent__pk=99)
+            result = (
+                [row.pk for row in joined],
+                [row.pk for row in prejoined],
+                joined.all().count(),
+                prejoined.all().count(),
+                rows.filter(parent=99).exclude(parent__slug="missing").update(slug="unexpected"),
+                targets.update(slug="changed"),
+                list(rows.values_list("id", "slug")),
+            )
+            transaction.set_rollback(True, using=rows.db)
+            return result
+
+    expected = scenario()
+    assert expected == ([], [], 1, 1, 0, 1, [(1, "root"), (2, "linked"), (3, "changed")])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+def test_queryset_key_combinations_keep_alias_scope(legacy_nodes):
+    def scenario():
+        rows = legacy_nodes
+        missing = rows.filter(parent__pk=99)
+        unmatched = rows.exclude(parent__slug="root")
+        both = missing & unmatched
+        either = rows.filter(parent__isnull=False) ^ rows.filter(id=1)
+        with transaction.atomic(using=rows.db):
+            result = (
+                list(both.values_list("id", flat=True)),
+                list((unmatched & missing).values_list("id", flat=True)),
+                [row.pk for row in (rows.filter(id=3) & missing).select_related("parent")],
+                [row.pk for row in either.select_related("parent")],
+                list(
+                    rows.exclude(Q(parent__pk__isnull=True) & Q(parent__slug__isnull=True))
+                    .values_list("id", flat=True)
+                ),
+                both.update(slug="changed"),
+                list(rows.values_list("id", "slug")),
+            )
+            transaction.set_rollback(True, using=rows.db)
+            return result
+
+    expected = scenario()
+    assert expected == ([3], [3], [3], [2], [2], 1, [(1, "root"), (2, "linked"), (3, "changed")])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+def test_queryset_or_preserves_required_joins(legacy_nodes):
+    def scenario():
+        rows = legacy_nodes
+        missing = rows.filter(id=3)
+        owners = rows.filter(owner__slug="root")
+        parents = rows.filter(parent__slug="root")
+        with transaction.atomic(using=rows.db):
+            selected = owners | missing
+            result = (
+                list(selected.values_list("id", flat=True)),
+                list((missing | owners).values_list("id", flat=True)),
+                list((parents | missing).values_list("id", flat=True)),
+                selected.count(),
+                selected.update(parent_id=7),
+                list(rows.values_list("id", "parent_id")),
+            )
+            transaction.set_rollback(True, using=rows.db)
+            return result
+
+    expected = scenario()
+    assert expected == ([1, 2], [1, 2], [2, 3], 2, 2, [(1, 7), (2, 7), (3, 99)])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
 def test_foreign_key_target_columns(legacy_nodes):
     def scenario():
         return (
