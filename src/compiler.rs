@@ -2132,6 +2132,7 @@ fn push_group_by_with_order_cols(
         return;
     }
     out.push_str(" GROUP BY ");
+    let mut group_subqueries = *subq_counter;
     let mut emitted_cols: Vec<&ColRef> = Vec::with_capacity(group_by.len() + order_by.len());
     let mut emitted_exprs: Vec<&ScalarExpr> = Vec::new();
     let mut emitted_ordinals: Vec<usize> = Vec::new();
@@ -2176,7 +2177,7 @@ fn push_group_by_with_order_cols(
                         base_qualifier,
                         joins,
                         outer_ctx,
-                        subq_counter,
+                        &mut group_subqueries,
                         expr,
                     );
                     emitted_exprs.push(expr);
@@ -3849,7 +3850,7 @@ pub fn compile_count_with_options(
     )
 }
 
-fn groupable_projection(expr: &ScalarExpr) -> bool {
+pub(crate) fn groupable_projection(expr: &ScalarExpr) -> bool {
     !matches!(
         expr,
         ScalarExpr::Lit(_)

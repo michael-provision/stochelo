@@ -1563,6 +1563,65 @@ def test_grouped_values_projection_in_transaction(pg_aliases):
             asyncio.run(read(alias))
 
 
+@pytest.mark.parametrize("env", ["sqlite_aliases", "pg_aliases"])
+def test_correlated_group_projection(request, env):
+    standard, native = request.getfixturevalue(env)
+    _seed_schedule_data(standard)
+    W14Schedule.objects.using(standard).filter(label="s2").update(factor_int=3)
+
+    def read(alias):
+        rows = W14Schedule.objects.using(alias)
+        inner = rows.filter(pk=OuterRef("pk")).values("factor_int")[:1]
+        grouped = rows.values("factor_int").annotate(n=Count("id"))
+        projected = grouped.annotate(value=Subquery(inner))
+        return (
+            sorted(row["n"] for row in projected.all()),
+            projected[2:].exists(),
+            projected.values("factor_int", "n").count(),
+            grouped.filter(n__lte=Subquery(inner)).count(),
+            grouped.filter(n__lte=F("factor_int") + Subquery(inner)).count(),
+            grouped.filter(n__lte=Subquery(inner) + 1).count(),
+        )
+
+    expected = read(standard)
+    assert expected == ([1, 1, 1], False, 2, 2, 1, 1)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert read(native) == expected
+
+
+def test_correlated_group_having_in_transaction(pg_aliases):
+    standard, native = pg_aliases
+    _seed_schedule_data(standard)
+    W14Schedule.objects.using(standard).filter(label="s2").update(factor_int=3)
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            rows = W14Schedule.objects.using(alias)
+            inner = rows.filter(pk=OuterRef("pk")).values("factor_int")[:1]
+            grouped = rows.values("factor_int").annotate(n=Count("id"))
+            assert await grouped.filter(n__lte=Subquery(inner)).acount() == 2
+            assert await grouped.filter(n__lte=F("factor_int") + Subquery(inner)).acount() == 1
+            assert not await grouped.annotate(value=Subquery(inner))[2:].aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (standard, native):
+            asyncio.run(read(alias))
+
+
+def test_outer_reference_group_in_inner_query(sqlite_aliases):
+    standard, native = sqlite_aliases
+    _seed_schedule_data(standard)
+
+    def exists(alias):
+        rows = W14Schedule.objects.using(alias)
+        inner = rows.annotate(outer=OuterRef("pk")).values("outer").annotate(n=Count("id"))
+        return rows.filter(pk__in=Subquery(inner.values("id"))).exists()
+
+    assert exists(standard)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert exists(native)
+
+
 def test_regroup_preserves_having_columns(pg_aliases):
     standard, native = pg_aliases
     _seed_schedule_data(standard)

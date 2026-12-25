@@ -95,6 +95,7 @@ from stochelo.bridge import (
     attach_default_ordering_joins,
     attach_select_related_joins,
     prepare_count_plan,
+    prepare_exists_plan,
     coerce_output_value,
     kwargs_has_uncommitted_file,
     prepare_bulk_create_rich_params,
@@ -6460,7 +6461,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         if plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False):
             raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
 
-    exec_plan = plan
+    exec_plan = prepare_exists_plan(qs, plan)
     distinct_aliases_ex = exec_plan.distinct_on_aliases()
     if distinct_aliases_ex and qs._fields is None:
         ann_select_items_ex: list[tuple[str, Any]] = []

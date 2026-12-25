@@ -2517,6 +2517,17 @@ def attach_select_related_joins(
     return plan, merged
 
 
+def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
+    if (
+        qs._fields is not None
+        and qs._native_group_by
+        and not (plan.is_distinct() and plan.is_sliced())
+        and plan.has_subquery()
+    ):
+        return plan.with_group_by_items(_group_by_items_to_rust(qs._native_group_by))
+    return plan
+
+
 def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
     preserve_groups = (
         _DJANGO_61
@@ -3064,7 +3075,11 @@ def _replay_inner_ops_with_outer(
                         else:
                             keys_list.append(alias)
                             items_list.append(new_item)
-                if has_agg:
+                if was_agg and not added_agg and any(
+                    k == "expr" and p[1].contains_window for k, p in items_list
+                ):
+                    return None, None, {}, {}, False, False, False, "has_annotations_or_expressions"
+                if added_agg:
                     group_terms: list[tuple[str, Any]] = []
                     seen_cols: set[tuple[str | None, str]] = set()
                     seen_expr_aliases: set[str] = set()
@@ -3081,7 +3096,9 @@ def _replay_inner_ops_with_outer(
                             else:
                                 if expr_meta.contains_window:
                                     return None, None, {}, {}, False, False, False, "has_annotations_or_expressions"
-                                if expr_meta.is_literal:
+                                if expr_meta.is_literal or (
+                                    expr_meta.is_col and expr_meta.col_ref is None
+                                ):
                                     continue
                                 if e_alias not in seen_expr_aliases:
                                     seen_expr_aliases.add(e_alias)

@@ -4955,6 +4955,28 @@ pub(crate) mod py_bindings {
                     }
                 }
             }
+            fn add_having_expressions(node: &FilterNode, terms: &mut Vec<GroupByTerm>) {
+                match node {
+                    FilterNode::And(a, b) | FilterNode::Or(a, b) => {
+                        add_having_expressions(a, terms);
+                        add_having_expressions(b, terms);
+                    }
+                    FilterNode::Not(inner) => add_having_expressions(inner, terms),
+                    FilterNode::ExprCmp { lhs, rhs, .. } => {
+                        for expr in std::iter::once(lhs).chain(rhs) {
+                            if expr.contains_subquery() && crate::compiler::groupable_projection(expr)
+                                && !terms.iter().any(|t| matches!(t, GroupByTerm::Expr(e) if e == expr))
+                            {
+                                terms.push(GroupByTerm::Expr(expr.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !parsed.is_empty() {
+                add_having_expressions(&next.having, &mut parsed);
+            }
             next.group_by = parsed;
             Ok(next)
         }
