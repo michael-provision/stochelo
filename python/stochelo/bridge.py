@@ -193,7 +193,7 @@ TEXT_LOOKUPS = frozenset(
 EXPR_CMP_LOOKUPS = frozenset({"exact", "gt", "gte", "lt", "lte"})
 NUMERIC_KINDS = frozenset({"int", "float"})
 RICH_VALUE_KINDS = frozenset({"decimal", "date", "datetime", "time", "uuid", "duration"})
-CONCAT_SCALAR_KINDS = frozenset({"str", "null", "int", "float", "decimal", "uuid", "bool"})
+CONCAT_SCALAR_KINDS = frozenset({"str", "int", "float", "decimal", "uuid", "bool"})
 ARITH_OPS = frozenset({"+", "-", "*", "/", "%%", "^"})
 _STRING_AGG_TYPES: tuple[type, ...] = tuple(
     t for t in (DbStringAgg, PgStringAgg) if t is not None
@@ -4974,8 +4974,6 @@ def build_native_scalar_expr(
                 return None, "has_annotations_or_expressions"
             if arg_meta.value_kind == "str":
                 has_str = True
-                concat_exprs.append(arg_meta.native_expr)
-            elif arg_meta.value_kind == "null":
                 concat_exprs.append(arg_meta.native_expr)
             else:
                 if explicit_out is None and not allow_mixed_concat:

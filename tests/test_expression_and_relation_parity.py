@@ -52,7 +52,7 @@ from django.db.models.fields.tuple_lookups import (
     TupleLessThan,
     TupleLessThanOrEqual,
 )
-from django.db.models.functions import Cast, JSONObject, Lower
+from django.db.models.functions import Cast, Concat, JSONObject, Lower
 from django.db.models.lookups import Exact, GreaterThan, IExact, In, IStartsWith
 import pytest
 
@@ -1114,6 +1114,42 @@ def test_negated_explicit_lookups_preserve_sql_nulls(env, condition, request):
         assert list(items.filter(score__gte=100).values_list("name", flat=True)) == expected
     finally:
         items.filter(score__gte=100).update(score=F("score") - 100)
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_concat_untyped_null_respects_backend_validation(env, request):
+    from django.db.models.expressions import OutputFieldIsNoneError
+
+    stock, unified, _ = request.getfixturevalue(env)
+    row = ErpItem.objects.using(stock).create(name="kept", alias="original")
+
+    def update(alias):
+        expr = Concat(F("name"), Value(None), output_field=CharField())
+        qs = ErpItem.objects.using(alias).filter(pk=row.pk)
+        if connections[alias].vendor == "postgresql":
+            with pytest.raises(OutputFieldIsNoneError):
+                qs.update(alias=expr)
+            with pytest.raises(OutputFieldIsNoneError):
+                qs.filter(name__iexact=expr).update(alias="wrong")
+        else:
+            assert qs.update(alias=expr) == 1
+
+    try:
+        update(stock)
+        row.refresh_from_db()
+        expected = row.alias
+        ErpItem.objects.using(stock).filter(pk=row.pk).update(alias="original")
+        with stochelo.patch_django(), stochelo.direct_driver():
+            update(unified)
+            stochelo.reset_telemetry()
+            typed = Concat(F("name"), Value(None, output_field=CharField()))
+            qs = ErpItem.objects.using(unified).filter(pk=row.pk)
+            assert qs.annotate(label=typed).get().label == "kept"
+            assert stochelo.get_telemetry().fallback_executions == 0
+        row.refresh_from_db()
+        assert row.alias == expected
+    finally:
+        row.delete()
 
 
 def test_postgres_raw_sql_preserves_naive_timestamp(pg_env):
