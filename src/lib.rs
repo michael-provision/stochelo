@@ -5056,6 +5056,7 @@ pub(crate) mod py_bindings {
                 stop,
             };
             next.slice = next.slice.compose(inner);
+            next.force_empty |= next.slice.is_empty();
             next
         }
 
@@ -5470,6 +5471,7 @@ pub(crate) mod py_bindings {
                 stop,
             };
             next.plan.slice = next.plan.slice.compose(inner);
+            next.plan.force_empty |= next.plan.slice.is_empty();
             next
         }
 
