@@ -1622,6 +1622,43 @@ def test_outer_reference_group_in_inner_query(sqlite_aliases):
         assert exists(native)
 
 
+@pytest.mark.parametrize(
+    "condition, exclude",
+    [
+        (Q(n__gte=2) | Q(label="s2"), False),
+        (~(Q(n__gte=2) & Q(label="s2")), False),
+        (Q(n__lt=2, label="s1"), True),
+        (Q(n__gt=F("id")), False),
+        (Q(n__gte=2) | Q(label__in=[]), False),
+    ],
+)
+def test_mixed_having_group_columns(pg_aliases, condition, exclude):
+    standard, native = pg_aliases
+    _seed_schedule_data(standard)
+    W14Schedule.objects.using(standard).filter(label="s2").update(factor_int=3)
+
+    def rows(alias):
+        grouped = W14Schedule.objects.using(alias).values("factor_int").annotate(n=Count("id"))
+        result = grouped.exclude(condition) if exclude else grouped.filter(condition)
+        return result.order_by("factor_int", "n")
+
+    expected = rows(standard)
+    total = expected.aggregate(total=models.Sum("n"))
+    values = list(expected)
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            grouped = rows(alias)
+            assert await grouped.acount() == len(values)
+            assert await grouped.aexists() == bool(values)
+            assert await grouped.aaggregate(total=models.Sum("n")) == total
+            assert [item async for item in grouped] == values
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (standard, native):
+            asyncio.run(read(alias))
+
+
 def test_regroup_preserves_having_columns(pg_aliases):
     standard, native = pg_aliases
     _seed_schedule_data(standard)

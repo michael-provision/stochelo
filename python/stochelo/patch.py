@@ -2540,6 +2540,23 @@ def _patched_filter_or_exclude(
     return _ORIG_METHODS["_filter_or_exclude"](self, negate, args, kwargs)
 
 
+def _having_group_columns(
+    qs: QuerySet, condition: Q | None = None
+) -> tuple[tuple[None, str], ...] | None:
+    query = _build_django_query_from_native(qs)
+    if condition is not None:
+        query.add_q(condition)
+    _, having, _ = query.where.split_having_qualify()
+    if not having:
+        return ()
+    columns = []
+    for column in having.get_group_by_cols():
+        if type(column) is not Col or column.alias != query.base_table:
+            return None
+        columns.append((None, column.target.column))
+    return tuple(dict.fromkeys(columns))
+
+
 def _patched_filter_or_exclude_inplace(
     self: QuerySet, negate: bool, args: Any, kwargs: Any
 ) -> None:
@@ -2619,13 +2636,18 @@ def _filter_or_exclude_inplace_materialized(
         if is_empty or (where_filter is None and having_filter is None and not qualify_out):
             return
 
-        if having_filter is not None and any(
-            ref not in (promote_cols or _EMPTY_FROZENSET)
-            for ref in having_filter.ungrouped_col_refs()
-        ):
-            _materialize_django_query(self, "has_annotations_or_expressions")
-            _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
-            return
+        extra_groups = ()
+        if having_filter is not None:
+            grouped = promote_cols or _EMPTY_FROZENSET
+            extra = set(having_filter.ungrouped_col_refs()).difference(grouped)
+            if extra:
+                condition = Q(*args, **kwargs)
+                columns = _having_group_columns(self, ~condition if negate else condition)
+                if promote_cols is None or columns is None or not extra.issubset(columns):
+                    _materialize_django_query(self, "has_annotations_or_expressions")
+                    _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
+                    return
+                extra_groups = tuple(("col", ref) for ref in columns if ref not in grouped)
 
         base_plan = plan
         base_joins = self._native_joins
@@ -2698,6 +2720,9 @@ def _filter_or_exclude_inplace_materialized(
             next_plan = next_plan.with_filter(where_filter, negate)
         if having_filter is not None:
             next_plan = next_plan.with_having(having_filter, negate)
+            if extra_groups:
+                next_group_by += extra_groups
+                next_plan = next_plan.with_group_by_items(_group_by_items_to_rust(next_group_by))
         if qualify_out:
             q_filter, q_refs = qualify_out[0]
             next_plan = next_plan.with_qualify(q_filter, negate, list(q_refs.items()))
@@ -2717,8 +2742,8 @@ def _filter_or_exclude_inplace_materialized(
                 self._native_select_items = next_select_items
             if next_select_refs is not self._native_select_refs:
                 self._native_select_refs = next_select_refs
-            if next_group_by is not self._native_group_by:
-                self._native_group_by = next_group_by
+        if next_group_by is not self._native_group_by:
+            self._native_group_by = next_group_by
         if merged_joins:
             self._native_joins = merged_joins
             self._native_state_mask |= _MASK_JOINS
@@ -3148,16 +3173,13 @@ def _apply_native_annotate(
                 and _has_op_kind(self._native_ops, ("filter", "filter_sticky", "combine"))
                 and any(k == "col" and p not in seen_cols for k, p in next_group_by)
             ):
-                query = _build_django_query_from_native(self)
-                _, having, _ = query.where.split_having_qualify()
-                if having:
-                    for column in having.get_group_by_cols():
-                        if type(column) is not Col or column.alias != query.base_table:
-                            return _fallback("has_annotations_or_expressions")
-                        ref = (None, column.target.column)
-                        if ref not in seen_cols:
-                            seen_cols.add(ref)
-                            group_terms.append(("col", ref))
+                columns = _having_group_columns(self)
+                if columns is None:
+                    return _fallback("has_annotations_or_expressions")
+                for ref in columns:
+                    if ref not in seen_cols:
+                        seen_cols.add(ref)
+                        group_terms.append(("col", ref))
             if all(k == "col" for k, _ in group_terms):
                 next_plan = next_plan.with_group_by([p for _, p in group_terms])
             else:
