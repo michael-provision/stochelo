@@ -2987,6 +2987,7 @@ def _apply_native_annotate(
     added_has_agg = False
     added_has_window = False
     added_fr_aliases: set[str] = set()
+    defer_outer = False
     win_seq_before = get_subquery_window_seq()
     raw_sql_seq_before = get_raw_sql_seq()
 
@@ -3001,12 +3002,6 @@ def _apply_native_annotate(
                 subquery_dbs=subquery_dbs,
             )
             if fr_reason is not None or fr_meta is None:
-                if fr_reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
-                    next_ops = _validated_outer_ops(self, orig_name, snapshot_query_args(args, kwargs))
-                    clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
-                    clone._native_has_outer_ref = True
-                    clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
-                    return clone
                 return _fallback(fr_reason or "has_annotations_or_expressions")
             if restrict_annotations and fr_meta.has_multi_valued:
                 return _fallback("has_annotations_or_expressions")
@@ -3014,6 +3009,8 @@ def _apply_native_annotate(
             added_fr_aliases.add(alias)
             continue
 
+        if defer_outer:
+            continue
         if (
             select
             and type(expr) is F
@@ -3063,11 +3060,8 @@ def _apply_native_annotate(
             )
             if reason is not None or agg_meta is None:
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
-                    next_ops = _validated_outer_ops(self, orig_name, snapshot_query_args(args, kwargs))
-                    clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
-                    clone._native_has_outer_ref = True
-                    clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
-                    return clone
+                    defer_outer = True
+                    continue
                 return _fallback(reason or "has_annotations_or_expressions")
             merged_annotations[alias] = AnnotationMeta(
                 alias=alias, is_agg=True, agg=agg_meta, selected=select
@@ -3095,11 +3089,8 @@ def _apply_native_annotate(
                 or scalar_meta.needs_output_field
             ):
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
-                    next_ops = _validated_outer_ops(self, orig_name, snapshot_query_args(args, kwargs))
-                    clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
-                    clone._native_has_outer_ref = True
-                    clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
-                    return clone
+                    defer_outer = True
+                    continue
                 return _fallback(reason or "has_annotations_or_expressions")
             if restrict_annotations and (
                 scalar_meta.contains_agg
@@ -3122,6 +3113,20 @@ def _apply_native_annotate(
                 added_has_agg = True
             if scalar_meta.contains_window:
                 added_has_window = True
+
+    if defer_outer:
+        if any(
+            alias in self._native_annotations
+            or alias in self._native_filtered_relations
+            or alias in schema.fields_by_lookup_name
+            for alias in incoming
+        ):
+            return _fallback("has_annotations_or_expressions")
+        next_ops = _validated_outer_ops(self, orig_name, snapshot_query_args(args, kwargs))
+        clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
+        clone._native_has_outer_ref = True
+        clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
+        return clone
 
     was_agg = bool(self._native_has_agg_annotations)
     next_has_agg = was_agg or added_has_agg
