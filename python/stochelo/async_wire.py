@@ -40,6 +40,7 @@ from django.db.models.query import (
     QuerySet,
     ValuesIterable,
     ValuesListIterable,
+    aprefetch_related_objects,
 )
 from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
 from django.db.models.utils import create_namedtuple_class, resolve_callables
@@ -5960,7 +5961,9 @@ async def _try_async_wire_combinator_exists(
     return True, bool(result)
 
 
-async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
+async def try_async_wire_select(
+    qs: QuerySet, *, prefetch_chunk_size: int | None = None
+) -> tuple[bool, list[Any] | None]:
     if not _is_async_wire_active():
         return False, None
 
@@ -6095,8 +6098,11 @@ async def try_async_wire_select(qs: QuerySet) -> tuple[bool, list[Any] | None]:
             _apply_known_related_objects(qs, result)
 
         if prefetch_lookups and result:
+            batch = result
+            if prefetch_chunk_size is not None and len(result) > prefetch_chunk_size:
+                batch = result[:prefetch_chunk_size]
             ok_pf, pf_reason = await _run_async_prefetch_related(
-                result,
+                batch,
                 prefetch_lookups,
                 qs.db,
                 target,
@@ -6610,6 +6616,11 @@ def patched_aiter_impl(self: QuerySet, orig_aiter: Any):
     return generator()
 
 
+@guard_async_fallback
+async def _prefetch_iterator_batch_with_django(qs: QuerySet, batch: list[Model]) -> None:
+    await aprefetch_related_objects(batch, *qs._prefetch_related_lookups)
+
+
 async def patched_aiterator_impl(
     self: QuerySet,
     orig_aiterator: Any,
@@ -6622,10 +6633,25 @@ async def patched_aiterator_impl(
     if chunk_size <= 0:
         raise ValueError("Chunk size must be strictly positive.")
     if _is_async_wire_active():
-        ok, rows = await try_async_wire_select(self)
+        ok, rows = await try_async_wire_select(self, prefetch_chunk_size=chunk_size)
         if ok and rows is not None:
-            for item in rows:
-                yield item
+            lookups = self._prefetch_related_lookups
+            if len(rows) <= chunk_size:
+                for item in rows:
+                    yield item
+                return
+            rows.reverse()
+            for offset in range(0, len(rows), chunk_size):
+                batch = [rows.pop() for _ in range(min(chunk_size, len(rows)))]
+                if lookups and offset:
+                    target, reason = await _resolve_async_pg_target(self)
+                    if target is not None:
+                        ok, reason = await _run_async_prefetch_related(batch, lookups, self.db, target)
+                    if target is None or not ok:
+                        _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "prefetch_related")
+                        await _prefetch_iterator_batch_with_django(self, batch)
+                for item in batch:
+                    yield item
             return
     async for item in orig_aiterator(self, chunk_size=chunk_size):
         yield item
