@@ -73,6 +73,14 @@ class CpiComment(models.Model):
         related_name="comments",
         null=True,
     )
+    user_id_first = models.ForeignObject(
+        CpiUser,
+        on_delete=models.CASCADE,
+        from_fields=("user_id", "tenant_id"),
+        to_fields=("id", "tenant_id"),
+        related_name="+",
+        null=True,
+    )
     text = models.CharField(max_length=128, default="")
     score = models.IntegerField(default=0)
 
@@ -1502,6 +1510,36 @@ def test_composite_in_subquery_nullable_relation(request, fixture):
     assert scenario(stock) == (1, [5])
     with stochelo.patch_django(), stochelo.direct_driver():
         assert scenario(native) == (1, [5])
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_foreign_object_exclusion_null_guard(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def exclusions(alias):
+        rows = CpiComment.objects.using(alias).order_by("id")
+        return (
+            list(rows.exclude(user=(1, 1)).values_list("id", flat=True)),
+            list(rows.exclude(user=(2, 1)).values_list("id", flat=True)),
+            list(rows.exclude(user__in=[(1, 1), (2, 1)]).values_list("id", flat=True)),
+            list(rows.exclude(user__gt=(1, 1)).values_list("id", flat=True)),
+            list(rows.exclude(user_id_first=(1, 1)).values_list("id", flat=True)),
+        )
+
+    expected = ([3, 4], [1, 2, 3, 5], [3], [1, 2], [3, 4, 5])
+    assert _assert_read_parity(exclusions, stock, native) == expected
+
+    def update(alias):
+        rows = CpiComment.objects.using(alias)
+        with transaction.atomic(using=alias):
+            count = rows.exclude(user__in=[(1, 1), (2, 1)]).update(score=-1)
+            changed = list(rows.filter(score=-1).values_list("id", flat=True))
+            transaction.set_rollback(True, using=alias)
+        return count, changed
+
+    assert update(stock) == (1, [3])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert update(native) == (1, [3])
 
 
 def test_composite_pk_read_parity_sqlite(sqlite_read_env):
