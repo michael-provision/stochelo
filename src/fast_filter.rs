@@ -2678,7 +2678,9 @@ pub mod py_fast_filter {
                 self.has_window = true;
             }
 
-            if subq.is_statically_empty() {
+            if subq.is_statically_empty()
+                && crate::coverage_ext::function_flags_in_subquery(&subq) == 0
+            {
                 return Ok(AtomCompileResult::Node(FilterNode::AlwaysFalse, None));
             }
 
@@ -2801,7 +2803,9 @@ pub mod py_fast_filter {
             if !self.collect_qs_subquery_dbs(inner_qs)? {
                 return Ok(AtomCompileResult::Fallback);
             }
-            if subplan.is_statically_empty() {
+            if subplan.is_statically_empty()
+                && crate::coverage_ext::function_flags_in_combinator(&subplan) == 0
+            {
                 return Ok(AtomCompileResult::Node(FilterNode::AlwaysFalse, None));
             }
 

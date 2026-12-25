@@ -1279,7 +1279,11 @@ pub(crate) mod py_bindings {
         }
 
         fn uuid_feature_flags(&self) -> (bool, bool, bool) {
-            crate::coverage_ext::uuid_flags_in_scalar(&self.expr)
+            crate::coverage_ext::uuid_flags(self.function_flags())
+        }
+
+        fn function_flags(&self) -> u8 {
+            crate::coverage_ext::function_flags_in_scalar(&self.expr)
         }
 
         fn with_pg_legacy_uuid4(&self, py: Python<'_>) -> Self {
@@ -2060,7 +2064,11 @@ pub(crate) mod py_bindings {
         }
 
         fn uuid_feature_flags(&self) -> (bool, bool, bool) {
-            crate::coverage_ext::uuid_flags_in_agg(&self.spec)
+            crate::coverage_ext::uuid_flags(self.function_flags())
+        }
+
+        fn function_flags(&self) -> u8 {
+            crate::coverage_ext::function_flags_in_agg(&self.spec)
         }
 
         fn with_pg_legacy_uuid4(&self, py: Python<'_>) -> Self {
@@ -3960,67 +3968,66 @@ pub(crate) mod py_bindings {
         }
 
         fn uuid_feature_flags(&self) -> (bool, bool, bool) {
-            let mut flags = crate::coverage_ext::uuid_flags_in_filter(&self.filter);
-            flags = crate::coverage_ext::merge_uuid_flags(
-                flags,
-                crate::coverage_ext::uuid_flags_in_filter(&self.having),
-            );
-            flags = crate::coverage_ext::merge_uuid_flags(
-                flags,
-                crate::coverage_ext::uuid_flags_in_filter(&self.qualify),
-            );
+            crate::coverage_ext::uuid_flags(self.function_flags(true, true))
+        }
+
+        #[pyo3(signature = (include_select=true, include_ordering=true))]
+        fn function_flags(&self, include_select: bool, include_ordering: bool) -> u8 {
+            let mut flags = crate::coverage_ext::function_flags_in_filter(&self.having);
+            flags |= crate::coverage_ext::function_flags_in_filter(&self.qualify);
             for (_, e) in &self.qualify_exprs {
-                flags = crate::coverage_ext::merge_uuid_flags(
-                    flags,
-                    crate::coverage_ext::uuid_flags_in_scalar(e),
-                );
+                flags |= crate::coverage_ext::function_flags_in_scalar(e);
             }
             for j in &self.joins {
                 if let Some(eo) = &j.extra_on {
-                    flags = crate::coverage_ext::merge_uuid_flags(
-                        flags,
-                        crate::coverage_ext::uuid_flags_in_filter(eo),
-                    );
+                    flags |= crate::coverage_ext::function_flags_in_filter(eo);
                 }
             }
-            for item in &self.select_items {
-                match item {
-                    SelectItem::Col(_) => {}
-                    SelectItem::Expr { expr, .. } => {
-                        flags = crate::coverage_ext::merge_uuid_flags(
-                            flags,
-                            crate::coverage_ext::uuid_flags_in_scalar(expr),
-                        );
-                    }
-                    SelectItem::Agg(agg) => {
-                        flags = crate::coverage_ext::merge_uuid_flags(
-                            flags,
-                            crate::coverage_ext::uuid_flags_in_agg(agg),
-                        );
-                    }
-                }
+            if flags & crate::coverage_ext::FUNCTION_ANY_VALUE != 0 && self.is_known_empty() {
+                flags &= !crate::coverage_ext::FUNCTION_ANY_VALUE;
             }
+            flags |= crate::coverage_ext::function_flags_in_filter(&self.filter);
             for t in &self.group_by {
                 if let GroupByTerm::Expr(e) = t {
-                    flags = crate::coverage_ext::merge_uuid_flags(
-                        flags,
-                        crate::coverage_ext::uuid_flags_in_scalar(e),
-                    );
+                    flags |= crate::coverage_ext::function_flags_in_scalar(e);
                 }
+            }
+            if include_select {
+                for item in &self.select_items {
+                    match item {
+                        SelectItem::Col(_) => {}
+                        SelectItem::Expr { expr, .. } => {
+                            flags |= crate::coverage_ext::function_flags_in_scalar(expr);
+                        }
+                        SelectItem::Agg(agg) => {
+                            flags |= crate::coverage_ext::function_flags_in_agg(agg);
+                        }
+                    }
+                }
+            }
+            if !include_ordering {
+                return flags;
             }
             for t in self.effective_ordering() {
                 match &t.target {
                     OrderTarget::Expr(e) => {
-                        flags = crate::coverage_ext::merge_uuid_flags(
-                            flags,
-                            crate::coverage_ext::uuid_flags_in_scalar(e),
-                        );
+                        flags |= crate::coverage_ext::function_flags_in_scalar(e);
                     }
                     OrderTarget::Agg(a) => {
-                        flags = crate::coverage_ext::merge_uuid_flags(
-                            flags,
-                            crate::coverage_ext::uuid_flags_in_agg(a),
-                        );
+                        flags |= crate::coverage_ext::function_flags_in_agg(a);
+                    }
+                    OrderTarget::Alias(name) if !include_select => {
+                        for item in &self.select_items {
+                            match item {
+                                SelectItem::Expr { alias, expr } if alias == name => {
+                                    flags |= crate::coverage_ext::function_flags_in_scalar(expr);
+                                }
+                                SelectItem::Agg(agg) if &agg.alias == name => {
+                                    flags |= crate::coverage_ext::function_flags_in_agg(agg);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
                 }
@@ -5087,6 +5094,10 @@ pub(crate) mod py_bindings {
             self.clone_with_py(py)
         }
 
+        fn function_flags(&self) -> u8 {
+            crate::coverage_ext::function_flags_in_combinator(&self.plan)
+        }
+
         fn is_sliced(&self) -> bool {
             self.plan.slice.is_sliced()
         }
@@ -5289,6 +5300,16 @@ pub(crate) mod py_bindings {
 
     #[pymodule]
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add("FUNCTION_UUID4", crate::coverage_ext::FUNCTION_UUID4)?;
+        m.add("FUNCTION_UUID7", crate::coverage_ext::FUNCTION_UUID7)?;
+        m.add(
+            "FUNCTION_UUID7_SHIFT",
+            crate::coverage_ext::FUNCTION_UUID7_SHIFT,
+        )?;
+        m.add(
+            "FUNCTION_ANY_VALUE",
+            crate::coverage_ext::FUNCTION_ANY_VALUE,
+        )?;
         m.add_class::<NativeSchema>()?;
         m.add_class::<crate::fast_filter::py_fast_filter::RustSchemaMeta>()?;
         m.add_class::<crate::fast_filter::py_fast_filter::FastFilterTypes>()?;

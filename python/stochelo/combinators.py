@@ -19,6 +19,7 @@ from django.db.models.query import (
 from django.db.models.utils import create_namedtuple_class
 
 from stochelo._native import (
+    FUNCTION_ANY_VALUE,
     NativeCombinatorPlan,
     NativeExpr,
     NativeFilter,
@@ -1259,6 +1260,12 @@ def execute_combinator_last(qs: QuerySet) -> Any:
     return None
 
 
+def _supports_combinator(plan: NativeCombinatorPlan, conn: Any) -> bool:
+    return is_supported_native_vendor(conn) and (
+        not plan.function_flags() & FUNCTION_ANY_VALUE or conn.features.supports_any_value
+    )
+
+
 def execute_combinator_fetch(
     qs: QuerySet,
     orig_fetch_all: Any,
@@ -1277,7 +1284,7 @@ def execute_combinator_fetch(
     conn = connections[db_alias]
     iterable_cls = qs._iterable_class
 
-    if schema is None or not is_supported_native_vendor(conn):
+    if schema is None or not _supports_combinator(comb_plan, conn):
         record_fallback_execution("unsupported_vendor" if schema is not None else "model_inheritance_or_proxy")
         orig_fetch_all(qs)
         return
@@ -1420,7 +1427,7 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
         record_fallback_execution("cross_db_subquery")
         return orig_count(qs)
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
+    if not _supports_combinator(comb_plan, conn):
         record_fallback_execution("unsupported_vendor")
         return orig_count(qs)
 
@@ -1464,7 +1471,7 @@ def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
         record_fallback_execution("cross_db_subquery")
         return orig_exists(qs)
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
+    if not _supports_combinator(comb_plan, conn):
         record_fallback_execution("unsupported_vendor")
         return orig_exists(qs)
 
@@ -1520,7 +1527,7 @@ def execute_combinator_explain(
         return orig_explain(qs, format=explain_format, **options)
     conn = connections[db_alias]
     iterable_cls = qs._iterable_class
-    if schema is None or not is_supported_native_vendor(conn):
+    if schema is None or not _supports_combinator(comb_plan, conn):
         record_fallback_execution(
             "unsupported_vendor" if schema is not None else "model_inheritance_or_proxy"
         )

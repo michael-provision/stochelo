@@ -91,6 +91,10 @@ from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime, parse_time
 
 from stochelo._native import (
+    FUNCTION_ANY_VALUE,
+    FUNCTION_UUID4,
+    FUNCTION_UUID7,
+    FUNCTION_UUID7_SHIFT,
     FastFilterTypes,
     NativeAgg,
     NativeExpr,
@@ -786,12 +790,13 @@ class AggregateItemMeta:
     bit_agg_has_default: bool = False
 
 
-def validate_uuid_features(
-    has_uuid4: bool, has_uuid7: bool, has_uuid7_shift: bool, conn: Any
-) -> bool:
-    if not (has_uuid4 or has_uuid7 or has_uuid7_shift):
-        return False
+def validate_function_features(flags: int, conn: Any) -> bool:
     feats = conn.features
+    if flags & FUNCTION_ANY_VALUE and not feats.supports_any_value:
+        raise NotSupportedError("ANY_VALUE is not supported on this database backend.")
+    has_uuid4 = bool(flags & FUNCTION_UUID4)
+    has_uuid7 = bool(flags & FUNCTION_UUID7)
+    has_uuid7_shift = bool(flags & FUNCTION_UUID7_SHIFT)
     if has_uuid4 and not getattr(feats, "supports_uuid4_function", False):
         raise NotSupportedError("UUID4 is not supported on this database backend.")
     if has_uuid7:
