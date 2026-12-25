@@ -49,7 +49,7 @@ from django.db.models.query import (
     aprefetch_related_objects,
 )
 from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
-from django.db.models.sql.subqueries import UpdateQuery
+from django.db.models.sql.subqueries import InsertQuery, UpdateQuery
 from django.db.models.utils import create_namedtuple_class, resolve_callables
 from django.db.transaction import Atomic as _DjangoAtomic, TransactionManagementError
 
@@ -7174,8 +7174,18 @@ async def _async_insert_returning(
     active_specs: tuple[FieldSpec, ...],
     db_params: tuple[Any, ...],
 ) -> list[tuple[FieldSpec, Any]] | None:
+    sql, ret_specs = build_insert_returning_sql(schema, target.conn, active_specs)
+    return await _execute_insert_returning(target, schema, sql, db_params, ret_specs)
+
+
+async def _execute_insert_returning(
+    target: _AsyncExecTarget,
+    schema: ModelNativeSchema,
+    sql: str,
+    db_params: tuple[Any, ...],
+    ret_specs: tuple[FieldSpec, ...],
+) -> list[tuple[FieldSpec, Any]] | None:
     conn = target.conn
-    sql, ret_specs = build_insert_returning_sql(schema, conn, active_specs)
     ret_meta = _get_returning_wire_coercions(schema, ret_specs, conn)
     params = _resolve_wire_params(db_params, conn)
     if ret_meta is None or params is None:
@@ -7258,6 +7268,17 @@ async def _async_create_on_target(
         payload_reason,
     ) = prepare_create_payload(schema, kwargs, prepare_value=prepare_value)
     if not ok_payload or db_params is None or all_values is None:
+        if payload_reason == "has_annotations_or_expressions" and any(
+            _is_save_expression(value) for value in kwargs.values()
+        ):
+            instance = cls(**kwargs)
+            try:
+                await patched_model_asave_impl(
+                    instance, None, force_insert=True, using=db_alias, save_target=target
+                )
+            except _UpsertFallback as exc:
+                return False, None, str(exc)
+            return True, instance, None
         return False, None, payload_reason or "unsupported_filter_or_value"
 
     returning_pk = (not include_pk) and schema.pk_is_auto
@@ -9504,6 +9525,27 @@ def _compile_expression_save(
     return sql, params, returning
 
 
+async def _insert_with_expressions(
+    target: _AsyncExecTarget,
+    schema: ModelNativeSchema,
+    instance: models.Model,
+    specs: tuple[FieldSpec, ...],
+    expressions: tuple[FieldSpec, ...],
+) -> list[tuple[FieldSpec, Any]] | None:
+    query = InsertQuery(schema.model)
+    query.insert_values([spec.field for spec in specs], [instance], raw=True)
+    returning = tuple(s for s in schema.concrete_fields if s.field.db_returning)
+    returning += tuple(s for s in expressions if not s.field.db_returning)
+    compiler = query.get_compiler(connection=target.conn)
+    compiler.returning_fields = [spec.field for spec in returning]
+    try:
+        (sql, params), = compiler.as_sql()
+    except Exception as exc:
+        target.mark_for_rollback(exc)
+        raise
+    return await _execute_insert_returning(target, schema, sql, params, returning)
+
+
 async def patched_model_asave_impl(
     self: models.Model,
     orig_asave: Any,
@@ -9778,14 +9820,20 @@ async def patched_model_asave_impl(
         if not await _load_deferred_save_fields(self, insert_specs, save_target=target):
             return await _fb("deferred_fields")
         pending_ins_defaults: list[tuple[str, Any]] = []
-        if schema.allowed_db_returning_field_objs:
-            prepared = prepare_save_insert(
-                self, insert_specs, conn, pending_ins_defaults, prepare_value=target.prepare_write_value
-            )
-            if prepared is None:
-                return await _fb("unsupported_filter_or_value")
-            target.validate_write_bindings(*prepared)
-            returned = await _async_insert_returning(target, schema, *prepared)
+        expressions = tuple(
+            spec for spec in insert_specs if _is_save_expression(self.__dict__.get(spec.attname))
+        )
+        if expressions or schema.allowed_db_returning_field_objs:
+            if expressions:
+                returned = await _insert_with_expressions(target, schema, self, insert_specs, expressions)
+            else:
+                prepared = prepare_save_insert(
+                    self, insert_specs, conn, pending_ins_defaults, prepare_value=target.prepare_write_value
+                )
+                if prepared is None:
+                    return await _fb("unsupported_filter_or_value")
+                target.validate_write_bindings(*prepared)
+                returned = await _async_insert_returning(target, schema, *prepared)
             if returned is None:
                 return await _fb("async_wire_exec_fallback")
             for att, val in pending_ins_defaults:
@@ -9794,7 +9842,8 @@ async def patched_model_asave_impl(
                 setattr(self, spec.attname, value)
             self._state.db = db_alias
             self._state.adding = False
-            _record_target_wire_execution(target)
+            if save_target is None or not force_insert:
+                _record_target_wire_execution(target)
             return
 
         insert_attnames = (

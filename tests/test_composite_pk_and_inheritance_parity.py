@@ -1742,6 +1742,48 @@ def test_async_save_expression_errors(pg_read_env, expression):
             asyncio.run(update(alias))
 
 
+@pytest.mark.parametrize("operation", ["asave", "acreate", "aget_or_create", "aupdate_or_create"])
+def test_async_insert_expressions(pg_read_env, operation):
+    stock, native, seed = pg_read_env
+    tenant = seed["tenants"][0]
+
+    class Rollback(Exception):
+        pass
+
+    async def insert(alias):
+        entries = CpiComment.objects.using(alias)
+        key = (tenant.pk, 24)
+
+        async def create(values):
+            if operation == "asave":
+                obj = CpiComment(pk=key, **values)
+                await obj.asave(using=alias, force_insert=True)
+                return obj
+            if operation == "acreate":
+                return await entries.acreate(pk=key, **values)
+            obj, created = await getattr(entries, operation)(pk=key, defaults=values)
+            assert created
+            return obj
+
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                with pytest.raises(ValueError, match="Failed to insert expression"):
+                    async with stochelo.aatomic(using=alias):
+                        await create({"score": F("score") + 1})
+                obj = await create({"score": Value(12), "text": models.functions.Upper(Value("new"))})
+                assert (obj.pk, obj.score, obj.text) == (key, 12, "NEW")
+                assert not obj._state.adding and obj._state.db == alias
+                assert (await entries.aget(pk=key)).text == "NEW"
+                raise Rollback
+        assert not await entries.filter(pk=key).aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            stochelo.reset_async_wire_telemetry()
+            asyncio.run(insert(alias))
+            assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_upsert_defaults_with_key(pg_read_env):
     stock, native, seed = pg_read_env
     first, second = seed["tenants"]
