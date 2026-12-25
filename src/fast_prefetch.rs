@@ -163,7 +163,7 @@ pub mod py_fast_prefetch {
     use pyo3::ffi;
     use pyo3::intern;
     use pyo3::prelude::*;
-    use pyo3::types::{PyDict, PyList, PySet, PyString, PyTuple};
+    use pyo3::types::{PyDateTime, PyDict, PyList, PySet, PyString, PyTuple};
 
     use super::{parse_canonical_i64};
     use crate::NativeQueryPlan;
@@ -2291,6 +2291,15 @@ pub mod py_fast_prefetch {
                 if pk_val.as_ptr() == py_none_ptr {
                     continue;
                 }
+                let pk_val = if pk_val.is_instance_of::<PyDateTime>() {
+                    let target = objs_list.get_item(j)?;
+                    target
+                        .getattr(intern!(py, "_meta"))?
+                        .getattr(intern!(py, "pk"))?
+                        .call_method1(intern!(py, "value_to_string"), (&target,))?
+                } else {
+                    pk_val
+                };
                 bucket.insert_target(py, &pk_val, t_ptr, n_objs)?;
             }
         }

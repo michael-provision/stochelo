@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from datetime import datetime
 import os
 import statistics
 import time
@@ -183,6 +184,14 @@ class W17CharItem(models.Model):
         ordering = ["code"]
 
 
+class W17Event(models.Model):
+    start = models.DateTimeField(primary_key=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w17_event"
+
+
 class W17TaggedEntry(models.Model):
     label = models.CharField(max_length=64)
     owner = models.ForeignKey(
@@ -227,6 +236,7 @@ W17_MODELS = [
     W17PlainNote,
     W17UuidDoc,
     W17CharItem,
+    W17Event,
     W17TaggedEntry,
     W17IntTaggedEntry,
 ]
@@ -236,6 +246,7 @@ W17_TABLES_DROP_ORDER = [
     "stochelo_w17_tagged_entry_labels",
     "stochelo_w17_tagged_entry",
     "stochelo_w17_char_item",
+    "stochelo_w17_event",
     "stochelo_w17_uuid_doc",
     "stochelo_w17_plain_note",
     "stochelo_w17_podcast",
@@ -1113,6 +1124,33 @@ def _run_gfk_parity_suite(stock_alias: str, test_alias: str, seeded: dict) -> No
                     )
                 )
             )
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+def test_gfk_datetime_key_uses_field_serialization(request, aliases):
+    standard, native, _ = request.getfixturevalue(aliases)
+    with _route_db(standard):
+        event = W17Event.objects.create(start=datetime(2025, 3, 2, 12, 15, 1, 123456))
+        ct = ContentType.objects.get_for_model(W17Event)
+        entries = [
+            W17TaggedEntry.objects.create(label="event", content_type=ct, object_id=value)
+            for value in (event.pk.isoformat(), str(event.pk))
+        ]
+
+    def scenario(alias):
+        with _route_db(alias):
+            qs = W17TaggedEntry.objects.filter(pk__in=[e.pk for e in entries]).order_by("pk")
+            first, second = qs.prefetch_related("content_type", "content_object")
+            with CaptureQueriesContext(connections[alias]) as queries:
+                assert first.content_object == event
+                assert second.content_object is None
+            assert len(queries) == 0
+            selected = GenericPrefetch("content_object", [W17Event.objects.all()], to_attr="event")
+            assert [entry.event for entry in qs.prefetch_related(selected)] == [event, None]
+
+    scenario(standard)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario(native)
 
 
 def test_gfk_prefetch_sqlite_parity(sqlite_aliases):
