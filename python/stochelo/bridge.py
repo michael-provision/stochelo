@@ -6674,7 +6674,7 @@ def _build_lex_tuple_expr_cmp(
 ) -> NativeFilter:
     def component(index: int, op: str) -> NativeFilter:
         return NativeFilter.expr_cmp(
-            lhs_exprs[index], op, rhs_exprs[index], guard_lhs_null=False, guard_rhs_null=False
+            lhs_exprs[index], op, rhs_exprs[index], guard_lhs_null=True, guard_rhs_null=False
         )
 
     result = component(-1, lookup_name)

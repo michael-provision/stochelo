@@ -1524,10 +1524,13 @@ def test_composite_expression_exclusion(request, fixture):
             list(rows.exclude(pk__gt=key).values_list("id", flat=True)),
             list(rows.exclude(pk__in=[key]).values_list("id", flat=True)),
             rows.exclude(pk__lte=(F("user_id"), F("id"))).count(),
+            list(rows.exclude(user__pk=key).values_list("id", flat=True)),
+            list(rows.exclude(user__pk__in=[key]).values_list("id", flat=True)),
         )
 
     expected = _assert_read_parity(exclusions, stock, native)
     assert expected[:3] == ([2, 3, 4], [1], [2, 3, 4])
+    assert expected[4:] == ([5], [5])
 
     def update(alias):
         rows = CpiComment.objects.using(alias)
