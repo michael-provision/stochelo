@@ -22,7 +22,7 @@ import weakref
 from asgiref.sync import AsyncToSync, sync_to_async
 import django
 from django.conf import settings
-from django.core.exceptions import FieldError
+from django.core.exceptions import FieldError, ValidationError
 from django.db import DEFAULT_DB_ALIAS, IntegrityError, NotSupportedError, connections, models, router
 from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
@@ -1499,6 +1499,13 @@ class _AsyncExecTarget:
     writing: bool = False
 
     def prepare_write_value(self, spec: FieldSpec, value: Any) -> tuple[bool, Any]:
+        try:
+            return self.prepare_field_value(spec, value)
+        except Exception as exc:
+            self.mark_for_rollback(exc)
+            raise
+
+    def prepare_field_value(self, spec: FieldSpec, value: Any) -> tuple[bool, Any]:
         if (
             type(value) not in (
                 str, bytes, int, float, bool, Decimal, date, datetime, datetime_time, list, tuple, dict
@@ -1507,11 +1514,7 @@ class _AsyncExecTarget:
             or not (_field_is_supported_scalar(spec) or spec.is_boolean or spec.is_fast_float)
         ):
             return False, None
-        try:
-            prepared = spec.field.get_db_prep_save(value, connection=self.conn)
-        except Exception as exc:
-            self.mark_for_rollback(exc)
-            raise
+        prepared = spec.field.get_db_prep_save(value, connection=self.conn)
         if spec.is_fast_int and prepared is not None:
             prepared = int(prepared)
             if not I64_MIN <= prepared <= I64_MAX:
@@ -1541,10 +1544,11 @@ class _AsyncExecTarget:
             validate_pg_integer_bindings(self.conn, spec, (prepared,), async_tx=self.tx_state)
         return ok, prepared
 
-    def mark_for_rollback(self, exc: Exception) -> None:
+    def mark_for_rollback(self, exc: Exception | None = None) -> None:
         if self.conn.in_atomic_block:
             self.conn.needs_rollback = True
-            self.conn.rollback_exc = exc
+            if exc is not None:
+                self.conn.rollback_exc = exc
         if self.tx_state is not None:
             self.tx_state.needs_rollback = True
 
@@ -7780,17 +7784,23 @@ async def _exec_bulk_create_groups(
     apply_group: _ApplyInsertGroup,
 ) -> bool:
     mixed = 0 < with_pk_end < len(statements)
-    results = await _target_exec_write_batch(
-        target,
-        statements,
-        len(statements) > 1,
-        insert_groups=(with_pk_end, apply_group) if mixed else None,
-    )
-    if results is None:
-        return False
-    if not mixed:
-        apply_group(bool(with_pk_end), results)
-    return True
+    atomic = len(statements) > 1
+    try:
+        results = await _target_exec_write_batch(
+            target,
+            statements,
+            atomic,
+            insert_groups=(with_pk_end, apply_group) if mixed else None,
+        )
+        if results is None:
+            return False
+        if not mixed:
+            apply_group(bool(with_pk_end), results)
+        return True
+    except BaseException:
+        if atomic:
+            target.mark_for_rollback()
+        raise
 
 
 async def patched_abulk_create_impl(
@@ -7920,56 +7930,88 @@ async def patched_abulk_create_impl(
     unique_cols = [f.column for f in resolved_unique_fields] if resolved_unique_fields else []
     update_cols = [f.column for f in resolved_update_fields] if resolved_update_fields else []
 
-    if needs_bulk_returning_plan(schema, objs_with_pk):
+    can_roll_back = target.tx_state is not None or conn.in_atomic_block
+
+    async def insert_returning_groups() -> list[Any]:
         statements = []
         groups = {}
         with_pk_end = 0
-        for group, specs, with_pk in (
-            (objs_with_pk, schema.insert_fields_with_pk, True),
-            (objs_without_pk, schema.insert_fields_without_pk, False),
-        ):
-            if not group:
-                continue
-            plan = prepare_bulk_create_returning_group(
-                schema,
-                group,
-                specs,
-                conn,
-                is_with_pk=with_pk,
-                on_conflict=on_conflict,
-                can_return=True,
-            )
-            if plan is None:
-                return await _fb("unsupported_filter_or_value")
-            fields = [spec.field for spec in plan.active_specs] or [schema.pk_spec.field]
-            max_batch = conn.ops.bulk_batch_size(fields, group)
-            step = max(min(batch_size, max_batch) if batch_size else max_batch, 1)
-            ret_specs = plan.ret_specs
-            meta = _get_returning_wire_coercions(schema, ret_specs, conn) if ret_specs else None
-            if ret_specs and meta is None:
-                return await _fb("non_primitive_or_converter")
-            for sql, params in iter_bulk_create_statements(
-                schema, plan, conn, step, on_conflict, unique_cols, update_cols
-            ):
-                resolved = _resolve_wire_params(params, conn)
-                if resolved is None:
-                    return await _fb("non_primitive_or_converter")
-                statements.append((sql, resolved, meta[0] if meta else None))
-            groups[with_pk] = (group, ret_specs, meta)
-            if with_pk:
-                with_pk_end = len(statements)
 
         def apply_returned_fields(with_pk: bool, results: list[tuple[int, Any]]) -> None:
+            if with_pk not in groups:
+                return
             group, ret_specs, meta = groups[with_pk]
             rows = [row for _, part in results if part for row in part]
             if meta and meta[1]:
                 rows = apply_row_converters(rows, list(meta[1]), conn)
             apply_bulk_create_results(group, db_alias, with_pk, ret_specs, rows)
 
+        for group, specs, with_pk in (
+            (objs_with_pk, schema.insert_fields_with_pk, True),
+            (objs_without_pk, schema.insert_fields_without_pk, False),
+        ):
+            if not group:
+                continue
+            fields = [spec.field for spec in specs] or [schema.pk_spec.field]
+            max_batch = conn.ops.bulk_batch_size(fields, group)
+            step = max(min(batch_size, max_batch) if batch_size else max_batch, 1)
+            atomic = step < len(group) or bool(objs_with_pk and objs_without_pk)
+            ret_specs = ()
+            meta = None
+            span = len(group)
+            start = 0
+            while start < len(group):
+                batch = group if span == len(group) else group[start : start + span]
+                try:
+                    plan = prepare_bulk_create_returning_group(
+                        schema,
+                        batch,
+                        specs,
+                        conn,
+                        is_with_pk=with_pk,
+                        on_conflict=on_conflict,
+                        can_return=True,
+                        prepare_value=target.prepare_field_value if can_roll_back else None,
+                    )
+                except (TypeError, ValueError, OverflowError, ValidationError):
+                    if can_roll_back and span > step:
+                        span = step
+                        continue
+                    if can_roll_back and atomic:
+                        try:
+                            if statements:
+                                await _exec_bulk_create_groups(
+                                    target, statements, with_pk_end, apply_returned_fields
+                                )
+                        finally:
+                            target.mark_for_rollback()
+                    raise
+                if plan is None:
+                    return await _fb("unsupported_filter_or_value")
+                if not start:
+                    ret_specs = plan.ret_specs
+                    meta = _get_returning_wire_coercions(schema, ret_specs, conn) if ret_specs else None
+                    if ret_specs and meta is None:
+                        return await _fb("non_primitive_or_converter")
+                for sql, params in iter_bulk_create_statements(
+                    schema, plan, conn, step, on_conflict, unique_cols, update_cols
+                ):
+                    resolved = _resolve_wire_params(params, conn)
+                    if resolved is None:
+                        return await _fb("non_primitive_or_converter")
+                    statements.append((sql, resolved, meta[0] if meta else None))
+                start += span
+            groups[with_pk] = (group, ret_specs, meta)
+            if with_pk:
+                with_pk_end = len(statements)
+
         if not await _exec_bulk_create_groups(target, statements, with_pk_end, apply_returned_fields):
             return await _fb("async_wire_exec_fallback")
         _record_target_wire_execution(target)
         return objs_list
+
+    if needs_bulk_returning_plan(schema, objs_with_pk):
+        return await insert_returning_groups()
 
     has_non_unnest_field = any(
         s.is_json or s.is_binary or s.is_pg_array or s.is_custom_presave_ok
@@ -8012,6 +8054,8 @@ async def patched_abulk_create_impl(
                 columnar=want_columnar,
             )
         if params_with_pk is None:
+            if can_roll_back:
+                return await insert_returning_groups()
             return await _fb("unsupported_filter_or_value")
 
     params_without_pk = None
@@ -8041,6 +8085,8 @@ async def patched_abulk_create_impl(
                 columnar=want_columnar,
             )
         if params_without_pk is None:
+            if can_roll_back:
+                return await insert_returning_groups()
             return await _fb("unsupported_filter_or_value")
 
     ret_pk_coercions: list[int] | None = None
