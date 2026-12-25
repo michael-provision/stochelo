@@ -1674,6 +1674,7 @@ def _prefetch_reverse_fk(
             filter_col=rev.target_fk_col,
             filter_join_key=fk_parent_jk,
             op_filter_key=rev.target_fk_attname,
+            known_related_field=rev.target_fk_field,
             prepped_exact_by_key=prepped_exact_by_key,
             copy_mutable_dicts=copy_mut,
         )
@@ -3539,6 +3540,7 @@ def _try_run_pipelined_top_level_prefetch(
                     filter_col=rev.target_fk_col,
                     filter_join_key=fk_parent_jk,
                     op_filter_key=rev.target_fk_attname,
+                    known_related_field=rev.target_fk_field,
                     prepped_exact_by_key=cand["prepped_exact_by_key"],
                     copy_mutable_dicts=copy_mut,
                 )

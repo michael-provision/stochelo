@@ -3914,6 +3914,7 @@ async def _prepare_async_model_select_spec(
     target: _AsyncExecTarget,
     for_update_args: tuple[bool, bool, bool, list[str | None]] | None = None,
     fetch_mode: Any = None,
+    known_related_objects: dict[Any, Any] | None = None,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
     conn = target.conn
     if schema.is_mti and not schema.parent_joins:
@@ -3943,6 +3944,11 @@ async def _prepare_async_model_select_spec(
     )
     if not ok_def or base_specs is None or rel_specs_by_key is None:
         return False, None, "deferred_fields"
+    if is_deferred_active and known_related_objects and not HAS_FETCH_MODES:
+        fields = {spec.field for spec in base_specs}
+        for relation in known_related_objects:
+            fields.update(relation.local_related_fields)
+        base_specs = tuple(spec for spec in schema.concrete_fields if spec.field in fields)
 
     rel_offsets: list[tuple[str, JoinEdge, int, int | None, tuple[FieldSpec, ...]]] = []
     ann_aliases: tuple[str, ...] = ()
@@ -5257,6 +5263,7 @@ def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[M
                 filter_col=rev.target_fk_col,
                 filter_join_key=fk_parent_jk,
                 op_filter_key=rev.target_fk_attname,
+                known_related_field=rev.target_fk_field,
                 prepped_exact_by_key=task["prepped_exact_by_key"],
                 copy_mutable_dicts=copy_mut,
             )
@@ -6100,6 +6107,7 @@ async def try_async_wire_select(
             target=target,
             for_update_args=for_update_args,
             fetch_mode=None if iterator_peers is not None else qs_fetch_mode,
+            known_related_objects=qs._known_related_objects,
         )
         if not ok_spec or model_spec is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback(spec_reason or "async_wire_exec_fallback")
