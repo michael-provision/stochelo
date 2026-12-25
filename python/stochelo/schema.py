@@ -4,6 +4,7 @@ import datetime
 from decimal import Decimal
 import keyword
 import math
+import sys
 import threading
 import time
 from typing import Any
@@ -91,11 +92,36 @@ from stochelo.oplog import _OPS_EMPTY
 SUPPORTED_NATIVE_VENDORS = frozenset({"sqlite", "postgresql"})
 
 
-def is_supported_native_vendor(conn: Any) -> bool:
+def _sqlite_may_use_row_factory(conn: Any) -> bool:
+    raw = getattr(conn, "connection", None)
+    if raw is not None:
+        return getattr(raw, "row_factory", None) is not None
+    options = getattr(conn, "settings_dict", {}).get("OPTIONS")
+    if options and options.get("factory") is not None:
+        return True
+    from django.db.backends.signals import connection_created
+
+    if not connection_created.receivers:
+        return False
+    from django.db.backends.sqlite3.base import DatabaseWrapper
+
+    pg_signals = sys.modules.get("django.contrib.postgres.signals")
+    register_pg_types = getattr(pg_signals, "register_type_handlers", None)
+    senders = (type(conn),) if type(conn) is DatabaseWrapper else (type(conn), DatabaseWrapper)
+    for sender in senders:
+        sync, async_receivers = connection_created._live_receivers(sender)
+        if async_receivers or any(receiver is not register_pg_types for receiver in sync):
+            return True
+    return False
+
+
+def is_supported_native_vendor(conn: Any, *, require_tuple_rows: bool = True) -> bool:
     if type(conn) is _ConnectionProxy:
         conn = conn._connections[conn._alias]
     vendor = conn.vendor
     if vendor not in SUPPORTED_NATIVE_VENDORS:
+        return False
+    if vendor == "sqlite" and require_tuple_rows and _sqlite_may_use_row_factory(conn):
         return False
     cls_vendor = getattr(type(conn), "vendor", None)
     if cls_vendor is not None and cls_vendor != vendor:
