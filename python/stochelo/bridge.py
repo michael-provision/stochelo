@@ -593,6 +593,13 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
     for p in params:
         tp = type(p)
         if tp is DeferredDbPrep:
+            if p.lookup_name == "wide_integer":
+                if conn.vendor == "sqlite" and not I64_MIN <= p.value <= I64_MAX:
+                    raise OverflowError("Python int too large to convert to SQLite INTEGER")
+                if conn.vendor == "postgresql" and conn.settings_dict["OPTIONS"].get("server_side_binding"):
+                    _validate_pg_integer_param(conn, p.field, p.value)
+                out.append(p.value)
+                continue
             if p.lookup_name == "json_text_number" and conn.vendor == "sqlite":
                 out.append(json.loads(p.value))
                 continue
@@ -1395,12 +1402,15 @@ def _prep_scalar_value(
                 iv = int(value)
             except (TypeError, ValueError, OverflowError):
                 return False, None
-        if iv is not None and I64_MIN <= iv <= I64_MAX:
-            if spec.int_min is not None and iv < spec.int_min:
-                return False, None
-            if spec.int_max is not None and iv > spec.int_max:
-                return False, None
-            return True, iv
+        if iv is not None:
+            if (
+                I64_MIN <= iv <= I64_MAX
+                and (spec.int_min is None or iv >= spec.int_min)
+                and (spec.int_max is None or iv <= spec.int_max)
+            ):
+                return True, iv
+            if lookup_name in ("in", "range"):
+                return True, DeferredDbPrep(spec.field, iv, "wide_integer")
         return False, None
 
     if spec.is_fast_str:
@@ -6702,10 +6712,10 @@ def _build_lookup_atom(
         if not isinstance(value, (list, tuple)) or len(value) != 2:
             return None, "has_unsupported_lookup"
         lo_raw, hi_raw = value
-        if lo_raw is None or hi_raw is None:
+        if not spec.is_fast_int and (lo_raw is None or hi_raw is None):
             return None, "has_unsupported_lookup"
-        ok_lo, lo = _prep_scalar_value(spec, lo_raw, "range")
-        ok_hi, hi = _prep_scalar_value(spec, hi_raw, "range")
+        ok_lo, lo = (True, None) if lo_raw is None else _prep_scalar_value(spec, lo_raw, "range")
+        ok_hi, hi = (True, None) if hi_raw is None else _prep_scalar_value(spec, hi_raw, "range")
         if not (ok_lo and ok_hi):
             return None, "has_unsupported_lookup"
         return NativeFilter.atom(spec.column, "range", (lo, hi), join_key), None
@@ -11643,6 +11653,14 @@ def _requires_update_join_check(schema: ModelNativeSchema, node: Any) -> bool:
     return False
 
 
+def _validate_pg_integer_param(conn: Any, field: models.Field, value: int) -> None:
+    from psycopg.adapt import PyFormat, Transformer
+
+    with conn.wrap_database_errors:
+        typed = field.get_db_prep_save(value, connection=conn)
+        Transformer().dump_sequence([typed], [PyFormat.AUTO])
+
+
 def validate_pg_integer_bindings(
     conn: Any,
     spec: FieldSpec,
@@ -11657,12 +11675,8 @@ def validate_pg_integer_bindings(
     for value in values:
         if value is None or minimum <= value <= maximum:
             continue
-        from psycopg.adapt import PyFormat, Transformer
-
         try:
-            with conn.wrap_database_errors:
-                typed = spec.field.get_db_prep_save(value, connection=conn)
-                Transformer().dump_sequence([typed], [PyFormat.AUTO])
+            _validate_pg_integer_param(conn, spec.field, value)
         except Exception as exc:
             if not mark_rollback:
                 raise

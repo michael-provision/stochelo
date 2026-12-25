@@ -1127,6 +1127,32 @@ def test_async_bulk_create_conversion_error(pg_aliases, backend, shape):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
+@pytest.mark.parametrize("server_binding", [True, False])
+@pytest.mark.parametrize("lookup", ["balance__range", "balance__in"])
+def test_async_wide_integer_lookups(pg_aliases, monkeypatch, backend, server_binding, lookup):
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            await accounts.acreate(code="pending", created_at=_base_dt(), balance=1)
+            for bound, error in ((2**31, DataError), (2**80, OverflowError)):
+                rows = accounts.filter(**{lookup: [1, bound]})
+                if server_binding:
+                    with pytest.raises(error):
+                        await rows.acount()
+                else:
+                    assert await rows.acount() == 1
+                assert await accounts.acount() == 1
+            assert not await accounts.filter(balance__range=(None, 2)).aexists()
+
+    reset_async_wire_telemetry()
+    asyncio.run(read())
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock"])
 @pytest.mark.parametrize("shape", ["one", "last", "mixed", "conflict"])
 @pytest.mark.parametrize("value", [2**31, "-2147483649", Decimal("2147483648.7")])

@@ -1911,6 +1911,20 @@ def test_integer_lookup_bounds(pg_read_env, sqlite_read_env, lookup, value):
             assert asyncio.run(read(alias, querysets)) == expected[pg_stock]
 
 
+@pytest.mark.parametrize("lookup", ["score__in", "score__range"])
+@pytest.mark.parametrize("value", [2**63, -(2**63) - 1])
+def test_sqlite_wide_integer_lookups(sqlite_read_env, lookup, value):
+    stock, native, _ = sqlite_read_env
+    kwargs = {lookup: [1, value]}
+    with pytest.raises(OverflowError) as expected:
+        CpiComment.objects.using(stock).filter(**kwargs).count()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            with pytest.raises(OverflowError) as actual:
+                CpiComment.objects.using(alias).filter(**kwargs).count()
+            assert str(actual.value) == str(expected.value)
+
+
 def test_impossible_integer_lookups_skip_postgres(pg_read_env):
     stock, native, _ = pg_read_env
     statements = []
