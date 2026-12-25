@@ -775,6 +775,46 @@ def _run_prefetch_equivalence_suite(alias: str, *, use_direct_driver: bool) -> d
         return res
 
 
+@pytest.mark.skipif(django.VERSION < (6, 1), reason="Django 6.1+ only")
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("lookup", ["authors", "tags", "clubs"])
+def test_prefetch_manager_inherits_parent_fetch_mode(request, aliases, lookup):
+    from django.core.exceptions import FieldFetchBlocked
+    from django.db.models.fetch_modes import FETCH_ONE, FETCH_RAISE
+
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def parents(alias):
+        if lookup == "authors":
+            qs = W16Publisher.objects.using(alias).filter(code="NP")
+        else:
+            qs = W16Author.objects.using(alias).filter(name="Ada")
+        return qs.fetch_mode(FETCH_RAISE).prefetch_related(lookup)
+
+    def check_children(parent, child):
+        cached = list(getattr(parent, lookup).all())
+        assert cached[0]._state.fetch_mode is FETCH_ONE
+        assert child._state.fetch_mode is FETCH_RAISE
+        with pytest.raises(FieldFetchBlocked):
+            getattr(child, "label" if lookup == "tags" else "name")
+
+    def scenario(alias):
+        parent = parents(alias).get()
+        child = getattr(parent, lookup).only("id").order_by("id").first()
+        check_children(parent, child)
+
+    async def async_scenario(alias):
+        parent = await parents(alias).aget()
+        child = await getattr(parent, lookup).only("id").order_by("id").afirst()
+        check_children(parent, child)
+
+    scenario(standard)
+    asyncio.run(async_scenario(standard))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario(native)
+        asyncio.run(async_scenario(native))
+
+
 @pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
 @pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
 def test_combined_queries_preserve_first_parent(request, aliases, operation):
