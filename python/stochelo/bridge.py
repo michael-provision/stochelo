@@ -2907,6 +2907,8 @@ def _replay_inner_ops_with_outer(
                 req_joins = {}
                 reason = None
             else:
+                if inner_schema.is_composite_pk and fields == ("pk",):
+                    fields = tuple(spec.attname for spec in inner_schema.pk_specs)
                 keys, items, req_joins, reason = build_native_select_fields(
                     inner_schema, fields, annotations, filtered_relations=filtered_relations
                 )
@@ -6700,6 +6702,7 @@ def _build_tuple_in_subquery_exists_filter(
     *,
     allowed_target_model: type[models.Model] | None = None,
     expected_to_cols: tuple[str, ...] | None = None,
+    outer: OuterRefContext | None = None,
 ) -> tuple[NativeFilter | None, str | None]:
     if isinstance(value, Subquery):
         if type(value) is not Subquery:
@@ -6735,13 +6738,23 @@ def _build_tuple_in_subquery_exists_filter(
         else:
             return None, "direct_query_access"
 
-    if getattr(inner_qs, "_native_has_outer_ref", False):
-        return None, "has_annotations_or_expressions"
-
     inner_plan: NativeQueryPlan | None = getattr(inner_qs, "_native_plan", None)
     inner_schema: ModelNativeSchema | None = getattr(inner_qs, "_native_schema", None)
     if inner_plan is None or inner_schema is None:
         return None, "has_annotations_or_expressions"
+
+    local_sub_dbs: set[str] = set()
+    if getattr(inner_qs, "_native_has_outer_ref", False):
+        if outer is None:
+            return None, "has_annotations_or_expressions"
+        inner_plan, inner_select_items, inner_joins, _, _, _, _, reason = (
+            _replay_inner_ops_with_outer(inner_qs, inner_schema, outer, subquery_dbs=local_sub_dbs)
+        )
+        if reason is not None or inner_plan is None or inner_select_items is None:
+            return None, reason or "has_annotations_or_expressions"
+    else:
+        inner_select_items = getattr(inner_qs, "_native_select_items", ())
+        inner_joins = getattr(inner_qs, "_native_joins", {})
 
     if (
         inner_plan.is_sliced()
@@ -6753,7 +6766,6 @@ def _build_tuple_in_subquery_exists_filter(
     ):
         return None, "has_annotations_or_expressions"
 
-    local_sub_dbs: set[str] = set()
     inner_db = getattr(inner_qs, "_db", None)
     if inner_db is not None:
         local_sub_dbs.add(inner_db)
@@ -6798,7 +6810,6 @@ def _build_tuple_in_subquery_exists_filter(
         else:
             return None, "has_annotations_or_expressions"
     else:
-        inner_select_items = getattr(inner_qs, "_native_select_items", ())
         if len(inner_select_items) != arity:
             return None, "has_annotations_or_expressions"
         for kind, payload in inner_select_items:
@@ -6815,7 +6826,7 @@ def _build_tuple_in_subquery_exists_filter(
                 rhs_entries.append((NativeExpr.col(col_name, col_jk), rk, t_sp.nullable))
             elif kind == "expr":
                 _, expr_meta = payload
-                if inner_qs._native_joins or (
+                if inner_joins or (
                     _DJANGO_61 and any(k == "col" for k, _ in inner_select_items)
                 ):
                     return None, "has_annotations_or_expressions"
@@ -6967,6 +6978,13 @@ def _build_composite_pk_filter_ext(
                 value,
                 under_negation,
                 subquery_dbs,
+                outer=OuterRefContext(
+                    schema=outer_schema,
+                    annotations=annotations,
+                    required_joins=required_joins,
+                    parent=outer_ctx,
+                    filtered_relations=_get_active_filtered_relations(None),
+                ),
             )
         if is_supported_in_iterable(value):
             mat_rows = list(value)
