@@ -1785,7 +1785,9 @@ def _patched_fetch_mode(self: QuerySet, fetch_mode: Any) -> QuerySet:
     return clone
 
 
-def _try_recover_clean_clone(qs: QuerySet) -> QuerySet | None:
+def _try_recover_clean_clone(
+    qs: QuerySet, *, allow_cached: bool = False
+) -> QuerySet | None:
     if (
         qs._native_plan is not None
         or (HAS_FETCH_MODES and not getattr(qs, "_cloning_enabled", True))
@@ -1797,7 +1799,7 @@ def _try_recover_clean_clone(qs: QuerySet) -> QuerySet | None:
         )
     ):
         return None
-    recovered = try_build_recovered_clone(qs, joins_mask=_MASK_JOINS)
+    recovered = try_build_recovered_clone(qs, joins_mask=_MASK_JOINS, allow_cached=allow_cached)
     if recovered is not None and type(qs) is not QuerySet:
         for name, value in qs.__dict__.items():
             if name not in _NATIVE_ATTRS:

@@ -17,7 +17,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import IntegrityError, connections, models, transaction
+from django.db import IntegrityError, NotSupportedError, connections, models, transaction
 from django.db.models import Avg, Count, F, Max, Min, Prefetch, Q, QuerySet, Sum
 from django.db.models.fields import related_descriptors
 from django.db.models.signals import post_delete, post_save, pre_delete, pre_save
@@ -933,6 +933,92 @@ def test_delete_uses_custom_clone_scope(pg_unified_alias):
             assert result[0] == 1
             assert not items.filter(pk=target.pk).exists()
             assert items.filter(pk=kept.pk).exists()
+
+
+@pytest.mark.parametrize("standard", [False, True])
+def test_aatomic_recovers_prebuilt_reads(pg_unified_alias, pg_standard_alias, standard):
+    alias = pg_standard_alias if standard else pg_unified_alias[0]
+    items = W15StandaloneItem.objects.using(alias)
+    prefix = f"prebuilt-{standard}-"
+    first, second, other = items.bulk_create(
+        [W15StandaloneItem(code=prefix + str(i), score=i) for i in range(3)]
+    )
+    query = items.filter(name=prefix).exclude(pk=other.pk).order_by("-score")
+    listed = query.all()
+    original = query._query
+    cached = items.all()
+    cached_rows = list(cached)
+    assert cached_rows
+    stale = query.all()
+    assert list(stale) == []
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            await W15StandaloneItem.objects.using(alias).filter(
+                pk__in=[first.pk, second.pk, other.pk]
+            ).aupdate(name=prefix)
+            assert await query.acount() == 2
+            assert await query.aexists()
+            assert await query.acontains(first)
+            assert not await query.acontains(other)
+            assert await query.aget(code=second.code) == second
+            assert await query.afirst() == second
+            assert await query.alast() == first
+            assert await query.aearliest("score") == first
+            assert await query.alatest("score") == second
+            assert await query.ain_bulk() == {first.pk: first, second.pk: second}
+            assert [obj async for obj in query.aiterator(chunk_size=1)] == [second, first]
+            assert query._result_cache is None
+            assert [obj async for obj in query] == [second, first]
+            assert await stochelo.alist(listed) == [second, first]
+            assert listed._result_cache == query._result_cache == [second, first]
+            assert query._query is original and query._native_plan is None
+            assert await stale.afirst() is None
+            assert await stale.alast() == first
+            assert await stale.acount() == 0
+            assert await stale.aaggregate(n=Count("pk")) == {"n": 2}
+            assert [obj async for obj in stale.aiterator()] == [second, first]
+            assert (await cached.aget(pk=first.pk)).name == prefix
+            assert cached._result_cache == cached_rows
+            assert stale._result_cache == []
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        asyncio.run(read())
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+def test_aatomic_rejects_unsafe_prebuilt_reads(pg_unified_alias):
+    alias, _ = pg_unified_alias
+    items = W15StandaloneItem.objects.using(alias)
+
+    class CustomCount(QuerySet):
+        def count(self):
+            return 123
+
+    class CustomClone(QuerySet):
+        def _clone(self):
+            return self.model.objects.using(self.db)
+
+    custom = CustomClone(W15StandaloneItem, using=alias)
+    custom.query.add_q(Q(pk=-1))
+    queries = [
+        items.extra(where=["1 = 0"]),
+        items[:1],
+        CustomCount(W15StandaloneItem, using=alias),
+        custom,
+    ]
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for query in queries:
+                with pytest.raises(NotSupportedError, match="aatomic"):
+                    await query.acount()
+                assert query._result_cache is None
+                assert query._native_plan is None
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
 
 
 def test_aatomic_resolves_callable_only_after_finding_locked_row(pg_unified_alias):

@@ -4284,6 +4284,27 @@ def _flush_async_deferred_filter(qs: QuerySet) -> None:
         has_non_shadow_query(qs)
 
 
+def _prepare_async_read(qs: QuerySet, method: str) -> QuerySet:
+    _flush_async_deferred_filter(qs)
+    if (
+        getattr(qs, "_native_plan", None) is not None
+        or getattr(qs, "_query", None) is None
+        or not _ACTIVE_ASYNC_TX.get()
+        or not _has_standard_qs_methods(qs, (method, "_clone"))
+    ):
+        return qs
+    tx = _get_active_async_tx(qs.db)
+    if tx is None or tx.vendor != "postgresql":
+        return qs
+
+    from stochelo.patch import _should_bypass_unprobed_read, _try_recover_clean_clone, is_installed
+
+    if not is_installed() or _should_bypass_unprobed_read():
+        return qs
+    recovered = _try_recover_clean_clone(qs, allow_cached=True)
+    return recovered if recovered is not None else qs
+
+
 async def _prepare_async_model_select_spec(
     *,
     model: type[models.Model],
@@ -6431,7 +6452,7 @@ async def try_async_wire_select(
             qs, comb_plan, defer_peers=iterator_peers is not None
         )
 
-    _flush_async_deferred_filter(qs)
+    qs = _prepare_async_read(qs, "_fetch_all")
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
@@ -6693,7 +6714,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
     if comb_plan is not None:
         return await _try_async_wire_combinator_count(qs, comb_plan)
 
-    _flush_async_deferred_filter(qs)
+    qs = _prepare_async_read(qs, "count")
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
@@ -6795,7 +6816,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
     if comb_plan is not None:
         return await _try_async_wire_combinator_exists(qs, comb_plan)
 
-    _flush_async_deferred_filter(qs)
+    qs = _prepare_async_read(qs, "exists")
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
@@ -6923,7 +6944,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
 async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs: Any) -> Any:
     if not _has_standard_read_methods(self, "get"):
         return await orig_aget(self, *args, **kwargs)
-    _flush_async_deferred_filter(self)
+    self = _prepare_async_read(self, "get")
     if _is_async_wire_active():
         comb_plan = getattr(self, "_native_combinator_plan", None)
         if comb_plan is not None:
@@ -7018,7 +7039,8 @@ def _async_first_last_preserves_ordering(qs: QuerySet) -> bool:
 async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
     if not _has_standard_read_methods(self, "first"):
         return await orig_afirst(self)
-    _flush_async_deferred_filter(self)
+    cache = self._result_cache
+    self = _prepare_async_read(self, "first")
     if _is_async_wire_active():
         preserves_order = _async_first_last_preserves_ordering(self)
         if getattr(self, "_native_combinator_plan", None) is not None:
@@ -7033,10 +7055,10 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
                 _validate_group_ordering(self, "first")
             if (
                 preserves_order
-                and self._result_cache is not None
+                and cache is not None
                 and (not self._prefetch_related_lookups or self._prefetch_done)
             ):
-                return self._result_cache[0] if self._result_cache else None
+                return cache[0] if cache else None
             qs = self if preserves_order else self.order_by("pk")
             ok, rows = await try_async_wire_select(qs[:1])
             if ok and rows is not None:
@@ -7047,7 +7069,7 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
 async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
     if not _has_standard_read_methods(self, "last"):
         return await orig_alast(self)
-    _flush_async_deferred_filter(self)
+    self = _prepare_async_read(self, "last")
     if _is_async_wire_active():
         preserves_order = _async_first_last_preserves_ordering(self)
         if getattr(self, "_native_combinator_plan", None) is not None:
@@ -7197,7 +7219,7 @@ async def patched_ain_bulk_impl(
     if not is_supported_native_vendor(conn_in_bulk) or conn_in_bulk.vendor != "postgresql":
         return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
 
-    _flush_async_deferred_filter(self)
+    self = _prepare_async_read(self, "in_bulk")
     plan = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     if plan is None or schema is None:
@@ -7350,7 +7372,7 @@ async def _patched_aearliest_or_alatest_impl(
     reverse: bool,
     *fields: Any,
 ) -> Any:
-    _flush_async_deferred_filter(self)
+    self = _prepare_async_read(self, method_name)
     if (
         _is_async_wire_active()
         and _has_standard_read_methods(self, method_name)
@@ -7422,7 +7444,7 @@ async def patched_acontains_impl(
         raise ValueError("QuerySet.contains() cannot be used on unsaved objects.")
     if self._result_cache is not None:
         return obj in self._result_cache
-    _flush_async_deferred_filter(self)
+    self = _prepare_async_read(self, "contains")
     if getattr(self, "_native_plan", None) is not None:
         if self._native_plan.is_sliced():
             raise TypeError("Cannot filter a query once a slice has been taken.")
@@ -7636,7 +7658,7 @@ async def patched_aaggregate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("custom_queryset_method")
         return await orig_aaggregate(self, *args, **kwargs)
 
-    _flush_async_deferred_filter(self)
+    self = _prepare_async_read(self, "aggregate")
     target, reason = await _resolve_async_pg_target(self)
     if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")

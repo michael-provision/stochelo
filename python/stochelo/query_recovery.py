@@ -242,7 +242,7 @@ def is_clean_unmodified_django_query(q: Any, model: type[models.Model]) -> bool:
             or base_entry.table_alias != table
         ):
             return False
-        if q.alias_refcount != {table: 1} or q.table_map != {table: [table]}:
+        if q.alias_refcount not in ({table: 0}, {table: 1}) or q.table_map != {table: [table]}:
             return False
 
     if q.is_empty():
@@ -512,7 +512,7 @@ def extract_recoverable_django_query(
                 or base_entry.table_alias != table
             ):
                 return None
-            if q.alias_refcount != {table: 1} or q.table_map != {table: [table]}:
+            if q.alias_refcount not in ({table: 0}, {table: 1}) or q.table_map != {table: [table]}:
                 return None
         schema = get_native_schema(model)
         if schema is None:
