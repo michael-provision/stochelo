@@ -825,25 +825,27 @@ def _extract_instance_params_any(
 
 def _extract_bulk_update_batches_rich(
     objs: list[Any],
-    pk_spec: FieldSpec,
+    pk_specs: tuple[FieldSpec, ...],
     field_specs: list[FieldSpec],
     effective_batch: int,
     conn: Any,
 ) -> list[tuple[Any, ...]] | None:
     batches: list[tuple[Any, ...]] = []
     total = len(objs)
-    pk_att = pk_spec.attname
     for start in range(0, total, effective_batch):
         chunk = objs[start : min(start + effective_batch, total)]
         pk_params: list[Any] = []
         for obj in chunk:
-            raw_pk = obj.__dict__.get(pk_att)
-            if raw_pk is None:
-                return None
-            ok, pk_p = _prep_upsert_write_scalar(pk_spec, raw_pk, conn)
-            if not ok:
-                return None
-            pk_params.append(pk_p)
+            key = []
+            for spec in pk_specs:
+                raw_pk = obj.__dict__.get(spec.attname)
+                if raw_pk is None:
+                    return None
+                ok, value = _prep_upsert_write_scalar(spec, raw_pk, conn)
+                if not ok:
+                    return None
+                key.append(value)
+            pk_params.append(key[0] if len(key) == 1 else tuple(key))
 
         params: list[Any] = []
         for spec in field_specs:
@@ -1346,10 +1348,14 @@ def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
                 setattr(obj, field_obj.name, rel_obj)
 
 
+def _bulk_update_row_width(pk_count: int, field_count: int) -> int:
+    return (pk_count + 1) * field_count + pk_count
+
+
 def _get_bulk_update_batch_size(
     conn: Any,
     size: int,
-    field_count: int,
+    row_width: int,
     where_param_count: int,
     *,
     async_wire: bool = False,
@@ -1364,7 +1370,7 @@ def _get_bulk_update_batch_size(
         limit = _PG_MAX_BIND_PARAMS if limit is None else min(limit, _PG_MAX_BIND_PARAMS)
     if limit is None:
         return size
-    return min(size, (limit - where_param_count) // (2 * field_count + 1))
+    return min(size, (limit - where_param_count) // row_width)
 
 
 def _regroup_bulk_updates(
@@ -1415,7 +1421,7 @@ def _regroup_bulk_updates(
 def _prepare_bulk_update_batches(
     conn: Any,
     objs: list[Any],
-    pk_spec: FieldSpec,
+    pk_specs: tuple[FieldSpec, ...],
     field_specs: list[FieldSpec],
     backend_batch_size: int,
     batch_size: int | None,
@@ -1426,15 +1432,17 @@ def _prepare_bulk_update_batches(
     async_tx: Any = None,
 ) -> list[tuple[Any, ...]] | None:
     size = min(batch_size, backend_batch_size) if batch_size else backend_batch_size
+    row_width = _bulk_update_row_width(len(pk_specs), len(field_specs))
     limit = _get_bulk_update_batch_size(
-        conn, size, len(field_specs), where_param_count, async_wire=async_wire
+        conn, size, row_width, where_param_count, async_wire=async_wire
     )
     if limit < 1:
         return None
 
     field_type_tags = [spec.fast_type_tag for spec in field_specs]
     batches = None
-    if pk_spec.fast_type_tag and all(field_type_tags):
+    pk_spec = pk_specs[0]
+    if len(pk_specs) == 1 and pk_spec.fast_type_tag and all(field_type_tags):
         batches = extract_bulk_update_batches(
             objs,
             pk_spec.attname,
@@ -1444,7 +1452,7 @@ def _prepare_bulk_update_batches(
             limit,
         )
     if batches is None:
-        batches = _extract_bulk_update_batches_rich(objs, pk_spec, field_specs, limit, conn)
+        batches = _extract_bulk_update_batches_rich(objs, pk_specs, field_specs, limit, conn)
     if (
         batches is not None
         and not where_is_empty
@@ -1453,8 +1461,12 @@ def _prepare_bulk_update_batches(
     ):
         for params in batches:
             count = len(params) // (2 * len(field_specs) + 1)
-            if pk_spec.is_fast_int:
-                validate_pg_integer_bindings(conn, pk_spec, params[-count:], async_tx=async_tx)
+            for index, spec in enumerate(pk_specs):
+                if spec.is_fast_int:
+                    keys = params[-count:]
+                    if len(pk_specs) > 1:
+                        keys = tuple(key[index] for key in keys)
+                    validate_pg_integer_bindings(conn, spec, keys, async_tx=async_tx)
             for i, spec in enumerate(field_specs):
                 if spec.is_fast_int:
                     start = 2 * i * count
@@ -1462,8 +1474,22 @@ def _prepare_bulk_update_batches(
                         conn, spec, params[start + 1 : start + 2 * count : 2], async_tx=async_tx
                     )
     if batches is not None and limit < min(size, len(objs)):
-        return _regroup_bulk_updates(batches, len(field_specs), size, limit)
+        batches = _regroup_bulk_updates(batches, len(field_specs), size, limit)
+    if batches is not None and len(pk_specs) > 1:
+        return [_expand_bulk_update_keys(params, len(field_specs)) for params in batches]
     return batches
+
+
+def _expand_bulk_update_keys(params: tuple[Any, ...], field_count: int) -> tuple[Any, ...]:
+    """Expand prepared tuple keys after duplicate handling and before binding."""
+    count = len(params) // (2 * field_count + 1)
+    expanded = []
+    for index in range(0, len(params) - count, 2):
+        expanded.extend(params[index])
+        expanded.append(params[index + 1])
+    for key in params[-count:]:
+        expanded.extend(key)
+    return tuple(expanded)
 
 
 def _compile_bulk_update_where(
@@ -1728,8 +1754,6 @@ def native_bulk_update(
         schema = get_native_schema(qs.model)
     if schema is None or schema.is_mti:
         return _fallback("model_inheritance_or_proxy")
-    if schema.is_composite_pk:
-        return _fallback("unsupported_write_option")
 
     if (
         plan is None
@@ -1748,10 +1772,9 @@ def native_bulk_update(
     ):
         return _fallback("direct_query_access")
 
-    if (
-        schema.pk_spec.fast_type_tag == 0
-        and not schema.pk_spec.is_rich
-        and not schema.pk_spec.is_custom_presave_ok
+    if any(
+        not (spec.fast_type_tag or spec.is_rich or spec.is_custom_presave_ok)
+        for spec in schema.pk_specs
     ):
         return _fallback("unsupported_filter_or_value")
 
@@ -1798,7 +1821,7 @@ def native_bulk_update(
 
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
     batches_params = _prepare_bulk_update_batches(
-        conn, objs_list, schema.pk_spec, field_specs, max_batch_size, batch_size, len(extra_where_params),
+        conn, objs_list, schema.pk_specs, field_specs, max_batch_size, batch_size, len(extra_where_params),
         where_is_empty=where_is_empty,
     )
     if batches_params is None:
@@ -1809,6 +1832,8 @@ def native_bulk_update(
         return 0
 
     field_columns = [spec.column for spec in field_specs]
+    extra_pk_cols = [spec.column for spec in schema.pk_specs[1:]] or None
+    row_width = _bulk_update_row_width(len(schema.pk_specs), len(field_specs))
     pg_cast = None
     if conn.vendor == "postgresql":
         pg_cast = [spec.field.cast_db_type(conn) for spec in field_specs]
@@ -1820,7 +1845,7 @@ def native_bulk_update(
     with transaction.atomic(using=db_alias, savepoint=False):
         with LazyCursor(conn) as lazy_cur:
             for batch_params in batches_params:
-                chunk_len = len(batch_params) // (2 * len(field_specs) + 1)
+                chunk_len = len(batch_params) // row_width
                 sql_str = sql_by_chunk_len.get(chunk_len)
                 if sql_str is None:
                     sql_str = compile_bulk_update(
@@ -1829,6 +1854,7 @@ def native_bulk_update(
                         field_columns,
                         chunk_len,
                         pg_cast,
+                        extra_pk_cols,
                     )
                     if extra_where_sql:
                         sql_str = f"{sql_str}{extra_where_sql}"

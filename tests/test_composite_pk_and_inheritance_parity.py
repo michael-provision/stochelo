@@ -8,6 +8,7 @@ unsupported lookups, and MTI/cascade deletes).
 
 import asyncio
 import os
+import sqlite3
 
 from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
@@ -25,7 +26,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldDoesNotExist, FieldError, ObjectDoesNotExist
-from django.db import ProgrammingError, connections, models, transaction
+from django.db import IntegrityError, ProgrammingError, connections, models, transaction
 from django.db.models.expressions import OutputFieldIsNoneError
 from django.db.models import Count, F, OuterRef, Subquery, Sum, Value
 import pytest
@@ -1473,6 +1474,104 @@ def test_composite_in_subquery_validation(request, fixture):
         )
 
     assert _assert_read_parity(valid_keys, stock, native) == (2, 2)
+
+
+@pytest.mark.parametrize("batch_size", [None, 2])
+def test_composite_bulk_update_parameter_limit(sqlite_read_env, batch_size):
+    stock, native, _ = sqlite_read_env
+
+    def update(alias):
+        rows = CpiComment.objects.using(alias)
+        changes = [
+            CpiComment(pk=(1, 1), text="first", score=101),
+            CpiComment(pk=(1, 2), text="second", score=102),
+            CpiComment(pk=("1", 1), text="repeat", score=103),
+            CpiComment(pk=(2, 4), text="filtered", score=104),
+        ]
+        with transaction.atomic(using=alias):
+            count = rows.filter(tenant_id=1).bulk_update(
+                changes, ["score", "text"], batch_size=batch_size
+            )
+            values = list(rows.order_by("id").values_list("score", "text"))
+            transaction.set_rollback(True, using=alias)
+        return count, values
+
+    expected = update(stock)
+    assert expected[0] == (2 if batch_size is None else 3)
+    assert expected[1][0] == ((101, "first") if batch_size is None else (103, "repeat"))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            conn = connections[alias]
+            conn.ensure_connection()
+            limit = sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
+            previous = conn.connection.setlimit(limit, 24)
+            try:
+                stochelo.reset_telemetry()
+                assert update(alias) == expected
+                assert stochelo.get_telemetry().fallback_executions == 0
+            finally:
+                conn.connection.setlimit(limit, previous)
+
+
+def test_composite_bulk_update_partial_failure(pg_read_env):
+    stock, native, _ = pg_read_env
+    original = list(CpiUser.objects.using(stock).order_by("pk").values_list("email", flat=True))
+
+    async def write(alias):
+        users = CpiUser.objects.using(alias)
+        changes = [
+            CpiUser(pk=(1, 1), email="must roll back"),
+            CpiUser(pk=(2, 1), email=None),
+        ]
+        with pytest.raises(IntegrityError):
+            await users.abulk_update(changes, ["email"], batch_size=1)
+        assert [user.email async for user in users.order_by("pk")] == original
+
+    asyncio.run(write(stock))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(write(alias))
+
+
+@pytest.mark.parametrize("batch_size", [None, 2])
+def test_composite_bulk_update_transaction(pg_read_env, batch_size):
+    stock, native, _ = pg_read_env
+
+    def changes():
+        return [
+            CpiUser(pk=(1, 1), email="new-a"),
+            CpiUser(pk=(2, 1), email="new-b"),
+            CpiUser(pk=(1, 1), email="again"),
+            CpiUser(pk=(1, 2), email="filtered"),
+        ]
+
+    rows = CpiUser.objects.using(stock)
+    original = list(rows.order_by("pk").values_list("email", flat=True))
+    with transaction.atomic(using=stock):
+        updated = rows.filter(id=1).bulk_update(changes(), ["email"], batch_size=batch_size)
+        expected = list(rows.order_by("pk").values_list("email", flat=True))
+        transaction.set_rollback(True, using=stock)
+    assert updated == (2 if batch_size is None else 3)
+    assert expected == ["new-a" if batch_size is None else "again", original[1], "new-b", original[3]]
+
+    class Rollback(Exception):
+        pass
+
+    async def write(alias):
+        users = CpiUser.objects.using(alias)
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                count = await users.filter(id=1).abulk_update(
+                    changes(), ["email"], batch_size=batch_size
+                )
+                assert count == updated
+                assert [user.email async for user in users.order_by("pk")] == expected
+                raise Rollback
+        assert [user.email async for user in users.order_by("pk")] == original
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(write(alias))
 
 
 @pytest.mark.parametrize("shape", ["model", "pk", "tenant", "member"])
