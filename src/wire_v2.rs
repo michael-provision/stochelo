@@ -6823,8 +6823,7 @@ mod py_wire_v2 {
                 stmt.clear_bindings();
                 bind_sqlite_params(py, stmt, adapted.as_ref().map(|row| row.as_any()).or(params))?;
 
-                let col_count = stmt.column_count();
-                if col_count == 0 {
+                if stmt.column_count() == 0 {
                     if kw.is_empty() && super::skip_empty_sql_statements(sql).is_empty() {
                         return Ok((PyList::empty(py), None, -1, None));
                     }
@@ -6837,16 +6836,18 @@ mod py_wire_v2 {
                     return Ok((PyList::empty(py), None, rowcount, Some(conn.last_insert_rowid())));
                 }
 
-                let col_meta: Vec<(String, Option<String>)> = stmt
-                    .columns()
-                    .into_iter()
-                    .map(|c| (c.name().to_owned(), c.decl_type().map(str::to_owned)))
-                    .collect();
-
+                let columns = |stmt: &rusqlite::Statement<'_>| {
+                    stmt.columns()
+                        .into_iter()
+                        .map(|c| (c.name().to_owned(), c.decl_type().map(str::to_owned)))
+                        .collect::<Vec<_>>()
+                };
+                let mut col_meta = None;
                 let out_rows = PyList::empty(py);
                 let mut rows = stmt.raw_query();
                 while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
-                    let tup_ptr = unsafe { ffi::PyTuple_New(col_count as isize) };
+                    let col_meta = col_meta.get_or_insert_with(|| columns(row.as_ref()));
+                    let tup_ptr = unsafe { ffi::PyTuple_New(col_meta.len() as isize) };
                     if tup_ptr.is_null() {
                         return Err(PyErr::fetch(py));
                     }
@@ -6870,6 +6871,7 @@ mod py_wire_v2 {
                     }
                 }
                 drop(rows);
+                let col_meta = col_meta.unwrap_or_else(|| columns(stmt));
                 let rowcount = if is_dml_keyword(kw) {
                     out_rows.len() as i64
                 } else {
