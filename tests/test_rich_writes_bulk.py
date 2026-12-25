@@ -585,7 +585,7 @@ def test_standard_django_fields_and_char_pk_rich_native():
 
 
 def test_scalar_coercion_numeric_string_and_char_int_uuid_native():
-    u = uuid.uuid4()
+    u = uuid.UUID("d85e2076-b67c-4ee7-8c3a-2bf5a2cc2475")
     with stochelo.patch_django():
         stochelo.reset_telemetry()
 
