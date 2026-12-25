@@ -4596,7 +4596,9 @@ def _try_fast_local_values_clone(
         e1 = single_map.get(f1)
         if e0 is None or e1 is None:
             return None
-        if named and (not e0[4] or not e1[4] or f0 == f1):
+        if f0 == f1 and iterable_class is not ValuesIterable:
+            return None
+        if named and (not e0[4] or not e1[4]):
             return None
         r0 = e0[1][0]
         r1 = e1[1][0]
@@ -4645,6 +4647,8 @@ def _try_fast_local_values_clone(
                     return None
                 col_refs_list_m.append(entry[1][0])
                 select_items_list_m.append(entry[2][0])
+        if iterable_class is ValuesListIterable and len(set(fields)) != n_fields:
+            return None
         keys = fields
         col_refs = tuple(col_refs_list_m)
         select_items = tuple(select_items_list_m)
@@ -4836,14 +4840,19 @@ def _patched_values_list(
         return fast
 
     has_agg = bool(self._native_has_agg_annotations)
-    if has_agg and any(hasattr(f, "resolve_expression") for f in fields):
+    has_expressions = any(hasattr(f, "resolve_expression") for f in fields)
+    repeated = not has_expressions and len(set(fields)) != len(fields)
+    if (has_agg and has_expressions) or (
+        repeated
+        and (has_agg or named or any(f not in self._native_schema._local_single_col_proj for f in fields))
+    ):
         clone = self._chain()
         _materialize_django_query(clone, "has_annotations_or_expressions")
         return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
 
     target_qs = self
     eff_fields = fields
-    if any(hasattr(f, "resolve_expression") for f in fields):
+    if has_expressions or repeated:
         if any(
             _expr_contains_aggregate(f) for f in fields if hasattr(f, "resolve_expression")
         ):
@@ -4899,11 +4908,6 @@ def _patched_values_list(
             annotations,
             filtered_relations=target_qs._native_filtered_relations,
         )
-
-    if tuple_packs and len(set(keys)) != len(keys):
-        clone = self._chain()
-        _materialize_django_query(clone, "has_annotations_or_expressions")
-        return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
 
     if named and (reason is None and keys is not None):
         if len(set(keys)) != len(keys) or any(
