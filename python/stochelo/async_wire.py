@@ -7980,15 +7980,63 @@ def _resolve_async_delete_edges(
     edges = graph.edges_by_parent[schema.model]
     for edge in edges:
         if (
+            edge.parent_target_spec is not schema.pk_spec
+            or type(edge.field) not in (models.ForeignKey, models.OneToOneField)
+        ):
+            return None
+        if active is not None and edge.action == "set_null":
+            continue
+        if (
             edge.action != "cascade"
             or (active is None and not edge.child_model._meta.auto_created)
             or edge.child_model not in graph.fast_deletable_leaves
-            or edge.parent_target_spec is not schema.pk_spec
-            or type(edge.field) not in (models.ForeignKey, models.OneToOneField)
             or _model_has_delete_signals(edge.child_model)
         ):
             return None
-    return edges or None
+    return tuple(sorted(edges, key=lambda edge: edge.action == "set_null")) or None
+
+
+async def _execute_async_related_delete(
+    target: _AsyncExecTarget,
+    schema: ModelNativeSchema,
+    edges: tuple[CascadeEdge, ...],
+    params: tuple[Any, ...],
+    *,
+    instance_sql: str | None = None,
+) -> tuple[int, dict[str, int]] | None:
+    qn = target.conn.ops.quote_name
+    chunk_size = 5000
+    chunks = [params[i : i + chunk_size] for i in range(0, len(params), chunk_size)]
+    statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
+    labels: list[str | None] = []
+    for edge in edges:
+        table = qn(edge.child_schema.table)
+        column = qn(edge.fk_col)
+        if edge.action == "set_null":
+            command = f"UPDATE {table} SET {column} = NULL"
+            label = None
+        else:
+            command = f"DELETE FROM {table}"
+            label = edge.child_model._meta.label
+        for chunk in chunks:
+            placeholders = ", ".join(["%s"] * len(chunk))
+            statements.append((f"{command} WHERE {column} IN ({placeholders})", chunk, None))
+            labels.append(label)
+    for chunk in chunks:
+        placeholders = ", ".join(["%s"] * len(chunk))
+        sql = instance_sql or (
+            f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN ({placeholders})"
+        )
+        statements.append((sql, chunk, None))
+        labels.append(schema.model._meta.label)
+    results = await _exec_atomic_write_batch(target, statements)
+    if results is None:
+        return None
+    counts: dict[str, int] = {}
+    for label, (count, _) in zip(labels, results):
+        if label is not None and count and count > 0:
+            counts[label] = counts.get(label, 0) + int(count)
+    return sum(counts.values()), counts
 
 
 async def patched_adelete_impl(
@@ -8108,45 +8156,13 @@ async def patched_adelete_impl(
         if resolved_del_pks is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
             return await orig_adelete(self)
-        qn = conn.ops.quote_name
-        chunk_size = 5000
-        statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
-        stmt_labels: list[str] = []
-        for start in range(0, len(resolved_del_pks), chunk_size):
-            chunk = resolved_del_pks[start : start + chunk_size]
-            placeholders = ", ".join(["%s"] * len(chunk))
-            for edge in delete_edges:
-                statements.append(
-                    (
-                        f"DELETE FROM {qn(edge.child_schema.table)} "
-                        f"WHERE {qn(edge.fk_col)} IN ({placeholders})",
-                        chunk,
-                        None,
-                    )
-                )
-                stmt_labels.append(edge.child_model._meta.label)
-            statements.append(
-                (
-                    f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN ({placeholders})",
-                    chunk,
-                    None,
-                )
-            )
-            stmt_labels.append(self.model._meta.label)
-        batch_res = await _exec_atomic_write_batch(target, statements)
-        if batch_res is None:
+        result = await _execute_async_related_delete(target, schema, delete_edges, resolved_del_pks)
+        if result is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
             return await orig_adelete(self)
-        counts: dict[str, int] = {}
-        total_deleted = 0
-        for label, res in zip(stmt_labels, batch_res):
-            n = int(res[0]) if res[0] and res[0] > 0 else 0
-            if n > 0:
-                counts[label] = counts.get(label, 0) + n
-                total_deleted += n
         source._result_cache = None
         _record_target_wire_execution(target)
-        return total_deleted, counts
+        return result
 
     if plan.has_joins():
         is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
@@ -10298,33 +10314,14 @@ async def patched_model_adelete_impl(
         return await _fb("non_primitive_or_converter")
 
     if delete_edges:
-        qn = conn.ops.quote_name
-        statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
-        stmt_labels: list[str] = []
-        for edge in delete_edges:
-            statements.append(
-                (
-                    f"DELETE FROM {qn(edge.child_schema.table)} WHERE {qn(edge.fk_col)} IN (%s)",
-                    resolved_params,
-                    None,
-                )
-            )
-            stmt_labels.append(edge.child_model._meta.label)
-        statements.append((sql_str, resolved_params, None))
-        stmt_labels.append(model._meta.label)
-        batch_res = await _exec_atomic_write_batch(target, statements)
-        if batch_res is None:
+        result = await _execute_async_related_delete(
+            target, schema, delete_edges, resolved_params, instance_sql=sql_str
+        )
+        if result is None:
             return await _fb("async_wire_exec_fallback")
-        counts: dict[str, int] = {}
-        total_deleted = 0
-        for label, res in zip(stmt_labels, batch_res):
-            n = int(res[0]) if res[0] and res[0] > 0 else 0
-            if n > 0:
-                counts[label] = counts.get(label, 0) + n
-                total_deleted += n
         setattr(self, model._meta.pk.attname, None)
         _record_target_wire_execution(target)
-        return total_deleted, counts
+        return result
 
     wire_res = await _target_exec_write(target, sql_str, resolved_params, False)
     if wire_res is None:
