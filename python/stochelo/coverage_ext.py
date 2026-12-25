@@ -3836,6 +3836,10 @@ def build_transform_chain_filter(
         elif isinstance(value, str):
             val_str = str(value)
         elif isinstance(value, uuid.UUID) or type(value) is int:
+            if terminal_lookup == "iexact":
+                return bridge._build_typed_iexact(
+                    cur_expr, value, guard_lhs_null=guard_lhs_null
+                ), None
             val_str = str(value)
         else:
             return None, "has_unsupported_lookup"
@@ -4060,6 +4064,8 @@ def build_json_path_filter(
         elif isinstance(value, str):
             val_str = str(value)
         elif isinstance(value, uuid.UUID) or type(value) is int:
+            if last == "iexact":
+                return None, "has_unsupported_lookup"
             val_str = str(value)
         else:
             return None, "has_unsupported_lookup"
@@ -5055,6 +5061,10 @@ def _build_expr_terminal_filter(
         elif isinstance(value, str):
             val_str = str(value)
         elif isinstance(value, uuid.UUID) or type(value) is int:
+            if terminal_lookup == "iexact":
+                return bridge._build_typed_iexact(
+                    lhs_expr, value, guard_lhs_null=guard_lhs_null
+                ), None
             val_str = str(value)
         else:
             return None, "has_unsupported_lookup"
