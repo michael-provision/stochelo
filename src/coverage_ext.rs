@@ -2625,7 +2625,7 @@ pub(crate) fn render_coverage_ext_expr(
                         }
                     },
                     DateSourceKind::Date => {
-                        out.push_str("(DATE_TRUNC(%s, ");
+                        out.push_str("DATE_TRUNC(%s, ");
                         params.push(SqlParam::Str(kind.as_sql_name().to_string()));
                         render_pg_tz_expr(
                             out,
@@ -2639,7 +2639,7 @@ pub(crate) fn render_coverage_ext_expr(
                             inner,
                             eff_tz,
                         );
-                        out.push_str("))::date");
+                        out.push(')');
                     }
                     DateSourceKind::Time | DateSourceKind::Duration => {
                         out.push_str("(DATE_TRUNC(%s, ");
@@ -7036,7 +7036,7 @@ mod tests {
         assert!(pg.sql.contains("STATEMENT_TIMESTAMP() AS \"now_ts\""));
         assert!(pg
             .sql
-            .contains("(DATE_TRUNC(%s, \"events\".\"d\"))::date AS \"ty\""));
+            .contains("DATE_TRUNC(%s, \"events\".\"d\") AS \"ty\""));
         assert!(pg
             .sql
             .contains("DATE_TRUNC(%s, \"events\".\"dt\", %s) AS \"tm\""));

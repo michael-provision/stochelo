@@ -1668,11 +1668,11 @@ def build_ext_scalar_expr(
         if hw and arg_meta.contains_agg:
             return None, "has_annotations_or_expressions"
         tz_params = _make_tz_params(expr_tzinfo) if source_kind == "datetime" else None
-        out_coerce: Any = (
-            ("trunc_datetime", expr_tzinfo)
-            if (source_kind == "datetime" and output_kind == "datetime" and settings.USE_TZ)
-            else output_kind
-        )
+        out_coerce: Any = output_kind
+        if output_kind == "date":
+            out_coerce = ("trunc_date", None)
+        elif output_kind == "datetime" and settings.USE_TZ:
+            out_coerce = ("trunc_datetime", expr_tzinfo)
         return (
             bridge.ScalarExprMeta(
                 native_expr=NativeExpr.date_trunc(

@@ -36,6 +36,7 @@ pub const COERCE_ARRAY: u8 = 16;
 pub const COERCE_RANGE: u8 = 17;
 pub const COERCE_HSTORE: u8 = 18;
 pub const COERCE_RANGE_NAIVE: u8 = 19;
+pub const COERCE_TRUNC_DATE: u8 = 20;
 pub const COERCE_DECIMAL_Q_BASE: u8 = 128;
 pub const COERCE_DECIMAL_Q_MAX_PLACES: u8 = 30;
 
@@ -3192,7 +3193,8 @@ pub mod py_wire {
         widen_pg_float4, WireError, WireParam, COERCE_ARRAY, COERCE_BOOL, COERCE_BYTES, COERCE_COUNT, COERCE_DATE,
         COERCE_DATETIME_NAIVE, COERCE_DATETIME_UTC, COERCE_DECIMAL, COERCE_DECIMAL_Q_MAX_PLACES,
         COERCE_DURATION, COERCE_FLOAT, COERCE_HSTORE, COERCE_INT, COERCE_JSON, COERCE_JSON_KEY,
-        COERCE_NONE, COERCE_RANGE, COERCE_RANGE_NAIVE, COERCE_STR, COERCE_TIME, COERCE_UUID,
+        COERCE_NONE, COERCE_RANGE, COERCE_RANGE_NAIVE, COERCE_STR, COERCE_TIME, COERCE_TRUNC_DATE,
+        COERCE_UUID,
         MICROS_PER_DAY, PG_EPOCH_UNIX_DAYS, lock_wire_pool,
     };
     use postgres::types::FromSql;
@@ -4177,7 +4179,10 @@ pub mod py_wire {
                     {
                         None => coerce_null_to_py(py, coercion, cache),
                         Some(raw) if raw.0.len() == 4 => match coercion {
-                            COERCE_NONE | COERCE_DATE => {
+                            COERCE_NONE
+                            | COERCE_DATE
+                            | COERCE_DATETIME_NAIVE
+                            | COERCE_DATETIME_UTC => {
                                 let days =
                                     i32::from_be_bytes([raw.0[0], raw.0[1], raw.0[2], raw.0[3]]);
                                 let (y, m, d) =
@@ -4212,6 +4217,20 @@ pub mod py_wire {
                         },
                         Some(_) => Err(WireError::CoercionFailed),
                     },
+                    PgType::TIMESTAMP | PgType::TIMESTAMPTZ if coercion == COERCE_TRUNC_DATE => {
+                        let raw = self
+                            .try_get::<_, Option<PgRawBytes>>(idx)
+                            .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                        let Some(raw) = raw else {
+                            return coerce_null_to_py(py, coercion, cache);
+                        };
+                        let us = i64::from_be_bytes(
+                            raw.0.try_into().map_err(|_| WireError::CoercionFailed)?,
+                        );
+                        let (y, m, d, ..) =
+                            pg_micros_to_ymdhmsu(us).ok_or(WireError::CoercionFailed)?;
+                        cache.date_from_ymd(py, y, m, d)
+                    }
                     PgType::TIMESTAMP => match self
                         .try_get::<_, Option<PgRawBytes>>(idx)
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?
