@@ -1064,6 +1064,49 @@ def test_aatomic_caught_integrity_error_preserves_outer_writes(pg_aliases):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("savepoint", [True, False])
+@pytest.mark.parametrize("force", [True, False])
+@pytest.mark.parametrize("pk", [None, 99])
+def test_aatomic_caught_save_error(pg_aliases, backend, savepoint, force, pk):
+    alias = pg_aliases[backend]
+    categories = AsyncTxCategory.objects.using(alias)
+    options = {"force_update": True} if force else {"update_fields": ["title"]}
+    error = ValueError if pk is None else AsyncTxCategory.NotUpdated
+
+    async def save():
+        async with stochelo.aatomic(using=alias):
+            await categories.acreate(slug="outer", title="before")
+            async with stochelo.aatomic(using=alias, savepoint=savepoint):
+                await categories.acreate(slug="inner", title="discard")
+                with pytest.raises(error):
+                    await AsyncTxCategory(pk=pk, title="missing").asave(using=alias, **options)
+                with pytest.raises(TransactionManagementError):
+                    await categories.acount()
+            if savepoint:
+                assert await categories.acount() == 1
+            else:
+                with pytest.raises(TransactionManagementError):
+                    await categories.acount()
+
+    asyncio.run(save())
+    assert list(categories.values_list("slug", flat=True)) == (["outer"] if savepoint else [])
+
+
+def test_caught_async_save_error_in_sync_transaction(pg_aliases):
+    alias = pg_aliases["uni"]
+    categories = AsyncTxCategory.objects.using(alias)
+    with transaction.atomic(using=alias):
+        categories.create(slug="before", title="discard")
+        missing = AsyncTxCategory(pk=99, title="missing")
+        with pytest.raises(AsyncTxCategory.NotUpdated) as error:
+            async_to_sync(missing.asave)(using=alias, force_update=True)
+        with pytest.raises(TransactionManagementError) as broken:
+            categories.count()
+        assert broken.value.__cause__ is error.value
+    assert not categories.exists()
+
+
 @pytest.mark.parametrize("savepoint", [True, False])
 def test_aatomic_caught_database_error_blocks_queries_until_rollback(pg_aliases, savepoint):
     alias = pg_aliases["uni"]
