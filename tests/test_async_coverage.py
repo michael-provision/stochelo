@@ -1020,6 +1020,8 @@ def test_async_iterator_prefetch_respects_chunks(pg_setup):
                 assert stochelo.get_async_wire_telemetry().async_prefetch_queries == 1
             first.author.bio = "edited in memory"
             second = await anext(stream)
+            with pytest.raises(StopAsyncIteration):
+                await anext(stream)
             assert books._result_cache is None
             return first.author is second.author, second.author.bio == first.author.bio
         finally:
