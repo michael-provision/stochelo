@@ -10,6 +10,7 @@ import time
 from asgiref.sync import async_to_sync, sync_to_async
 import django
 from django.conf import settings
+from django.core.exceptions import FieldDoesNotExist
 from postgres_test_database import POSTGRES_TEST_DATABASE
 
 if not settings.configured:
@@ -530,6 +531,55 @@ def test_aatomic_delete_checks_many_to_many_keys_before_writing(pg_aliases):
     asyncio.run(write())
     assert AsyncTxCategory.objects.using(alias).get(slug="prior").title == "before"
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("option", ["prefetch", "only"])
+def test_async_many_to_many_delete_validates_before_writes(pg_aliases, option):
+    alias = pg_aliases["uni"]
+
+    async def write():
+        rows = AsyncTxAccount.objects.using(alias)
+        account = await rows.acreate(code="keep", created_at=_base_dt())
+        tag = await AsyncTxTag.objects.using(alias).acreate(code="keep", label="keep")
+        await account.tags.aadd(tag)
+        if option == "prefetch":
+            with pytest.raises(AttributeError):
+                await rows.prefetch_related("missing").adelete()
+        else:
+            with pytest.raises(FieldDoesNotExist):
+                await rows.only("missing").adelete()
+        assert await rows.filter(pk=account.pk).aexists()
+        assert await account.tags.acount() == 1
+
+    asyncio.run(write())
+
+
+def test_async_delete_allows_plain_distinct(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def write():
+        rows = AsyncTxAccount.objects.using(alias)
+        account = await rows.acreate(code="one", created_at=_base_dt())
+        await rows.acreate(code="keep", created_at=_base_dt())
+        tags = AsyncTxTag.objects.using(alias)
+        await account.tags.aadd(
+            await tags.acreate(code="a", label="match"),
+            await tags.acreate(code="b", label="match"),
+        )
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(TypeError):
+                await rows.distinct("code").adelete()
+            empty = rows.filter(code="missing").prefetch_related("invalid")
+            assert await empty.adelete() == (0, {})
+            matched = rows.filter(tags__label="match").distinct().prefetch_related("tags")
+            deleted, counts = await matched.adelete()
+            assert deleted == 3
+            assert counts[AsyncTxAccount._meta.label] == 1
+        assert await rows.acount() == 1
+        assert (await rows.aget()).code == "keep"
+        assert await tags.acount() == 2
+
+    asyncio.run(write())
 
 
 def test_aatomic_warm_update_validates_values_on_the_pinned_connection(pg_aliases):

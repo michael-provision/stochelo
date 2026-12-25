@@ -7334,8 +7334,6 @@ async def patched_adelete_impl(
         raise TypeError("Cannot use 'limit' or 'offset' with delete().")
     if getattr(self, "_native_distinct_fields", ()):
         raise TypeError("Cannot call delete() after .distinct(*fields).")
-    if plan.is_distinct():
-        raise TypeError("Cannot call delete() after .distinct().")
     if self._fields is not None:
         raise TypeError("Cannot call delete() after .values() or .values_list()")
 
@@ -7372,34 +7370,52 @@ async def patched_adelete_impl(
         plan = plan.with_pg_legacy_uuid4()
 
     if m2m_edges:
-        pk_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
-        if pk_plan.is_known_empty():
-            self._result_cache = None
-            record_native_execution(empty_short_circuit=True)
-            _ASYNC_WIRE_TELEMETRY.record_execution()
-            record_external_wire_execution()
-            return 0, {}
-        is_empty, pk_sql, pk_params = pk_plan.compile_select("postgresql")
-        if is_empty:
-            self._result_cache = None
-            record_native_execution(empty_short_circuit=True)
-            _ASYNC_WIRE_TELEMETRY.record_execution()
-            record_external_wire_execution()
-            return 0, {}
-        resolved_pk_params = _resolve_wire_params(pk_params, conn)
-        if resolved_pk_params is None:
-            _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
-            return await orig_adelete(self)
-        pk_coercion = _resolve_wire_col_coercion_hybrid(schema, None, schema.pk_column, {}, conn)
-        if pk_coercion is None or pk_coercion[1] is not None:
-            _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
-            return await orig_adelete(self)
-        pk_vals = await _target_exec_values_list(
-            target, pk_sql, resolved_pk_params, bytes((pk_coercion[0],)), True
-        )
-        if pk_vals is None:
-            _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
-            return await orig_adelete(self)
+        if self._native_deferred[0]:
+            del_qs.query.get_select_mask()
+        if self._prefetch_related_lookups:
+            lookup = del_qs.order_by().select_related(None).prefetch_related(None)
+            lookup._native_for_update = None
+            ok, selected = await try_async_wire_select(lookup)
+            if not ok or selected is None:
+                return await orig_adelete(self)
+            if selected:
+                lookups = self._prefetch_related_lookups
+                ok, reason = _preflight_async_prefetch_lookups(self.model, schema, lookups)
+                if ok:
+                    ok, reason = await _run_async_prefetch_related(selected, lookups, db_alias, target)
+                if not ok:
+                    _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "prefetch_related")
+                    return await orig_adelete(self)
+            pk_vals = [obj.pk for obj in selected]
+        else:
+            pk_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
+            if pk_plan.is_known_empty():
+                self._result_cache = None
+                record_native_execution(empty_short_circuit=True)
+                _ASYNC_WIRE_TELEMETRY.record_execution()
+                record_external_wire_execution()
+                return 0, {}
+            is_empty, pk_sql, pk_params = pk_plan.compile_select("postgresql")
+            if is_empty:
+                self._result_cache = None
+                record_native_execution(empty_short_circuit=True)
+                _ASYNC_WIRE_TELEMETRY.record_execution()
+                record_external_wire_execution()
+                return 0, {}
+            resolved_pk_params = _resolve_wire_params(pk_params, conn)
+            if resolved_pk_params is None:
+                _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+                return await orig_adelete(self)
+            pk_coercion = _resolve_wire_col_coercion_hybrid(schema, None, schema.pk_column, {}, conn)
+            if pk_coercion is None or pk_coercion[1] is not None:
+                _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+                return await orig_adelete(self)
+            pk_vals = await _target_exec_values_list(
+                target, pk_sql, resolved_pk_params, bytes((pk_coercion[0],)), True
+            )
+            if pk_vals is None:
+                _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
+                return await orig_adelete(self)
         if not pk_vals:
             self._result_cache = None
             _record_target_wire_execution(target)

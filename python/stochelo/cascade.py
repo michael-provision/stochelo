@@ -30,6 +30,7 @@ from django.utils import timezone
 from stochelo._native import NativeQueryPlan, hydrate_models
 from stochelo.bridge import apply_row_converters, resolve_db_params
 from stochelo.schema import (
+    DEFAULT_FETCH_MODE,
     DELETION_SKIP_COLLECTION,
     FieldSpec,
     ModelNativeSchema,
@@ -1594,6 +1595,17 @@ def try_native_cascade_delete(
 
     signal_models = {m for m in graph.visited_models if _model_has_delete_signals(m)}
     root_needs_instances = schema.model in signal_models
+    if qs._prefetch_related_lookups or (
+        root_needs_instances
+        and (
+            qs._native_deferred[0]
+            or qs._known_related_objects
+            or getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE) is not DEFAULT_FETCH_MODE
+        )
+    ):
+        return False, None, "cascade_queryset_loading"
+    if qs._native_deferred[0]:
+        del_qs.query.get_select_mask()
 
     if root_needs_instances:
         root_plan = plan.with_order_by([]).with_select_columns(list(schema.select_refs))
