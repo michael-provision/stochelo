@@ -777,6 +777,76 @@ def _run_prefetch_equivalence_suite(alias: str, *, use_direct_driver: bool) -> d
 
 @pytest.mark.skipif(django.VERSION < (6, 1), reason="Django 6.1+ only")
 @pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+def test_prefetch_reads_parent_key_before_validating_child(request, aliases):
+    from django.core.exceptions import FieldError, FieldFetchBlocked
+    from django.db.models.fetch_modes import FETCH_RAISE
+
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def scenario(alias):
+        authors = W16Author.objects.using(alias).defer("home_pub").select_related("home_pub")
+        qs = W16Publisher.objects.using(alias).filter(code="NP").fetch_mode(FETCH_RAISE)
+        qs = qs.prefetch_related(Prefetch("coded_authors", queryset=authors))
+        with pytest.raises(FieldFetchBlocked):
+            qs.defer("code").get()
+        with pytest.raises(FieldError):
+            qs.get()
+
+    scenario(standard)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario(native)
+
+
+@pytest.mark.skipif(django.VERSION < (6, 1), reason="Django 6.1+ only")
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("lookup", ["authors", "pub_by_code", "profile"])
+def test_prefetch_respects_blocked_link_fields(request, aliases, lookup):
+    from django.core.exceptions import FieldFetchBlocked
+    from django.db.models.fetch_modes import FETCH_RAISE
+
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def parents(alias, *, selected=False, empty=False):
+        if lookup == "authors":
+            qs = W16Publisher.objects.using(alias).filter(code="NP").prefetch_related("writers")
+            target, key = W16Author, "home_pub"
+        else:
+            qs = W16Author.objects.using(alias).filter(name="Ada")
+            if lookup == "profile":
+                target, key = W16Profile, "author"
+            else:
+                target, key = W16Publisher, "code"
+        child = target.objects.using(alias).fetch_mode(FETCH_RAISE)
+        if not selected:
+            child = child.defer(key)
+        if empty:
+            child = child.filter(pk__lt=0)
+        return qs.prefetch_related(Prefetch(lookup, queryset=child, to_attr="selected"))
+
+    def read(row):
+        return row.selected[0] if lookup == "authors" else row.selected
+
+    def scenario(alias):
+        with pytest.raises(FieldFetchBlocked):
+            parents(alias).get()
+        assert read(parents(alias, selected=True).get()).pk
+        assert not parents(alias, empty=True).get().selected
+
+    async def async_scenario(alias):
+        with pytest.raises(FieldFetchBlocked):
+            await parents(alias).aget()
+        assert read(await parents(alias, selected=True).aget()).pk
+        assert not (await parents(alias, empty=True).aget()).selected
+
+    scenario(standard)
+    asyncio.run(async_scenario(standard))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario(native)
+        asyncio.run(async_scenario(native))
+
+
+@pytest.mark.skipif(django.VERSION < (6, 1), reason="Django 6.1+ only")
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
 @pytest.mark.parametrize("lookup", ["authors", "tags", "clubs"])
 def test_prefetch_manager_inherits_parent_fetch_mode(request, aliases, lookup):
     from django.core.exceptions import FieldFetchBlocked

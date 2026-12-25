@@ -2,6 +2,7 @@ import copy
 import sys
 from typing import Any
 
+from django.core.exceptions import FieldError
 from django.db import connections, models, router
 from django.db.models import Model, sql
 from django.db.models.base import ModelState
@@ -282,17 +283,25 @@ def _is_compatible_custom_qs(
     if is_deferred_active:
         if not allow_deferred:
             return False
-        ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
-            target_schema,
-            deferred,
-            select_related_keys,
-            joins_by_key,
-        )
+        try:
+            ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
+                target_schema,
+                deferred,
+                select_related_keys,
+                joins_by_key,
+            )
+        except FieldError:
+            return False
         if not ok_def or base_specs is None or rel_specs_by_key is None:
             return False
         if required_attname is not None and not any(
             s.attname == required_attname for s in base_specs
         ):
+            if HAS_FETCH_MODES:
+                from django.db.models.fetch_modes import FETCH_RAISE
+
+                if qs._fetch_mode is FETCH_RAISE:
+                    return False
             aug_deferred = _augment_deferred_for_required_attname(
                 target_schema, deferred, required_attname
             )
