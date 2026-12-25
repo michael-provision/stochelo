@@ -1044,6 +1044,63 @@ def test_async_post_slice_annotations(pg_unified_db, shape):
         assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("shape", ["group", "double", "explicit", "related", "partial"])
+def test_async_reverse_grouping(pg_unified_db, shape):
+    native, stock = pg_unified_db
+
+    def project(alias):
+        rows = W9Item.objects.using(alias)
+        if shape == "partial":
+            return rows.values("priority").annotate(n=Count("id")).reverse()
+        if shape == "related":
+            return rows.annotate(n=Count("children")).reverse().values("id", "n")
+        grouped = rows.values("id").annotate(n=Count("children")).reverse()
+        if shape == "double":
+            return grouped.reverse()
+        if shape == "explicit":
+            return grouped.order_by("id")
+        return grouped
+
+    expected = list(project(stock).order_by("id"))
+    project_count = project(stock).count()
+    if shape != "partial":
+        first = project(stock).first()
+        last = project(stock).last()
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            rows = project(alias)
+            assert await rows.acount() == project_count
+            assert [obj async for obj in rows.order_by("id")] == expected
+            if shape == "partial":
+                with pytest.raises(TypeError, match="unordered queryset"):
+                    await rows.afirst()
+            else:
+                assert await rows.afirst() == first
+                assert await rows.alast() == last
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        for alias in (stock, native):
+            asyncio.run(read(alias))
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("project_first", [False, True])
+def test_sqlite_reverse_grouped_count(sqlite_db, project_first):
+    def rows():
+        grouped = W9Item.objects.using(sqlite_db).values("priority").annotate(n=Count("id"))
+        if project_first:
+            return grouped.values("n").reverse()
+        return grouped.reverse().values("n")
+
+    expected = len(list(rows()))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert rows().count() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
 def test_w9p29_post_slice_annotate_sqlite(sqlite_db):
     _run_post_slice_annotate_suite(sqlite_db, use_direct_driver=False)
 

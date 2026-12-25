@@ -4611,12 +4611,9 @@ def _patched_reverse(self: QuerySet) -> QuerySet:
             TypeError("Cannot reverse a query once a slice has been taken.")
         )
 
-    if plan.has_group_by() and not self._native_order_explicit:
-        clone = self._chain()
-        _materialize_django_query(clone, "has_annotations_or_expressions")
-        return _ORIG_METHODS["reverse"](clone)
-
-    if schema.has_unsupported_default_ordering and not self._native_order_explicit:
+    if not self._native_order_explicit and (
+        schema.has_unsupported_default_ordering or (schema.is_composite_pk and plan.has_group_by())
+    ):
         clone = self._chain()
         _materialize_django_query(clone, "has_annotations_or_expressions")
         return _ORIG_METHODS["reverse"](clone)
