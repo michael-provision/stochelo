@@ -516,6 +516,13 @@ class DeferredIExact:
 
 
 @dataclass(frozen=True)
+class DeferredYearBound:
+    year: int
+    iso_year: bool
+    index: int
+
+
+@dataclass(frozen=True)
 class DeferredTzParam:
     tzinfo: Any
     role: str
@@ -561,12 +568,18 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
     has_deferred = False
     for p in params:
         tp = type(p)
-        if tp is DeferredDbPrep or tp is DeferredTzParam or tp is DeferredIExact:
+        if (
+            tp is DeferredDbPrep
+            or tp is DeferredTzParam
+            or tp is DeferredIExact
+            or tp is DeferredYearBound
+        ):
             has_deferred = True
             break
     if not has_deferred:
         return params
     out: list[Any] = []
+    year_bounds = None
     for p in params:
         tp = type(p)
         if tp is DeferredDbPrep:
@@ -590,6 +603,13 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
         elif tp is DeferredIExact:
             value, = resolve_db_params((p.value,), conn)
             out.append(conn.ops.prep_for_iexact_query(value))
+        elif tp is DeferredYearBound:
+            if year_bounds is None:
+                year_bounds = {}
+            key = (p.year, p.iso_year)
+            if key not in year_bounds:
+                year_bounds[key] = conn.ops.year_lookup_bounds_for_datetime_field(*key)
+            out.append(year_bounds[key][p.index])
         elif tp is DeferredTzParam:
             if p.role == "sqlite_conn_tz":
                 out.append(conn.timezone_name)

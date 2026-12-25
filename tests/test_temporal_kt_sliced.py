@@ -1165,6 +1165,44 @@ def _run_tzinfo_trunc_extract_suite(stock_alias: str, test_alias: str, *, is_uni
             list(W14Schedule.objects.using(test_alias).annotate(x=ExtractHour("day_start", tzinfo=melb)))
 
 
+@pytest.mark.parametrize("env", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("lookup", ["year", "iso_year"])
+def test_year_bounds_follow_execution_timezone(env, lookup, request):
+    standard, native = request.getfixturevalue(env)
+
+    def boundary(year):
+        if lookup == "iso_year":
+            start = datetime.datetime.fromisocalendar(year, 1, 1)
+        else:
+            start = datetime.datetime(year, 1, 1)
+        return start.replace(hour=2, tzinfo=datetime.timezone.utc)
+
+    def scenario(alias):
+        _clear_tables(alias)
+        rows = W14Schedule.objects.using(alias)
+        rows.bulk_create(
+            [
+                W14Schedule(label="early", start=boundary(2021)),
+                W14Schedule(label="late", start=boundary(2022)),
+            ]
+        )
+        with timezone.override("UTC"):
+            selected = rows.filter(**{f"start__{lookup}": 2021})
+            assert list(selected.values_list("label", flat=True)) == ["early"]
+        with timezone.override("America/Toronto"):
+            assert list(selected.values_list("label", flat=True)) == ["late"]
+            both = rows.filter(start__year=2021, start__iso_year=2021)
+            assert list(both.values_list("label", flat=True)) == (["late"] if lookup == "year" else [])
+            assert selected.update(factor_int=1) == 1
+            assert rows.get(factor_int=1).label == "late"
+            assert selected.delete()[0] == 1
+            assert rows.get().label == "early"
+
+    scenario(standard)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        scenario(native)
+
+
 def test_trunc_extract_tzinfo_sqlite(sqlite_aliases):
     stock_alias, uni_alias = sqlite_aliases
     _run_tzinfo_trunc_extract_suite(stock_alias, stock_alias, is_unified=False)
