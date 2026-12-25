@@ -667,15 +667,6 @@ def _make_tz_params(tzinfo: Any) -> tuple[Any, Any, Any] | None:
     )
 
 
-def _is_datetime_tz_safe() -> bool:
-    if not settings.USE_TZ:
-        return True
-    return (
-        getattr(settings, "TIME_ZONE", None) == "UTC"
-        and timezone.get_current_timezone_name() == "UTC"
-    )
-
-
 def _is_generic_standard_func(expr: Any) -> bool:
     if not isinstance(expr, Func) or isinstance(expr, (Aggregate, Window)):
         return False
@@ -3676,7 +3667,7 @@ def build_transform_chain_filter(
     # on DateField / DateTimeField `year` and `iso_year` transforms.
     if (
         spec is not None
-        and (spec.is_date or _is_datetime_tz_safe())
+        and (spec.is_date or spec.is_datetime)
         and len(tf_chain) == 1
         and last_tf in (ExtractYear, ExtractIsoYear)
         and terminal_lookup in ("exact", "gt", "gte", "lt", "lte")
@@ -3686,8 +3677,8 @@ def build_transform_chain_filter(
         max_year = 9998 if is_iso else 9999
         if not (1 <= value <= max_year):
             return None, "has_unsupported_lookup"
-        target = spec.field.target_field if spec.is_foreign_key else spec.field
         if spec.is_date:
+            target = spec.field.target_field if spec.is_foreign_key else spec.field
             if is_iso:
                 start_d = datetime.date.fromisocalendar(value, 1, 1)
                 finish_d = datetime.date.fromisocalendar(value + 1, 1, 1) - datetime.timedelta(days=1)
@@ -3697,20 +3688,8 @@ def build_transform_chain_filter(
             start_v = bridge.DeferredDbPrep(target, start_d, terminal_lookup)
             finish_v = bridge.DeferredDbPrep(target, finish_d, terminal_lookup)
         else:
-            tz = datetime.timezone.utc if settings.USE_TZ else None
-            if is_iso:
-                start_dt = datetime.datetime.fromisocalendar(value, 1, 1)
-                finish_dt = datetime.datetime.fromisocalendar(value + 1, 1, 1) - datetime.timedelta(
-                    microseconds=1
-                )
-                if tz is not None:
-                    start_dt = start_dt.replace(tzinfo=tz)
-                    finish_dt = finish_dt.replace(tzinfo=tz)
-            else:
-                start_dt = datetime.datetime(value, 1, 1, 0, 0, 0, tzinfo=tz)
-                finish_dt = datetime.datetime(value, 12, 31, 23, 59, 59, 999999, tzinfo=tz)
-            start_v = bridge.DeferredDbPrep(target, start_dt, terminal_lookup)
-            finish_v = bridge.DeferredDbPrep(target, finish_dt, terminal_lookup)
+            start_v = bridge.DeferredYearBound(value, is_iso, 0)
+            finish_v = bridge.DeferredYearBound(value, is_iso, 1)
         if terminal_lookup == "exact":
             return NativeFilter.atom(spec.column, "range", (start_v, finish_v), join_key), None
         if terminal_lookup == "gt":
