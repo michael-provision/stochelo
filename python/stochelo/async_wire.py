@@ -232,7 +232,7 @@ from stochelo.wire import (
     is_direct_driver_enabled,
     is_supported_native_vendor,
     record_external_wire_execution,
-    resolve_pg_dsn,
+    resolve_pg_pool_dsn,
     resolve_pg_prepare_threshold,
 )
 
@@ -1160,7 +1160,7 @@ class AsyncAtomic:
             )
             return tx_state
 
-        dsn, dsn_err = resolve_pg_dsn(conn.settings_dict)
+        dsn, dsn_err = resolve_pg_pool_dsn(conn)
         if dsn_err is not None or dsn is None:
             raise NotSupportedError(
                 f"stochelo.aatomic() cannot resolve PostgreSQL DSN: {dsn_err or 'unavailable'}"
@@ -3843,7 +3843,7 @@ async def _resolve_async_pg_target_for_db(
     if obs_err is not None or obs is None:
         return None, obs_err or "guard_rejected"
 
-    dsn, err = resolve_pg_dsn(conn.settings_dict)
+    dsn, err = resolve_pg_pool_dsn(conn)
     if err is not None or dsn is None:
         return None, err or "dsn_unavailable"
 

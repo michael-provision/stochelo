@@ -1253,6 +1253,44 @@ def test_truncated_date_preserves_sql_type_in_expressions(env, source, request):
             assert scenario(native) == expected
 
 
+@pytest.mark.parametrize("engine", ["django.db.backends.postgresql", "stochelo.backends.postgresql"])
+@pytest.mark.parametrize("mode", ["sync", "async", "atomic"])
+def test_direct_queries_use_each_database_timezone(pg_aliases, engine, mode):
+    standard, _ = pg_aliases
+    _seed_tz_data(standard)
+    local = "w14_pg_local"
+    _register_alias(local, {**_pg_cfg(engine), "TIME_ZONE": "Asia/Kathmandu"})
+
+    def dates(alias):
+        return (
+            W14Schedule.objects.using(alias)
+            .annotate(
+                day=Cast("start", DateField()),
+                year=TruncYear(TruncHour("start")),
+            )
+            .order_by("id")
+            .values_list("day", "year")
+        )
+
+    async def read(alias):
+        if mode == "atomic":
+            async with stochelo.aatomic(using=alias):
+                return [day async for day in dates(alias)]
+        return [day async for day in dates(alias)]
+
+    try:
+        expected = {alias: list(dates(alias)) for alias in (standard, local)}
+        assert expected[standard] != expected[local]
+        with stochelo.patch_django(), stochelo.direct_driver():
+            for alias in (standard, local, standard, local):
+                rows = list(dates(alias)) if mode == "sync" else asyncio.run(read(alias))
+                _assert_equal(rows, expected[alias])
+    finally:
+        connections[local].close()
+        del connections[local]
+        connections.databases.pop(local, None)
+
+
 def test_truncated_date_in_async_aggregates(pg_aliases):
     standard, native = pg_aliases
     _seed_tz_data(standard)
