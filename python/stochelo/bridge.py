@@ -6671,45 +6671,19 @@ def _build_lex_tuple_expr_cmp(
     lhs_exprs: list[NativeExpr],
     lookup_name: str,
     rhs_exprs: list[NativeExpr],
-    rhs_nullables: list[bool],
 ) -> NativeFilter:
-    if lookup_name == "exact":
-        combined = NativeFilter.expr_cmp(
-            lhs_exprs[0], "exact", rhs_exprs[0], guard_lhs_null=True, guard_rhs_null=rhs_nullables[0]
+    def component(index: int, op: str) -> NativeFilter:
+        return NativeFilter.expr_cmp(
+            lhs_exprs[index], op, rhs_exprs[index], guard_lhs_null=False, guard_rhs_null=False
         )
-        for l_e, r_e, r_n in zip(lhs_exprs[1:], rhs_exprs[1:], rhs_nullables[1:]):
-            combined = NativeFilter.combine_and(
-                combined,
-                NativeFilter.expr_cmp(l_e, "exact", r_e, guard_lhs_null=True, guard_rhs_null=r_n),
-            )
-        return combined
 
+    result = component(-1, lookup_name)
     strict_op = "gt" if lookup_name in ("gt", "gte") else "lt"
-    branches: list[NativeFilter] = []
-    arity = len(lhs_exprs)
-    for idx in range(arity):
-        tail_op = lookup_name if idx == arity - 1 else strict_op
-        term = NativeFilter.expr_cmp(
-            lhs_exprs[idx],
-            tail_op,
-            rhs_exprs[idx],
-            guard_lhs_null=True,
-            guard_rhs_null=rhs_nullables[idx],
-        )
-        for p_idx in range(idx - 1, -1, -1):
-            eq_part = NativeFilter.expr_cmp(
-                lhs_exprs[p_idx],
-                "exact",
-                rhs_exprs[p_idx],
-                guard_lhs_null=True,
-                guard_rhs_null=rhs_nullables[p_idx],
-            )
-            term = NativeFilter.combine_and(eq_part, term)
-        branches.append(term)
-    out = branches[0]
-    for br in branches[1:]:
-        out = NativeFilter.combine_or(out, br)
-    return out
+    for index in range(len(lhs_exprs) - 2, -1, -1):
+        result = NativeFilter.combine_and(component(index, "exact"), result)
+        if lookup_name != "exact":
+            result = NativeFilter.combine_or(component(index, strict_op), result)
+    return result
 
 
 def _build_tuple_in_subquery_exists_filter(
@@ -6914,15 +6888,13 @@ def _build_composite_pk_filter_ext(
             ):
                 lhs_exprs = [NativeExpr.col(col, jk) for jk, col in cols]
                 rhs_exprs: list[NativeExpr] = []
-                rhs_nulls: list[bool] = []
                 for l_sp, o_sp in zip(pk_specs, cur_outer.schema.pk_specs):
                     l_k = _field_value_kind(l_sp)
                     o_k = _field_value_kind(o_sp)
                     if l_k == "other" or o_k == "other" or not _kinds_comparable(l_k, o_k):
                         return None, "has_unsupported_lookup"
                     rhs_exprs.append(NativeExpr.outer_col(o_sp.column, o_sp.parent_join_key, depth))
-                    rhs_nulls.append(o_sp.nullable)
-                return _build_lex_tuple_expr_cmp(lhs_exprs, lookup_name, rhs_exprs, rhs_nulls), None
+                return _build_lex_tuple_expr_cmp(lhs_exprs, lookup_name, rhs_exprs), None
             return None, "has_unsupported_lookup"
 
         if (
@@ -6932,7 +6904,6 @@ def _build_composite_pk_filter_ext(
         ):
             lhs_exprs = [NativeExpr.col(col, jk) for jk, col in cols]
             rhs_exprs = []
-            rhs_nulls = []
             for sp, raw_el in zip(pk_specs, value):
                 l_k = _field_value_kind(sp)
                 if l_k == "other":
@@ -6958,7 +6929,6 @@ def _build_composite_pk_filter_ext(
                     ):
                         return None, el_reason or "has_annotations_or_expressions"
                     rhs_exprs.append(el_meta.native_expr)
-                    rhs_nulls.append(_rhs_needs_null_guard(el_meta))
                 else:
                     if raw_el is None:
                         return None, "has_unsupported_lookup"
@@ -6969,8 +6939,7 @@ def _build_composite_pk_filter_ext(
                     if l_k == "decimal":
                         lit_e = NativeExpr.cast_numeric(lit_e)
                     rhs_exprs.append(lit_e)
-                    rhs_nulls.append(False)
-            return _build_lex_tuple_expr_cmp(lhs_exprs, lookup_name, rhs_exprs, rhs_nulls), None
+            return _build_lex_tuple_expr_cmp(lhs_exprs, lookup_name, rhs_exprs), None
 
     if lookup_name == "in":
         if isinstance(value, (QuerySet, Subquery)):
@@ -6998,7 +6967,6 @@ def _build_composite_pk_filter_ext(
                     if not isinstance(row, (tuple, list)) or len(row) != arity:
                         return None, "has_unsupported_lookup"
                     r_exprs: list[NativeExpr] = []
-                    r_nulls: list[bool] = []
                     row_has_none = False
                     for sp, raw_el in zip(pk_specs, row):
                         l_k = _field_value_kind(sp)
@@ -7028,7 +6996,6 @@ def _build_composite_pk_filter_ext(
                             ):
                                 return None, el_reason or "has_annotations_or_expressions"
                             r_exprs.append(el_meta.native_expr)
-                            r_nulls.append(_rhs_needs_null_guard(el_meta))
                         else:
                             ok_v, pv = _prep_scalar_value(sp, raw_el, "in")
                             if not ok_v:
@@ -7037,10 +7004,9 @@ def _build_composite_pk_filter_ext(
                             if l_k == "decimal":
                                 lit_e = NativeExpr.cast_numeric(lit_e)
                             r_exprs.append(lit_e)
-                            r_nulls.append(False)
                     if not row_has_none:
                         row_filters.append(
-                            _build_lex_tuple_expr_cmp(lhs_exprs, "exact", r_exprs, r_nulls)
+                            _build_lex_tuple_expr_cmp(lhs_exprs, "exact", r_exprs)
                         )
                 if not row_filters:
                     return NativeFilter.always_false(), None
