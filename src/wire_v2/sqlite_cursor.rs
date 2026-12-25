@@ -1,13 +1,27 @@
-use rusqlite::{CachedStatement, Connection, Rows};
+use rusqlite::{CachedStatement, Connection, Rows, Statement};
 use self_cell::{MutBorrow, self_cell};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::rc::Rc;
 
+enum Prepared<'db> {
+    Cached(CachedStatement<'db>),
+    Uncached(Statement<'db>),
+}
+
+impl<'db> Prepared<'db> {
+    fn statement(&mut self) -> &mut Statement<'db> {
+        match self {
+            Self::Cached(stmt) => stmt,
+            Self::Uncached(stmt) => stmt,
+        }
+    }
+}
+
 self_cell!(
     struct ActiveRows<'db> {
-        owner: MutBorrow<CachedStatement<'db>>,
+        owner: MutBorrow<Prepared<'db>>,
         #[covariant]
         dependent: Rows,
     }
@@ -57,14 +71,20 @@ impl SessionDb {
     pub(super) fn open_rows<E>(
         &self,
         sql: &str,
+        cache: bool,
         map_error: impl FnOnce(rusqlite::Error) -> E,
         bind: impl FnOnce(&mut rusqlite::Statement<'_>) -> Result<(), E>,
     ) -> Result<u64, E> {
         let cursor = Cursor::try_new(self.db.clone(), |db| {
-            let mut stmt = db.prepare_cached(sql).map_err(map_error)?;
-            bind(&mut stmt)?;
+            let mut stmt = if cache {
+                db.prepare_cached(sql).map(Prepared::Cached)
+            } else {
+                db.prepare(sql).map(Prepared::Uncached)
+            }
+            .map_err(map_error)?;
+            bind(stmt.statement())?;
             Ok(ActiveRows::new(MutBorrow::new(stmt), |s| {
-                s.borrow_mut().raw_query()
+                s.borrow_mut().statement().raw_query()
             }))
         })?;
         let key = self.next_key.get();

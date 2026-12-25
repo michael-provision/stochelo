@@ -1110,6 +1110,74 @@ def test_sqlite_batch_returning_waits_for_final_fetch(tmp_path, generator):
         assert reader.execute("SELECT x FROM t").fetchall() == [(3,)]
 
 
+@pytest.mark.parametrize(
+    "query",
+    [
+        "SELECT observe(1) UNION ALL SELECT observe(2) UNION ALL SELECT observe(3)",
+        "WITH data(x) AS (VALUES (1), (2), (3)) SELECT observe(x) FROM data",
+        "; -- leading statement\nVALUES (observe(1)), (observe(2)), (observe(3))",
+        "\ufeffSELECT observe(1) UNION ALL SELECT observe(2) UNION ALL SELECT observe(3)",
+    ],
+)
+def test_sqlite_read_cursor_evaluates_one_row_ahead(query):
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        calls = []
+
+        def observe(x):
+            calls.append(x)
+            return x
+
+        conn.create_function("observe", 1, observe)
+        cur = conn.execute(query)
+        assert calls == [1]
+        assert cur.fetchmany(1) == [(1,)]
+        assert calls == [1, 2]
+        with pytest.raises(sqlite3.OperationalError) as exc:
+            conn.create_function("observe", 1, str)
+        assert str(exc.value) == "Error creating function"
+        cur.close()
+        assert calls == [1, 2]
+        conn.create_function("observe", 1, str)
+        assert conn.execute(query).fetchall() == [("1",), ("2",), ("3",)]
+
+
+@pytest.mark.parametrize("fetch", ["fetchone", "fetchmany", "fetchall"])
+def test_sqlite_read_cursor_reports_errors_during_fetch(fetch):
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        cur = conn.execute("SELECT 1 UNION ALL SELECT abs(-9223372036854775808)")
+        with pytest.raises(sqlite3.OperationalError, match="integer overflow"):
+            getattr(cur, fetch)()
+        assert cur.fetchall() == []
+        assert cur.execute("SELECT 7").fetchone() == (7,)
+
+
+@pytest.mark.parametrize("query", ["SELECT x FROM t", "PRAGMA table_info(t)"])
+@pytest.mark.parametrize("finish", ["fetch", "close", "reuse", "discard"])
+def test_sqlite_read_cursor_holds_lock_until_finished(tmp_path, query, finish):
+    path = str(tmp_path / "active-read.sqlite3")
+    with (
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(path))) as reader,
+        closing(_RustSqliteDbapiConnection(RustSqliteSession(path, timeout_ms=0))) as writer,
+    ):
+        writer.isolation_level = None
+        writer.execute("CREATE TABLE t (x INTEGER)")
+        writer.execute("INSERT INTO t VALUES (1)")
+        cur = reader.execute(query)
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            writer.execute("INSERT INTO t VALUES (2)")
+        if finish == "fetch":
+            assert len(cur.fetchall()) == 1
+        elif finish == "close":
+            cur.close()
+        elif finish == "reuse":
+            assert cur.execute("SELECT 7").fetchone() == (7,)
+        else:
+            del cur
+            gc.collect()
+        writer.execute("INSERT INTO t VALUES (2)")
+        assert reader.execute("SELECT x FROM t ORDER BY x").fetchall() == [(1,), (2,)]
+
+
 @pytest.mark.parametrize("finish", ["fetchone", "fetchall", "close", "execute", "discard"])
 def test_sqlite_autocommit_waits_for_unread_returning_rows(tmp_path, finish):
     path = str(tmp_path / "autocommit.sqlite3")
