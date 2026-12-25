@@ -8875,6 +8875,7 @@ def _prepare_async_uoc_update(
     write_meta: Any,
     resolved_update_defaults: dict[str, Any],
     conn: Any,
+    preserved: tuple[FieldSpec, ...],
     *,
     prepare_value: PrepareWriteValue | None = None,
 ) -> tuple[
@@ -8886,23 +8887,11 @@ def _prepare_async_uoc_update(
 ]:
     if not resolved_update_defaults and not write_meta.extra_uoc_specs:
         return True, None, None, [], []
-
-    for extra_spec in write_meta.extra_uoc_specs:
-        if (
-            extra_spec.auto_now
-            or extra_spec.name in resolved_update_defaults
-            or extra_spec.attname in resolved_update_defaults
-        ):
-            continue
-        # Standard Date/DateTime/Time fields with auto_now=False have a no-op
-        # pre_save(add=False) that leaves the stored value unchanged. Any other
-        # custom pre_save field must fall back to Django's full save().
-        if type(extra_spec.field) not in (
-            models.DateField,
-            models.DateTimeField,
-            models.TimeField,
-        ):
-            return False, None, None, [], []
+    if any(
+        type(s.field) not in (models.DateField, models.DateTimeField, models.TimeField)
+        for s in preserved
+    ):
+        return False, None, None, [], []
 
     uoc_names = set(resolved_update_defaults)
     update_specs: list[FieldSpec] = [
@@ -8910,7 +8899,7 @@ def _prepare_async_uoc_update(
         for s in write_meta.non_pk_fields
         if s.auto_now or s.name in uoc_names or s.attname in uoc_names
     ]
-    if not update_specs:
+    if not update_specs and not preserved:
         return True, None, None, [], []
 
     upd_params: list[Any] = []
@@ -8963,8 +8952,16 @@ def _prepare_async_uoc_update(
     resolved_prefix = _resolve_wire_params(tuple(upd_params), conn)
     if resolved_prefix is None:
         return False, None, None, [], []
-    upd_cols = tuple(s.column for s in update_specs)
-    sql_upd = _get_pk_update_sql(schema.table, schema.pk_column, upd_cols)
+    if preserved:
+        sql_upd = compile_multi_pk_update(
+            schema.table,
+            [schema.pk_column],
+            [s.column for s in update_specs],
+            preserved_cols=[s.column for s in preserved],
+        )
+    else:
+        upd_cols = tuple(s.column for s in update_specs)
+        sql_upd = _get_pk_update_sql(schema.table, schema.pk_column, upd_cols)
     return True, sql_upd, resolved_prefix, attr_updates, fk_cache_updates
 
 
@@ -9085,6 +9082,20 @@ async def patched_aupdate_or_create_impl(
     has_update_callables = any(callable(v) for v in update_defaults.values())
     if has_update_callables and _can_delegate_upsert(target):
         return await _fb("callable_defaults")
+    preserved = tuple(
+        s for s in write_meta.extra_uoc_specs
+        if not s.auto_now and s.name not in update_defaults and s.attname not in update_defaults
+    )
+    blocked_field = None
+    if is_deferred_active and preserved:
+        selected = {s.attname for s in selected_specs}
+        missing = [s.attname for s in preserved if s.attname not in selected]
+        if missing:
+            if HAS_FETCH_MODES and self._fetch_mode is models.FETCH_RAISE:
+                blocked_field = missing[0]
+            else:
+                selected.update(missing)
+                selected_specs = tuple(s for s in schema.concrete_fields if s.attname in selected)
     conn = target.conn
 
     (
@@ -9116,8 +9127,8 @@ async def patched_aupdate_or_create_impl(
     async def _run_locked_update() -> tuple[str, Any]:
         probe_rows = None
         prepared = None
-        if not has_update_callables:
-            prepared = _prepare_async_uoc_update(schema, write_meta, update_defaults, conn)
+        if not has_update_callables and blocked_field is None:
+            prepared = _prepare_async_uoc_update(schema, write_meta, update_defaults, conn, preserved)
         if prepared is None or not prepared[0]:
             if _can_delegate_upsert(target):
                 raise _UpsertFallback("async_wire_exec_fallback")
@@ -9133,8 +9144,11 @@ async def patched_aupdate_or_create_impl(
             resolved_upd = (
                 dict(resolve_callables(update_defaults)) if has_update_callables else update_defaults
             )
+            if blocked_field is not None:
+                apply_fetch_mode_to_models(probe_rows, self._fetch_mode)
+                getattr(probe_rows[0], blocked_field)
             prepared = _prepare_async_uoc_update(
-                schema, write_meta, resolved_upd, conn, prepare_value=target.prepare_field_value
+                schema, write_meta, resolved_upd, conn, preserved, prepare_value=target.prepare_field_value
             )
         ok_u, sql_upd, upd_prefix, attr_updates, fk_cache_updates = prepared
         if not ok_u:
@@ -9142,7 +9156,9 @@ async def patched_aupdate_or_create_impl(
         generated = ()
         ret_meta = None
         if schema.generated_fields and sql_upd is not None:
-            generated = _updated_generated_specs(schema, {name for name, _ in attr_updates})
+            updated_names = {name for name, _ in attr_updates}
+            updated_names.update(s.attname for s in preserved)
+            generated = _updated_generated_specs(schema, updated_names)
             if generated:
                 ret_meta = _get_returning_wire_coercions(schema, generated, conn)
                 if ret_meta is None:

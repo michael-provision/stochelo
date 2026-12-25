@@ -256,7 +256,17 @@ pub fn compile_multi_pk_update_sql(
     update_cols: &[String],
     returning_cols: &[String],
 ) -> String {
-    if update_cols.is_empty() || pk_cols.is_empty() {
+    compile_pk_update_with_preserved(table, pk_cols, update_cols, returning_cols, &[])
+}
+
+fn compile_pk_update_with_preserved(
+    table: &str,
+    pk_cols: &[String],
+    update_cols: &[String],
+    returning_cols: &[String],
+    preserved_cols: &[String],
+) -> String {
+    if (update_cols.is_empty() && preserved_cols.is_empty()) || pk_cols.is_empty() {
         return String::new();
     }
     let mut sql = String::with_capacity(
@@ -271,6 +281,14 @@ pub fn compile_multi_pk_update_sql(
         }
         quote_identifier(&mut sql, col);
         sql.push_str(" = %s");
+    }
+    for (idx, col) in preserved_cols.iter().enumerate() {
+        if idx > 0 || !update_cols.is_empty() {
+            sql.push_str(", ");
+        }
+        quote_identifier(&mut sql, col);
+        sql.push_str(" = ");
+        quote_identifier(&mut sql, col);
     }
     sql.push_str(" WHERE ");
     for (idx, pk_col) in pk_cols.iter().enumerate() {
@@ -646,14 +664,21 @@ pub fn apply_refresh_row<'py>(
 
 #[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (table, pk_cols, update_cols, returning_cols=vec![]))]
+#[pyo3(signature = (table, pk_cols, update_cols, returning_cols=vec![], preserved_cols=vec![]))]
 fn compile_multi_pk_update(
     table: &str,
     pk_cols: Vec<String>,
     update_cols: Vec<String>,
     returning_cols: Vec<String>,
+    preserved_cols: Vec<String>,
 ) -> String {
-    compile_multi_pk_update_sql(&table, &pk_cols, &update_cols, &returning_cols)
+    compile_pk_update_with_preserved(
+        table,
+        &pk_cols,
+        &update_cols,
+        &returning_cols,
+        &preserved_cols,
+    )
 }
 
 #[cfg(feature = "python")]
@@ -771,6 +796,20 @@ mod tests {
             unnest_upd,
             "INSERT INTO \"items\" (\"code\", \"score\") SELECT * FROM UNNEST(%s::text[], %s::integer[]) \
              ON CONFLICT(\"code\") DO UPDATE SET \"score\" = EXCLUDED.\"score\" RETURNING \"items\".\"id\""
+        );
+    }
+
+    #[test]
+    fn pk_update_preserves_columns_without_parameters() {
+        let keys = ["id".to_string()];
+        let kept = ["start\"day".to_string(), "time".to_string()];
+        assert_eq!(
+            compile_pk_update_with_preserved("items", &keys, &[], &[], &kept),
+            "UPDATE \"items\" SET \"start\"\"day\" = \"start\"\"day\", \"time\" = \"time\" WHERE \"items\".\"id\" = %s"
+        );
+        assert_eq!(
+            compile_pk_update_with_preserved("items", &keys, &["score".to_string()], &keys, &kept[1..]),
+            "UPDATE \"items\" SET \"score\" = %s, \"time\" = \"time\" WHERE \"items\".\"id\" = %s RETURNING \"items\".\"id\""
         );
     }
 
