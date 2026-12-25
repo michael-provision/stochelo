@@ -6,6 +6,7 @@ and transform projections across SQLite and live PostgreSQL 18.
 import datetime
 from decimal import Decimal
 import os
+import uuid
 from unittest.mock import PropertyMock, patch
 
 from postgres_test_database import POSTGRES_TEST_DATABASE
@@ -1025,6 +1026,56 @@ def test_sqlite_raw_sql_does_not_prepare_parameters_as_model_fields(sqlite_env):
     read(stock)
     with stochelo.patch_django(), stochelo.direct_driver():
         read(unified)
+
+
+@pytest.mark.parametrize(
+    "rhs",
+    [
+        1,
+        uuid.UUID(int=1),
+        RawSQL("%s", [1], output_field=CharField()),
+    ],
+)
+def test_postgres_iexact_preserves_non_text_rhs_before_writes(pg_env, rhs):
+    from django.db import ProgrammingError
+
+    stock, unified, _ = pg_env
+    items = ErpItem.objects.using(stock)
+    row = items.create(name="1" if isinstance(rhs, RawSQL) else str(rhs))
+
+    def assert_rejected(alias):
+        qs = ErpItem.objects.using("default").filter(pk=row.pk, name__iexact=rhs).using(alias)
+        with pytest.raises(ProgrammingError):
+            list(qs)
+        with pytest.raises(ProgrammingError):
+            qs.update(active=False)
+        with pytest.raises(ProgrammingError):
+            qs.delete()
+
+    try:
+        assert_rejected(stock)
+        with stochelo.patch_django():
+            assert_rejected(unified)
+            with stochelo.direct_driver():
+                assert_rejected(unified)
+        assert items.get(pk=row.pk).active
+    finally:
+        items.filter(pk=row.pk).delete()
+
+
+@pytest.mark.parametrize("rhs", [1, uuid.UUID(int=1)])
+def test_sqlite_iexact_coerces_integer_and_uuid_values(sqlite_env, rhs):
+    stock, unified, _ = sqlite_env
+    items = ErpItem.objects.using(stock)
+    row = items.create(name=str(rhs))
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            stochelo.reset_telemetry()
+            qs = ErpItem.objects.using("default").filter(name__iexact=rhs).using(unified)
+            assert qs.get().pk == row.pk
+            assert stochelo.get_telemetry().fallback_executions == 0
+    finally:
+        row.delete()
 
 
 def test_postgres_raw_sql_preserves_naive_timestamp(pg_env):

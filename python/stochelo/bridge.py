@@ -3474,6 +3474,8 @@ def _build_json_key_annotation_filter(
         else:
             return None, "has_unsupported_lookup"
         text_lhs = NativeExpr.json_extract(j_col, path_list, True, j_jk)
+        if lookup_name == "iexact" and not isinstance(value, str):
+            return _build_typed_iexact(text_lhs, value, guard_lhs_null=False), None
         return (
             NativeFilter.expr_text_lookup(text_lhs, lookup_name, val_str, guard_lhs_null=False),
             None,
@@ -6275,6 +6277,18 @@ def build_native_agg(
     return None, "has_annotations_or_expressions"
 
 
+def _build_typed_iexact(
+    lhs: NativeExpr, value: Any, *, guard_lhs_null: bool, strip_hyphens_sqlite: bool = False
+) -> NativeFilter:
+    return NativeFilter.expr_text_lookup_expr(
+        lhs,
+        "iexact",
+        NativeExpr.lit(value),
+        guard_lhs_null=guard_lhs_null,
+        strip_hyphens_sqlite=strip_hyphens_sqlite,
+    )
+
+
 def _build_lookup_atom(
     spec: FieldSpec,
     lookup_name: str,
@@ -6351,6 +6365,13 @@ def _build_lookup_atom(
             elif isinstance(value, str):
                 val_str = str(value)
             elif isinstance(value, uuid.UUID):
+                if lookup_name == "iexact":
+                    return _build_typed_iexact(
+                        NativeExpr.col(spec.column, join_key),
+                        value,
+                        guard_lhs_null=True,
+                        strip_hyphens_sqlite=True,
+                    ), None
                 val_str = str(value)
             else:
                 return None, "has_unsupported_lookup"
@@ -6370,10 +6391,16 @@ def _build_lookup_atom(
             val_str = value
         elif isinstance(value, str):
             val_str = str(value)
-        elif spec.is_file and isinstance(value, FieldFile):
-            val_str = value.name or ""
-        elif isinstance(value, uuid.UUID) or type(value) is int:
-            val_str = str(value)
+        elif (
+            (spec.is_file and isinstance(value, FieldFile))
+            or isinstance(value, uuid.UUID)
+            or type(value) is int
+        ):
+            if lookup_name == "iexact":
+                return _build_typed_iexact(
+                    NativeExpr.col(spec.column, join_key), value, guard_lhs_null=True
+                ), None
+            val_str = (value.name or "") if isinstance(value, FieldFile) else str(value)
         else:
             return None, "has_unsupported_lookup"
         return NativeFilter.atom(spec.column, lookup_name, val_str, join_key), None
@@ -7590,6 +7617,12 @@ def _build_annotation_filter(
                 elif isinstance(value, uuid.UUID) or (
                     scalar_meta.value_kind == "str" and type(value) is int
                 ):
+                    if lookup_name == "iexact":
+                        return _route(
+                            _build_typed_iexact(
+                                lhs_expr, value, guard_lhs_null=False, strip_hyphens_sqlite=strip_hy
+                            )
+                        )
                     val_str = str(value)
                 else:
                     return None, None, None, "has_unsupported_lookup"

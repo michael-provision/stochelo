@@ -3383,6 +3383,9 @@ pub mod py_fast_filter {
                     ))
                 }
                 text_lk if text_lk.is_text_lookup() => {
+                    if text_lk == StdLookup::IExact && !val.is_instance_of::<PyString>() {
+                        return Ok(AtomCompileResult::Fallback);
+                    }
                     let Some(s) = self.prep_text_value(field, val)? else {
                         return Ok(AtomCompileResult::Fallback);
                     };

@@ -4225,7 +4225,7 @@ pub(crate) fn render_coverage_ext_sql_expr(
                         subq_counter,
                         rhs,
                     );
-                    out.push_str(")::text)");
+                    out.push_str("))");
                 }
             },
             TextLookupKind::Contains
