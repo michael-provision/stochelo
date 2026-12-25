@@ -9435,7 +9435,7 @@ def _build_q_filter(
             and not local_subquery_seen[0]
             and set(required_joins) == joins_before
             and all(
-                ref in promote_where_to_having_cols
+                ref[0] is None or ref in promote_where_to_having_cols
                 for w in where_children
                 for ref in w.ungrouped_col_refs()
             )
@@ -9907,7 +9907,7 @@ def build_native_filter(
             and not local_subquery_seen[0]
             and not required_joins
             and all(
-                ref in promote_where_to_having_cols
+                ref[0] is None or ref in promote_where_to_having_cols
                 for w in where_parts
                 for ref in w.ungrouped_col_refs()
             )
