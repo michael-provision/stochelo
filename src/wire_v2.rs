@@ -6326,18 +6326,25 @@ mod py_wire_v2 {
             rows: &mut rusqlite::Rows<'_>,
             invalid_text: Option<&Bound<'py, PyDict>>,
             limit: Option<usize>,
+            describe: bool,
         ) -> PyResult<SqliteChunk<'py>> {
             let mut col_meta = None;
+            let mut width = 0;
             let out_rows = PyList::empty(py);
             let mut more = false;
             while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
-                let col_meta = col_meta.get_or_insert_with(|| Self::dbapi_columns(row.as_ref()));
-                let tup_ptr = unsafe { ffi::PyTuple_New(col_meta.len() as isize) };
+                if width == 0 {
+                    width = row.as_ref().column_count();
+                    if describe {
+                        col_meta = Some(Self::dbapi_columns(row.as_ref()));
+                    }
+                }
+                let tup_ptr = unsafe { ffi::PyTuple_New(width as isize) };
                 if tup_ptr.is_null() {
                     return Err(PyErr::fetch(py));
                 }
                 let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
-                for (idx, (name, _)) in col_meta.iter().enumerate() {
+                for idx in 0..width {
                     let vref = row.get_ref(idx).map_err(|e| sqlite_err_to_py(py, e))?;
                     let py_val = sqlite_value_ref_to_py(py, vref, || {
                         if let Some(cells) = invalid_text {
@@ -6347,6 +6354,7 @@ mod py_wire_v2 {
                             } else {
                                 out_rows.len()
                             };
+                            let name = row.as_ref().column_name(idx).map_err(|e| sqlite_err_to_py(py, e))?;
                             cells.set_item((row_idx, idx), name)?;
                         }
                         Ok(())
@@ -6372,19 +6380,20 @@ mod py_wire_v2 {
             })
         }
 
-        fn next_write_rows<'py>(
+        fn next_cursor_rows<'py>(
             py: Python<'py>,
             db: &super::sqlite_cursor::SessionDb,
             key: u64,
             invalid_text: Option<&Bound<'py, PyDict>>,
             limit: usize,
+            describe: bool,
         ) -> PyResult<SqliteChunk<'py>> {
             db.advance(key, |rows| {
-                let chunk = Self::read_dbapi_rows(py, rows, invalid_text, Some(limit))?;
+                let chunk = Self::read_dbapi_rows(py, rows, invalid_text, Some(limit), describe)?;
                 let more = chunk.more;
                 Ok((chunk, more))
             })
-            .ok_or_else(|| sqlite_programming_err_to_py(py, "Cursor has no active write.".to_owned()))?
+            .ok_or_else(|| sqlite_programming_err_to_py(py, "Cursor has no active result.".to_owned()))?
         }
 
         fn execute_batch_row(
@@ -6621,7 +6630,7 @@ mod py_wire_v2 {
                         })
                 })
             })
-            .map_err(|e| sqlite_err_to_py(py, e))?;
+            .map_err(|_| sqlite_operational_err_to_py(py, "Error creating function".to_owned()))?;
             Ok(())
         }
 
@@ -6646,7 +6655,7 @@ mod py_wire_v2 {
                     cls: AssertUnwindSafe(agg_cls),
                 },
             )
-            .map_err(|e| sqlite_err_to_py(py, e))?;
+            .map_err(|_| sqlite_operational_err_to_py(py, "Error creating aggregate".to_owned()))?;
             Ok(())
         }
 
@@ -6937,7 +6946,7 @@ mod py_wire_v2 {
             }
         }
 
-        fn dbapi_fetch_write<'py>(
+        fn dbapi_fetch_rows<'py>(
             &self,
             py: Python<'py>,
             key: u64,
@@ -6947,12 +6956,12 @@ mod py_wire_v2 {
             let state = self.dbapi_guard(py)?;
             let guard = state.read(py)?;
             let conn = Self::dbapi_connection(py, &guard)?;
-            let chunk = Self::next_write_rows(py, conn, key, Some(invalid_text), size)?;
+            let chunk = Self::next_cursor_rows(py, conn, key, Some(invalid_text), size, false)?;
             let changes = (!chunk.more).then(|| conn.changes() as i64);
             Ok((chunk.rows, changes))
         }
 
-        fn dbapi_close_write(&self, py: Python<'_>, key: u64) -> PyResult<()> {
+        fn dbapi_close_rows(&self, py: Python<'_>, key: u64) -> PyResult<()> {
             if !self.discard_if_forked() {
                 let state = self.dbapi_guard(py)?;
                 if !state.in_hook.load(Ordering::Relaxed)
@@ -7023,7 +7032,7 @@ mod py_wire_v2 {
                 }
 
                 let mut rows = stmt.raw_query();
-                let chunk = Self::read_dbapi_rows(py, &mut rows, invalid_text, None)?;
+                let chunk = Self::read_dbapi_rows(py, &mut rows, invalid_text, None, true)?;
                 drop(rows);
                 let col_meta = chunk.columns.unwrap_or_else(|| Self::dbapi_columns(stmt));
                 let rowcount = if is_dml_keyword(kw) {
@@ -7034,32 +7043,51 @@ mod py_wire_v2 {
                 Ok((chunk.rows, Some(col_meta), rowcount, Some(conn.last_insert_rowid())))
             };
 
-            let res = if is_cacheable_sqlite_dbapi_keyword(kw) {
-                let mut stmt = conn
-                    .prepare_cached(sql)
-                    .map_err(|e| sqlite_err_to_py(py, e))?;
-                if let Some(cursor) = cursor
-                    && stmt.column_count() != 0
-                    && !stmt.readonly()
-                {
-                    drop(stmt);
-                    let key = conn.open_rows(sql, |e| sqlite_err_to_py(py, e), bind)?;
-                    let chunk = Self::next_write_rows(py, conn, key, invalid_text, 1)?;
-                    let (columns, count) = if let Some(meta) = chunk.columns {
-                        if let Err(err) = cursor.call_method1("_start_write", (key,)) {
-                            conn.discard(key);
-                            return Err(err);
+            let cache = is_cacheable_sqlite_dbapi_keyword(kw);
+            let cached = cache
+                .then(|| conn.prepare_cached(sql))
+                .transpose()
+                .map_err(|e| sqlite_err_to_py(py, e))?;
+            let empty = kw.is_empty() && super::skip_empty_sql_statements(sql).is_empty();
+            let res = if let Some(cursor) = cursor
+                && !empty
+                && cached.as_ref().is_none_or(|stmt| stmt.column_count() != 0)
+            {
+                drop(cached);
+                let mut columns = None;
+                let key = conn.open_rows(
+                    sql,
+                    cache,
+                    |e| sqlite_err_to_py(py, e),
+                    |stmt| {
+                        bind(stmt)?;
+                        if !cache && stmt.column_count() != 0 {
+                            columns = Some(Self::dbapi_columns(stmt));
                         }
-                        (meta, 0)
-                    } else {
-                        let stmt = conn.prepare_cached(sql).map_err(|e| sqlite_err_to_py(py, e))?;
-                        (Self::dbapi_columns(&stmt), conn.changes() as i64)
-                    };
-                    let affected = if is_dml_keyword(kw) { count } else { -1 };
-                    Ok((chunk.rows, Some(columns), affected, Some(conn.last_insert_rowid())))
-                } else {
-                    run_stmt(&mut stmt)
+                        Ok(())
+                    },
+                )?;
+                let chunk = Self::next_cursor_rows(py, conn, key, invalid_text, 1, true)?;
+                if let Some(meta) = chunk.columns {
+                    if let Err(err) = cursor.call_method1("_start_rows", (key,)) {
+                        conn.discard(key);
+                        return Err(err);
+                    }
+                    columns = Some(meta);
+                } else if cache {
+                    let stmt = conn.prepare_cached(sql).map_err(|e| sqlite_err_to_py(py, e))?;
+                    columns = Some(Self::dbapi_columns(&stmt));
                 }
+                let affected = if !is_dml_keyword(kw) {
+                    -1
+                } else if chunk.more {
+                    0
+                } else {
+                    conn.changes() as i64
+                };
+                Ok((chunk.rows, columns, affected, Some(conn.last_insert_rowid())))
+            } else if let Some(mut stmt) = cached {
+                run_stmt(&mut stmt)
             } else {
                 let mut stmt = conn.prepare(sql).map_err(|e| sqlite_err_to_py(py, e))?;
                 run_stmt(&mut stmt)
@@ -7126,6 +7154,7 @@ mod py_wire_v2 {
                             Some(key) => key,
                             None => conn.open_rows(
                                 sql,
+                                true,
                                 |err| sqlite_err_to_py(py, err),
                                 |stmt| {
                                     stmt.clear_bindings();
@@ -7134,7 +7163,7 @@ mod py_wire_v2 {
                             )?,
                         };
                         let invalid = PyDict::new(py);
-                        let chunk = Self::next_write_rows(py, conn, key, Some(&invalid), 1)?;
+                        let chunk = Self::next_cursor_rows(py, conn, key, Some(&invalid), 1, last.is_none())?;
                         active = chunk.more.then_some(key);
                         if !chunk.more {
                             total += conn.changes() as i64;
@@ -7166,14 +7195,14 @@ mod py_wire_v2 {
                         let state = self.dbapi_guard(py)?;
                         let guard = state.read(py)?;
                         let conn = Self::dbapi_connection(py, &guard)?;
-                        Self::next_write_rows(py, conn, key, None, 0)?;
+                        Self::next_cursor_rows(py, conn, key, None, 0, false)?;
                         total = conn.changes() as i64;
                     }
                 }
                 Ok(rowcount(total))
             })();
             if result.is_err() && let Some(key) = active {
-                self.dbapi_close_write(py, key)?;
+                self.dbapi_close_rows(py, key)?;
             }
             result
         }
