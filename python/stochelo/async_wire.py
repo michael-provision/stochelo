@@ -110,6 +110,7 @@ from stochelo.cascade import (
 )
 from stochelo.combinators import (
     _build_combinator_with_extra_order_cols,
+    _clear_count_branch_ordering,
     _raise_combinator_compile_error,
     _selected_model_ann_items,
     _union_exists_projection,
@@ -5879,7 +5880,9 @@ async def _try_async_wire_combinator_count(
         _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
         return False, 0
 
-    err_code, is_empty, sql_str, params = comb_plan.compile_count("postgresql")
+    err_code, is_empty, sql_str, params = comb_plan.compile_count(
+        "postgresql", _clear_count_branch_ordering(qs, comb_plan)
+    )
     if err_code is not None:
         _raise_combinator_compile_error(err_code)
 
@@ -5929,7 +5932,9 @@ async def _try_async_wire_combinator_exists(
     if keep_projection is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
         return False, False
-    err_code, is_empty, sql_str, params = comb_plan.compile_exists("postgresql", keep_projection)
+    err_code, is_empty, sql_str, params = comb_plan.compile_exists(
+        "postgresql", keep_projection, django.VERSION >= (6, 1)
+    )
     if err_code is not None:
         _raise_combinator_compile_error(err_code)
 
