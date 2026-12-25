@@ -29,9 +29,11 @@ from django.core.exceptions import ImproperlyConfigured
 from django.db.backends.base.base import NO_DB_ALIAS, BaseDatabaseWrapper
 from django.db.backends.base.operations import BaseDatabaseOperations
 from django.db.backends.postgresql.base import (
+    Cursor as DjangoPgCursor,
     CursorDebugWrapper as DjangoPgCursorDebugWrapper,
     CursorMixin as DjangoPgCursorMixin,
     DatabaseWrapper as DjangoPgDatabaseWrapper,
+    ServerBindingCursor,
 )
 from django.db.backends.postgresql.introspection import (
     DatabaseIntrospection as DjangoPgDatabaseIntrospection,
@@ -636,7 +638,11 @@ class RustPgOperations(DjangoPgDatabaseOperations):
         if conn.connection is None:
             conn.ensure_connection()
         session = conn._stochelo_rust_session
-        if session is None or session.in_transaction:
+        if (
+            session is None
+            or session.in_transaction
+            or conn.connection._bound_cursor_factory is not _DEFAULT_CURSOR
+        ):
             super().execute_sql_flush(sql_list)
             return
 
@@ -738,7 +744,7 @@ class RustPgIntrospection(DjangoPgDatabaseIntrospection):
         if conn.connection is None:
             conn.ensure_connection()
         session = conn._stochelo_rust_session
-        if session is None:
+        if session is None or conn.connection._bound_cursor_factory is not _DEFAULT_CURSOR:
             return None
         if cursor is not None:
             raw_cur = getattr(cursor, "cursor", cursor)
@@ -1120,12 +1126,15 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         if self._col_meta is None:
             raise psycopg.ProgrammingError("no result available")
 
+    def _bind_on_client(self) -> bool:
+        return not _uses_server_side_binding(self._wrapper)
+
     def execute(self, query: Any, params: Any = None) -> "_RustPgDbapiCursor":
         self._check_open()
         self._reset_result()
         sql_str = self._to_query_text(query)
         exec_params = params
-        client_binding = bool(params) and not _uses_server_side_binding(self._wrapper)
+        client_binding = bool(params) and self._bind_on_client()
         if client_binding and _needs_client_side_params(sql_str, params):
             sql_str = self.connection.compose_client_sql(sql_str, params)
             exec_params = None
@@ -1164,7 +1173,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             named_sql = sql_str
             sql_str, _ = _convert_named_pg_params(named_sql, rows[0])
             rows = [_convert_named_pg_params(named_sql, row)[1] for row in rows]
-        client_binding = not _uses_server_side_binding(self._wrapper)
+        client_binding = self._bind_on_client()
         owns_transaction = (streamed or len(rows) > 1) and self._session.suspend_autocommit_for_batch(sql_str)
         try:
             if streamed or (client_binding and _needs_client_side_params(sql_str, rows, many=True)):
@@ -1253,6 +1262,63 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
+
+
+_DEFAULT_CURSOR = object()
+
+
+class _RustPgCustomCursor(_RustPgDbapiCursor):
+    connection = None
+    rowcount = -1
+    __repr__ = object.__repr__
+
+    def __init__(self, connection, *, row_factory=None):
+        self._conn = connection
+        self._adapters = AdaptersMap(connection.adapters)
+        self.format = Format.TEXT
+        super().__init__(connection, connection._wrapper, row_factory=row_factory)
+
+    def execute(self, query, params=None, *, prepare=None, binary=None):
+        if prepare is not None or binary:
+            raise psycopg.NotSupportedError("Explicit query modes require a psycopg connection")
+        return super().execute(query, params)
+
+    def _bind_on_client(self) -> bool:
+        return False
+
+
+class _RustPgCustomClientCursor(_RustPgCustomCursor):
+    def _bind_on_client(self) -> bool:
+        return True
+
+    def mogrify(self, query, params=None):
+        return self.connection.compose_client_sql(self._to_query_text(query), params)
+
+
+def _bind_cursor_factory(factory):
+    """Keep cursor overrides ahead of the native implementation in the method resolution order."""
+    if not isinstance(factory, type) or not issubclass(factory, psycopg.Cursor):
+        return factory
+    base = next(
+        cls for cls in (DjangoPgCursor, ServerBindingCursor, psycopg.ClientCursor, psycopg.Cursor)
+        if issubclass(factory, cls)
+    )
+    native = (
+        _RustPgCustomClientCursor
+        if issubclass(factory, psycopg.ClientCursor)
+        else _RustPgCustomCursor
+    )
+
+    class NativeCursor(native, base):
+        pass
+
+    if factory is base:
+        return NativeCursor
+
+    class CustomCursor(factory, NativeCursor):
+        pass
+
+    return CustomCursor
 
 
 class _RustPgServerSideCursor(_RustPgCursorMixin):
@@ -1523,7 +1589,9 @@ class _RustPgDbapiConnection:
         self._closed = False
         self._broken = False
         self.isolation_level = isolation_level
-        self.cursor_factory = cursor_factory
+        self._default_cursor_factory = cursor_factory
+        self._cursor_factory = cursor_factory
+        self._bound_cursor_factory = _DEFAULT_CURSOR
         self.row_factory = tuple_row
         self._owner_pid = os.getpid()
         self._info = _RustPgConnectionInfo(session, self)
@@ -1532,6 +1600,20 @@ class _RustPgDbapiConnection:
             self.adapters.register_dumper(list, _DatetimeListDumper)
         self.adapt_context = _PsycopgAdaptContext(self.adapters)
         self._text_transformer: Transformer | None = None
+
+    @property
+    def cursor_factory(self):
+        return self._cursor_factory
+
+    @cursor_factory.setter
+    def cursor_factory(self, factory):
+        bound = (
+            _DEFAULT_CURSOR
+            if factory is self._default_cursor_factory
+            else _bind_cursor_factory(factory)
+        )
+        self._cursor_factory = factory
+        self._bound_cursor_factory = bound
 
     def compose_client_sql(self, sql_str: str, params: Any) -> str:
         query = PostgresClientQuery(Transformer(self.adapt_context))
@@ -1623,6 +1705,8 @@ class _RustPgDbapiConnection:
                 scrollable=scrollable,
                 withhold=withhold,
             )
+        if self._bound_cursor_factory is not _DEFAULT_CURSOR:
+            return self._bound_cursor_factory(self, row_factory=row_factory or self.row_factory)
         return _RustPgDbapiCursor(self, self._wrapper, row_factory=row_factory)
 
     def commit(self) -> None:
@@ -1897,7 +1981,11 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             self.connection._wrapper = self
         if self._stochelo_rust_session is None:
             self._stochelo_rust_session = self.connection._session
-        if self.execute_wrappers or _is_debug_or_logged(self):
+        if (
+            self.execute_wrappers
+            or _is_debug_or_logged(self)
+            or self.connection._bound_cursor_factory is not _DEFAULT_CURSOR
+        ):
             with self.wrap_database_errors:
                 self._stochelo_rust_session.flush_pending_control()
         if name and not self.settings_dict.get("DISABLE_SERVER_SIDE_CURSORS"):
@@ -1906,7 +1994,7 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
                 scrollable=False,
                 withhold=self.connection.autocommit,
             )
-        return _RustPgDbapiCursor(self.connection, self)
+        return self.connection.cursor()
 
     def _fast_control_session(self) -> RustPgSession | None:
         if (
@@ -1921,7 +2009,10 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             self.close_if_health_check_failed()
         if self.connection is None:
             self.ensure_connection()
-        if self.needs_rollback:
+        if (
+            self.needs_rollback
+            or getattr(self.connection, "_bound_cursor_factory", _DEFAULT_CURSOR) is not _DEFAULT_CURSOR
+        ):
             return None
         return self._stochelo_rust_session
 

@@ -88,6 +88,8 @@ For SQLite, Stochelo uses Python's SQLite library (3.49.1 or newer with extensio
 
 For PostgreSQL connections with an explicit `OPTIONS["cursor_factory"]` or a custom `OPTIONS["row_factory"]`, Stochelo uses Django's psycopg driver to preserve cursor callbacks and row conversion. Pooling on these aliases uses Django's pool options and requires `psycopg_pool`. Async ORM calls on these aliases run on Django's thread-sensitive worker, including inside `aatomic()`.
 
+On an open Rust PostgreSQL connection you can assign a cursor subclass to `cursor_factory` to override methods such as `execute()` or `fetchone()`. It keeps the current session and transaction. For cursor extensions that need a libpq connection or explicit binary or prepared query modes, configure the factory in `OPTIONS` before opening the connection.
+
 On PostgreSQL, async ORM queries (`alist`, `async for`, `aiterator`, `aget`, `acount`, `aexists`, `aaggregate`, `acreate`, `aupdate`, `adelete`, `abulk_create`, `abulk_update`, `Model.asave`, `Model.adelete`, `select_for_update`, and concurrent `prefetch_related`) run on a fork-safe, GIL-free `tokio-postgres` pool. Native async transactions via `async with stochelo.aatomic():` work across both PostgreSQL and SQLite, and async queries inside sync `transaction.atomic()` also stay on the Rust wire when using `stochelo.backends.postgresql`:
 
 ```python
