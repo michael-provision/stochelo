@@ -1633,6 +1633,8 @@ def test_outer_reference_group_in_inner_query(sqlite_aliases):
         (Q(factor_int__gte=F("n")), False),
         (Q(factor_int__lt=F("n") + 2), True),
         (Q(id__lte=Count("id")) | Q(factor_int__isnull=True), False),
+        (Q(factor_dec__gte=F("n")), False),
+        (Q(n__gt=F("factor_dec")), False),
     ],
 )
 def test_mixed_having_group_columns(pg_aliases, condition, exclude):
@@ -1656,6 +1658,35 @@ def test_mixed_having_group_columns(pg_aliases, condition, exclude):
             assert await grouped.aexists() == bool(values)
             assert await grouped.aaggregate(total=models.Sum("n")) == total
             assert [item async for item in grouped] == values
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (standard, native):
+            asyncio.run(read(alias))
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        Q(factor_dec__lt=F("factor_int")),
+        Q(factor_int=F("factor_dec")),
+        ~Q(factor_float__gte=F("factor_dec")),
+        Q(factor_dec__gte=F("factor_float")),
+    ],
+)
+def test_decimal_field_comparison_in_transaction(pg_aliases, condition):
+    standard, native = pg_aliases
+    _seed_schedule_data(standard)
+
+    def labels(alias):
+        rows = W14Schedule.objects.using(alias).filter(condition)
+        return rows.order_by("label").values_list("label", flat=True)
+
+    expected = list(labels(standard))
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            assert await labels(alias).acount() == len(expected)
+            assert [label async for label in labels(alias)] == expected
 
     with stochelo.patch_django(), stochelo.direct_driver():
         for alias in (standard, native):

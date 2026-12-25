@@ -203,6 +203,7 @@ TEXT_LOOKUPS = frozenset(
 
 EXPR_CMP_LOOKUPS = frozenset({"exact", "gt", "gte", "lt", "lte"})
 NUMERIC_KINDS = frozenset({"int", "float"})
+COMPARABLE_NUMERIC_KINDS = NUMERIC_KINDS | {"decimal"}
 RICH_VALUE_KINDS = frozenset({"decimal", "date", "datetime", "time", "uuid", "duration"})
 CONCAT_SCALAR_KINDS = frozenset({"str", "int", "float", "decimal", "uuid", "bool"})
 ARITH_OPS = frozenset({"+", "-", "*", "/", "%%", "^"})
@@ -1037,7 +1038,7 @@ def _kinds_comparable(left_kind: str, right_kind: str) -> bool:
     if left_kind == "raw" or right_kind == "raw":
         other = right_kind if left_kind == "raw" else left_kind
         return other not in ("null", "other", "pg_array", "pg_range", "pg_hstore", "search_vector")
-    if left_kind in NUMERIC_KINDS and right_kind in NUMERIC_KINDS:
+    if left_kind in COMPARABLE_NUMERIC_KINDS and right_kind in COMPARABLE_NUMERIC_KINDS:
         return True
     if left_kind in ("date", "datetime") and right_kind in ("date", "datetime"):
         return True
