@@ -4813,13 +4813,14 @@ pub mod py_wire {
         item: &Bound<'_, PyAny>,
         allow_array: bool,
     ) -> Result<WireParam, WireError> {
-        extract_wire_param_item_depth(py, item, if allow_array { 8 } else { 0 })
+        extract_wire_param_item_depth(py, item, if allow_array { 8 } else { 0 }, false)
     }
 
     fn extract_wire_param_item_depth(
         py: Python<'_>,
         item: &Bound<'_, PyAny>,
         array_depth_remaining: u8,
+        allow_nonfinite: bool,
     ) -> Result<WireParam, WireError> {
         if item.is_none() {
             Ok(WireParam::Null)
@@ -4852,7 +4853,7 @@ pub mod py_wire {
             let f = item
                 .extract::<f64>()
                 .map_err(|_| WireError::UnsupportedParam)?;
-            if !f.is_finite() {
+            if !allow_nonfinite && !f.is_finite() {
                 return Err(WireError::UnsupportedParam);
             }
             Ok(WireParam::Float(f))
@@ -4880,6 +4881,7 @@ pub mod py_wire {
                     py,
                     &el,
                     array_depth_remaining - 1,
+                    allow_nonfinite,
                 )?);
             }
             Ok(WireParam::Array(elems))
@@ -5125,12 +5127,12 @@ pub mod py_wire {
                     let lower = if lb_obj.is_none() {
                         None
                     } else {
-                        Some(Box::new(extract_wire_param_item_depth(py, &lb_obj, 0)?))
+                        Some(Box::new(extract_wire_param_item_depth(py, &lb_obj, 0, false)?))
                     };
                     let upper = if ub_obj.is_none() {
                         None
                     } else {
-                        Some(Box::new(extract_wire_param_item_depth(py, &ub_obj, 0)?))
+                        Some(Box::new(extract_wire_param_item_depth(py, &ub_obj, 0, false)?))
                     };
                     Ok(WireParam::Range {
                         empty: false,
@@ -5145,8 +5147,15 @@ pub mod py_wire {
         }
     }
 
-    pub(crate) fn extract_wire_params(
+    pub(crate) fn extract_pg_wire_params(
         params: &Bound<'_, PyTuple>,
+    ) -> Result<Vec<WireParam>, WireError> {
+        extract_wire_params(params, WireDialect::Postgres)
+    }
+
+    fn extract_wire_params(
+        params: &Bound<'_, PyTuple>,
+        dialect: WireDialect,
     ) -> Result<Vec<WireParam>, WireError> {
         let py = params.py();
         let len = params.len();
@@ -5155,7 +5164,12 @@ pub mod py_wire {
             let item = params
                 .get_item(idx)
                 .map_err(|_| WireError::UnsupportedParam)?;
-            out.push(extract_wire_param_item(py, &item, true)?);
+            out.push(extract_wire_param_item_depth(
+                py,
+                &item,
+                8,
+                dialect == WireDialect::Postgres,
+            )?);
         }
         Ok(out)
     }
@@ -5479,7 +5493,7 @@ pub mod py_wire {
             return Ok(None);
         };
         let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
-        let Ok(wire_params) = extract_wire_params(params) else {
+        let Ok(wire_params) = extract_wire_params(params, dialect) else {
             return Ok(None);
         };
 
@@ -5778,7 +5792,7 @@ pub mod py_wire {
             return Ok(None);
         };
         let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
-        let Ok(wire_params) = extract_wire_params(params) else {
+        let Ok(wire_params) = extract_wire_params(params, dialect) else {
             return Ok(None);
         };
 
@@ -5964,7 +5978,7 @@ pub mod py_wire {
             return Ok(None);
         };
         let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
-        let Ok(wire_params) = extract_wire_params(params) else {
+        let Ok(wire_params) = extract_wire_params(params, dialect) else {
             return Ok(None);
         };
 
@@ -6059,7 +6073,7 @@ pub mod py_wire {
             return Ok(None);
         };
         let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
-        let Ok(wire_params) = extract_wire_params(params) else {
+        let Ok(wire_params) = extract_wire_params(params, dialect) else {
             return Ok(None);
         };
 
@@ -6151,7 +6165,7 @@ pub mod py_wire {
             return Ok(None);
         };
         let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
-        let Ok(wire_params) = extract_wire_params(params) else {
+        let Ok(wire_params) = extract_wire_params(params, dialect) else {
             return Ok(None);
         };
         let Some(mut pool) = lock_wire_pool() else {
@@ -6228,7 +6242,7 @@ pub mod py_wire {
             return Ok(None);
         };
         let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
-        let Ok(wire_params) = extract_wire_params(params) else {
+        let Ok(wire_params) = extract_wire_params(params, dialect) else {
             return Ok(None);
         };
         let Some(mut pool) = lock_wire_pool() else {
@@ -6275,7 +6289,7 @@ pub mod py_wire {
             return Ok(None);
         };
         let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
-        let Ok(wire_params) = extract_wire_params(params) else {
+        let Ok(wire_params) = extract_wire_params(params, dialect) else {
             return Ok(None);
         };
 

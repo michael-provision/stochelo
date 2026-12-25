@@ -4698,7 +4698,7 @@ mod py_wire_v2 {
     use crate::plan_exec::rewrite_django_sql_in_place_sqlite;
     use crate::wire_exec::py_wire::{
         alloc_model_and_state, bind_sqlite_wire_params_py, extract_wire_param_item,
-        extract_wire_params, get_cached_decimal_cls, get_cached_json_dumps, pg_integer_type,
+        extract_pg_wire_params as extract_wire_params, get_cached_decimal_cls, get_cached_json_dumps, pg_integer_type,
         get_cached_pg_range_cls, get_cached_utc_tz, get_cached_uuid_cls, get_wire_common_keys,
         hydrate_row_with_relations, populate_model_attrs, OwnedPyPtr, WirePyCache,
         WireRelationSpec, WireRow,
