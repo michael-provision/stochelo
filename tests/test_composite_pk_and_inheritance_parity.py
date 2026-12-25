@@ -79,6 +79,15 @@ class CpiImplicitKey(models.Model):
         db_table = "stochelo_cpi_implicit_key"
 
 
+class CpiDatabaseKey(models.Model):
+    number = models.IntegerField(primary_key=True, db_default=24)
+    label = models.CharField(max_length=32)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_database_key"
+
+
 class CpiDefaultKey(models.Model):
     pk = models.CompositePrimaryKey("tenant_id", "number")
     tenant_id = models.IntegerField()
@@ -386,6 +395,7 @@ CONCRETE_MODELS = (
     CpiUser,
     CpiTextKey,
     CpiImplicitKey,
+    CpiDatabaseKey,
     CpiDefaultKey,
     CpiComment,
     CpiArticle,
@@ -1657,6 +1667,60 @@ def test_async_create_missing_key_components(pg_read_env):
     with stochelo.patch_django(), stochelo.direct_driver():
         for alias in (stock, native):
             asyncio.run(create(alias))
+
+
+@pytest.mark.skipif(django.VERSION < (6, 1), reason="Database defaults count as unset from Django 6.1")
+@pytest.mark.parametrize("options", [{"force_update": True}, {"update_fields": ["label"]}])
+def test_database_key_forced_update(pg_read_env, options):
+    stock, native, _ = pg_read_env
+
+    async def write(alias):
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(ValueError, match="no primary key"):
+                async with stochelo.aatomic(using=alias):
+                    await CpiDatabaseKey(label="new").asave(using=alias, **options)
+            assert not await CpiDatabaseKey.objects.using(alias).aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            with transaction.atomic(using=alias):
+                with pytest.raises(ValueError, match="no primary key"):
+                    CpiDatabaseKey(number=None, label="new").save(using=alias, **options)
+                assert transaction.get_rollback(using=alias)
+            asyncio.run(write(alias))
+
+
+@pytest.mark.parametrize("operation", ["create", "save", "bulk", "upsert"])
+def test_async_database_default_primary_key(pg_read_env, operation):
+    stock, native, _ = pg_read_env
+
+    class Rollback(Exception):
+        pass
+
+    async def write(alias):
+        objects = CpiDatabaseKey.objects.using(alias)
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                if operation == "create":
+                    obj = await objects.acreate(label="new")
+                elif operation == "save":
+                    obj = CpiDatabaseKey(number=None, label="new")
+                    await obj.asave(using=alias)
+                elif operation == "bulk":
+                    obj, other = await objects.abulk_create([
+                        CpiDatabaseKey(label="new"), CpiDatabaseKey(pk=91, label="explicit")
+                    ])
+                    assert other.pk == 91
+                else:
+                    obj, created = await objects.aupdate_or_create(label="new")
+                    assert created
+                assert obj.pk == 24 and not obj._state.adding
+                assert (await objects.aget(pk=24)).label == "new"
+                raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(write(alias))
 
 
 @pytest.mark.parametrize("mode", ["full", "partial", "deferred"])

@@ -9422,7 +9422,7 @@ async def patched_model_asave_impl(
         self._prepare_related_fields_for_save(operation_name="save")
 
     pk_attname = concrete_cls._meta.pk.attname
-    pk_set = self._is_pk_set() if schema.is_composite_pk else self.__dict__.get(pk_attname) is not None
+    pk_set = self._is_pk_set()
     update_fields_set: frozenset[str] | None = None
     if update_fields is not None:
         if not update_fields:
@@ -9451,7 +9451,7 @@ async def patched_model_asave_impl(
                     update_fields_set = frozenset(loaded_fields)
 
     std_update_base_mgr = is_standard_base_manager(concrete_cls)
-    if not pk_set:
+    if not pk_set and not isinstance(self.__dict__.get(pk_attname), DatabaseDefault):
         auto_pk = concrete_cls._meta.pk.get_pk_value_on_save(self)
         if auto_pk is not None:
             setattr(self, pk_attname, auto_pk)
