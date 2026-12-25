@@ -4900,6 +4900,11 @@ def _patched_values_list(
             filtered_relations=target_qs._native_filtered_relations,
         )
 
+    if tuple_packs and len(set(keys)) != len(keys):
+        clone = self._chain()
+        _materialize_django_query(clone, "has_annotations_or_expressions")
+        return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
+
     if named and (reason is None and keys is not None):
         if len(set(keys)) != len(keys) or any(
             (not k.isidentifier()) or keyword.iskeyword(k) or k.startswith("_") for k in keys
@@ -10846,7 +10851,7 @@ def _copy_method_metadata(original: Any, replacement: Any) -> Any:
 
 def _get_async_read_fallback(qs: QuerySet) -> QuerySet | None:
     """Let Django dispatch a recovery probe to the worker that executes the sync read."""
-    if qs._native_tuple_packs is not None:
+    if qs._native_tuple_packs is not None and qs._native_combinator_plan is None:
         if qs._query is not None and not is_tracked_query(qs._query):
             return qs
         return _build_stock_queryset_for_read(qs, "has_joins_or_relations")

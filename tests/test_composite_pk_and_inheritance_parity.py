@@ -6,6 +6,7 @@ telemetry (zero fallbacks on supported paths, safe fallback on custom methods,
 unsupported lookups, and MTI/cascade deletes).
 """
 
+import asyncio
 import os
 
 from postgres_test_database import POSTGRES_TEST_DATABASE
@@ -1362,6 +1363,76 @@ def _run_mti_write_suite(stock_alias: str, native_alias: str, *, is_pg: bool) ->
 # =============================================================================
 # Pytest Entrypoints: SQLite & Live PostgreSQL 18
 # =============================================================================
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_combined_composite_projections(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def scenario(alias):
+        base = CpiUser.objects.using(alias).order_by()
+        combined = base.union(base).order_by()
+        projected = combined.values_list("pk", flat=True)
+        keys = base.values_list("pk", flat=True)
+        details = base.values("pk", "email")
+        repeated = base.values_list("pk", "pk")
+        comments = CpiComment.objects.using(alias).order_by()
+        authors = comments.union(comments).order_by().values("user", "text")
+        return (
+            projected.count(),
+            sorted(projected),
+            sorted(keys.union(keys).order_by()),
+            sorted(tuple(row) for row in combined.values_list("pk", "email", named=True)),
+            sorted((row["pk"], row["email"]) for row in details.intersection(details).order_by()),
+            sorted(combined.values_list("pk")),
+            sorted(combined.values_list("pk", "tenant_id")),
+            sorted(keys.union(keys).order_by("-pk")),
+            sorted(repeated.union(repeated).order_by()),
+            sorted((row["text"], row["user"]) for row in authors),
+            list(base.union(base).order_by("tenant_id", "id").values_list("pk", flat=True)),
+        )
+
+    expected = scenario(stock)
+    assert expected[0] == len(set(expected[1])) == 4
+    assert all(len(key) == 2 for key in expected[1])
+    assert expected[1] == expected[2] == expected[-1]
+    assert expected[3] == expected[4]
+    assert expected[6] == [(pk, pk[0]) for pk in expected[1]]
+    assert expected[7] == expected[1]
+    assert expected[8] == [(pk, pk) for pk in expected[1]]
+    assert all(len(key) == 2 for _, key in expected[9])
+    with stochelo.patch_django():
+        assert scenario(stock) == expected
+        with stochelo.direct_driver():
+            assert scenario(native) == expected
+            stochelo.reset_telemetry()
+            rows = CpiUser.objects.using(native).order_by()
+            explicit = rows.union(rows).order_by().values_list("tenant_id", "id")
+            assert sorted(explicit) == expected[1]
+            combined = rows.union(rows).order_by()
+            assert sorted(combined.values_list("pk", flat=True)) == expected[1]
+            assert sorted(combined.values_list("pk", "email")) == expected[3]
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+
+def test_combined_composite_projections_async(pg_read_env):
+    stock, native, _ = pg_read_env
+    expected = sorted(CpiUser.objects.using(stock).values_list("pk", "email"))
+
+    async def scenario():
+        with stochelo.patch_django(), stochelo.direct_driver():
+            rows = CpiUser.objects.using(native).order_by()
+            combined = rows.union(rows).order_by()
+            stochelo.reset_async_wire_telemetry()
+            flat = combined.values_list("pk", flat=True)
+            assert sorted([key async for key in flat]) == [pk for pk, _ in expected]
+            named = combined.values_list("pk", "email", named=True)
+            assert sorted([(row.pk, row.email) async for row in named]) == expected
+            values = combined.values("pk", "email")
+            assert sorted([(row["pk"], row["email"]) async for row in values]) == expected
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 3
+
+    asyncio.run(scenario())
 
 
 def test_composite_pk_read_parity_sqlite(sqlite_read_env):

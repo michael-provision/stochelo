@@ -1,5 +1,6 @@
 import django
 import json
+from operator import itemgetter
 from typing import Any, Callable
 
 from django.db import DatabaseError, NotSupportedError, connections
@@ -289,6 +290,17 @@ def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | N
     return next_plan
 
 
+def _supports_combinator_projection(qs: QuerySet) -> bool:
+    plan = getattr(qs, "_native_plan", None)
+    if plan is None:
+        return False
+    packs = qs._native_tuple_packs
+    if not packs:
+        return True
+    width = sum(len(spec) if isinstance(spec, tuple) else 1 for _, spec in packs)
+    return width == len(qs._native_select_items) and not plan.is_distinct()
+
+
 def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
     if not isinstance(qs, QuerySet):
         return False
@@ -315,7 +327,7 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
 
     plan = getattr(qs, "_native_plan", None)
     schema = getattr(qs, "_native_schema", None)
-    if plan is None or schema is None or schema.is_mti:
+    if schema is None or schema.is_mti or not _supports_combinator_projection(qs):
         return False
     if getattr(qs, "_native_select_related", ()):
         return False
@@ -560,6 +572,7 @@ def _init_combinator_queryset(
     qs._native_schema = primary._native_schema
     qs._native_select_keys = primary._native_select_keys
     qs._native_select_refs = primary._native_select_refs
+    qs._native_tuple_packs = primary._native_tuple_packs
     if primary._iterable_class is ModelIterable and primary._native_schema is not None:
         _, p_ann_items = _selected_model_ann_items(primary)
         if p_ann_items:
@@ -861,6 +874,8 @@ def _resolve_combinator_order_index(
     raw_name: str,
 ) -> int | None:
     schema: ModelNativeSchema = qs._native_schema
+    if raw_name == "pk" and schema.is_composite_pk:
+        return None
     if qs._fields is None:
         ann_aliases, _ = _selected_model_ann_items(qs)
         if raw_name in ann_aliases:
@@ -883,8 +898,15 @@ def _resolve_combinator_order_index(
 
     keys: tuple[str, ...] = qs._native_select_keys or ()
     if raw_name in keys:
-        return keys.index(raw_name)
-    if raw_name in (schema.pk_spec.name, schema.pk_spec.attname) and "pk" in keys:
+        index = keys.index(raw_name)
+        if qs._native_tuple_packs and isinstance(qs._native_tuple_packs[index][1], tuple):
+            return None
+        return index
+    if (
+        not schema.is_composite_pk
+        and raw_name in (schema.pk_spec.name, schema.pk_spec.attname)
+        and "pk" in keys
+    ):
         return keys.index("pk")
     if raw_name == "pk":
         for cand in (schema.pk_spec.name, schema.pk_spec.attname):
@@ -971,7 +993,7 @@ def _can_project_extra_order_cols(qs: QuerySet) -> bool:
 
 def _resolve_extra_order_column(schema: ModelNativeSchema, raw_name: str) -> str | None:
     if raw_name == "pk":
-        return schema.pk_spec.column
+        return None if schema.is_composite_pk else schema.pk_spec.column
     fk_spec = schema.forward_fks_by_name.get(raw_name)
     if fk_spec is not None:
         t_schema = get_native_schema(fk_spec.target_model)
@@ -992,7 +1014,7 @@ def _build_combinator_with_extra_order_cols(
     if not _can_project_extra_order_cols(qs):
         return None
     schema: ModelNativeSchema = qs._native_schema
-    n_base = len(qs._fields)
+    n_base = qs._native_combinator_visible_cols or len(qs._native_select_items)
     extra_columns: list[str] = []
     terms: list[tuple[int, bool]] = []
 
@@ -1143,7 +1165,7 @@ def apply_combinator_values(
             materialize_fn(clone, "has_annotations_or_expressions")
             return orig_values(clone, *fields, **expressions)
         p_br = br.values(*fields)
-        if getattr(p_br, "_native_plan", None) is None:
+        if not _supports_combinator_projection(p_br):
             clone = qs._chain()
             materialize_fn(clone, "has_annotations_or_expressions")
             return orig_values(clone, *fields, **expressions)
@@ -1201,7 +1223,7 @@ def apply_combinator_values_list(
             materialize_fn(clone, "has_annotations_or_expressions")
             return orig_values_list(clone, *fields, flat=flat, named=named)
         p_br = br.values_list(*fields, flat=flat, named=named)
-        if getattr(p_br, "_native_plan", None) is None:
+        if not _supports_combinator_projection(p_br):
             clone = qs._chain()
             materialize_fn(clone, "has_unsupported_lookup" if named else "has_annotations_or_expressions")
             return orig_values_list(clone, *fields, flat=flat, named=named)
@@ -1341,6 +1363,25 @@ def _supports_combinator(plan: NativeCombinatorPlan, conn: Any) -> bool:
     )
 
 
+def _pack_combinator_rows(qs: QuerySet, rows: list[Any]) -> list[Any]:
+    if qs._iterable_class is FlatValuesListIterable:
+        return rows
+    getters = tuple(
+        itemgetter(*indices) if isinstance(indices, tuple) else itemgetter(indices)
+        for _, indices in qs._native_tuple_packs
+    )
+    if qs._iterable_class is ValuesIterable:
+        fields = tuple(zip(qs._native_select_keys, getters))
+        return [{name: get(row) for name, get in fields} for row in rows]
+    visible = qs._native_combinator_visible_cols
+    if visible is not None:
+        getters += tuple(itemgetter(i) for i in range(visible, len(qs._native_select_items)))
+    if qs._iterable_class is NamedValuesListIterable:
+        row_type = create_namedtuple_class(*qs._native_select_keys)
+        return [tuple.__new__(row_type, (get(row) for get in getters)) for row in rows]
+    return [tuple(get(row) for get in getters) for row in rows]
+
+
 def execute_combinator_fetch(
     qs: QuerySet,
     orig_fetch_all: Any,
@@ -1410,7 +1451,7 @@ def execute_combinator_fetch(
             qs,
             conn,
             schema,
-            iterable_cls,
+            ValuesListIterable if qs._native_tuple_packs else iterable_cls,
             sql_str,
             params,
             wire_items,
@@ -1423,6 +1464,8 @@ def execute_combinator_fetch(
         if wire_ok and wire_rows is not None:
             if iterable_cls is ModelIterable and fetch_mode is not None and wire_rows:
                 apply_fetch_mode_to_models(wire_rows, fetch_mode)
+            if qs._native_tuple_packs:
+                wire_rows = _pack_combinator_rows(qs, wire_rows)
             qs._result_cache = wire_rows
             record_native_execution(empty_short_circuit=False)
             return
@@ -1477,6 +1520,8 @@ def execute_combinator_fetch(
                 ann_aliases=ann_aliases,
                 fetch_mode=fetch_mode,
             )
+    elif qs._native_tuple_packs:
+        qs._result_cache = _pack_combinator_rows(qs, hydrate_values_list(bool_mask, False, rows))
     elif iterable_cls is ValuesIterable:
         qs._result_cache = hydrate_values(qs._native_select_keys, bool_mask, rows)
     elif iterable_cls is FlatValuesListIterable:
