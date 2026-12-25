@@ -1526,6 +1526,81 @@ def test_combined_count_exists_async_pg_wire(pg_db):
     assert asyncio.run(scenario()) == expected
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_combined_query_restores_child_ordering(request, fixture):
+    alias = request.getfixturevalue(fixture)
+    sqlite = connections[alias].vendor == "sqlite"
+
+    def scenario():
+        statuses = JogInvoice.objects.using(alias).values_list("status", flat=True)
+        base = statuses.order_by()
+        ordered = base.order_by("id")
+        mixed = base.union(ordered)
+        outer = ordered.union(ordered).order_by("status")
+        if sqlite and django.VERSION < (6, 1):
+            for qs in (mixed, outer):
+                with pytest.raises(DatabaseError, match="ORDER BY"):
+                    list(qs)
+            return
+        return sorted(mixed.order_by()), list(outer.all()), outer[:1].count()
+
+    def grouped():
+        totals = _invoice_groups(alias).values_list("total", flat=True)
+        return sorted(totals.order_by().union(totals.order_by("id")).order_by())
+
+    expected = scenario()
+    if django.VERSION >= (6, 1):
+        assert expected == (["closed", "open"], ["closed", "open"], 1)
+    if sqlite:
+        with pytest.raises(DatabaseError, match="ORDER BY"):
+            grouped()
+    else:
+        expected_grouped = grouped()
+        assert expected_grouped == ([3] if django.VERSION >= (6, 1) else [1, 3])
+    with stochelo.patch_django():
+        assert scenario() == expected
+        with stochelo.direct_driver():
+            stochelo.reset_telemetry()
+            assert scenario() == expected
+            if sqlite:
+                with pytest.raises(DatabaseError, match="ORDER BY"):
+                    grouped()
+            else:
+                assert grouped() == expected_grouped
+            assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_db", "pg_db"])
+def test_combined_query_restores_nested_ordering(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        base = JogInvoice.objects.using(alias).order_by().values_list("status", flat=True)
+        inner = base.union(base)
+        ordered = inner.order_by("status")
+        outer = base.union(ordered).order_by("status")
+        if django.VERSION >= (6, 1):
+            assert outer.exists()
+            assert outer.count() == 2
+            for evaluate in (lambda: list(outer), lambda: outer[:1].count()):
+                with pytest.raises(DatabaseError, match="ORDER BY"):
+                    evaluate()
+            disabled = inner.order_by().order_by("status")
+            assert list(base.union(disabled).order_by("status")) == ["closed", "open"]
+            assert list(ordered) == ["closed", "open"]
+        if connections[alias].vendor == "sqlite":
+            limited = base[:1].union(base).order_by()
+            for evaluate in (lambda: list(limited.none()), lambda: limited[:0].exists()):
+                with pytest.raises(DatabaseError, match="LIMIT/OFFSET"):
+                    evaluate()
+
+    scenario()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        scenario()
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
 def test_grouped_counts_async_pg_wire(pg_db):
     expected = _invoice_groups(pg_db).order_by("-id").count()
 

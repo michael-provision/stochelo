@@ -98,6 +98,7 @@ impl CombinatorPlan {
                 CombinatorBranch::Leaf(subq) if !subq.slice.is_sliced() => {
                     subq.order_by.clear();
                     subq.reversed = false;
+                    subq.schema.default_ordering.clear();
                 }
                 CombinatorBranch::Compound(child) if !child.slice.is_sliced() => {
                     child.order_by.clear();
@@ -153,13 +154,15 @@ pub fn validate_combinator_dialect(
     if dialect == Dialect::Postgres {
         return Ok(());
     }
-    for branch in &plan.branches {
+    for (index, branch) in plan.branches.iter().enumerate() {
         match branch {
             CombinatorBranch::Leaf(subq) => {
                 if subq.slice.is_sliced() {
                     return Err(CombinatorCompileError::LimitInCompoundSubquery);
                 }
-                if !subq.order_by.is_empty() {
+                if !subq.order_by.is_empty()
+                    || (!subq.group_by.is_empty() && !subq.schema.default_ordering.is_empty())
+                {
                     return Err(CombinatorCompileError::OrderByInCompoundSubquery);
                 }
             }
@@ -170,7 +173,12 @@ pub fn validate_combinator_dialect(
                 if !sub_plan.order_by.is_empty() {
                     return Err(CombinatorCompileError::OrderByInCompoundSubquery);
                 }
-                validate_combinator_dialect(sub_plan, dialect)?;
+                if index == 0
+                    || matches!(plan.op, CombinatorOp::Union | CombinatorOp::UnionAll)
+                    || !(plan.force_empty || plan.slice.is_empty())
+                {
+                    validate_combinator_dialect(sub_plan, dialect)?;
+                }
             }
         }
     }
@@ -205,6 +213,7 @@ fn compile_combinator_internal(
     dialect: Dialect,
     exists_union_mode: bool,
 ) -> Result<CompiledQuery, CombinatorCompileError> {
+    validate_combinator_dialect(plan, dialect)?;
     if plan.force_empty || plan.slice.is_empty() || plan.branches.is_empty() {
         return Ok(CompiledQuery {
             empty_result_set: true,
@@ -212,8 +221,6 @@ fn compile_combinator_internal(
             params: Vec::new(),
         });
     }
-
-    validate_combinator_dialect(plan, dialect)?;
 
     let mut parts: Vec<CompiledPart> = Vec::with_capacity(plan.branches.len());
 
@@ -353,14 +360,6 @@ pub(crate) fn compile_combinator_count_with_ordering(
     dialect: Dialect,
     clear_branches: bool,
 ) -> Result<CompiledQuery, CombinatorCompileError> {
-    if plan.force_empty || plan.slice.is_empty() || plan.branches.is_empty() {
-        return Ok(CompiledQuery {
-            empty_result_set: true,
-            sql: String::new(),
-            params: Vec::new(),
-        });
-    }
-
     let mut inner_plan = plan.clone();
     if !inner_plan.slice.is_sliced() {
         inner_plan.order_by.clear();
@@ -389,6 +388,7 @@ fn clear_union_ordering(plan: &mut CombinatorPlan) {
                 CombinatorBranch::Leaf(subq) => {
                     subq.order_by.clear();
                     subq.reversed = false;
+                    subq.schema.default_ordering.clear();
                 }
                 CombinatorBranch::Compound(child) => clear_union_ordering(child),
             }
@@ -409,14 +409,6 @@ pub(crate) fn compile_combinator_exists_with_projection(
     keep_projection: bool,
     clear_branches: bool,
 ) -> Result<CompiledQuery, CombinatorCompileError> {
-    if plan.force_empty || plan.slice.is_empty() || plan.branches.is_empty() {
-        return Ok(CompiledQuery {
-            empty_result_set: true,
-            sql: String::new(),
-            params: Vec::new(),
-        });
-    }
-
     let mut exists_plan = plan.clone();
     clear_union_ordering(&mut exists_plan);
     if clear_branches {
@@ -599,6 +591,39 @@ mod tests {
         let pg_slice = compile_combinator_select(&plan_slice, Dialect::Postgres).unwrap();
         assert!(pg_slice.sql.contains("LIMIT 2) UNION ("));
         assert!(pg_slice.sql.ends_with(") LIMIT 3"));
+    }
+
+    #[test]
+    fn validate_grouped_ordering_before_empty_compound_shortcut() {
+        let mut grouped = make_leaf(FilterNode::AlwaysTrue, vec![], SliceSpec::default());
+        let CombinatorBranch::Leaf(leaf) = &mut grouped else {
+            unreachable!()
+        };
+        leaf.group_by
+            .push(crate::ir::GroupByTerm::Col(ColRef::base("num")));
+        leaf.schema.default_ordering.push(OrderTerm {
+            target: OrderTarget::Col(ColRef::base("id")),
+            descending: false,
+            nulls_first: None,
+        });
+        let plan = CombinatorPlan {
+            op: CombinatorOp::Union,
+            branches: vec![grouped.clone(), grouped],
+            order_by: vec![],
+            reversed: false,
+            slice: SliceSpec::default(),
+            force_empty: true,
+        };
+        assert_eq!(
+            compile_combinator_select(&plan, Dialect::Sqlite),
+            Err(CombinatorCompileError::OrderByInCompoundSubquery)
+        );
+        assert!(compile_combinator_count_with_ordering(&plan, Dialect::Sqlite, true)
+            .unwrap()
+            .empty_result_set);
+        assert!(compile_combinator_select(&plan, Dialect::Postgres)
+            .unwrap()
+            .empty_result_set);
     }
 
     #[test]
