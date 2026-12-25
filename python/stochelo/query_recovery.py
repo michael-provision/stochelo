@@ -19,6 +19,7 @@ from django.db.models.sql.where import AND, OR, NothingNode, WhereNode
 from stochelo._native import NativeQueryPlan
 from stochelo.coverage_ext import make_initial_plan
 from stochelo.oplog import _OPS_EMPTY, _push_op
+from stochelo.query_proxy import track_queryset
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
     HAS_FETCH_MODES,
@@ -658,6 +659,7 @@ def _attach_recovered_plan(
             base_plan = NativeQueryPlan(schema.native_schema)
             schema.__dict__["_base_native_plan"] = base_plan
         target._native_plan = base_plan
+    track_queryset(target)
     target._query = None
     target._native_ops = _OPS_EMPTY
     target._native_schema = schema

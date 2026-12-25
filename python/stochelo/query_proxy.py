@@ -1,13 +1,53 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 from weakref import WeakKeyDictionary, ref as _weakref_ref
 
 from django.db.models import sql
+from django.db.models.query import QuerySet
 from django.db.models.sql.where import WhereNode
 
 from stochelo.oplog import _OPS_EMPTY
+
+_QS = TypeVar("_QS", bound=QuerySet)
+
+
+class _QuerySetRef(_weakref_ref):
+    """Track lifetime without calling a custom queryset's equality or hash methods."""
+
+    __slots__ = ()
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
+
+
+_LIVE_QUERYSETS: set[_QuerySetRef] = set()
+_discard_queryset = _LIVE_QUERYSETS.discard
+
+
+def track_queryset(qs: _QS) -> _QS:
+    _LIVE_QUERYSETS.add(_QuerySetRef(qs, _discard_queryset))
+    return qs
+
+
+def new_native_queryset(cls: type[_QS]) -> _QS:
+    return track_queryset(cls.__new__(cls))
+
+
+def live_native_querysets() -> Iterator[QuerySet]:
+    for reference in tuple(_LIVE_QUERYSETS):
+        qs = reference()
+        if qs is not None:
+            yield qs
+
+
+def drain_native_querysets() -> Iterator[QuerySet]:
+    while _LIVE_QUERYSETS:
+        qs = _LIVE_QUERYSETS.pop()()
+        if qs is not None:
+            yield qs
+
 
 _SENTINEL = object()
 _IGNORED_CACHE_DICT_KEYS = frozenset(

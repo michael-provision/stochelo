@@ -870,7 +870,12 @@ pub mod py_fast_prefetch {
         let qs_new_pair: Option<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyDict>)> =
             match (resolved_qs_cls, resolved_tmpl) {
                 (Some(cls), Some(tmpl)) => {
-                    let qs_new = cls.getattr(intern!(py, "__new__"))?;
+                    let qs_new = if base_plan.is_some() {
+                        py.import("stochelo.query_proxy")?
+                            .getattr(intern!(py, "new_native_queryset"))?
+                    } else {
+                        cls.getattr(intern!(py, "__new__"))?
+                    };
                     Some((qs_new, cls, tmpl))
                 }
                 _ => None,

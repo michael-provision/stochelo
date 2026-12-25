@@ -3,6 +3,7 @@ from contextlib import aclosing, contextmanager, nullcontext
 import copy
 import datetime
 from decimal import Decimal
+from functools import wraps
 from itertools import chain
 import keyword
 import logging
@@ -19,6 +20,7 @@ import warnings
 from weakref import WeakSet, ref as _weakref_ref
 
 import django
+from django.apps.registry import Apps
 from django.conf import settings as _django_settings
 from django.core.exceptions import (
     EmptyResultSet,
@@ -61,7 +63,7 @@ from django.db.models.query import (
     ValuesListIterable,
     create_namedtuple_class,
 )
-from django.db.models.query_utils import FilteredRelation
+from django.db.models.query_utils import FilteredRelation, RegisterLookupMixin
 from django.db.models.sql.query import EXPLAIN_OPTIONS_PATTERN
 from django.utils.functional import empty as _EMPTY_SETTING
 from django.db.models.signals import class_prepared, post_delete, post_save, pre_delete, pre_save
@@ -185,10 +187,14 @@ from stochelo.combinators import (
 from stochelo.query_proxy import (
     detach_all_tracked_queries,
     detach_tracked_query,
+    drain_native_querysets,
     drop_valid_tracked_query,
     has_non_shadow_query,
     is_tracked_query,
+    live_native_querysets,
+    new_native_queryset,
     sync_tracked_query_initial_alias,
+    track_queryset,
     validate_tracked_query,
     wrap_tracked_query,
 )
@@ -433,6 +439,7 @@ _MASK_CLONE_MUTABLE = (
 _MASK_VALUES_FAST_DISQUALIFY = _MASK_ANNOTATIONS | _MASK_FILTERED_RELS | _MASK_OUTER_REF
 
 _ORIG_METHODS: dict[str, Any] = {}
+_ORIG_LOOKUP_METHODS: dict[tuple[type, str], Any] = {}
 _ORIG_MODEL_METHODS: dict[str, Any] = {}
 _ASYNC_QS_FALLBACKS: dict[str, Any] = {}
 _ASYNC_MODEL_FALLBACKS: dict[str, Any] = {}
@@ -1016,7 +1023,7 @@ def _init_native_qs_shell(
     hints: dict[str, Any] | None = None,
     order_explicit: bool = False,
 ) -> QuerySet:
-    qs = qs_cls.__new__(qs_cls)
+    qs = new_native_queryset(qs_cls)
     base_qs_dict = schema._base_qs_dict
     if base_qs_dict is not None:
         d = base_qs_dict.copy()
@@ -1070,12 +1077,16 @@ def _build_django_query_from_native(qs: QuerySet, *, ops: Any = None) -> sql.Que
     if qs._native_combinator_plan is not None:
         return build_combinator_django_query(qs)
 
-    django_query = sql.Query(qs.model)
-    if ops is None:
-        ops = qs._native_ops
-    saw_values = False
+    history = _iter_ops(qs._native_ops if ops is None else ops, stop_at="resolved")
+    if history and history[0][0] == "resolved":
+        query, saw_values = history[0][1]
+        django_query = query.clone()
+        history = history[1:]
+    else:
+        django_query = sql.Query(qs.model)
+        saw_values = False
 
-    for op_kind, payload in _iter_ops(ops):
+    for op_kind, payload in history:
         if op_kind in ("filter", "filter_sticky"):
             if op_kind == "filter":
                 django_query.used_aliases = set()
@@ -1303,7 +1314,7 @@ def _clone_native_queryset(
         qs._native_plan = next_plan
         qs._native_ops = next_ops
         return _patched_chain(qs)
-    clone = _OBJ_NEW(type(qs))
+    clone = track_queryset(_OBJ_NEW(type(qs)))
     d = qs.__dict__.copy()
     d["_native_plan"] = next_plan
     d["_native_ops"] = next_ops
@@ -1663,6 +1674,7 @@ def _patched_init(self: QuerySet, model=None, query=None, using=None, hints=None
     if query is None and model is not None:
         schema = get_native_schema(model)
         if schema is not None:
+            track_queryset(self)
             base_qs_dict = schema._base_qs_dict
             if base_qs_dict is not None:
                 d = base_qs_dict.copy()
@@ -11085,7 +11097,7 @@ def _patched_deepcopy(self: QuerySet, memo: dict[int, Any]) -> QuerySet:
         memo[id(self)] = obj
         try:
             _deepcopy_native_into(self, obj, memo)
-            return obj
+            return track_queryset(obj)
         except Exception:
             tmp = self._clone()
             _materialize_django_query(tmp, "direct_query_access")
@@ -11132,7 +11144,7 @@ def _patched_deepcopy(self: QuerySet, memo: dict[int, Any]) -> QuerySet:
                 new_dict["_prefetch_done"] = False
                 new_dict.pop("_native_fallback_reason", None)
                 obj.__dict__.update(new_dict)
-                return obj
+                return track_queryset(obj)
             except Exception:
                 fallback_memo = memo.copy()
                 fallback_memo[id(self)] = obj
@@ -11640,6 +11652,42 @@ def _guard_contenttype_managers(**kwargs: Any) -> None:
     class_prepared.disconnect(_guard_contenttype_managers)
 
 
+def _preserve_query_lookups(method):
+    """Keep the current Django lookup bindings for replay without replacing live native plans."""
+    @wraps(method)
+    def change(*args, **kwargs):
+        registry = args[0] if args and isinstance(args[0], Apps) else None
+        for qs in live_native_querysets():
+            if registry is not None and qs.model._meta.apps is not registry:
+                continue
+            ops = qs._native_ops
+            if ops and ops[1] != "resolved":
+                query = _build_django_query_from_native(qs)
+                qs._native_ops = _push_op(ops, "resolved", (query, qs._fields is not None))
+        return method(*args, **kwargs)
+
+    return change
+
+
+def _install_lookup_hooks() -> None:
+    for attr in ("set_available_apps", "unset_available_apps", "set_installed_apps", "unset_installed_apps"):
+        method = Apps.__dict__[attr]
+        _ORIG_LOOKUP_METHODS[Apps, attr] = method
+        setattr(Apps, attr, _preserve_query_lookups(method))
+    for prefix in ("register", "_unregister"):
+        name = f"{prefix}_lookup"
+        cls_name = f"{prefix}_class_lookup"
+        inst_name = f"{prefix}_instance_lookup"
+        for attr in (name, cls_name, inst_name):
+            _ORIG_LOOKUP_METHODS[RegisterLookupMixin, attr] = RegisterLookupMixin.__dict__[attr]
+        descriptor = _ORIG_LOOKUP_METHODS[RegisterLookupMixin, name]
+        on_class = _preserve_query_lookups(descriptor.class_method)
+        on_instance = _preserve_query_lookups(descriptor.instance_method)
+        setattr(RegisterLookupMixin, name, type(descriptor)(on_class, on_instance))
+        setattr(RegisterLookupMixin, cls_name, classmethod(on_class))
+        setattr(RegisterLookupMixin, inst_name, on_instance)
+
+
 def install(
     *,
     accelerate_migrations: bool = True,
@@ -11750,6 +11798,8 @@ def install(
             _ASYNC_QS_FALLBACKS[name] = guard_async_fallback(orig)
         setattr(QuerySet, name, _copy_method_metadata(orig, replacement))
 
+    _install_lookup_hooks()
+
     model_targets = {
         "save": _patched_model_save,
         "refresh_from_db": _patched_model_refresh_from_db,
@@ -11813,6 +11863,33 @@ def install(
     _INSTALLED = True
 
 
+def _restore_lazy_queries() -> list[Exception]:
+    failures = []
+    for sq in list(_LAZY_SUBQUERIES):
+        if "query" not in sq.__dict__ and sq.__dict__.get("_native_subquery_qs") is not None:
+            try:
+                _ = sq.query
+            except Exception as exc:
+                failures.append(exc)
+        sq.__dict__.pop("_native_subquery_qs", None)
+        sq.__dict__.pop("_native_subquery_is_exists", None)
+    _LAZY_SUBQUERIES.clear()
+
+    for qs in drain_native_querysets():
+        d = qs.__dict__
+        if d.get("_query") is None and (
+            d.get("_native_plan") is not None or d.get("_native_combinator_plan") is not None
+        ):
+            try:
+                qs._query = _build_django_query_from_native(qs)
+            except Exception as exc:
+                failures.append(exc)
+        for attr in _NATIVE_ATTRS:
+            d.pop(attr, None)
+    detach_all_tracked_queries()
+    return failures
+
+
 def uninstall() -> None:
     global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL, _RUNTIME_ENABLED
@@ -11826,14 +11903,11 @@ def uninstall() -> None:
         uninstall_post_migrate_accel()
         _INSTALLED_POST_MIGRATE_ACCEL = False
 
-    detach_all_tracked_queries()
+    for (owner, name), original in _ORIG_LOOKUP_METHODS.items():
+        setattr(owner, name, original)
+    _ORIG_LOOKUP_METHODS.clear()
 
-    for sq in list(_LAZY_SUBQUERIES):
-        if "query" not in sq.__dict__ and sq.__dict__.get("_native_subquery_qs") is not None:
-            _ = sq.query
-        sq.__dict__.pop("_native_subquery_qs", None)
-        sq.__dict__.pop("_native_subquery_is_exists", None)
-    _LAZY_SUBQUERIES.clear()
+    failures = _restore_lazy_queries()
 
     Subquery.__init__ = _ORIG_SUBQUERY_METHODS["Subquery.__init__"]
     Subquery.copy = _ORIG_SUBQUERY_METHODS["Subquery.copy"]
@@ -11891,6 +11965,11 @@ def uninstall() -> None:
         _RUNTIME_ENABLED = os.environ.get("STOCHELO_DISABLED") != "1"
         _refresh_fast_native_ok_locked()
 
+    if len(failures) == 1:
+        raise failures[0]
+    if failures:
+        raise ExceptionGroup("Failed to restore lazy queries", failures)
+
 
 def is_installed() -> bool:
     return _INSTALLED
@@ -11910,6 +11989,13 @@ def patch_django(
         )
     try:
         yield
-    finally:
+    except BaseException as exc:
+        if not was_installed:
+            try:
+                uninstall()
+            except Exception as cleanup_error:
+                exc.add_note(f"Could not restore all Stochelo queries: {cleanup_error}")
+        raise
+    else:
         if not was_installed:
             uninstall()

@@ -31,7 +31,7 @@ from stochelo._native import (
     hydrate_values_list,
 )
 from stochelo.oplog import _OPS_EMPTY, _iter_ops
-from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
+from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query, new_native_queryset
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
     HAS_FETCH_MODES,
@@ -557,7 +557,7 @@ def _init_combinator_queryset(
     ops: tuple[Any, ...] = (),
     visible_cols: int | None = None,
 ) -> QuerySet:
-    qs = primary.__class__.__new__(primary.__class__)
+    qs = new_native_queryset(primary.__class__)
     qs.model = primary.model
     qs._db = primary._db
     qs._hints = primary._hints
