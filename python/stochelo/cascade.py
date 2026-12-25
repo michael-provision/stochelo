@@ -1710,6 +1710,25 @@ def try_native_cascade_delete(
     return True, (total, deleted_counter), None
 
 
+def compile_instance_delete(
+    instance: models.Model,
+    schema: ModelNativeSchema,
+    conn: Any,
+) -> tuple[str, tuple[Any, ...]]:
+    qn = conn.ops.quote_name
+    if schema.is_composite_pk:
+        params = tuple(
+            _prep_pk_param(spec, getattr(instance, spec.attname), conn)
+            for spec in schema.pk_specs
+        )
+        predicate = " AND ".join(f"{qn(spec.column)} = %s" for spec in schema.pk_specs)
+    else:
+        raw_pk = getattr(instance, schema.pk_spec.attname)
+        params = (_prep_pk_param(schema.pk_spec, raw_pk, conn),)
+        predicate = f"{qn(schema.pk_column)} IN (%s)"
+    return f"DELETE FROM {qn(schema.table)} WHERE {predicate}", params
+
+
 def try_native_model_delete(
     instance: models.Model,
     using: str | None = None,
@@ -1719,10 +1738,7 @@ def try_native_model_delete(
     schema = get_native_schema(model)
     if schema is None or schema.is_mti or model._meta.proxy:
         return False, None, "model_inheritance_or_proxy"
-    if schema.is_composite_pk:
-        if not all(_field_is_supported_scalar(s) for s in schema.pk_specs):
-            return False, None, "has_cascade_or_private_relations"
-    elif not _pk_is_supported_scalar(schema):
+    if not all(_field_is_supported_scalar(s) for s in schema.pk_specs):
         return False, None, "has_cascade_or_private_relations"
 
     db_alias = using or router.db_for_write(model, instance=instance)
@@ -1732,19 +1748,8 @@ def try_native_model_delete(
 
     ok_del, del_reason = can_native_delete(schema)
     if ok_del:
-        qn = conn.ops.quote_name
         with transaction.mark_for_rollback_on_error(using=db_alias):
-            if schema.is_composite_pk:
-                pk_params = tuple(
-                    _prep_pk_param(s, getattr(instance, s.attname), conn)
-                    for s in schema.pk_specs
-                )
-                where_sql = " AND ".join(f"{qn(s.column)} = %s" for s in schema.pk_specs)
-                sql_str = f"DELETE FROM {qn(schema.table)} WHERE {where_sql}"
-            else:
-                raw_pk = getattr(instance, schema.pk_spec.attname)
-                pk_params = (_prep_pk_param(schema.pk_spec, raw_pk, conn),)
-                sql_str = f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN (%s)"
+            sql_str, pk_params = compile_instance_delete(instance, schema, conn)
             wire_ok, wire_res = try_execute_wire_write(conn, sql_str, pk_params)
             if wire_ok and wire_res is not None:
                 deleted = wire_res[0]

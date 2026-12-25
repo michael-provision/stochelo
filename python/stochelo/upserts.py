@@ -3915,6 +3915,31 @@ def native_model_save(
             )
 
 
+def clear_refresh_caches(
+    instance: models.Model,
+    schema: ModelNativeSchema,
+    target_specs: tuple[FieldSpec, ...],
+    fields: set[str] | None,
+) -> None:
+    cache = instance._state.fields_cache
+    if not cache:
+        return
+    if fields is None and target_specs == schema.concrete_fields:
+        cache.clear()
+        return
+    for spec in target_specs:
+        if spec.is_foreign_key:
+            cache.pop(spec.name, None)
+    for name in schema.forward_foreign_objects_by_name:
+        cache.pop(name, None)
+    for rel in instance._meta.related_objects:
+        if (fields is None or rel.name in fields) and rel.is_cached(instance):
+            rel.delete_cached_value(instance)
+    for field in instance._meta.private_fields:
+        if field.is_relation and (fields is None or field.name in fields) and field.is_cached(instance):
+            field.delete_cached_value(instance)
+
+
 def native_model_refresh_from_db(
     instance: models.Model,
     using: str | None,
@@ -4003,7 +4028,7 @@ def native_model_refresh_from_db(
             )
         wanted_attnames = {spec.attname for spec in pk_specs}
         for fname in fields_set:
-            if schema.is_composite_pk and fname == "pk":
+            if (schema.is_composite_pk and fname == "pk") or fname in schema.forward_foreign_objects_by_name:
                 continue
             spec = schema.fields_by_lookup_name.get(fname)
             if spec is None:
@@ -4087,36 +4112,6 @@ def native_model_refresh_from_db(
 
     if use_fast_refresh:
         apply_refresh_row(instance, target_attnames, bool_mask, row, db_alias)
-
-        if fields is None:
-            fields_cache = instance._state.fields_cache
-            if fields_cache:
-                if not deferred_fields:
-                    fields_cache.clear()
-                else:
-                    refreshed_att = set(target_attnames)
-                    for spec in schema.concrete_fields:
-                        if spec.is_foreign_key and spec.attname in refreshed_att:
-                            fields_cache.pop(spec.name, None)
-                    for rel in cls._meta.related_objects:
-                        if rel.is_cached(instance):
-                            rel.delete_cached_value(instance)
-                    for fld in cls._meta.private_fields:
-                        if fld.is_relation and fld.is_cached(instance):
-                            fld.delete_cached_value(instance)
-        else:
-            fields_cache = instance._state.fields_cache
-            if fields_cache:
-                for spec in target_specs:
-                    if spec.is_foreign_key:
-                        fields_cache.pop(spec.name, None)
-                if fields_set:
-                    for rel in cls._meta.related_objects:
-                        if rel.name in fields_set and rel.is_cached(instance):
-                            rel.delete_cached_value(instance)
-                    for fld in cls._meta.private_fields:
-                        if fld.name in fields_set and fld.is_relation and fld.is_cached(instance):
-                            fld.delete_cached_value(instance)
     else:
         db_instance = hydrate_models_from_db(
             cls,
@@ -4136,16 +4131,7 @@ def native_model_refresh_from_db(
                     fk_field.set_cached_value(instance, fk_field.get_cached_value(db_instance))
                 elif fk_field.is_cached(instance):
                     fk_field.delete_cached_value(instance)
-        for rel in cls._meta.related_objects:
-            if (fields is None or (fields_set and rel.name in fields_set)) and rel.is_cached(instance):
-                rel.delete_cached_value(instance)
-        for fld in cls._meta.private_fields:
-            if (
-                (fields is None or (fields_set and fld.name in fields_set))
-                and fld.is_relation
-                and fld.is_cached(instance)
-            ):
-                fld.delete_cached_value(instance)
         instance._state.db = db_instance._state.db
 
+    clear_refresh_caches(instance, schema, target_specs if use_fast_refresh else (), fields_set)
     record_native_execution(empty_short_circuit=False)

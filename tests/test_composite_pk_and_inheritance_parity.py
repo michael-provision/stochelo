@@ -1573,6 +1573,114 @@ def test_composite_bulk_update_partial_failure(pg_read_env):
             asyncio.run(write(alias))
 
 
+@pytest.mark.parametrize("fields", [None, ["text"], ["pk"], []])
+def test_composite_instance_refresh_transaction(pg_read_env, fields):
+    stock, native, _ = pg_read_env
+
+    def snapshot(obj):
+        return obj.pk, obj.__dict__.get("text"), obj.score, obj.get_deferred_fields()
+
+    rows = CpiComment.objects.using(stock)
+    original = snapshot(rows.get(pk=(1, 2)))
+    with transaction.atomic(using=stock):
+        obj = rows.defer("text").get(pk=(1, 2))
+        rows.filter(pk=obj.pk).update(text="pending", score=75)
+        obj.refresh_from_db(using=stock, fields=fields)
+        expected = snapshot(obj)
+        transaction.set_rollback(True, using=stock)
+
+    class Rollback(Exception):
+        pass
+
+    async def refresh(alias):
+        comments = CpiComment.objects.using(alias)
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                obj = await comments.defer("text").aget(pk=(1, 2))
+                await comments.filter(pk=obj.pk).aupdate(text="pending", score=75)
+                await obj.arefresh_from_db(using=alias, fields=fields)
+                assert snapshot(obj) == expected
+                await obj.arefresh_from_db(using=alias, fields=["score", "text"])
+                assert (obj.pk, obj.score, obj.text) == ((1, 2), 75, "pending")
+                raise Rollback
+        assert snapshot(await comments.aget(pk=(1, 2))) == original
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(refresh(alias))
+
+
+@pytest.mark.parametrize("fields", [None, ["user_id"], ["user"]])
+def test_composite_instance_refresh_related_cache(pg_read_env, fields):
+    stock, native, _ = pg_read_env
+
+    def snapshot(obj):
+        return (obj.user_id, obj.get_deferred_fields(), set(obj._state.fields_cache))
+
+    def refresh(alias):
+        comments = CpiComment.objects.using(alias)
+        with transaction.atomic(using=alias):
+            obj = comments.defer("score").get(pk=(1, 2))
+            obj.user = CpiUser.objects.using(alias).get(pk=(1, 1))
+            comments.filter(pk=obj.pk).update(user_id=2)
+            obj.refresh_from_db(using=alias, fields=fields)
+            transaction.set_rollback(True, using=alias)
+            return snapshot(obj)
+
+    expected = refresh(stock)
+    assert "user" not in expected[2]
+
+    class Rollback(Exception):
+        pass
+
+    async def refresh_async(alias):
+        comments = CpiComment.objects.using(alias)
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                obj = await comments.defer("score").aget(pk=(1, 2))
+                obj.user = await CpiUser.objects.using(alias).aget(pk=(1, 1))
+                await comments.filter(pk=obj.pk).aupdate(user_id=2)
+                await obj.arefresh_from_db(using=alias, fields=fields)
+                assert snapshot(obj) == expected
+                raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            assert refresh(alias) == expected
+            asyncio.run(refresh_async(alias))
+
+
+def test_composite_instance_delete_transaction(pg_read_env):
+    stock, native, _ = pg_read_env
+
+    class Rollback(Exception):
+        pass
+
+    async def delete(alias):
+        comments = CpiComment.objects.using(alias)
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                await comments.acreate(tenant_id=2, id=2, text="other tenant")
+                obj = await comments.aget(pk=(1, 2))
+                assert await obj.adelete(using=alias) == (1, {CpiComment._meta.label: 1})
+                assert obj.pk == (None, None)
+                assert not await comments.filter(pk=(1, 2)).aexists()
+                assert await comments.filter(pk=(2, 2)).aexists()
+                assert await comments.filter(pk=(1, 1)).aexists()
+                missing = CpiComment(pk=(1, 2))
+                with pytest.raises(CpiComment.DoesNotExist):
+                    await missing.arefresh_from_db(using=alias)
+                assert await missing.adelete(using=alias) == (0, {CpiComment._meta.label: 0})
+                assert missing.pk == (None, None)
+                raise Rollback
+        assert await comments.filter(pk=(1, 2)).aexists()
+        assert not await comments.filter(pk=(2, 2)).aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(delete(alias))
+
+
 @pytest.mark.parametrize("batch_size", [None, 2])
 def test_composite_bulk_update_transaction(pg_read_env, batch_size):
     stock, native, _ = pg_read_env
