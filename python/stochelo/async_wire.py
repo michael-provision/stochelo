@@ -26,7 +26,7 @@ from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
 from django.db.models.deletion import CASCADE, get_candidate_relations_to_delete
-from django.db.models.expressions import BaseExpression, Combinable
+from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault
 from django.db.models.fields.related_descriptors import (
     ForwardManyToOneDescriptor,
     ManyToManyDescriptor,
@@ -75,6 +75,7 @@ from stochelo._native import (
     attach_prefetch_reverse_o2o,
     compile_bulk_update,
     compile_insert,
+    compile_multi_pk_update,
     compile_pg_unnest_insert,
     compile_pg_unnest_upsert,
     compile_upsert,
@@ -174,6 +175,7 @@ from stochelo.schema import (
     is_standard_base_manager,
     is_standard_insert_base_manager,
     logical_parent_join_key,
+    resolve_const_db_default,
     resolve_mti_join_key,
 )
 from stochelo.telemetry import record_native_execution
@@ -9154,8 +9156,6 @@ async def patched_model_asave_impl(
     schema = get_native_schema(origin)
     if schema is None or schema.is_mti:
         return await _fb("model_inheritance_or_proxy")
-    if schema.is_composite_pk:
-        return await _fb("composite_pk")
 
     if not schema.standard_insert_fields:
         return await _fb("custom_field_presave_or_default")
@@ -9187,7 +9187,8 @@ async def patched_model_asave_impl(
     if (schema.has_foreign_keys or write_meta.has_private_relations) and self._state.fields_cache:
         self._prepare_related_fields_for_save(operation_name="save")
 
-    pk_attname = schema.pk_spec.attname
+    pk_attname = concrete_cls._meta.pk.attname
+    pk_set = self._is_pk_set() if schema.is_composite_pk else self.__dict__.get(pk_attname) is not None
     update_fields_set: frozenset[str] | None = None
     if update_fields is not None:
         if not update_fields:
@@ -9205,11 +9206,7 @@ async def patched_model_asave_impl(
             )
     else:
         inst_dict = self.__dict__
-        if (
-            not force_insert
-            and db_alias == self._state.db
-            and inst_dict.get(pk_attname) is not None
-        ):
+        if not force_insert and db_alias == self._state.db and pk_set:
             deferred_fields = [s.attname for s in schema.concrete_fields if s.attname not in inst_dict]
             if deferred_fields:
                 deferred_set = set(deferred_fields)
@@ -9220,14 +9217,11 @@ async def patched_model_asave_impl(
                     update_fields_set = frozenset(loaded_fields)
 
     std_update_base_mgr = is_standard_base_manager(concrete_cls)
-    pk_val = self.__dict__.get(pk_attname)
-    pk_set = pk_val is not None
     if not pk_set:
         auto_pk = concrete_cls._meta.pk.get_pk_value_on_save(self)
         if auto_pk is not None:
             setattr(self, pk_attname, auto_pk)
-            pk_val = self.__dict__.get(pk_attname)
-            pk_set = pk_val is not None
+            pk_set = self._is_pk_set()
 
     if not pk_set and (force_update or update_fields_set):
         error = ValueError("Cannot force an update in save() with no primary key.")
@@ -9261,13 +9255,21 @@ async def patched_model_asave_impl(
                 ]
                 if not target_specs:
                     return await _fb("unsupported_write_option")
-                upd_specs = tuple(target_specs) + (schema.pk_spec,)
+                upd_specs = tuple(target_specs) + schema.pk_specs
                 upd_attnames = tuple(s.attname for s in upd_specs)
                 upd_tags = [s.fast_type_tag for s in upd_specs]
                 upd_all_fast = all(t != 0 for t in upd_tags)
-                sql_upd = _get_pk_update_sql(
-                    schema.table, schema.pk_column, tuple(s.column for s in target_specs)
-                )
+                if schema.is_composite_pk:
+                    sql_upd = compile_multi_pk_update(
+                        schema.table,
+                        [s.column for s in schema.pk_specs],
+                        [s.column for s in target_specs],
+                        [],
+                    )
+                else:
+                    sql_upd = _get_pk_update_sql(
+                        schema.table, schema.pk_column, tuple(s.column for s in target_specs)
+                    )
                 if len(plan_cache) < 256:
                     plan_cache[update_fields_set] = (
                         upd_specs,
@@ -9305,7 +9307,8 @@ async def patched_model_asave_impl(
             load_deferred=True,
             pending_defaults=pending_upd_defaults,
         )
-        if upd_params is None or upd_params[-1] is None:
+        pk_count = len(schema.pk_specs)
+        if upd_params is None or any(p is None for p in upd_params[-pk_count:]):
             return await _fb("unsupported_filter_or_value")
 
         resolved_upd = _resolve_wire_params(upd_params, conn)
@@ -9319,7 +9322,7 @@ async def patched_model_asave_impl(
         )
         generated = ()
         if schema.generated_fields:
-            generated = _updated_generated_specs(schema, set(upd_attnames[:-1]))
+            generated = _updated_generated_specs(schema, set(upd_attnames[:-pk_count]))
         if generated:
             ret_meta = _get_returning_wire_coercions(schema, generated, conn)
             if ret_meta is None:
@@ -9347,7 +9350,8 @@ async def patched_model_asave_impl(
             return
         if updated:
             for att, val in pending_upd_defaults:
-                self.__dict__[att] = val
+                if att not in upd_attnames[-pk_count:]:
+                    self.__dict__[att] = val
             self._state.db = db_alias
             self._state.adding = False
             _record_target_wire_execution(target)
@@ -9649,7 +9653,14 @@ async def patched_model_arefresh_from_db_impl(
     for spec in schema.pk_specs:
         if spec.attname not in inst_dict:
             return await _fb("unsupported_filter_or_value")
-        ok_pk, prepped_pk, _ = _prep_write_scalar(spec, inst_dict[spec.attname])
+        value = inst_dict[spec.attname]
+        if (
+            isinstance(value, DatabaseDefault)
+            and spec.has_const_db_default
+            and value.expression == spec.field._db_default_expression
+        ):
+            value = resolve_const_db_default(spec)
+        ok_pk, prepped_pk, _ = _prep_write_scalar(spec, value)
         if not ok_pk:
             return await _fb("unsupported_filter_or_value")
         prepped_pks.append(prepped_pk)

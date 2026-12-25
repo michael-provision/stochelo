@@ -61,6 +61,17 @@ class CpiUser(models.Model):
         ordering = ["tenant_id", "id"]
 
 
+class CpiDefaultKey(models.Model):
+    pk = models.CompositePrimaryKey("tenant_id", "number")
+    tenant_id = models.IntegerField()
+    number = models.IntegerField(db_default=1)
+    label = models.CharField(max_length=16)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_default_key"
+
+
 class CpiComment(models.Model):
     pk = models.CompositePrimaryKey("tenant_id", "id")
     tenant = models.ForeignKey(CpiTenant, on_delete=models.CASCADE, related_name="comments")
@@ -355,6 +366,7 @@ class CpiTag(models.Model):
 CONCRETE_MODELS = (
     CpiTenant,
     CpiUser,
+    CpiDefaultKey,
     CpiComment,
     CpiArticle,
     CpiReview,
@@ -1571,6 +1583,104 @@ def test_composite_bulk_update_partial_failure(pg_read_env):
     with stochelo.patch_django(), stochelo.direct_driver():
         for alias in (stock, native):
             asyncio.run(write(alias))
+
+
+@pytest.mark.parametrize("mode", ["full", "partial", "deferred"])
+def test_composite_instance_save_transaction(pg_read_env, mode):
+    stock, native, _ = pg_read_env
+
+    class Rollback(Exception):
+        pass
+
+    async def save(alias):
+        comments = CpiComment.objects.using(alias)
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                extra = CpiComment(pk=(2, 2), text="other tenant", score=50)
+                await extra.asave(using=alias, force_insert=True)
+                assert not extra._state.adding
+                assert extra._state.db == alias
+                source = comments.only("score") if mode == "deferred" else comments
+                obj = await source.aget(pk=(1, 2))
+                await comments.filter(pk=obj.pk).aupdate(text="pending")
+                obj.score = 75
+                fields = ["score"] if mode == "partial" else None
+                await obj.asave(using=alias, update_fields=fields)
+                result = await comments.aget(pk=(1, 2))
+                assert result.text == ("second" if mode == "full" else "pending")
+                assert result.score == 75
+                assert (await comments.aget(pk=(2, 2))).score == 50
+                assert (await comments.aget(pk=(1, 1))).score == 10
+                assert ("text" in obj.get_deferred_fields()) == (mode == "deferred")
+                raise Rollback
+        assert (await comments.aget(pk=(1, 2))).score == 20
+        assert not await comments.filter(pk=(2, 2)).aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(save(alias))
+
+
+def test_composite_instance_save_default_key(pg_read_env):
+    stock, native, _ = pg_read_env
+
+    def snapshot(obj, error, label):
+        return error, type(obj.number), obj._state.adding, label
+
+    rows = CpiDefaultKey.objects.using(stock)
+    with transaction.atomic(using=stock):
+        rows.create(tenant_id=2, number=1, label="original")
+        obj = CpiDefaultKey(tenant_id=2, label="new")
+        error = None
+        try:
+            with transaction.atomic(using=stock):
+                obj.save(using=stock, force_update=True)
+        except ValueError as exc:
+            error = str(exc)
+        expected = snapshot(obj, error, rows.get(pk=(2, 1)).label)
+        transaction.set_rollback(True, using=stock)
+
+    class Rollback(Exception):
+        pass
+
+    async def save(alias):
+        async with stochelo.aatomic(using=alias):
+            first = CpiDefaultKey(tenant_id=2, label="original")
+            await first.asave(using=alias)
+            assert first.pk == (2, 1)
+            obj = CpiDefaultKey(tenant_id=2, label="new")
+            error = None
+            try:
+                async with stochelo.aatomic(using=alias):
+                    await obj.asave(using=alias, force_update=True)
+            except ValueError as exc:
+                error = str(exc)
+            await first.arefresh_from_db(using=alias)
+            assert snapshot(obj, error, first.label) == expected
+            raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            with pytest.raises(Rollback):
+                asyncio.run(save(alias))
+
+
+def test_composite_instance_save_missing_key(pg_read_env):
+    stock, native, _ = pg_read_env
+
+    async def save(alias):
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(ValueError, match="no primary key"):
+                async with stochelo.aatomic(using=alias):
+                    await CpiComment(tenant_id=1).asave(using=alias, force_update=True)
+            with pytest.raises(CpiComment.NotUpdated):
+                async with stochelo.aatomic(using=alias):
+                    await CpiComment(pk=(1, 99), score=8).asave(using=alias, update_fields=["score"])
+            assert not await CpiComment.objects.using(alias).filter(pk=(1, 99)).aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(save(alias))
 
 
 @pytest.mark.parametrize("fields", [None, ["text"], ["pk"], []])
