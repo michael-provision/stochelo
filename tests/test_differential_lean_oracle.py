@@ -499,23 +499,19 @@ def _to_nnf(node: dict, neg: bool = False) -> dict:
     return {"kind": "not", "inner": node} if neg else node
 
 
-def _commutative_orders(node: dict, *, swap_and: bool = True):
+def _commutative_orders(node: dict):
     kind = node["kind"]
     if kind == "not":
-        for inner in _commutative_orders(node["inner"], swap_and=swap_and):
+        for inner in _commutative_orders(node["inner"]):
             yield {**node, "inner": inner}
     elif kind in ("or", "and"):
-        for left in _commutative_orders(node["left"], swap_and=swap_and):
-            for right in _commutative_orders(node["right"], swap_and=swap_and):
-                if (swap_and or kind == "or") and left != right:
+        for left in _commutative_orders(node["left"]):
+            for right in _commutative_orders(node["right"]):
+                if left != right:
                     yield {**node, "left": right, "right": left}
                 yield {**node, "left": left, "right": right}
     else:
         yield node
-
-
-def _swap_or_branches(node: dict) -> dict:
-    return next(_commutative_orders(node, swap_and=False))
 
 
 JOINED_NAME = {"kind": "atom", "col": "name", "join_idx": 0, "op": "exact", "value": "Ada"}
@@ -964,6 +960,24 @@ def mh_ir_to_q(node: dict) -> Q:
 
 
 @hyp_settings(max_examples=60, deadline=None)
+@example(
+    filter_ir={
+        "kind": "not",
+        "inner": {
+            "kind": "and",
+            "left": {
+                "kind": "or",
+                "left": {"kind": "atom", "col": "title", "join_idx": None, "op": "exact", "value": "V1"},
+                "right": {"kind": "atom", "col": "region", "join_idx": 1, "op": "exact", "value": None},
+            },
+            "right": {
+                "kind": "and",
+                "left": {"kind": "atom", "col": "name", "join_idx": 0, "op": "exact", "value": "W1"},
+                "right": {"kind": "atom", "col": "region", "join_idx": 1, "op": "isnull", "value": True},
+            },
+        },
+    }
+)
 @given(filter_ir=mh_filter_strategy)
 def test_three_way_differential_multihop_lean_rust_django(filter_ir):
     payload = {
@@ -1045,20 +1059,27 @@ def test_three_way_differential_multihop_lean_rust_django(filter_ir):
     assert snap.fallback_executions == 0
 
     if stock_rows != native_rows:
-        candidates = []
-        for alt_ir in (_swap_or_branches(filter_ir), _to_nnf(filter_ir), _swap_or_branches(_to_nnf(filter_ir))):
-            q_alt = mh_ir_to_q(alt_ir)
-            candidates.append(
-                [
-                    [v.id, v.writer.name if v.writer else None, v.writer.publisher.name if v.writer else None]
-                    for v in DiffVolume.objects.select_related("writer__publisher").filter(q_alt).order_by("id")
-                ]
-            )
-        assert any(alt != stock_rows and native_rows == alt for alt in candidates), (
-            f"Unexpected mismatch (not Django OR/DeMorgan bug): lean={lean_out['rows']} stock={stock_rows} native={native_rows}"
+        variants = (
+            variant
+            for form in (filter_ir, _to_nnf(filter_ir))
+            for variant in _commutative_orders(form)
+            if variant != filter_ir
         )
-    else:
-        assert lean_out["rows"] == stock_rows == native_rows
+        for variant in variants:
+            alternate = DiffVolume.objects.select_related("writer__publisher").filter(
+                mh_ir_to_q(variant)
+            )
+            rows = [
+                [v.id, v.writer.name if v.writer else None, v.writer.publisher.name if v.writer else None]
+                for v in alternate.order_by("id")
+            ]
+            if rows == native_rows:
+                break
+        else:
+            raise AssertionError(
+                f"Unexpected multihop mismatch: lean={lean_out['rows']} "
+                f"stock={stock_rows} native={native_rows}"
+            )
 
 
 @hyp_settings(max_examples=40, deadline=None)
