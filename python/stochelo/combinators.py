@@ -567,7 +567,7 @@ def _init_combinator_queryset(
     qs._for_write = primary._for_write
     qs._prefetch_related_lookups = ()
     qs._prefetch_done = False
-    qs._known_related_objects = {}
+    qs._known_related_objects = primary._known_related_objects
     qs._iterable_class = primary._iterable_class
     if HAS_FETCH_MODES:
         qs._fetch_mode = getattr(primary, "_fetch_mode", DEFAULT_FETCH_MODE)
@@ -1443,6 +1443,7 @@ def execute_combinator_fetch(
         return
 
     from stochelo.bridge import resolve_db_params
+    from stochelo.upserts import _apply_known_related_objects
     from stochelo.wire import try_execute_wire_select
 
     visible_cols: int | None = getattr(qs, "_native_combinator_visible_cols", None)
@@ -1470,8 +1471,11 @@ def execute_combinator_fetch(
             fetch_mode=fetch_mode,
         )
         if wire_ok and wire_rows is not None:
-            if iterable_cls is ModelIterable and fetch_mode is not None and wire_rows:
-                apply_fetch_mode_to_models(wire_rows, fetch_mode)
+            if iterable_cls is ModelIterable and wire_rows:
+                if fetch_mode is not None:
+                    apply_fetch_mode_to_models(wire_rows, fetch_mode)
+                if qs._known_related_objects:
+                    _apply_known_related_objects(qs, wire_rows)
             if qs._native_tuple_packs:
                 wire_rows = _pack_combinator_rows(qs, wire_rows)
             qs._result_cache = wire_rows
@@ -1528,6 +1532,8 @@ def execute_combinator_fetch(
                 ann_aliases=ann_aliases,
                 fetch_mode=fetch_mode,
             )
+        if qs._known_related_objects:
+            _apply_known_related_objects(qs, qs._result_cache)
     elif qs._native_tuple_packs:
         qs._result_cache = _pack_combinator_rows(qs, hydrate_values_list(bool_mask, False, rows))
     elif iterable_cls is ValuesIterable:
