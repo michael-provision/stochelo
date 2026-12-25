@@ -1513,6 +1513,46 @@ def test_composite_bulk_update_parameter_limit(sqlite_read_env, batch_size):
                 conn.connection.setlimit(limit, previous)
 
 
+@pytest.mark.parametrize("batch_size", [None, 2])
+def test_composite_bulk_update_expressions(pg_read_env, batch_size):
+    stock, native, _ = pg_read_env
+
+    def changes():
+        return [
+            CpiComment(pk=(1, 1), score=F("score") + 2, text="one"),
+            CpiComment(pk=(1, 2), score=50, text="two"),
+            CpiComment(pk=(1, 1), score=F("score") + 5, text="again"),
+            CpiComment(pk=(2, 4), score=F("score") - 1, text="ignored"),
+        ]
+
+    fields = ["score", "text"]
+    rows = CpiComment.objects.using(stock)
+    with transaction.atomic(using=stock):
+        rows.filter(id=1).update(score=100)
+        count = rows.filter(tenant_id=1).bulk_update(changes(), fields, batch_size=batch_size)
+        expected = list(rows.order_by("id").values_list(*fields))
+        transaction.set_rollback(True, using=stock)
+    assert expected[0] == ((102, "one") if batch_size is None else (107, "again"))
+
+    class Rollback(Exception):
+        pass
+
+    async def write(alias):
+        rows = CpiComment.objects.using(alias)
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                await rows.filter(id=1).aupdate(score=100)
+                selected = rows.filter(tenant_id=1)
+                assert await selected.abulk_update(changes(), fields, batch_size=batch_size) == count
+                assert [row async for row in rows.order_by("id").values_list(*fields)] == expected
+                raise Rollback
+        assert (await rows.aget(id=1)).score == 10
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(write(alias))
+
+
 def test_composite_bulk_update_partial_failure(pg_read_env):
     stock, native, _ = pg_read_env
     original = list(CpiUser.objects.using(stock).order_by("pk").values_list("email", flat=True))
