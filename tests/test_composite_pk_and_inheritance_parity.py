@@ -1542,6 +1542,28 @@ def test_foreign_object_exclusion_null_guard(request, fixture):
         assert update(native) == (1, [3])
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_foreign_object_key_columns(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def scenario(alias):
+        rows = CpiComment.objects.using(alias).order_by("id")
+        names = CpiTenant.objects.using(alias).filter(pk=OuterRef("user__tenant_id")).values("name")
+        return (
+            list(rows.values_list("user__tenant_id", flat=True)),
+            list(rows.annotate(source=F("user__tenant_id")).values_list("source", flat=True)),
+            list(rows.order_by("user__tenant_id", "id").values_list("id", flat=True)),
+            list(rows.values_list("user__tenant_id", "user__email")),
+            list(rows.annotate(source=Subquery(names[:1])).values_list("source", flat=True)),
+        )
+
+    result = _assert_read_parity(scenario, stock, native)
+    assert result[0] == result[1] == [1, 1, 1, 2, 1]
+    assert result[2] == [1, 2, 3, 5, 4]
+    assert result[3][-1] == (1, None)
+    assert result[4][-1] == "tenant-alpha"
+
+
 def test_composite_pk_read_parity_sqlite(sqlite_read_env):
     stock_alias, uni_alias, seed = sqlite_read_env
     _run_composite_pk_read_suite(stock_alias, stock_alias, seed)
