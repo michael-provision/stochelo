@@ -1749,6 +1749,17 @@ def _resolve_wire_pg_prepare_threshold(conn: Any) -> int | None:
     return threshold
 
 
+def _has_database_transaction(conn: Any) -> bool:
+    raw = conn.connection
+    if raw is None:
+        return False
+    if conn.vendor == "sqlite":
+        return bool(getattr(raw, "in_transaction", False))
+    if conn.vendor == "postgresql":
+        return bool(getattr(getattr(raw, "info", None), "transaction_status", 0))
+    return False
+
+
 def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]:
     if _is_async_unsafe_active():
         return None, None, "async_context_unsafe"
@@ -1764,6 +1775,9 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
             return None, None, "autocommit_disabled"
     elif not conn.get_autocommit():
         return None, None, "autocommit_disabled"
+
+    if _has_database_transaction(conn):
+        return None, None, "active_transaction"
 
     if is_debug_or_logged(conn) and _is_make_debug_cursor_overridden(conn):
         return None, None, "debug_cursor_overridden"

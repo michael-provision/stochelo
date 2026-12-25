@@ -1539,6 +1539,11 @@ class _RustPgDbapiConnection:
     @autocommit.setter
     def autocommit(self, val: bool) -> None:
         self._check_open()
+        status = self.info.transaction_status
+        if status in (_TX_STATUS_INTRANS, _TX_STATUS_INERROR):
+            raise psycopg.ProgrammingError(
+                f"can't change 'autocommit' now: connection in transaction status {status.name}"
+            )
         self._session.autocommit = bool(val)
 
     @property

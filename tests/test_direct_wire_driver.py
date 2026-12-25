@@ -672,6 +672,109 @@ def _assert_atomic_and_debug_cursor_guards(alias: str) -> None:
         assert wsnap_dbg.direct_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("database", ["sqlite_file_db", "pg_db"])
+@pytest.mark.parametrize("async_read", [False, True])
+def test_direct_driver_sees_manual_transaction(request, database, async_read):
+    from asgiref.sync import async_to_sync
+
+    alias, _ = request.getfixturevalue(database)
+    conn = connections[alias]
+    pending = S11Org.objects.using(alias).filter(name="manual-tx")
+    with stochelo.patch_django(), stochelo.direct_driver(), conn.cursor() as cur:
+        cur.execute("BEGIN")
+        try:
+            cur.execute(
+                "INSERT INTO stochelo_s11_org(name, verified) VALUES (%s, %s)",
+                ["manual-tx", True],
+            )
+            cur.execute("SAVEPOINT visible")
+            assert conn.get_autocommit()
+            assert not conn.in_atomic_block
+            if async_read:
+                assert async_to_sync(pending.acount)() == 1
+                assert async_to_sync(pending.aget)().verified
+            else:
+                assert pending.count() == 1
+                assert list(pending.values_list("name", flat=True)) == ["manual-tx"]
+        finally:
+            cur.execute("ROLLBACK")
+        stochelo.reset_wire_telemetry()
+        assert not pending.exists()
+        assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+
+
+@pytest.mark.parametrize("unified", [False, True])
+def test_async_writes_roll_back_with_manual_postgres_transaction(pg_db, unified):
+    from asgiref.sync import async_to_sync
+
+    alias, _ = pg_db
+    if unified:
+        alias = "s11_pg_manual"
+        _register_db_alias(alias, get_postgres_test_settings("stochelo.backends.postgresql"))
+    rows = S11Org.objects.using(alias)
+    base = rows.create(name="before-manual")
+
+    async def write():
+        await rows.acreate(name="manual-create")
+        await rows.abulk_create([S11Org(name="manual-bulk")])
+        assert await rows.filter(pk=base.pk).aupdate(name="manual-update") == 1
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver(), connections[alias].cursor() as cur:
+            cur.execute("BEGIN")
+            try:
+                async_to_sync(write)()
+                cur.execute("SELECT count(*) FROM stochelo_s11_org WHERE name LIKE %s", ["manual-%"])
+                assert cur.fetchone() == (3,)
+            finally:
+                cur.execute("ROLLBACK")
+            assert rows.get(pk=base.pk).name == "before-manual"
+            assert not rows.filter(name__startswith="manual-").exists()
+    finally:
+        rows.filter(name__in=["before-manual", "manual-update", "manual-create", "manual-bulk"]).delete()
+        if unified:
+            _unregister_db_alias(alias)
+
+
+@pytest.mark.parametrize("aborted", [False, True])
+def test_manual_postgres_transaction_rejects_autocommit_changes(pg_db, aborted):
+    import psycopg
+    from asgiref.sync import async_to_sync
+    from django.db import DataError, ProgrammingError
+
+    alias = "s11_pg_autocommit"
+    _register_db_alias(alias, get_postgres_test_settings("stochelo.backends.postgresql"))
+    conn = connections[alias]
+
+    async def nested():
+        async with stochelo.aatomic(using=alias):
+            pytest.fail("entered an independent transaction")
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver(), conn.cursor() as cur:
+            cur.execute("BEGIN")
+            try:
+                cur.execute(
+                    "INSERT INTO stochelo_s11_org(name, verified) VALUES (%s, %s)",
+                    ["manual-parent", True],
+                )
+                if aborted:
+                    with pytest.raises(DataError):
+                        cur.execute("SELECT 1 / 0")
+                state = "INERROR" if aborted else "INTRANS"
+                with pytest.raises(psycopg.ProgrammingError, match=state):
+                    conn.connection.autocommit = True
+                with pytest.raises(ProgrammingError, match=state):
+                    async_to_sync(nested)()
+                assert conn.connection.autocommit
+                assert conn.connection.info.transaction_status.name == state
+            finally:
+                cur.execute("ROLLBACK")
+            assert not S11Org.objects.using(alias).filter(name="manual-parent").exists()
+    finally:
+        _unregister_db_alias(alias)
+
+
 def test_sqlite_file_transaction_and_debug_guards(sqlite_file_db):
     alias, _ = sqlite_file_db
     _assert_atomic_and_debug_cursor_guards(alias)
