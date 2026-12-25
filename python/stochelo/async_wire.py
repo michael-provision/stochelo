@@ -186,7 +186,10 @@ from stochelo.schema import (
 )
 from stochelo.telemetry import record_native_execution
 from stochelo.upserts import (
+    _BULK_UPDATE_METHODS,
+    _GET_OR_CREATE_METHODS,
     _PG_MAX_BIND_PARAMS,
+    _UPDATE_OR_CREATE_METHODS,
     _apply_known_related_objects,
     _build_exact_lookup_plan,
     _build_upsert_lookup_plan,
@@ -8537,7 +8540,7 @@ async def patched_abulk_update_impl(
             self, objs_tuple, [f.name for f in field_objs], batch_size=batch_size
         )
 
-    if not _has_standard_qs_methods(self, ("bulk_update", "filter", "update")):
+    if not _has_standard_qs_methods(self, _BULK_UPDATE_METHODS):
         return await _fb("custom_queryset_method")
 
     _flush_async_deferred_filter(self)
@@ -8887,7 +8890,7 @@ async def patched_aget_or_create_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason)
         return orig_aget_or_create(self, defaults=defaults, **kwargs)
 
-    if not _has_standard_qs_methods(self, ("get_or_create", "get", "create")):
+    if not _has_standard_qs_methods(self, _GET_OR_CREATE_METHODS):
         return await _fb("custom_queryset_method")
 
     _flush_async_deferred_filter(self)
@@ -9200,9 +9203,7 @@ async def patched_aupdate_or_create_impl(
             self, defaults=defaults, create_defaults=create_defaults, **kwargs
         )
 
-    if not _has_standard_qs_methods(
-        self, ("update_or_create", "get_or_create", "get", "create", "select_for_update")
-    ):
+    if not _has_standard_qs_methods(self, _UPDATE_OR_CREATE_METHODS):
         return await _fb("custom_queryset_method")
 
     update_defaults = defaults or {}
