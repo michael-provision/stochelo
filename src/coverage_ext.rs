@@ -5562,8 +5562,37 @@ pub fn find_sqlite_compile_error_in_scalar(expr: &ScalarExpr) -> Option<SqliteCo
         ScalarExpr::JsonObject(pairs) => pairs
             .iter()
             .find_map(|(_, v)| find_sqlite_compile_error_in_scalar(v)),
-        ScalarExpr::Window(_)
-        | ScalarExpr::Col(_)
+        ScalarExpr::Window(window) => {
+            use crate::windows::WindowFunc;
+            let error = match &window.func {
+                WindowFunc::Agg(agg) => find_sqlite_compile_error_in_agg(agg),
+                WindowFunc::Lag { expr, default, .. } | WindowFunc::Lead { expr, default, .. } => {
+                    find_sqlite_compile_error_in_scalar(expr).or_else(|| {
+                        default
+                            .as_deref()
+                            .and_then(find_sqlite_compile_error_in_scalar)
+                    })
+                }
+                WindowFunc::FirstValue(expr) | WindowFunc::LastValue(expr) => {
+                    find_sqlite_compile_error_in_scalar(expr)
+                }
+                WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => None,
+            };
+            error
+                .or_else(|| {
+                    window
+                        .partition_by
+                        .iter()
+                        .find_map(find_sqlite_compile_error_in_scalar)
+                })
+                .or_else(|| {
+                    window
+                        .order_by
+                        .iter()
+                        .find_map(|term| find_sqlite_compile_error_in_scalar(&term.expr))
+                })
+        }
+        ScalarExpr::Col(_)
         | ScalarExpr::OuterCol { .. }
         | ScalarExpr::Lit(_)
         | ScalarExpr::JsonExtract { .. } => None,
