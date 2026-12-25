@@ -1443,6 +1443,67 @@ def test_window_filter_mixed_columns(pg_aliases, predicate):
             asyncio.run(read(alias))
 
 
+@pytest.mark.parametrize("distinct_first", [False, True])
+def test_distinct_window_selection(pg_aliases, distinct_first):
+    standard, native = pg_aliases
+    _seed_schedule_data(standard)
+
+    def rows(alias):
+        events = W14Schedule.objects.using(alias).annotate(size=Window(Count("id")))
+        if distinct_first:
+            events = events.distinct()
+        values = events.filter(size__gt=1).values_list("size", flat=True)
+        return values if distinct_first else values.distinct()
+
+    expected = rows(standard).order_by()
+    ordered = rows(standard).order_by("id")[1:]
+    expected_values = list(expected)
+    ordered_values = list(ordered)
+    assert expected_values == [3]
+    assert ordered_values == [3, 3]
+    has_second = rows(standard).order_by("id")[1:].exists()
+    total = rows(standard).order_by().aggregate(total=models.Sum("size"))
+
+    async def read(alias):
+        async with stochelo.aatomic(using=alias):
+            values = rows(alias).order_by()
+            sliced = values.order_by("id")[1:]
+            stochelo.reset_async_wire_telemetry()
+            assert await values.acount() == len(expected_values)
+            assert await sliced.acount() == len(ordered_values)
+            assert await sliced.aexists() == has_second
+            assert await values.aaggregate(total=models.Sum("size")) == total
+            assert [v async for v in values] == expected_values
+            assert [v async for v in sliced] == ordered_values
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 6
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (standard, native):
+            asyncio.run(read(alias))
+
+
+def test_distinct_window_hidden_columns(sqlite_aliases):
+    standard, native = sqlite_aliases
+    _seed_schedule_data(standard)
+
+    def rows(alias):
+        events = W14Schedule.objects.using(alias).order_by()
+        return (
+            events.annotate(previous=Window(Lag("factor_int"), order_by="id"), marker=Value(1))
+            .filter(previous__gt=0)
+            .values_list("marker", flat=True)
+            .distinct()
+        )
+
+    expected = list(rows(standard))
+    assert expected == [1, 1]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert rows(native).count() == len(expected)
+        assert list(rows(native)) == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
 def test_window_filter_excludes_empty_list(sqlite_aliases):
     standard, native = sqlite_aliases
     _seed_schedule_data(standard)

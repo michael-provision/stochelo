@@ -51,7 +51,7 @@ pub(crate) mod py_bindings {
         compile_count_with_distinct_targets,
         compile_delete, compile_exists_with_distinct_targets, compile_insert_sql,
         compile_pg_unnest_insert_sql, compile_qualify_count, compile_qualify_exists,
-        compile_qualify_select, compile_select_with_distinct_targets, compile_update_with_joins,
+        compile_qualify_select_with_options, compile_select_with_distinct_targets, compile_update_with_joins,
         CompiledQuery,
     };
     use crate::coverage_ext::{
@@ -3527,6 +3527,33 @@ pub(crate) mod py_bindings {
             PyValueError::new_err(err.message())
         }
 
+        fn compile_filtered_window(
+            &self,
+            dialect: Dialect,
+            items: &[SelectItem],
+            groups: &[GroupByTerm],
+            ordering: &[OrderTerm],
+            reversed: bool,
+            slice: SliceSpec,
+        ) -> CompiledQuery {
+            compile_qualify_select_with_options(
+                &self.schema,
+                &self.joins,
+                dialect,
+                items,
+                &self.filter,
+                groups,
+                &self.having,
+                &self.qualify,
+                &self.qualify_exprs,
+                ordering,
+                reversed,
+                self.distinct,
+                slice,
+                self.force_empty,
+            )
+        }
+
         pub(crate) fn compile_select_compiled(&self, dialect: Dialect) -> CompiledQuery {
             let (items, groups) = self.select_grouping(true);
             if matches!(self.qualify, FilterNode::AlwaysTrue)
@@ -3553,20 +3580,13 @@ pub(crate) mod py_bindings {
                 return Self::sqlite_sentinel_compiled();
             }
             if !matches!(self.qualify, FilterNode::AlwaysTrue) {
-                compile_qualify_select(
-                    &self.schema,
-                    &self.joins,
+                self.compile_filtered_window(
                     dialect,
                     &items,
-                    &self.filter,
                     &groups,
-                    &self.having,
-                    &self.qualify,
-                    &self.qualify_exprs,
                     self.effective_ordering(),
                     self.reversed,
                     self.slice,
-                    self.force_empty,
                 )
             } else {
                 compile_select_with_distinct_targets(
@@ -3642,20 +3662,13 @@ pub(crate) mod py_bindings {
                 return Self::sqlite_sentinel_compiled();
             }
             if !matches!(self.qualify, FilterNode::AlwaysTrue) {
-                compile_qualify_select(
-                    &self.schema,
-                    &self.joins,
+                self.compile_filtered_window(
                     dialect,
                     &items,
-                    &self.filter,
                     &groups,
-                    &self.having,
-                    &self.qualify,
-                    &self.qualify_exprs,
                     eff_ordering,
                     eff_reversed,
                     limit_one_slice,
-                    self.force_empty,
                 )
             } else {
                 compile_select_with_distinct_targets(
@@ -3713,6 +3726,21 @@ pub(crate) mod py_bindings {
                 return Self::sqlite_sentinel_compiled();
             }
             if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+                if self.distinct {
+                    let ordering = if self.slice.is_sliced() { self.effective_ordering() } else { &[] };
+                    let mut inner = self.compile_filtered_window(
+                        dialect,
+                        &items,
+                        &groups,
+                        ordering,
+                        self.reversed,
+                        self.slice,
+                    );
+                    if !inner.empty_result_set {
+                        inner.sql = format!("SELECT COUNT(*) FROM ({}) subquery", inner.sql);
+                    }
+                    return inner;
+                }
                 compile_qualify_count(
                     &self.schema,
                     &self.joins,
@@ -3772,6 +3800,16 @@ pub(crate) mod py_bindings {
                 return Self::sqlite_sentinel_compiled();
             }
             if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+                if self.distinct && self.slice.is_sliced() {
+                    return self.compile_filtered_window(
+                        dialect,
+                        &self.select_items,
+                        &self.group_by,
+                        &[],
+                        false,
+                        self.slice.compose(SliceSpec { start: 0, stop: Some(1) }),
+                    );
+                }
                 compile_qualify_exists(
                     &self.schema,
                     &self.joins,
