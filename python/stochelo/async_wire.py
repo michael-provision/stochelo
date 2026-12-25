@@ -260,6 +260,7 @@ from stochelo.wire import (
     is_debug_or_logged,
     is_direct_driver_enabled,
     is_supported_native_vendor,
+    pg_requires_cursor,
     record_external_wire_execution,
     resolve_pg_pool_dsn,
     resolve_pg_prepare_threshold,
@@ -1363,7 +1364,13 @@ class AsyncAtomic:
                     cur_exec, _get_same_thread_sync_conn, db_alias
                 )
 
-        if conn.vendor == "sqlite" or _has_sync_transaction(sync_obs_conn):
+        parent_transaction = _has_sync_transaction(sync_obs_conn)
+        if (
+            conn.vendor == "sqlite"
+            or parent_transaction
+            or pg_requires_cursor(conn)
+            or (sync_obs_conn is not None and pg_requires_cursor(sync_obs_conn))
+        ):
             lock = _get_sync_aatomic_lock(loop, db_alias)
             candidate_conns = (
                 (same_conn, conn) if same_conn is not None else (conn,)
@@ -1377,7 +1384,11 @@ class AsyncAtomic:
 
             def _enter_outer_sync() -> None:
                 worker_conn = _unwrap_conn(connections[db_alias])
-                if conn.vendor == "postgresql" and worker_conn is not sync_obs_conn:
+                if (
+                    conn.vendor == "postgresql"
+                    and parent_transaction
+                    and worker_conn is not sync_obs_conn
+                ):
                     raise TransactionManagementError("The parent transaction is no longer available.")
                 restore_box[0] = _attach_sync_obs_mirrors(worker_conn, candidate_conns)
                 try:
@@ -4037,6 +4048,9 @@ def _inspect_conn_for_async_route(conn: Any) -> tuple[str | None, Any | None, An
 
     if "cursor" in getattr(conn, "__dict__", {}):
         return "cursor_method_overridden", None, None
+
+    if conn.vendor == "postgresql" and pg_requires_cursor(conn):
+        return "pg_custom_factory", None, None
 
     if is_debug_or_logged(conn) and _is_make_debug_cursor_overridden(conn):
         return "debug_cursor_overridden", None, None

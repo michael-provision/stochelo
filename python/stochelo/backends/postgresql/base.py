@@ -54,6 +54,7 @@ from stochelo._native import (
 )
 from stochelo.apps import get_pg_max_prepared_statements
 from stochelo.backends._signals import send_parent_connection_created
+from stochelo.schema import has_pg_factory_options
 from stochelo.sync_pool import (
     SyncPgPool,
     close_sync_pools,
@@ -569,9 +570,13 @@ class RustPgOperations(DjangoPgDatabaseOperations):
 
     def compose_sql(self, sql, params):
         self.connection.ensure_connection()
+        if not isinstance(self.connection.connection, _RustPgDbapiConnection):
+            return super().compose_sql(sql, params)
         return self.connection.connection.compose_client_sql(str(sql), params)
 
     def last_executed_query(self, cursor, sql, params):
+        if isinstance(self.connection.connection, psycopg.Connection):
+            return super().last_executed_query(cursor, sql, params)
         last_q = getattr(cursor, "last_query", None)
         if last_q is not None:
             return last_q
@@ -775,6 +780,8 @@ class RustPgIntrospection(DjangoPgDatabaseIntrospection):
 class RustPgSchemaEditor(DjangoPgDatabaseSchemaEditor):
     def quote_value(self, value):
         raw_connection = self.connection.connection
+        if isinstance(raw_connection, psycopg.Connection):
+            return super().quote_value(value)
         context = raw_connection.adapt_context if raw_connection is not None else None
         return psycopg_sql.quote(value, context)
 
@@ -1659,8 +1666,10 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         return conn_params
 
     @property
-    def pool(self) -> SyncPgPool | None:
+    def pool(self):
         options = self.settings_dict.get("OPTIONS") or {}
+        if has_pg_factory_options(options):
+            return super().pool
         pool_option = options.get("pool")
         if self.alias == NO_DB_ALIAS or not pool_option:
             return None
@@ -1714,18 +1723,20 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
         )
 
     def close_pool(self) -> None:
+        if has_pg_factory_options(self.settings_dict.get("OPTIONS")):
+            return super().close_pool()
         self._stochelo_sync_pool = None
         close_sync_pools(alias=self.alias)
 
     def init_connection_state(self):
-        if isinstance(self.connection, _RustPgDbapiConnection):
-            self.connection._wrapper = self
-            self._stochelo_rust_session = self.connection._session
+        if not isinstance(self.connection, _RustPgDbapiConnection):
+            return super().init_connection_state()
+        self.connection._wrapper = self
+        self._stochelo_rust_session = self.connection._session
         BaseDatabaseWrapper.init_connection_state(self)
-        if self.connection is not None:
-            commit = self._configure_connection(self.connection)
-            if commit and not self.get_autocommit():
-                self.connection.commit()
+        commit = self._configure_connection(self.connection)
+        if commit and not self.get_autocommit():
+            self.connection.commit()
 
     def _build_rust_pg_dsn(self, conn_params: dict[str, Any]) -> str:
         options = self.settings_dict.get("OPTIONS") or {}
@@ -1760,6 +1771,9 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
     @async_unsafe
     def get_new_connection(self, conn_params):
         options = self.settings_dict.get("OPTIONS") or {}
+        if has_pg_factory_options(options):
+            self._stochelo_rust_session = None
+            return super().get_new_connection(conn_params)
         iso_sql = self._resolve_isolation_level(options)
         explicit_iso = self.isolation_level if iso_sql is not None else None
         cursor_factory = conn_params.get("cursor_factory")
@@ -1831,15 +1845,13 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
 
     @async_unsafe
     def create_cursor(self, name=None):
-        if isinstance(self.connection, _RustPgDbapiConnection):
-            if self.connection._wrapper is None:
-                self.connection._wrapper = self
-            if self._stochelo_rust_session is None:
-                self._stochelo_rust_session = self.connection._session
-        if (
-            self._stochelo_rust_session is not None
-            and (self.execute_wrappers or _is_debug_or_logged(self))
-        ):
+        if not isinstance(self.connection, _RustPgDbapiConnection):
+            return super().create_cursor(name=name)
+        if self.connection._wrapper is None:
+            self.connection._wrapper = self
+        if self._stochelo_rust_session is None:
+            self._stochelo_rust_session = self.connection._session
+        if self.execute_wrappers or _is_debug_or_logged(self):
             with self.wrap_database_errors:
                 self._stochelo_rust_session.flush_pending_control()
         if name and not self.settings_dict.get("DISABLE_SERVER_SIDE_CURSORS"):
@@ -1900,6 +1912,8 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
                 self._stochelo_rust_session = None
 
     def _close(self):
+        if isinstance(self.connection, psycopg.Connection):
+            return super()._close()
         try:
             if self.connection is not None:
                 with self.wrap_database_errors:
@@ -1908,6 +1922,8 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             self._stochelo_rust_session = None
 
     def is_usable(self):
+        if isinstance(self.connection, psycopg.Connection):
+            return super().is_usable()
         if (
             self.connection is None
             or getattr(self.connection, "_closed", False)

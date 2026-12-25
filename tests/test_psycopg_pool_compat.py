@@ -1284,3 +1284,118 @@ def test_bulk_create_unnest_parametrized_db_type_and_server_side_binding_regress
         admin.execute("DROP TABLE IF EXISTS stochelo_w23_reporter_row")
         admin.execute("DROP TABLE IF EXISTS stochelo_w23_person_row")
         admin.close()
+
+
+@pytest.mark.parametrize("engine", ["django.db.backends.postgresql", "stochelo.backends.postgresql"])
+@pytest.mark.parametrize("pooled", [False, True])
+def test_pg_custom_cursor_can_reject_writes(engine, pooled):
+    import stochelo
+
+    class RejectUpdate(DjangoPgCursor):
+        def execute(self, query, params=None, **kwargs):
+            if str(query).startswith("UPDATE"):
+                raise ValueError("updates disabled")
+            return super().execute(query, params, **kwargs)
+
+    alias = "w23_cursor_factory"
+    options = {"cursor_factory": RejectUpdate}
+    if pooled:
+        pytest.importorskip("psycopg_pool")
+        options["pool"] = {"min_size": 0, "max_size": 1, "timeout": 2}
+    _register_alias(alias, options=options)
+    connections.databases[alias]["ENGINE"] = engine
+    conn = connections[alias]
+    try:
+        with conn.schema_editor() as editor:
+            editor.create_model(W23FailoverItem)
+            assert editor.quote_value("a'b") == "'a''b'"
+        with stochelo.patch_django(), stochelo.direct_driver():
+            items = W23FailoverItem.objects.using(alias)
+            obj = items.create(label="original")
+            with pytest.raises(ValueError, match="updates disabled"):
+                items.filter(pk=obj.pk).update(label="changed")
+            assert conn.is_usable()
+            conn.close()
+            assert items.get(pk=obj.pk).label == "original"
+    finally:
+        with conn.schema_editor() as editor:
+            editor.delete_model(W23FailoverItem)
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
+@pytest.mark.parametrize("engine", ["django.db.backends.postgresql", "stochelo.backends.postgresql"])
+def test_pg_custom_rows_survive_direct_reads_and_async_rollback(engine):
+    from asgiref.sync import async_to_sync
+    import stochelo
+
+    def uppercase(cursor):
+        return lambda row: tuple(value.upper() if isinstance(value, str) else value for value in row)
+
+    alias = "w23_row_factory"
+    _register_alias(alias, options={"row_factory": uppercase})
+    connections.databases[alias]["ENGINE"] = engine
+    conn = connections[alias]
+    items = W23FailoverItem.objects.using(alias)
+
+    async def edit():
+        assert (await items.aget(pk=1)).label == "ORIGINAL"
+        async with stochelo.aatomic(using=alias):
+            await items.filter(pk=1).aupdate(label="new")
+            assert (await items.aget(pk=1)).label == "NEW"
+            raise ValueError("rollback")
+
+    try:
+        with conn.schema_editor() as editor:
+            editor.create_model(W23FailoverItem)
+        items.create(pk=1, label="original")
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert items.get(pk=1).label == "ORIGINAL"
+            assert list(items.values_list("label", flat=True)) == ["ORIGINAL"]
+            assert [obj.label for obj in items.iterator(chunk_size=1)] == ["ORIGINAL"]
+            with pytest.raises(ValueError, match="rollback"):
+                async_to_sync(edit)()
+        assert items.get(pk=1).label == "ORIGINAL"
+    finally:
+        with conn.schema_editor() as editor:
+            editor.delete_model(W23FailoverItem)
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
+@pytest.mark.parametrize("on_connect", [False, True])
+def test_pg_direct_reads_notice_psycopg_factory_changes(on_connect):
+    from django.db.backends.signals import connection_created
+    import stochelo
+
+    alias = "w23_live_factory"
+    _register_alias(alias)
+    connections.databases[alias]["ENGINE"] = "django.db.backends.postgresql"
+    conn = connections[alias]
+
+    def configure(connection, **kwargs):
+        if connection.alias == alias:
+            connection.connection.row_factory = psycopg.rows.args_row(
+                lambda label: (label.upper(),)
+            )
+
+    try:
+        with conn.schema_editor() as editor:
+            editor.create_model(W23FailoverItem)
+        items = W23FailoverItem.objects.using(alias)
+        items.create(label="first")
+        if on_connect:
+            conn.close()
+            connection_created.connect(configure)
+        else:
+            configure(conn)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert list(items.values_list("label", flat=True)) == ["FIRST"]
+            conn.connection.row_factory = psycopg.rows.tuple_row
+            assert list(items.values_list("label", flat=True)) == ["first"]
+    finally:
+        connection_created.disconnect(configure)
+        with conn.schema_editor() as editor:
+            editor.delete_model(W23FailoverItem)
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
