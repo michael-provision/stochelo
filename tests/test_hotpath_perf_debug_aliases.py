@@ -451,6 +451,30 @@ def test_install_uninstall_restores_queryset_and_base_wrapper():
     assert "_stochelo_is_unified_backend" not in BaseDatabaseWrapper.__dict__
 
 
+def test_queryset_indexing_across_repeated_patch_cycles():
+    original = QuerySet.__getitem__
+
+    def limited():
+        return HdaOrg.objects.order_by("id")[slice(0, 1)]
+
+    for _ in range(48):
+        with stochelo.patch_django(accelerate_migrations=False, accelerate_post_migrate=False):
+            HdaOrg.objects.all()
+
+    for _ in range(8):
+        result = limited()
+        assert QuerySet.__getitem__ is original
+        assert not hasattr(result, "_native_plan")
+        assert result.query.high_mark == 1
+        with stochelo.patch_django():
+            patched = limited()
+            assert patched._native_plan is not None
+            assert patched.query.high_mark == 1
+
+    assert QuerySet.__getitem__ is original
+    assert limited().query.high_mark == 1
+
+
 def test_custom_queryset_cloning_isolation_and_fast_in_filter():
     r1 = HdaCustomQsRecord.objects.create(name="alpha", score=10, active=True)
     r2 = HdaCustomQsRecord.objects.create(name="beta", score=20, active=True)
