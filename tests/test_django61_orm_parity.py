@@ -6,7 +6,7 @@ import tempfile
 import uuid
 import warnings
 
-from asgiref.sync import async_to_sync
+from asgiref.sync import async_to_sync, sync_to_async
 import django
 from django.conf import settings
 from postgres_test_database import POSTGRES_TEST_DATABASE
@@ -704,6 +704,40 @@ def _run_fetch_mode_scenario(alias: str, *, check_query_counts: bool = True) -> 
     assert iter_books[0]._state.fetch_mode is FETCH_PEERS
     out["iter_summaries"] = [b.summary for b in iter_books]
 
+    stream = (
+        W23Book.objects.using(alias)
+        .fetch_mode(FETCH_PEERS)
+        .select_related("author")
+        .defer("summary", "author__bio")
+        .order_by("title")
+        .iterator(chunk_size=4)
+    )
+    try:
+        first = next(stream)
+        assert (first.summary, first.author.bio) == ("Sum1", "Bio of Alice")
+        second = next(stream)
+        assert "summary" in second.get_deferred_fields()
+        assert "bio" in second.author.get_deferred_fields()
+        assert len(first._state.peers) == len(second.author._state.peers) == 2
+    finally:
+        stream.close()
+
+    stream = (
+        W23Book.objects.using(alias)
+        .fetch_mode(FETCH_PEERS)
+        .prefetch_related("author")
+        .order_by("title")
+        .iterator(chunk_size=2)
+    )
+    try:
+        first = next(stream)
+        assert len(first._state.peers) == 2
+        assert next(stream).author.name == "Bob"
+        assert next(stream)._state.peers is first._state.peers
+        assert len(first._state.peers) == 4
+    finally:
+        stream.close()
+
     u_qs = (
         W23Book.objects.using(alias).filter(title="B1")
         .union(W23Book.objects.using(alias).filter(title="B2"))
@@ -817,6 +851,27 @@ def test_fetch_mode_parity_async_postgres(pg_aliases):
         )
         assert all(b.author._state.fetch_mode is FETCH_PEERS for b in books_sr)
         assert len(books_sr[0].author._state.peers) == 4
+
+        stream = (
+            W23Book.objects.using(stock_alias)
+            .fetch_mode(FETCH_PEERS)
+            .select_related("author")
+            .defer("summary", "author__bio")
+            .order_by("title")
+            .aiterator(chunk_size=2)
+        )
+        try:
+            first = await anext(stream)
+            fields = await sync_to_async(lambda: (first.summary, first.author.bio))()
+            assert fields == ("Sum1", "Bio of Alice")
+            second = await anext(stream)
+            assert (second.summary, second.author.bio) == ("Sum2", "Bio of Bob")
+            third = await anext(stream)
+            assert "summary" in third.get_deferred_fields()
+            assert "bio" in third.author.get_deferred_fields()
+            assert len(first._state.peers) == len(third.author._state.peers) == 4
+        finally:
+            await stream.aclose()
 
         books_raise = await stochelo.alist(
             W23Book.objects.using(stock_alias)

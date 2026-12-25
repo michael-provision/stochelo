@@ -1,4 +1,4 @@
-from collections.abc import KeysView, ValuesView
+from collections.abc import Iterable, KeysView, ValuesView
 from decimal import Decimal
 import datetime
 import json
@@ -301,6 +301,7 @@ from stochelo.schema import (
     HAS_FETCH_MODES,
     UUID4Cls as _UUID4,
     UUID7Cls as _UUID7,
+    apply_fetch_mode_to_model,
     apply_fetch_mode_to_models,
     is_json_null as _is_json_null,
 )
@@ -6360,7 +6361,37 @@ def _stream_native_iterator(
         [[] for _ in iter_rel_chain] if (track_peers and iter_rel_chain) else None
     )
 
-    def _hydrate_batch(rows: list[tuple[Any, ...]]) -> list[Any]:
+    incremental_peers = track_peers and not prefetch_lookups and iterable_cls is ModelIterable
+
+    def _yield_peers(batch: list[Any]) -> Iterator[Any]:
+        batch.reverse()
+        while batch:
+            obj = batch.pop()
+            apply_fetch_mode_to_model(
+                obj, fetch_mode, iter_rel_chain, iter_base_peers, iter_rel_peers
+            )
+            if qs._known_related_objects:
+                patch_mod._apply_known_related_objects(qs, [obj])
+            yield obj
+
+    def _prepare_models(batch: list[Any]) -> Iterable[Any]:
+        if incremental_peers and use_rust_hydrate:
+            return _yield_peers(batch)
+        if use_rust_hydrate and fetch_mode is not None:
+            apply_fetch_mode_to_models(
+                batch,
+                fetch_mode,
+                iter_rel_chain,
+                base_peers=iter_base_peers,
+                rel_peers=iter_rel_peers,
+            )
+        if qs._known_related_objects:
+            patch_mod._apply_known_related_objects(qs, batch)
+        if prefetch_lookups:
+            patch_mod.run_native_prefetch_related(batch, prefetch_lookups, db_alias)
+        return batch
+
+    def _hydrate_batch(rows: list[tuple[Any, ...]]) -> Iterable[Any]:
         if converters:
             rows = patch_mod.apply_row_converters(rows, converters, conn)
         if coercions:
@@ -6389,14 +6420,6 @@ def _stream_native_iterator(
                     rel_payload,
                     rows,
                 )
-                if fetch_mode is not None and batch:
-                    apply_fetch_mode_to_models(
-                        batch,
-                        fetch_mode,
-                        iter_rel_chain,
-                        base_peers=iter_base_peers,
-                        rel_peers=iter_rel_peers,
-                    )
             else:
                 batch = hydrate_models(
                     model_cls,
@@ -6406,17 +6429,7 @@ def _stream_native_iterator(
                     bool_mask,
                     rows,
                 )
-                if fetch_mode is not None and batch:
-                    apply_fetch_mode_to_models(
-                        batch,
-                        fetch_mode,
-                        base_peers=iter_base_peers,
-                    )
-            if qs._known_related_objects and batch:
-                patch_mod._apply_known_related_objects(qs, batch)
-            if prefetch_lookups and batch:
-                patch_mod.run_native_prefetch_related(batch, prefetch_lookups, db_alias)
-            return batch
+            return _prepare_models(batch)
         if iterable_cls is ValuesIterable:
             return hydrate_values(select_keys, bool_mask, rows)
         if iterable_cls is FlatValuesListIterable:
@@ -6593,23 +6606,12 @@ def _stream_native_iterator(
                                 _wire.record_server_side_cursor_fetch()
                                 if not batch:
                                     break
+                                last_batch = len(batch) < effective_chunk_size
                                 if iterable_cls is ModelIterable:
-                                    if fetch_mode is not None:
-                                        apply_fetch_mode_to_models(
-                                            batch,
-                                            fetch_mode,
-                                            iter_rel_chain if iter_rel_chain else None,
-                                            base_peers=iter_base_peers,
-                                            rel_peers=iter_rel_peers,
-                                        )
-                                    if qs._known_related_objects:
-                                        patch_mod._apply_known_related_objects(qs, batch)
-                                    if prefetch_lookups:
-                                        patch_mod.run_native_prefetch_related(
-                                            batch, prefetch_lookups, db_alias
-                                        )
-                                yield from batch
-                                if len(batch) < effective_chunk_size:
+                                    yield from _prepare_models(batch)
+                                else:
+                                    yield from batch
+                                if last_batch:
                                     break
                         finally:
                             try:
@@ -6633,7 +6635,11 @@ def _stream_native_iterator(
     def _emit_chunks(chunk_iter: Iterator[list[tuple[Any, ...]]]) -> Iterator[Any]:
         if not prefetch_lookups:
             for rows in chunk_iter:
-                yield from _hydrate_batch(rows)
+                if incremental_peers and not use_rust_hydrate:
+                    for row in rows:
+                        yield from _hydrate_batch([row])
+                else:
+                    yield from _hydrate_batch(rows)
             return
         buf: list[tuple[Any, ...]] = []
         for rows in chunk_iter:

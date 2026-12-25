@@ -1570,26 +1570,38 @@ def apply_fetch_mode_to_models(
                 obj._state.fetch_mode = fetch_mode
         return
     for obj in objs:
-        st = obj._state
-        st.fetch_mode = fetch_mode
-        if track_peers and peers is not None:
-            peers.append(wref(obj))
-            st.peers = peers
-        hydrated_rels: list[Any] = []
-        for idx, (cache_name, parent_rel_idx) in enumerate(rel_chain):
-            parent_obj = obj if parent_rel_idx is None else hydrated_rels[parent_rel_idx]
-            if parent_obj is None:
-                hydrated_rels.append(None)
-                continue
-            rel_obj = parent_obj._state.fields_cache.get(cache_name)
-            hydrated_rels.append(rel_obj)
-            if rel_obj is not None:
-                rst = rel_obj._state
-                rst.fetch_mode = fetch_mode
-                if track_peers and r_peers is not None:
-                    rp = r_peers[idx]
-                    rp.append(wref(rel_obj))
-                    rst.peers = rp
+        apply_fetch_mode_to_model(obj, fetch_mode, rel_chain, peers, r_peers)
+
+
+def apply_fetch_mode_to_model(
+    obj: Any,
+    fetch_mode: Any,
+    rel_chain: list[tuple[str, int | None]] | tuple[tuple[str, int | None], ...],
+    peers: list[Any] | None,
+    rel_peers: list[list[Any]] | None,
+) -> None:
+    st = obj._state
+    st.fetch_mode = fetch_mode
+    if peers is not None:
+        peers.append(weakref.ref(obj))
+        st.peers = peers
+    if not rel_chain:
+        return
+    hydrated_rels: list[Any] = []
+    for idx, (cache_name, parent_rel_idx) in enumerate(rel_chain):
+        parent_obj = obj if parent_rel_idx is None else hydrated_rels[parent_rel_idx]
+        if parent_obj is None:
+            hydrated_rels.append(None)
+            continue
+        rel_obj = parent_obj._state.fields_cache.get(cache_name)
+        hydrated_rels.append(rel_obj)
+        if rel_obj is not None:
+            rst = rel_obj._state
+            rst.fetch_mode = fetch_mode
+            if rel_peers is not None:
+                rp = rel_peers[idx]
+                rp.append(weakref.ref(rel_obj))
+                rst.peers = rp
 
 
 def hydrate_models_from_db(
