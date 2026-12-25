@@ -11176,7 +11176,7 @@ def _patched_subquery_init(self: Subquery, queryset, output_field=None, **extra)
             self, queryset, output_field=output_field, **extra
         )
         return
-    if isinstance(queryset, QuerySet):
+    if type(self) in (Subquery, Exists) and isinstance(queryset, QuerySet):
         if (
             getattr(queryset, "_native_plan", None) is not None
             and not has_non_shadow_query(queryset)
@@ -11216,7 +11216,7 @@ def _patched_exists_init(self: Exists, queryset, **kwargs) -> None:
         self.__dict__["_native_subquery_is_exists"] = False
         _ORIG_SUBQUERY_METHODS["Exists.__init__"](self, queryset, **kwargs)
         return
-    if isinstance(queryset, QuerySet):
+    if type(self) is Exists and isinstance(queryset, QuerySet):
         if (
             getattr(queryset, "_native_plan", None) is not None
             and not has_non_shadow_query(queryset)
