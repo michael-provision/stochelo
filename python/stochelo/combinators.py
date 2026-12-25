@@ -29,7 +29,7 @@ from stochelo._native import (
     hydrate_values,
     hydrate_values_list,
 )
-from stochelo.oplog import _OPS_EMPTY
+from stochelo.oplog import _OPS_EMPTY, _iter_ops
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
@@ -349,7 +349,6 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
     if (
         schema.has_unsupported_default_ordering
         and not getattr(qs, "_native_order_explicit", False)
-        and not plan.has_group_by()
     ):
         return False
     return True
@@ -631,10 +630,8 @@ def clone_combinator_queryset(
         next_ops,
         visible_cols=eff_visible,
     )
-    if not clear_default_order_error:
-        out._native_combinator_default_order_error = bool(
-            getattr(qs, "_native_combinator_default_order_error", False)
-        )
+    if not clear_default_order_error and qs._native_combinator_default_order_error:
+        out._native_combinator_default_order_error = True
     return out
 
 
@@ -723,6 +720,66 @@ def _raise_combinator_compile_error(err_code: str) -> None:
     raise DatabaseError(err_code)
 
 
+def _cleared_branch(qs: QuerySet) -> QuerySet | None:
+    if qs._native_combinator_plan is not None:
+        if qs._native_combinator_plan.is_sliced():
+            return qs
+        return _clear_combined_ordering(qs, reset_outer=True)
+    plan = qs._native_plan
+    if (
+        not qs._native_order_explicit
+        or plan.is_sliced()
+        or not plan.is_ordered()
+    ):
+        return qs
+    schema = qs._native_schema
+    use_default = bool(schema.default_ordering or schema.has_unsupported_default_ordering)
+    if use_default and any(
+        op == "order_by" and not fields for op, fields in _iter_ops(qs._native_ops)
+    ):
+        use_default = False
+    if use_default and schema.has_unsupported_default_ordering:
+        return None
+    if use_default and plan.is_distinct():
+        _, hidden = _combinator_default_order_terms(qs)
+        if hidden:
+            return None
+    cleared = qs._clone()
+    cleared._native_plan = plan.with_default_ordering() if use_default else plan.with_order_by([])
+    cleared._native_order_explicit = not use_default
+    cleared._native_has_expr_order = False
+    cleared._native_order_joins = {}
+    cleared._native_order_raw_sqls = ()
+    return cleared
+
+
+def _clear_combined_ordering(qs: QuerySet, *, reset_outer: bool) -> QuerySet | None:
+    branches = qs._native_combinator_branches
+    primary = _cleared_branch(branches[0])
+    ops = qs._native_combinator_ops
+    if primary is branches[0] and not (reset_outer and any(op == "order_by" for op, _ in ops)):
+        return qs
+    if primary is None or primary._fields != qs._fields or qs._native_combinator_visible_cols is not None:
+        return None
+    branches = (primary, *branches[1:])
+    plan = NativeCombinatorPlan.make(
+        qs._native_combinator_op, qs._native_combinator_all, [_get_branch_plan(b) for b in branches]
+    )
+    if qs._native_combinator_plan.is_force_empty():
+        plan = plan.with_empty()
+    error = False
+    if reset_outer and not any(op == "order_by" and not fields for op, fields in ops):
+        terms, error = _combinator_default_order_terms(qs)
+        if terms:
+            plan = plan.with_order_by(terms)
+    if sum(op == "reverse" for op, _ in ops) % 2:
+        plan = plan.with_reversed()
+    cleared = clone_combinator_queryset(qs, plan, ops)
+    cleared._native_combinator_branches = branches
+    cleared._native_combinator_default_order_error = error
+    return cleared
+
+
 def combine_querysets(
     primary: QuerySet,
     combinator: str,
@@ -754,7 +811,12 @@ def combine_querysets(
         if _is_force_empty_qs(primary):
             return primary
 
-    if not all_native_combinator(primary, other_qs):
+    branches = None
+    if all_native_combinator(primary, other_qs):
+        others = tuple(_cleared_branch(b) for b in other_qs) if _DJANGO_61 else other_qs
+        if not any(b is None for b in others):
+            branches = (primary, *others)
+    if branches is None:
         mat_primary = primary._chain()
         if getattr(mat_primary, "_native_plan", None) is not None or getattr(
             mat_primary, "_native_combinator_plan", None
@@ -764,24 +826,8 @@ def combine_querysets(
             return orig_fn(mat_primary, *other_qs, all=all)
         return orig_fn(mat_primary, *other_qs)
 
-    cloned_branches = tuple(q._chain() for q in (primary, *other_qs))
+    cloned_branches = tuple(q._chain() for q in branches)
     branch_plans = [_get_branch_plan(b) for b in cloned_branches]
-    if _DJANGO_61 and len(branch_plans) > 1:
-        cleared_plans = [branch_plans[0]]
-        for b_qs, b_plan in zip(cloned_branches[1:], branch_plans[1:]):
-            if (
-                isinstance(b_plan, NativeQueryPlan)
-                and not b_plan.is_sliced()
-                and not b_plan.has_distinct_on()
-                and getattr(b_qs, "_native_for_update", None) is None
-                and getattr(b_qs, "_native_order_explicit", False)
-                and b_plan.is_ordered()
-            ):
-                b_schema = getattr(b_qs, "_native_schema", None)
-                if b_schema is not None and not b_schema.default_ordering and not b_schema.has_unsupported_default_ordering:
-                    b_plan = b_plan.with_order_by([])
-            cleared_plans.append(b_plan)
-        branch_plans = cleared_plans
     comb_plan = NativeCombinatorPlan.make(combinator, all if combinator == "union" else False, branch_plans)
     default_order_err = False
     if _DJANGO_61:
@@ -988,11 +1034,14 @@ def apply_combinator_order_by(
         raise TypeError("Cannot reorder a query once a slice has been taken.")
 
     parsed = _parse_combinator_order_items(field_names)
-    if parsed is None:
+    cleared = _clear_combined_ordering(qs, reset_outer=False) if _DJANGO_61 else qs
+    if parsed is None or cleared is None:
         clone = qs._chain()
         materialize_fn(clone, "has_annotations_or_expressions")
         return orig_order_by(clone, *field_names)
 
+    qs = cleared
+    comb_plan = qs._native_combinator_plan
     next_ops = qs._native_combinator_ops + (("order_by", field_names),)
     had_extra = getattr(qs, "_native_combinator_visible_cols", None) is not None
 
@@ -1259,6 +1308,23 @@ def execute_combinator_last(qs: QuerySet) -> Any:
     return None
 
 
+def _has_combinator_order_error(qs: QuerySet, vendor: str) -> bool:
+    if qs._native_combinator_default_order_error:
+        return True
+    if not _DJANGO_61:
+        return False
+    for index, branch in enumerate(qs._native_combinator_branches):
+        if branch._native_combinator_plan is None:
+            continue
+        if index and qs._native_combinator_op != "union" and qs._native_combinator_plan.is_empty():
+            if vendor == "sqlite" and branch._native_combinator_default_order_error:
+                return True
+            continue
+        if _has_combinator_order_error(branch, vendor):
+            return True
+    return False
+
+
 def _supports_combinator(plan: NativeCombinatorPlan, conn: Any) -> bool:
     return is_supported_native_vendor(conn) and (
         not plan.function_flags() & FUNCTION_ANY_VALUE or conn.features.supports_any_value
@@ -1299,7 +1365,7 @@ def execute_combinator_fetch(
         orig_fetch_all(qs)
         return
 
-    if getattr(qs, "_native_combinator_default_order_error", False):
+    if _has_combinator_order_error(qs, conn.vendor):
         if qs._fields is not None and not schema.has_unsupported_default_ordering:
             raise DatabaseError(
                 "ORDER BY term does not match any column in the result set."
@@ -1439,6 +1505,17 @@ def _clear_count_branch_ordering(qs: QuerySet, plan: NativeCombinatorPlan) -> bo
     return True
 
 
+def _compile_combinator_count(qs: QuerySet, plan: NativeCombinatorPlan, vendor: str):
+    if (
+        plan.is_sliced()
+        and _has_combinator_order_error(qs, vendor)
+        and qs._fields is not None
+        and not qs._native_schema.has_unsupported_default_ordering
+    ):
+        raise DatabaseError("ORDER BY term does not match any column in the result set.")
+    return plan.compile_count(vendor, _clear_count_branch_ordering(qs, plan))
+
+
 def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
     if (
@@ -1458,9 +1535,7 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
         record_fallback_execution("unsupported_vendor")
         return orig_count(qs)
 
-    err_code, is_empty, sql_str, params = comb_plan.compile_count(
-        conn.vendor, _clear_count_branch_ordering(qs, comb_plan)
-    )
+    err_code, is_empty, sql_str, params = _compile_combinator_count(qs, comb_plan, conn.vendor)
     if err_code is not None:
         _raise_combinator_compile_error(err_code)
 
@@ -1593,7 +1668,7 @@ def execute_combinator_explain(
         record_fallback_execution("has_custom_init_or_signals")
         return orig_explain(qs, format=explain_format, **options)
 
-    if getattr(qs, "_native_combinator_default_order_error", False):
+    if _has_combinator_order_error(qs, conn.vendor):
         if qs._fields is not None and not schema.has_unsupported_default_ordering:
             raise DatabaseError(
                 "ORDER BY term does not match any column in the result set."

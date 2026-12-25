@@ -4611,6 +4611,13 @@ pub(crate) mod py_bindings {
             Ok(next)
         }
 
+        fn with_default_ordering(&self, py: Python<'_>) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.order_by.clear();
+            next.order_by_explicit = false;
+            next
+        }
+
         fn with_order_by(&self, py: Python<'_>, terms: Vec<(Option<String>, String, bool)>) -> Self {
             let mut next = self.clone_with_py(py);
             next.order_by = terms
@@ -5097,6 +5104,9 @@ pub(crate) mod py_bindings {
             for br in branches {
                 if let Ok(leaf_ref) = br.extract::<PyRef<'_, NativeQueryPlan>>() {
                     let (mut subq, sub_opaque) = leaf_ref.to_subquery_plan(py);
+                    if leaf_ref.order_by_explicit {
+                        subq.schema.default_ordering.clear();
+                    }
                     let offset = opaque_values.len();
                     rebase_opaque_subquery(&mut subq, offset);
                     opaque_values.extend(sub_opaque);
@@ -5139,6 +5149,10 @@ pub(crate) mod py_bindings {
 
         fn is_sliced(&self) -> bool {
             self.plan.slice.is_sliced()
+        }
+
+        fn is_empty(&self) -> bool {
+            self.plan.force_empty || self.plan.slice.is_empty()
         }
 
         fn is_ordered(&self) -> bool {

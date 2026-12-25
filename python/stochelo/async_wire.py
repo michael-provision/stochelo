@@ -110,7 +110,8 @@ from stochelo.cascade import (
 )
 from stochelo.combinators import (
     _build_combinator_with_extra_order_cols,
-    _clear_count_branch_ordering,
+    _compile_combinator_count,
+    _has_combinator_order_error,
     _raise_combinator_compile_error,
     _selected_model_ann_items,
     _union_exists_projection,
@@ -5700,7 +5701,7 @@ async def _try_async_wire_combinator_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
         return False, None
 
-    if getattr(qs, "_native_combinator_default_order_error", False):
+    if _has_combinator_order_error(qs, "postgresql"):
         if qs._fields is not None and not schema.has_unsupported_default_ordering:
             from django.db import DatabaseError
 
@@ -5880,9 +5881,7 @@ async def _try_async_wire_combinator_count(
         _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
         return False, 0
 
-    err_code, is_empty, sql_str, params = comb_plan.compile_count(
-        "postgresql", _clear_count_branch_ordering(qs, comb_plan)
-    )
+    err_code, is_empty, sql_str, params = _compile_combinator_count(qs, comb_plan, "postgresql")
     if err_code is not None:
         _raise_combinator_compile_error(err_code)
 
