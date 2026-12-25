@@ -33,7 +33,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldError
-from django.db import connections, models, transaction
+from django.db import NotSupportedError, connections, models, transaction
 from django.db.models import (
     CharField,
     Count,
@@ -49,6 +49,7 @@ from django.db.models import (
     Subquery,
     TextField,
     Value,
+    Window,
 )
 from django.db.models.fields.json import KT, KeyTextTransform, KeyTransform
 from django.db.models.functions import (
@@ -61,7 +62,11 @@ from django.db.models.functions import (
     ExtractIsoYear,
     ExtractMinute,
     ExtractYear,
+    FirstValue,
+    Lag,
     Lower,
+    Rank,
+    Round,
     Substr,
     Trunc,
     TruncDate,
@@ -1318,6 +1323,43 @@ def test_truncated_date_in_async_aggregates(pg_aliases):
 
     with stochelo.patch_django(), stochelo.direct_driver():
         asyncio.run(fetch())
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        Window(models.Sum(ExtractHour("estimated_time")), order_by="id"),
+        Window(FirstValue(ExtractHour("estimated_time")), order_by="id"),
+        Window(Lag("factor_int", default=ExtractHour("estimated_time")), order_by="id"),
+        Window(Rank(), partition_by=[Round("factor_float", -1)], order_by="id"),
+        Window(Rank(), order_by=[Round("factor_float", -1)]),
+    ],
+)
+def test_sqlite_window_expression_validation(sqlite_aliases, expression):
+    def rows(alias):
+        return list(W14Schedule.objects.using(alias).annotate(result=expression))
+
+    with pytest.raises(ValueError) as expected:
+        rows(sqlite_aliases[0])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in sqlite_aliases:
+            with pytest.raises(ValueError) as actual:
+                rows(alias)
+            assert str(actual.value) == str(expected.value)
+
+
+def test_sqlite_window_filter_validation(sqlite_aliases):
+    def rows(alias):
+        count = Count("id", filter=Q(snapshot__contains={"a": 1}))
+        return list(W14Target.objects.using(alias).annotate(result=Window(count)))
+
+    with pytest.raises(NotSupportedError) as expected:
+        rows(sqlite_aliases[0])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in sqlite_aliases:
+            with pytest.raises(NotSupportedError) as actual:
+                rows(alias)
+            assert str(actual.value) == str(expected.value)
 
 
 def test_trunc_extract_tzinfo_sqlite(sqlite_aliases):
