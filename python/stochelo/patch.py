@@ -2592,6 +2592,8 @@ def _filter_or_exclude_inplace_materialized(
             sticky_multi_valued_joins=sticky_used_mv,
             allow_split_mv=not sticky_used_mv,
         )
+        if reason is None and where_filter is not None and plan.needs_filter_alias(where_filter, negate):
+            reason = "has_joins_or_relations"
         if reason is None and sticky_used_mv and _mv_edges_overlap(
             tuple(required_joins.values()), sticky_used_mv
         ):

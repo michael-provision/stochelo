@@ -352,7 +352,7 @@ impl Lookup {
 pub enum FilterNode {
     TrimmedJoin {
         key: String,
-        is_null: bool,
+        is_null: Option<bool>,
         inner: Box<FilterNode>,
     },
     Atom {
@@ -858,50 +858,106 @@ impl FilterNode {
         }
     }
 
-    fn negated_join_strict(&self, fk_name: &str) -> bool {
+    #[cfg(any(feature = "python", test))]
+    pub(crate) fn visit_trimmed_joins(&self, visit: &mut impl FnMut(&str)) {
         match self {
-            Self::TrimmedJoin { key, is_null, .. } => key == fk_name && *is_null,
-            Self::Atom {
-                col_ref,
-                lookup: Lookup::IsNull(true),
-            } => col_ref.join_key.as_deref() == Some(fk_name),
-            Self::Not(inner) => inner.join_strict(fk_name),
-            Self::And(left, right) => {
-                left.negated_join_strict(fk_name) && right.negated_join_strict(fk_name)
+            Self::TrimmedJoin { key, inner, .. } => {
+                visit(key);
+                inner.visit_trimmed_joins(visit);
             }
-            Self::Or(left, right) => {
-                left.negated_join_strict(fk_name) || right.negated_join_strict(fk_name)
+            Self::Not(inner) => inner.visit_trimmed_joins(visit),
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.visit_trimmed_joins(visit);
+                right.visit_trimmed_joins(visit);
             }
-            _ => false,
+            _ => {}
         }
     }
 
+    #[cfg(any(feature = "python", test))]
+    pub(crate) fn has_trimmed_join(&self, name: &str) -> bool {
+        let mut found = false;
+        self.visit_trimmed_joins(&mut |key| found |= key == name);
+        found
+    }
+
     pub fn join_strict(&self, fk_name: &str) -> bool {
+        self.requires_join(fk_name, &[], false)
+    }
+
+    pub(crate) fn requires_join(&self, fk_name: &str, joins: &[JoinSpec], negated: bool) -> bool {
+        let uses = |key: &str| join_path_contains(joins, key, fk_name);
+        let uses_col = |col: &ColRef| col.join_key.as_deref().is_some_and(uses);
         match self {
             Self::TrimmedJoin {
                 key,
                 is_null,
                 inner,
-            } => (key == fk_name && !is_null) || inner.join_strict(fk_name),
-            Self::Not(inner) => inner.negated_join_strict(fk_name),
-            Self::Atom { col_ref, lookup } => {
-                col_ref.join_key.as_deref() == Some(fk_name) && lookup.rejects_null()
+            } => {
+                (*is_null == Some(negated) && uses(key))
+                    || inner.requires_join(fk_name, joins, negated)
             }
+            Self::Not(inner) => inner.requires_join(fk_name, joins, !negated),
+            Self::And(left, right) | Self::Or(left, right) => {
+                if matches!(self, Self::And(..)) != negated {
+                    left.requires_join(fk_name, joins, negated)
+                        || right.requires_join(fk_name, joins, negated)
+                } else {
+                    left.requires_join(fk_name, joins, negated)
+                        && right.requires_join(fk_name, joins, negated)
+                }
+            }
+            Self::Atom { col_ref, lookup } => {
+                uses_col(col_ref)
+                    && if negated {
+                        matches!(lookup, Lookup::IsNull(true))
+                    } else {
+                        lookup.rejects_null()
+                    }
+            }
+            Self::ExprCmp { lhs, op, rhs, .. } => {
+                matches!(op, ExprCmpOp::IsNull(true)) == negated
+                    && (matches!(lhs, ScalarExpr::Col(col) if uses_col(col))
+                        || matches!(rhs, Some(ScalarExpr::Col(col)) if uses_col(col)))
+            }
+            _ if negated => false,
             Self::InSubquery { col_ref, .. } | Self::CombinatorSubquery { col_ref, .. } => {
-                col_ref.join_key.as_deref() == Some(fk_name)
+                uses_col(col_ref)
             }
             Self::ExprInSubquery {
                 lhs: ScalarExpr::Col(col_ref),
                 ..
-            } => col_ref.join_key.as_deref() == Some(fk_name),
+            } => uses_col(col_ref),
             Self::CoverageExt(ext) => {
                 crate::coverage_ext::coverage_ext_filter_join_strict(ext, fk_name)
+                    || joins.iter().any(|j| {
+                        j.parent_join_key.is_some()
+                            && uses(&j.fk_name)
+                            && crate::coverage_ext::coverage_ext_filter_join_strict(ext, &j.fk_name)
+                    })
             }
-            Self::And(left, right) => left.join_strict(fk_name) || right.join_strict(fk_name),
-            Self::Or(left, right) => left.join_strict(fk_name) && right.join_strict(fk_name),
             _ => false,
         }
     }
+}
+
+fn join_path_contains<'a>(joins: &'a [JoinSpec], mut key: &'a str, ancestor: &str) -> bool {
+    if key == ancestor {
+        return true;
+    }
+    for join in joins.iter().rev() {
+        if join.fk_name == key {
+            let Some(parent) = join.parent_join_key.as_deref() else {
+                return false;
+            };
+            if parent == ancestor {
+                return true;
+            }
+            key = parent;
+        }
+    }
+    key.strip_prefix(ancestor)
+        .is_some_and(|tail| tail.starts_with("__"))
 }
 
 pub fn resolve_join_kinds(
@@ -912,30 +968,10 @@ pub fn resolve_join_kinds(
     if n == 0 {
         return Vec::new();
     }
-    let mut stack_strict = [false; 16];
-    let mut heap_strict: Vec<bool>;
-    let strict: &mut [bool] = if n <= 16 {
-        &mut stack_strict[..n]
-    } else {
-        heap_strict = vec![false; n];
-        &mut heap_strict
-    };
-    for (i, spec) in joins.iter().enumerate() {
-        strict[i] = simplified_filter.join_strict(&spec.fk_name);
-    }
-    // Bottom-up upward strictness: a strict child join forces its entire ancestor chain strict.
-    for i in (0..n).rev() {
-        if strict[i]
-            && let Some(parent_key) = &joins[i].parent_join_key
-            && let Some(pi) = joins.iter().position(|j| j.fk_name == *parent_key)
-        {
-            strict[pi] = true;
-        }
-    }
     // Top-down LEFT OUTER propagation: a LEFT OUTER parent forces non-strict children LEFT OUTER.
     let mut resolved: Vec<(JoinSpec, JoinKind)> = Vec::with_capacity(n);
-    for (i, spec) in joins.iter().enumerate() {
-        let kind = if strict[i] {
+    for spec in joins {
+        let kind = if simplified_filter.requires_join(&spec.fk_name, joins, false) {
             JoinKind::Inner
         } else {
             let parent_is_left = match &spec.parent_join_key {
@@ -1691,7 +1727,7 @@ mod tests {
     fn trimmed_join_preserves_alias_requirements_without_rewriting_local_columns() {
         let predicate = |is_null| FilterNode::TrimmedJoin {
             key: "user".into(),
-            is_null,
+            is_null: Some(is_null),
             inner: Box::new(FilterNode::Atom {
                 col_ref: ColRef::base("tenant_id"),
                 lookup: Lookup::IsNull(is_null),
@@ -1714,6 +1750,37 @@ mod tests {
         assert!(!either.join_strict("user#1"));
         let both = FilterNode::And(Box::new(filter), Box::new(other));
         assert!(both.join_strict("user#1"));
+    }
+
+    #[test]
+    fn disjunction_requires_the_parent_shared_by_both_paths() {
+        let key = FilterNode::TrimmedJoin {
+            key: "user".into(),
+            is_null: Some(false),
+            inner: Box::new(FilterNode::Atom {
+                col_ref: ColRef::base("user_id"),
+                lookup: Lookup::Exact(SqlParam::Int(4)),
+            }),
+        };
+        let child = FilterNode::ExprCmp {
+            lhs: ScalarExpr::Col(ColRef::base("n")),
+            op: ExprCmpOp::Eq,
+            rhs: Some(ScalarExpr::Col(ColRef::joined("user__person", "score"))),
+            guard_lhs_null: false,
+            guard_rhs_null: false,
+        };
+        let either = FilterNode::Or(Box::new(key), Box::new(child));
+        assert!(either.join_strict("user"));
+        assert!(!either.join_strict("user__person"));
+        assert!(!either.join_strict("user#1"));
+        let trimmed = FilterNode::TrimmedJoin {
+            key: "user__person".into(),
+            is_null: None,
+            inner: Box::new(either),
+        };
+        assert!(trimmed.has_trimmed_join("user__person"));
+        assert!(!trimmed.join_strict("user__person"));
+        assert!(!FilterNode::Not(Box::new(trimmed)).join_strict("user__person"));
     }
 
     #[test]
