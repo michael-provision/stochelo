@@ -833,6 +833,7 @@ def _extract_bulk_update_batches_rich(
     field_specs: list[FieldSpec],
     effective_batch: int,
     conn: Any,
+    prepare_value: PrepareWriteValue | None,
 ) -> list[tuple[Any, ...]] | None:
     batches: list[tuple[Any, ...]] = []
     total = len(objs)
@@ -846,6 +847,8 @@ def _extract_bulk_update_batches_rich(
                 if raw_pk is None:
                     return None
                 ok, value = _prep_upsert_write_scalar(spec, raw_pk, conn)
+                if not ok and prepare_value is not None:
+                    ok, value = prepare_value(spec, raw_pk)
                 if not ok:
                     return None
                 key.append(value)
@@ -860,6 +863,8 @@ def _extract_bulk_update_batches_rich(
                 else:
                     raw_val = obj.__dict__[att]
                 ok, val_p = _prep_upsert_write_scalar(spec, raw_val, conn)
+                if not ok and prepare_value is not None:
+                    ok, val_p = prepare_value(spec, raw_val)
                 if not ok:
                     if conn.vendor != "postgresql" or not spec.is_fast_int or type(raw_val) not in (int, str):
                         return None
@@ -1437,6 +1442,7 @@ def _prepare_bulk_update_batches(
     where_is_empty: bool,
     async_wire: bool = False,
     async_tx: Any = None,
+    prepare_value: PrepareWriteValue | None = None,
 ) -> list[tuple[Any, ...]] | None:
     size = min(batch_size, backend_batch_size) if batch_size else backend_batch_size
     row_width = _bulk_update_row_width(len(pk_specs), len(field_specs))
@@ -1459,7 +1465,9 @@ def _prepare_bulk_update_batches(
             limit,
         )
     if batches is None:
-        batches = _extract_bulk_update_batches_rich(objs, pk_specs, field_specs, limit, conn)
+        batches = _extract_bulk_update_batches_rich(
+            objs, pk_specs, field_specs, limit, conn, prepare_value
+        )
     if (
         batches is not None
         and not where_is_empty

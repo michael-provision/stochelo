@@ -8207,7 +8207,7 @@ def _bulk_update_expression_statements(
     objs: list[Any],
     specs: list[FieldSpec],
     size: int,
-    conn: Any,
+    target: _AsyncExecTarget,
 ) -> list[tuple[str, tuple[Any, ...], None]] | None:
     if size < 1 or not any(
         isinstance(obj.__dict__.get(spec.attname), (BaseExpression, Combinable))
@@ -8215,10 +8215,22 @@ def _bulk_update_expression_statements(
     ):
         return None
 
+    def prepare_scalar(spec: FieldSpec, value: Any) -> Any:
+        ok, prepared = target.prepare_write_value(spec, value)
+        return prepared if ok else value
+
+    conn = target.conn
     statements = []
     for start in range(0, len(objs), size):
         batch = objs[start : start + size]
-        query = qs.filter(pk__in=[obj.pk for obj in batch])
+        if schema.is_composite_pk:
+            keys = [
+                tuple(prepare_scalar(spec, val) for spec, val in zip(schema.pk_specs, obj.pk))
+                for obj in batch
+            ]
+        else:
+            keys = [prepare_scalar(schema.pk_spec, obj.pk) for obj in batch]
+        query = qs.filter(pk__in=keys)
         plan = getattr(query, "_native_plan", None)
         if plan is None or plan.has_joins():
             return None
@@ -8226,13 +8238,13 @@ def _bulk_update_expression_statements(
         for spec in specs:
             field = spec.field
             branches = []
-            for obj in batch:
+            for obj, key in zip(batch, keys):
                 if spec.attname not in obj.__dict__:
                     return None
                 value = obj.__dict__[spec.attname]
                 if not isinstance(value, (BaseExpression, Combinable)):
-                    value = Value(value, output_field=field)
-                branches.append(When(pk=obj.pk, then=value))
+                    value = Value(prepare_scalar(spec, value), output_field=field)
+                branches.append(When(pk=key, then=value))
             updates[spec.attname] = Cast(Case(*branches, output_field=field), output_field=field)
 
         dbs: set[str] = set()
@@ -8387,11 +8399,12 @@ async def patched_abulk_update_impl(
         where_is_empty=where_is_empty,
         async_wire=True,
         async_tx=target.tx_state,
+        prepare_value=target.prepare_write_value,
     )
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
     if batches_params is None:
         expr_statements = _bulk_update_expression_statements(
-            self, schema, objs_list, field_specs, size, conn
+            self, schema, objs_list, field_specs, size, target
         )
         if expr_statements is None:
             return await _fb("unsupported_filter_or_value")

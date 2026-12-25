@@ -819,6 +819,45 @@ def test_async_update_foreign_key_values(pg_aliases, backend, key):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("field", ["id", "balance", "amount"])
+@pytest.mark.parametrize("expression", [False, True])
+def test_invalid_bulk_update_value(pg_aliases, backend, batch_size, field, expression):
+    from django.core.exceptions import ValidationError
+
+    alias = pg_aliases[backend]
+    accounts = AsyncTxAccount.objects.using(alias)
+    error = ValidationError if field == "amount" else ValueError
+
+    async def update():
+        async with stochelo.aatomic(using=alias):
+            first = await accounts.acreate(code="a", created_at=_base_dt())
+            second = await accounts.acreate(code="b", created_at=_base_dt())
+            first.balance = F("balance") + 42 if expression else 42
+            setattr(second, field, "invalid")
+            async with stochelo.aatomic(using=alias):
+                await accounts.aupdate(note="discard")
+                with pytest.raises(error):
+                    await accounts.abulk_update(
+                        [first, second], ["balance", "amount"], batch_size=batch_size
+                    )
+                with pytest.raises(TransactionManagementError):
+                    await accounts.acount()
+            saved = await accounts.aget(pk=first.pk)
+            assert (saved.balance, saved.note) == (0, "")
+            first.balance = Decimal("-2.75")
+            second = await accounts.aget(code="b")
+            second.balance = F("balance") + 2 if expression else 2
+            assert await accounts.abulk_update([first, second], ["balance"]) == 2
+            assert first.balance == Decimal("-2.75")
+
+    asyncio.run(update())
+    assert accounts.get(code="a").balance == -2
+    assert accounts.get(code="b").balance == 2
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_aatomic_warm_update_validates_values_on_the_pinned_connection(pg_aliases):
     alias = pg_aliases["uni"]
 
