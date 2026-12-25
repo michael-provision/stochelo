@@ -99,11 +99,18 @@ def _sqlite_may_use_row_factory(conn: Any) -> bool:
     options = getattr(conn, "settings_dict", {}).get("OPTIONS")
     if options and options.get("factory") is not None:
         return True
+    return _has_connection_hooks(conn)
+
+
+def _has_connection_hooks(conn: Any) -> bool:
     from django.db.backends.signals import connection_created
 
     if not connection_created.receivers:
         return False
-    from django.db.backends.sqlite3.base import DatabaseWrapper
+    if conn.vendor == "sqlite":
+        from django.db.backends.sqlite3.base import DatabaseWrapper
+    else:
+        from django.db.backends.postgresql.base import DatabaseWrapper
 
     pg_signals = sys.modules.get("django.contrib.postgres.signals")
     register_pg_types = getattr(pg_signals, "register_type_handlers", None)
@@ -115,11 +122,43 @@ def _sqlite_may_use_row_factory(conn: Any) -> bool:
     return False
 
 
+def has_pg_factory_options(options: Any) -> bool:
+    if not options:
+        return False
+    if "cursor_factory" in options:
+        return True
+    factory = options.get("row_factory")
+    return factory is not None and factory is not getattr(
+        sys.modules.get("psycopg.rows"), "tuple_row", None
+    )
+
+
+def pg_requires_cursor(conn: Any) -> bool:
+    raw = getattr(conn, "connection", None)
+    if raw is None:
+        options = getattr(conn, "settings_dict", {}).get("OPTIONS")
+        return has_pg_factory_options(options) or _has_connection_hooks(conn)
+    factory = getattr(raw, "row_factory", None)
+    if factory is not None and factory is not getattr(
+        sys.modules.get("psycopg.rows"), "tuple_row", None
+    ):
+        return True
+    cursor = getattr(raw, "cursor_factory", None)
+    if cursor is None:
+        return False
+    pg = sys.modules.get("django.db.backends.postgresql.base")
+    return cursor is not getattr(pg, "Cursor", None) and cursor is not getattr(
+        pg, "ServerBindingCursor", None
+    )
+
+
 def is_supported_native_vendor(conn: Any, *, require_tuple_rows: bool = True) -> bool:
     if type(conn) is _ConnectionProxy:
         conn = conn._connections[conn._alias]
     vendor = conn.vendor
     if vendor not in SUPPORTED_NATIVE_VENDORS:
+        return False
+    if vendor == "postgresql" and require_tuple_rows and pg_requires_cursor(conn):
         return False
     if vendor == "sqlite" and require_tuple_rows and _sqlite_may_use_row_factory(conn):
         return False

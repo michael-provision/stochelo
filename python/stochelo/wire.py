@@ -83,6 +83,7 @@ from stochelo.schema import (
     SUPPORTED_NATIVE_VENDORS,
     apply_fetch_mode_to_models,
     is_supported_native_vendor,
+    pg_requires_cursor,
     ModelNativeSchema,
     can_hydrate_model_natively,
     has_nested_datetime,
@@ -619,7 +620,7 @@ def _session_fallback_reason(session: Any, conn: Any) -> str | None:
     if conn.vendor == "sqlite" and type(session) is RustSqliteSession:
         return "sqlite_custom_types" if _sqlite_requires_cursor(conn) else None
     if conn.vendor == "postgresql" and type(session) is RustPgSession:
-        return None
+        return "pg_custom_factory" if pg_requires_cursor(conn) else None
     return "vendor_session_mismatch"
 
 
@@ -1849,6 +1850,8 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
             return None, None, "sqlite_pending_cursor"
         return "sqlite", path_str, None
 
+    if pg_requires_cursor(conn):
+        return None, None, "pg_custom_factory"
     dsn, err = resolve_pg_pool_dsn(conn)
     if err is not None or dsn is None:
         return None, None, err
