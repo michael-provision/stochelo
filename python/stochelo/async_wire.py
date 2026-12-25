@@ -7259,7 +7259,7 @@ async def patched_aaggregate_impl(
         return dict(zip(aliases, empty_defaults))
 
     if kind == "subquery":
-        is_empty, sql_str, params = exec_plan.compile_pg_aggregate_subquery(rust_items)
+        is_empty, sql_str, params = exec_plan.compile_pg_aggregate_subquery(rust_items, elide_empty)
     else:
         is_empty, sql_str, params = exec_plan.compile_aggregate_items(
             "postgresql", rust_items, elide_empty

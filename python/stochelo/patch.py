@@ -3786,8 +3786,6 @@ def _patched_aggregate_impl(
                 eff_coerce = scalar_meta.coerce_kind
             elif scalar_meta.value_kind == "float":
                 eff_coerce = "float"
-            elif scalar_meta.value_kind == "int":
-                eff_coerce = "int"
             elif scalar_meta.value_kind == "bool":
                 eff_coerce = "bool_sqlite"
             elif scalar_meta.value_kind == "json":
@@ -3944,7 +3942,8 @@ def _aggregate_subquery_plan(
     shadowed = set()
     referenced = set()
     for meta in aggregates:
-        columns = meta.native_agg.subquery_columns()
+        item = meta.native_agg if meta.native_agg is not None else meta.native_expr
+        columns = item.subquery_columns()
         if columns is None or not shadowed.isdisjoint(columns):
             return None
         referenced.update(columns)
@@ -4203,8 +4202,6 @@ def prepare_aggregate_for_async(
                 eff_coerce = scalar_meta.coerce_kind
             elif scalar_meta.value_kind == "float":
                 eff_coerce = "float"
-            elif scalar_meta.value_kind == "int":
-                eff_coerce = "int"
             elif scalar_meta.value_kind == "bool":
                 eff_coerce = "bool_sqlite"
             elif scalar_meta.value_kind == "json":
@@ -4230,7 +4227,7 @@ def prepare_aggregate_for_async(
     if agg_subquery_dbs and any(sdb != db_alias for sdb in agg_subquery_dbs):
         return None
     if over_select:
-        if required_joins or any(m.native_agg is None for m in agg_metas):
+        if required_joins:
             return None
         plan = _aggregate_subquery_plan(qs, plan, agg_metas)
         if plan is None:
