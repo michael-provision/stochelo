@@ -126,16 +126,19 @@ def _build_window_expr(
     if expr.template != Window.template or getattr(expr, "extra", None):
         return None, "has_annotations_or_expressions"
 
+    src = expr.source_expression
+    src_type = type(src)
     explicit_out = bridge._get_explicit_output_field(expr)
+    if explicit_out is None and src_type not in _WINDOW_AGG_TYPES:
+        explicit_out = bridge._get_explicit_output_field(src)
     explicit_kind: str | None = None
     if explicit_out is not None:
         explicit_kind = bridge._output_field_value_kind(explicit_out)
         if explicit_kind is None:
             return None, "has_annotations_or_expressions"
 
-    src = expr.source_expression
-    src_type = type(src)
     func_kind: str
+    output_type = None
     arg_expr: NativeExpr | None = None
     offset_val = 1
     def_expr: NativeExpr | None = None
@@ -192,6 +195,7 @@ def _build_window_expr(
             return None, reason or "has_annotations_or_expressions"
         arg_expr = val_meta.native_expr
         res_kind = val_meta.value_kind
+        output_type = val_meta.output_type
         if len(s_exprs) == 3:
             def_meta, def_reason = bridge.build_native_scalar_expr(
                 schema,
@@ -209,8 +213,6 @@ def _build_window_expr(
                 res_kind, def_meta.value_kind
             ):
                 return None, "has_annotations_or_expressions"
-            if res_kind == "int" and def_meta.value_kind == "float":
-                res_kind = "float"
             def_expr = def_meta.native_expr
         func_kind = "lag" if src_type is Lag else "lead"
         coerce_kind = (
@@ -252,6 +254,7 @@ def _build_window_expr(
             return None, reason or "has_annotations_or_expressions"
         arg_expr = val_meta.native_expr
         res_kind = val_meta.value_kind
+        output_type = val_meta.output_type
         func_kind = "first_value" if src_type is FirstValue else "last_value"
         coerce_kind = (
             "json_key"
@@ -285,6 +288,7 @@ def _build_window_expr(
         func_kind = "agg"
         agg_native = agg_meta.native_agg
         res_kind = agg_meta.value_kind
+        output_type = agg_meta.output_type
         if agg_meta.coerce_kind == "count":
             coerce_kind = "int"
         elif agg_meta.coerce_kind == "avg_float":
@@ -420,6 +424,7 @@ def _build_window_expr(
     return (
         bridge.ScalarExprMeta(
             native_expr=native_expr,
+            output_type=type(explicit_out) if explicit_out is not None else output_type,
             value_kind=res_kind,
             is_col=False,
             nullable=nullable,

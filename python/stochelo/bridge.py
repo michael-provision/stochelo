@@ -669,6 +669,15 @@ class ScalarExprMeta:
     is_raw_sql: bool = False
     trimmed_join: str | None = None
 
+    def __post_init__(self) -> None:
+        if self.is_col or self.value_kind not in NUMERIC_KINDS:
+            return
+        if self.output_type in _AUTO_OUTPUT_FIELD_TYPES:
+            if self.coerce_kind == "int":
+                object.__setattr__(self, "coerce_kind", None)
+        elif self.coerce_kind is None:
+            object.__setattr__(self, "coerce_kind", self.value_kind)
+
 
 def _rhs_needs_null_guard(rhs_meta: ScalarExprMeta) -> bool:
     return rhs_meta.is_col and rhs_meta.col_ref is not None and rhs_meta.col_target_nullable
@@ -720,6 +729,7 @@ def _unwrap_outer_ref(expr: OuterRef) -> tuple[int, str] | None:
     return None
 
 
+_AUTO_OUTPUT_FIELD_TYPES = (models.AutoField, models.BigAutoField, models.SmallAutoField)
 _INT_OUTPUT_FIELD_TYPES = (
     models.IntegerField,
     models.BigIntegerField,
@@ -727,9 +737,7 @@ _INT_OUTPUT_FIELD_TYPES = (
     models.PositiveIntegerField,
     models.PositiveSmallIntegerField,
     models.PositiveBigIntegerField,
-    models.AutoField,
-    models.BigAutoField,
-    models.SmallAutoField,
+    *_AUTO_OUTPUT_FIELD_TYPES,
 )
 _STR_OUTPUT_FIELD_TYPES = (
     models.CharField,
@@ -6354,7 +6362,7 @@ def build_native_agg(
             if explicit_out is not None
             else models.FloatField if agg_type is Avg else src_meta.output_type
         )
-        if output_type in (models.AutoField, models.BigAutoField, models.SmallAutoField):
+        if output_type in _AUTO_OUTPUT_FIELD_TYPES:
             coerce_kind = "none"
         elif target_kind == "int":
             coerce_kind = "sum_int"
@@ -6415,11 +6423,14 @@ def build_native_agg(
             else:
                 def_val = prepped_def
         func_name = "min" if agg_type is Min else "max"
-        if out_kind == "bool":
+        output_type = type(explicit_out) if explicit_out is not None else src_meta.output_type
+        if output_type in _AUTO_OUTPUT_FIELD_TYPES:
+            coerce_kind = "none"
+        elif out_kind == "bool":
             coerce_kind = "bool_sqlite"
         elif out_kind == "json":
             coerce_kind = "json_key"
-        elif out_kind == "float" or out_kind in RICH_VALUE_KINDS:
+        elif out_kind in NUMERIC_KINDS or out_kind in RICH_VALUE_KINDS:
             coerce_kind = out_kind
         elif explicit_kind is not None and out_kind != src_meta.value_kind:
             coerce_kind = out_kind
@@ -6444,7 +6455,7 @@ def build_native_agg(
                 empty_default=empty_def,
                 nullable=(not has_default) or (empty_def is None),
                 value_kind=out_kind,
-                output_type=type(explicit_out) if explicit_out is not None else src_meta.output_type,
+                output_type=output_type,
             ),
             None,
         )
