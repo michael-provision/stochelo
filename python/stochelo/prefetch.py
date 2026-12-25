@@ -43,12 +43,14 @@ from stochelo._native import (
 )
 from stochelo.bridge import (
     DeferredDbPrep,
+    _mv_edge_entry,
     _prep_scalar_value,
     apply_row_coercions,
     apply_row_converters,
     attach_default_ordering_joins,
     attach_select_related_joins,
     resolve_db_params,
+    resolve_join_path,
 )
 from stochelo.coverage_ext import make_initial_plan
 from stochelo.schema import (
@@ -56,6 +58,7 @@ from stochelo.schema import (
     FieldSpec,
     ForwardFkSpec,
     HAS_FETCH_MODES,
+    JoinEdge,
     M2MRelSpec,
     ModelNativeSchema,
     ReverseRelSpec,
@@ -1678,6 +1681,32 @@ def _prefetch_reverse_fk(
     return True, all_children, extra_lookups
 
 
+def _m2m_cache_edge(target_schema: ModelNativeSchema, m2m: M2MRelSpec) -> JoinEdge | None:
+    if m2m.reverse_query_name is None:
+        return None
+    edges, _, _, _, _ = resolve_join_path(
+        target_schema, (m2m.reverse_query_name,), allow_multi_valued=True, for_select_related=False
+    )
+    if not edges or edges[0].target_schema.model is not m2m.through_model:
+        return None
+    return edges[0]
+
+
+def _set_m2m_cache_filter(template: dict[str, Any], through: JoinEdge) -> None:
+    from stochelo.patch import _MASK_JOINS, _MASK_STICKY_FILTER, _MASK_STICKY_MV
+
+    used = frozenset((_mv_edge_entry(through),))
+    template["_native_joins"] = {**template.get("_native_joins", {}), through.join_key: through}
+    template["_native_multi_valued_joins"] = (
+        template.get("_native_multi_valued_joins", frozenset()) | used
+    )
+    template["_native_filter_is_sticky"] = True
+    template["_native_sticky_used_mv"] = used
+    template["_native_state_mask"] = (
+        template.get("_native_state_mask", 0) | _MASK_JOINS | _MASK_STICKY_FILTER | _MASK_STICKY_MV
+    )
+
+
 def _m2m_prefetch_val_alias(desc: Any, m2m: M2MRelSpec) -> str:
     src_field_name = (
         desc.field.m2m_reverse_field_name() if desc.reverse else desc.field.m2m_field_name()
@@ -1697,7 +1726,8 @@ def _prefetch_m2m(
     custom_qs: QuerySet | None,
     to_attr: str | None,
 ) -> tuple[bool, list[Model], tuple[Any, ...]]:
-    if to_attr is None and m2m.reverse_query_name is None:
+    cache_edge = _m2m_cache_edge(target_schema, m2m) if to_attr is None else None
+    if to_attr is None and cache_edge is None:
         return False, [], ()
 
     desc = getattr(cur_model, m2m.accessor_name, None)
@@ -1784,8 +1814,9 @@ def _prefetch_m2m(
     if not ok_keys:
         return False, [], ()
 
+    through_join_key = cache_edge.join_key if cache_edge is not None else "__m2m__"
     joined_plan = base_plan.with_join(
-        "__m2m__",
+        through_join_key,
         m2m.target_pk_col,
         m2m.through_table,
         m2m.through_to_col,
@@ -1847,7 +1878,7 @@ def _prefetch_m2m(
     m2m_rows: list[Any] = []
     m2m_key_col_idx: int | None = None
     if unique_keys:
-        in_filter = NativeFilter.atom(m2m.through_from_col, "in", prepped_keys, "__m2m__")
+        in_filter = NativeFilter.atom(m2m.through_from_col, "in", prepped_keys, through_join_key)
         if needs_m2m_rich:
             model_items: list[tuple[str, Any]] = [
                 ("col", (spec.parent_join_key, spec.column)) for spec in target_specs
@@ -1883,7 +1914,7 @@ def _prefetch_m2m(
                         extra_group_cols.append((eff_col_jk, t_spec.column))
 
             key_col_idx = len(model_items)
-            model_items.append(("col", ("__m2m__", m2m.through_from_col)))
+            model_items.append(("col", (through_join_key, m2m.through_from_col)))
             exec_items = tuple(model_items)
             rust_select_items = _to_rust_select_items(exec_items)
             if is_debug_or_logged(conn):
@@ -1892,7 +1923,7 @@ def _prefetch_m2m(
                     "expr",
                     (
                         _m2m_prefetch_val_alias(desc, m2m),
-                        NativeExpr.col(m2m.through_from_col, "__m2m__"),
+                        NativeExpr.col(m2m.through_from_col, through_join_key),
                     ),
                 )
             exec_plan = joined_plan.with_select_items(rust_select_items).with_filter(
@@ -1908,7 +1939,7 @@ def _prefetch_m2m(
                     if ref not in seen_grp:
                         seen_grp.add(ref)
                         base_group.append(ref)
-                m2m_key_ref = ("__m2m__", m2m.through_from_col)
+                m2m_key_ref = (through_join_key, m2m.through_from_col)
                 if m2m_key_ref not in seen_grp:
                     base_group.append(m2m_key_ref)
                 exec_plan = exec_plan.with_group_by(base_group)
@@ -2053,7 +2084,7 @@ def _prefetch_m2m(
                         "expr",
                         (
                             _m2m_prefetch_val_alias(desc, m2m),
-                            NativeExpr.col(m2m.through_from_col, "__m2m__"),
+                            NativeExpr.col(m2m.through_from_col, through_join_key),
                         ),
                     )
                 )
@@ -2061,7 +2092,7 @@ def _prefetch_m2m(
                     in_filter, False
                 )
             else:
-                select_cols = base_select_cols + [("__m2m__", m2m.through_from_col)]
+                select_cols = base_select_cols + [(through_join_key, m2m.through_from_col)]
                 exec_plan = joined_plan.with_select_columns(select_cols).with_filter(
                     in_filter, False
                 )
@@ -2219,9 +2250,11 @@ def _prefetch_m2m(
             key_col_idx=m2m_key_col_idx,
         )
     else:
-        tmpl_dict, copy_mut = _build_prefetch_qs_template_dict(
+        tmpl_dict, _ = _build_prefetch_qs_template_dict(
             source_qs, target_schema, db_alias, order_explicit, preserve_m2m_state
         )
+        assert cache_edge is not None
+        _set_m2m_cache_filter(tmpl_dict, cache_edge)
         attach_prefetch_m2m(
             uncached,
             all_targets,
@@ -2236,10 +2269,10 @@ def _prefetch_m2m(
             base_plan=joined_plan,
             base_ops=base_ops,
             filter_col=m2m.through_from_col,
-            filter_join_key="__m2m__",
+            filter_join_key=cache_edge.join_key,
             op_filter_key=f"{m2m.reverse_query_name}__{m2m.source_attname}",
             prepped_exact_by_key=prepped_exact_by_key,
-            copy_mutable_dicts=copy_mut,
+            copy_mutable_dicts=True,
         )
 
     return True, all_targets, extra_lookups
@@ -2741,7 +2774,8 @@ def _prepare_pipelined_m2m(
 ) -> dict[str, Any] | None:
     if target_schema.is_mti:
         return None
-    if to_attr is None and m2m.reverse_query_name is None:
+    cache_edge = _m2m_cache_edge(target_schema, m2m) if to_attr is None else None
+    if to_attr is None and cache_edge is None:
         return None
     desc = getattr(cur_model, m2m.accessor_name, None)
     if type(desc) is not ManyToManyDescriptor:
@@ -2868,8 +2902,9 @@ def _prepare_pipelined_m2m(
     if not ok_keys or not unique_keys:
         return None
 
+    through_join_key = cache_edge.join_key if cache_edge is not None else "__m2m__"
     joined_plan = base_plan.with_join(
-        "__m2m__",
+        through_join_key,
         m2m.target_pk_col,
         m2m.through_table,
         m2m.through_to_col,
@@ -2877,8 +2912,8 @@ def _prepare_pipelined_m2m(
         [(m2m.through_from_col, False), (m2m.through_to_col, False)],
         target_pk_spec.parent_join_key,
     )
-    select_cols = list(target_schema.select_refs) + [("__m2m__", m2m.through_from_col)]
-    in_filter = NativeFilter.atom(m2m.through_from_col, "in", prepped_keys, "__m2m__")
+    select_cols = list(target_schema.select_refs) + [(through_join_key, m2m.through_from_col)]
+    in_filter = NativeFilter.atom(m2m.through_from_col, "in", prepped_keys, through_join_key)
     exec_plan = joined_plan.with_select_columns(select_cols).with_filter(in_filter, False)
     exec_plan, _ = attach_default_ordering_joins(
         exec_plan,
@@ -2944,6 +2979,7 @@ def _prepare_pipelined_m2m(
         "extra_lookups": extra_lookups,
         "base_qs_cls": base_qs_cls,
         "source_qs": source_qs,
+        "cache_edge": cache_edge,
         "joined_plan": joined_plan,
         "base_ops": base_ops,
         "order_explicit": order_explicit,
@@ -3557,13 +3593,14 @@ def _try_run_pipelined_top_level_prefetch(
                     key_col_idx=m2m_key_col,
                 )
             else:
-                tmpl_dict, copy_mut = _build_prefetch_qs_template_dict(
+                tmpl_dict, _ = _build_prefetch_qs_template_dict(
                     cand["source_qs"],
                     target_schema,
                     db_alias,
                     cand["order_explicit"],
                     False,
                 )
+                _set_m2m_cache_filter(tmpl_dict, cand["cache_edge"])
                 attach_prefetch_m2m(
                     uncached,
                     all_targets,
@@ -3578,10 +3615,10 @@ def _try_run_pipelined_top_level_prefetch(
                     base_plan=cand["joined_plan"],
                     base_ops=cand["base_ops"],
                     filter_col=m2m.through_from_col,
-                    filter_join_key="__m2m__",
+                    filter_join_key=cand["cache_edge"].join_key,
                     op_filter_key=f"{m2m.reverse_query_name}__{m2m.source_attname}",
                     prepped_exact_by_key=cand["prepped_exact_by_key"],
-                    copy_mutable_dicts=copy_mut,
+                    copy_mutable_dicts=True,
                 )
             next_objs = all_targets
             record_native_execution(

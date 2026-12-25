@@ -132,9 +132,11 @@ from stochelo.prefetch import (
     _is_compatible_custom_qs,
     _is_plain_manager,
     _is_supported_pk_spec,
+    _m2m_cache_edge,
     _maybe_recover_prefetch_qs,
     _partition_uncached,
     _qs_needs_rich_exec,
+    _set_m2m_cache_filter,
 )
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo.related_defer import resolve_deferred_projection
@@ -4786,7 +4788,8 @@ async def _prepare_async_prefetch_m2m_task(
     to_attr: str | None,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
     conn = target.conn
-    if to_attr is None and m2m.reverse_query_name is None:
+    cache_edge = _m2m_cache_edge(target_schema, m2m) if to_attr is None else None
+    if to_attr is None and cache_edge is None:
         return False, None, "prefetch_unsupported_m2m"
     if target_schema.is_mti and not target_schema.parent_joins:
         return False, None, "prefetch_mti_target"
@@ -4867,8 +4870,9 @@ async def _prepare_async_prefetch_m2m_task(
         if base_plan.has_group_by() and not m2m.through_model._meta.auto_created:
             return False, None, "prefetch_m2m_explicit_groupby"
 
+    through_join_key = cache_edge.join_key if cache_edge is not None else "__m2m__"
     joined_plan = base_plan.with_join(
-        "__m2m__",
+        through_join_key,
         m2m.target_pk_col,
         m2m.through_table,
         m2m.through_to_col,
@@ -4930,7 +4934,7 @@ async def _prepare_async_prefetch_m2m_task(
 
     m2m_exec_spec: dict[str, Any] | None = None
     if unique_keys:
-        in_filter = NativeFilter.atom(m2m.through_from_col, "in", prepped_keys, "__m2m__")
+        in_filter = NativeFilter.atom(m2m.through_from_col, "in", prepped_keys, through_join_key)
         model_items: list[tuple[str, Any]] = [
             ("col", (spec.parent_join_key, spec.column)) for spec in target_specs
         ]
@@ -4965,7 +4969,7 @@ async def _prepare_async_prefetch_m2m_task(
                     extra_group_cols.append((eff_col_jk, t_spec.column))
 
         key_col_idx = len(model_items)
-        model_items.append(("col", ("__m2m__", m2m.through_from_col)))
+        model_items.append(("col", (through_join_key, m2m.through_from_col)))
         exec_items = tuple(model_items)
         if not needs_m2m_rich:
             select_cols = [payload for _, payload in exec_items]
@@ -4983,7 +4987,7 @@ async def _prepare_async_prefetch_m2m_task(
                 if ref not in seen_grp:
                     seen_grp.add(ref)
                     base_group.append(ref)
-            m2m_key_ref = ("__m2m__", m2m.through_from_col)
+            m2m_key_ref = (through_join_key, m2m.through_from_col)
             if m2m_key_ref not in seen_grp:
                 base_group.append(m2m_key_ref)
             exec_plan = exec_plan.with_group_by(base_group)
@@ -5105,6 +5109,7 @@ async def _prepare_async_prefetch_m2m_task(
             "extra_lookups": extra_lookups,
             "base_qs_cls": base_qs_cls,
             "source_qs": source_qs,
+            "cache_edge": cache_edge,
             "joined_plan": joined_plan,
             "base_ops": base_ops,
             "order_explicit": order_explicit,
@@ -5290,13 +5295,14 @@ def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[M
             key_col_idx=m2m_key_col,
         )
     else:
-        tmpl_dict, copy_mut = _build_prefetch_qs_template_dict(
+        tmpl_dict, _ = _build_prefetch_qs_template_dict(
             task["source_qs"],
             task["target_schema"],
             task["db_alias"],
             task["order_explicit"],
             task["preserve_m2m_state"],
         )
+        _set_m2m_cache_filter(tmpl_dict, task["cache_edge"])
         attach_prefetch_m2m(
             uncached,
             all_targets,
@@ -5311,10 +5317,10 @@ def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[M
             base_plan=task["joined_plan"],
             base_ops=task["base_ops"],
             filter_col=m2m.through_from_col,
-            filter_join_key="__m2m__",
+            filter_join_key=task["cache_edge"].join_key,
             op_filter_key=f"{m2m.reverse_query_name}__{m2m.source_attname}",
             prepped_exact_by_key=task["prepped_exact_by_key"],
-            copy_mutable_dicts=copy_mut,
+            copy_mutable_dicts=True,
         )
     return all_targets
 

@@ -871,6 +871,45 @@ def test_nested_prefetch_respects_loaded_relations(request, aliases, field, mixe
         assert scenario(native) == expected
 
 
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("mode", ["plain", "pipeline", "async"])
+def test_prefetched_m2m_reuses_membership_for_chained_queries(request, aliases, mode):
+    standard, native, _ = request.getfixturevalue(aliases)
+
+    def related(alias):
+        authors = W16Author.objects.using(alias).filter(name="Ada")
+        if mode == "pipeline":
+            return list(authors.prefetch_related("tags", "clubs"))[0].tags
+        if mode == "async":
+            async def read():
+                return [row async for row in authors.prefetch_related("tags")][0]
+
+            return asyncio.run(read()).tags
+        return list(authors.prefetch_related("tags"))[0].tags
+
+    def scenario(alias):
+        tags = related(alias)
+        with transaction.atomic(using=alias):
+            results = (
+                list(tags.filter(authors__name="Grace").values_list("slug", flat=True)),
+                list(tags.exclude(authors__name="Grace").values_list("slug", flat=True)),
+                list(tags.values_list("slug", "authors__name")),
+                tags.aggregate(total=Count("authors")),
+                list(tags.all().all().filter(authors__name="Grace").values_list("slug", flat=True)),
+                tags.filter(authors__name="Grace").update(label="changed"),
+                W16Tag.objects.using(alias).filter(label="changed").count(),
+            )
+            transaction.set_rollback(True, using=alias)
+            return results
+
+    expected = scenario(standard)
+    assert expected == (
+        [], ["rust", "sql"], [("rust", "Ada"), ("sql", "Ada")], {"total": 2}, ["sql"], 0, 0
+    )
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert scenario(native) == expected
+
+
 def test_fast_prefetch_equivalence_sqlite(sqlite_aliases):
     std_alias, uni_alias, _ = sqlite_aliases
 
