@@ -2052,7 +2052,8 @@ def _resolve_wire_params(
                 return None
         wrapped = _OBJ_GETATTR(settings, "_wrapped")
         use_tz = bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
-        if use_tz or (not allow_client_binding and conn.timezone_name != "UTC"):
+        check_naive = (not use_tz and conn.timezone_name != "UTC") or use_tz
+        if check_naive:
             def _contains_naive_dt(val: Any) -> bool:
                 vt = type(val)
                 if vt is datetime.datetime:
@@ -2066,7 +2067,10 @@ def _resolve_wire_params(
 
             for p in resolved:
                 if _contains_naive_dt(p):
-                    return None
+                    if use_tz or not allow_client_binding:
+                        return None
+                    if type(p) is not datetime.datetime:
+                        return _PgCursorParams(resolved)
     return resolved
 
 

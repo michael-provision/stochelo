@@ -1372,6 +1372,37 @@ def test_datetime_range_contains_naive_bounds(pg_env, mode):
         assert stochelo.get_telemetry().fallback_executions == 0
 
 
+@pytest.mark.parametrize("server_binding", [False, True])
+@override_settings(USE_TZ=False, TIME_ZONE="America/Toronto")
+def test_async_bulk_local_range_bounds(pg_env, monkeypatch, server_binding):
+    alias = pg_env["uni"]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    start = datetime.datetime(2026, 1, 15, 12)
+    end = datetime.datetime(2026, 7, 15, 12)
+
+    async def insert():
+        async with stochelo.aatomic(using=alias):
+            return await W16RangeRow.objects.using(alias).abulk_create([
+                W16RangeRow(label="both", dt_range=(start, end)),
+                W16RangeRow(label="open", dt_range=(start, None)),
+                W16RangeRow(label="last", dt_range=(None, end)),
+            ], batch_size=2)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        first, second, last = asyncio.run(insert())
+    with connections[pg_env["stock"]].cursor() as cursor:
+        cursor.execute(
+            "SELECT lower(dt_range) AT TIME ZONE 'UTC', upper(dt_range) AT TIME ZONE 'UTC' "
+            "FROM stochelo_w16_range_row WHERE id IN (%s, %s, %s) ORDER BY id",
+            [first.pk, second.pk, last.pk],
+        )
+        assert cursor.fetchall() == [
+            (start.replace(hour=17), end.replace(hour=16)),
+            (start.replace(hour=17), None),
+            (None, end.replace(hour=16)),
+        ]
+
+
 @pytest.mark.skipif(not PG_AVAILABLE, reason="PostgreSQL 18 is not reachable")
 @pytest.mark.parametrize("warm", [False, True])
 def test_async_compiled_hstore_queries_use_database_type_handlers(pg_env, warm):
