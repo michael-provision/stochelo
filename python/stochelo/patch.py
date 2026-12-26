@@ -3246,7 +3246,7 @@ def _apply_native_annotate(
                     else:
                         if expr_meta.contains_window:
                             return _fallback("has_annotations_or_expressions")
-                        if expr_meta.is_literal:
+                        if expr_meta.is_literal or expr_meta.is_uncorrelated_subquery:
                             continue
                         if expr_alias not in seen_expr_aliases:
                             seen_expr_aliases.add(expr_alias)
