@@ -4465,7 +4465,7 @@ def prepare_aggregate_for_async(
         return None
     projected_plan = None
     if over_select:
-        if not required_joins:
+        if not required_joins and qs._native_annotations.keys().isdisjoint(agg_kwargs):
             projected_plan = _aggregate_subquery_plan(qs, plan, agg_metas)
         exec_plan = plan if projected_plan is None else projected_plan
     else:

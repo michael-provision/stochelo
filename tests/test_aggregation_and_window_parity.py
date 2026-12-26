@@ -3253,6 +3253,29 @@ def test_sliced_distinct_exists_subquery(request, env):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("hidden", [False, True])
+def test_async_aggregate_replaces_grouping_alias(pg_env, hidden):
+    stock, unified, _ = pg_env
+
+    def publishers(alias):
+        rows = AwpPublisher.objects.using(alias).order_by()
+        if hidden:
+            return rows.alias(n=Count("books"))
+        return rows.annotate(n=Count("books"))
+
+    expected = publishers(stock).aggregate(n=Count("*"), total=Sum("base_offset"))
+    assert expected == {"n": 6, "total": 100}
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = publishers(unified)
+            assert await rows.aaggregate(n=Count("*"), total=Sum("base_offset")) == expected
+            assert await rows.aaggregate(other=Count("*")) == {"other": 3}
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_async_joined_aggregate_validation(pg_env):
     stock, unified, _ = pg_env
 
