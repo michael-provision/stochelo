@@ -181,6 +181,7 @@ class W16Article(models.Model):
 class W16RangeRow(models.Model):
     label = models.CharField(max_length=64)
     int_range = IntegerRangeField(null=True)
+    other_range = IntegerRangeField(null=True)
     big_range = BigIntegerRangeField(null=True)
     dec_range = DecimalRangeField(null=True)
     date_range = DateRangeField(null=True)
@@ -1260,6 +1261,26 @@ def test_pg_exact_subquery_requires_a_single_row_slice(model, field):
         inner = model.objects.values(field)
         with pytest.raises(ValueError, match="must be limited to one result using slicing"):
             model.objects.filter(**{field: models.Subquery(inner)})
+
+
+@pytest.mark.parametrize("lookup", ["overlap", "contained_by", "fully_lt"])
+def test_excluded_range_comparison_keeps_nullable_operands(pg_env, lookup):
+    rows = W16RangeRow.objects.using(pg_env["stock"])
+    rows.all().delete()
+    for name, left, right in (
+        ("left", None, (2, 5)),
+        ("right", (1, 4), None),
+        ("apart", (1, 4), (5, 7)),
+        ("inside", (2, 4), (1, 5)),
+    ):
+        rows.create(label=name, int_range=left, other_range=right)
+
+    condition = {f"int_range__{lookup}": F("other_range")}
+    expected = list(rows.exclude(**condition).values_list("pk", flat=True))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        selected = W16RangeRow.objects.using(pg_env["uni"]).exclude(**condition)
+        assert selected.update(label="changed") == len(expected)
+    assert list(rows.filter(label="changed").values_list("pk", flat=True)) == expected
 
 
 @pytest.mark.skipif(not PG_AVAILABLE, reason="PostgreSQL 18 is not reachable")

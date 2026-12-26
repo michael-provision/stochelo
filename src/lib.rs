@@ -3132,7 +3132,7 @@ pub(crate) mod py_bindings {
         }
 
         #[staticmethod]
-        #[pyo3(signature = (lhs, op, rhs, rhs_cast=None, guard_lhs_null=true))]
+        #[pyo3(signature = (lhs, op, rhs, rhs_cast=None, guard_lhs_null=true, guard_rhs_null=false))]
         fn pg_binary_op(
             py: Python<'_>,
             lhs: &NativeExpr,
@@ -3140,6 +3140,7 @@ pub(crate) mod py_bindings {
             rhs: &NativeExpr,
             rhs_cast: Option<String>,
             guard_lhs_null: bool,
+            guard_rhs_null: bool,
         ) -> PyResult<Self> {
             let parsed_op = PgBinaryOpKind::from_name(op)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported pg binary op: {op}")))?;
@@ -3162,6 +3163,7 @@ pub(crate) mod py_bindings {
                     rhs: r.expr,
                     rhs_cast,
                     guard_lhs_null,
+                    guard_rhs_null,
                 })),
                 opaque_values: l.opaque_values,
             })

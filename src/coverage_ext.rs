@@ -1057,6 +1057,7 @@ pub enum CoverageExtFilter {
         rhs: ScalarExpr,
         rhs_cast: Option<String>,
         guard_lhs_null: bool,
+        guard_rhs_null: bool,
     },
     TupleCmp {
         lhs_cols: Vec<ColRef>,
@@ -2016,18 +2017,29 @@ pub fn compile_coverage_ext_filter(
             rhs,
             rhs_cast,
             guard_lhs_null,
+            guard_rhs_null,
         } => {
-            let base = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::PgBinaryOp {
+            let mut expr = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::PgBinaryOp {
                 lhs: lhs.clone(),
                 op: *op,
                 rhs: rhs.clone(),
                 rhs_cast: rhs_cast.clone(),
             }));
-            if under_negation && *guard_lhs_null && scalar_expr_can_be_null(schema, joins, lhs) {
-                SqlExpr::And(Box::new(base), Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())))
-            } else {
-                base
+            if under_negation {
+                if *guard_lhs_null && scalar_expr_can_be_null(schema, joins, lhs) {
+                    expr = SqlExpr::And(
+                        Box::new(expr),
+                        Box::new(SqlExpr::ScalarIsNotNull(lhs.clone())),
+                    );
+                }
+                if *guard_rhs_null && scalar_expr_can_be_null(schema, joins, rhs) {
+                    expr = SqlExpr::And(
+                        Box::new(expr),
+                        Box::new(SqlExpr::ScalarIsNotNull(rhs.clone())),
+                    );
+                }
             }
+            expr
         }
         CoverageExtFilter::TupleCmp {
             lhs_cols,
