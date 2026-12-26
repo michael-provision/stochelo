@@ -2749,8 +2749,9 @@ impl Drop for PgSessionCore {
             self.stmts.clear();
             self.client = None;
             self.conn_handle = None;
-            unsafe {
-                std::mem::ManuallyDrop::drop(&mut self.runtime);
+            let runtime = unsafe { std::mem::ManuallyDrop::take(&mut self.runtime) };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                runtime.shutdown_background();
             }
         }
     }
@@ -4666,6 +4667,26 @@ mod py_wire_v2 {
         }
     }
 
+    #[pyclass(frozen)]
+    struct PgDumpedParam {
+        oid: u32,
+        value: Option<PgDumpedValue>,
+    }
+
+    #[derive(FromPyObject)]
+    enum PgDumpedValue {
+        Text(String),
+        Binary(Vec<u8>),
+    }
+
+    #[pymethods]
+    impl PgDumpedParam {
+        #[new]
+        fn new(oid: u32, value: Option<PgDumpedValue>) -> Self {
+            Self { oid, value }
+        }
+    }
+
     fn infer_pg_scalar_oid_py(
         obj: &Bound<'_, PyAny>,
         client_binding: bool,
@@ -4719,6 +4740,9 @@ mod py_wire_v2 {
         }
         if obj.is_instance_of::<PyDelta>() {
             return Ok((PgType::INTERVAL.oid(), false));
+        }
+        if let Ok(param) = obj.cast::<PgDumpedParam>() {
+            return Ok((param.get().oid, false));
         }
         let type_name = obj.get_type().name()?;
         let oid = match type_name.to_str()? {
@@ -8439,6 +8463,13 @@ mod py_wire_v2 {
             let b: Vec<u8> = obj.extract()?;
             return Ok(PgDbapiBoundParam::Bytes(b));
         }
+        if let Ok(param) = obj.cast::<PgDumpedParam>() {
+            return Ok(match &param.get().value {
+                None => PgDbapiBoundParam::Null,
+                Some(PgDumpedValue::Text(s)) => PgDbapiBoundParam::TextFmt(s.clone()),
+                Some(PgDumpedValue::Binary(b)) => PgDbapiBoundParam::Bytes(b.clone()),
+            });
+        }
 
         if let Ok(dt) = obj.cast::<PyDateTime>() {
             let year = dt.get_year();
@@ -10112,6 +10143,15 @@ mod py_wire_v2 {
             let b: Vec<u8> = obj.extract()?;
             return Ok((PgUnnamedParam::Bytes(b), PgType::BYTEA));
         }
+        if let Ok(param) = obj.cast::<PgDumpedParam>() {
+            let param = param.get();
+            let value = match &param.value {
+                None => PgUnnamedParam::Null,
+                Some(PgDumpedValue::Text(s)) => PgUnnamedParam::UntypedText(s.clone()),
+                Some(PgDumpedValue::Binary(b)) => PgUnnamedParam::Bytes(b.clone()),
+            };
+            return Ok((value, pg_type_from_hint_oid(param.oid)));
+        }
         if let Ok(dt) = obj.cast::<PyDateTime>() {
             let year = dt.get_year();
             let month = dt.get_month();
@@ -11294,12 +11334,12 @@ mod py_wire_v2 {
                 guard.tz_changed_in_tx = false;
                 guard.ddl_changed_in_tx = false;
                 if let Some(handle) = guard.conn_handle.take() {
-                    let _ = guard.runtime.block_on(async move {
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(500),
-                            handle,
-                        )
-                        .await;
+                    tokio::task::block_in_place(|| {
+                        guard.runtime.block_on(async move {
+                            let _ =
+                                tokio::time::timeout(std::time::Duration::from_millis(500), handle)
+                                    .await;
+                        });
                     });
                 }
                 Ok(())
@@ -12023,7 +12063,7 @@ mod py_wire_v2 {
                             .map_err(|_| PgExecErr::LockPoisoned)
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
-            let unbound = no_params && (native_sql || introspect_cursors);
+            let unbound = no_params && (native_sql || introspect_cursors || sql.contains('$'));
             let simple_unbound = unbound
                 && !many
                 && (client_binding
@@ -12309,7 +12349,13 @@ mod py_wire_v2 {
                             );
                             pending_savepoint_ops.clear();
                             let result = {
-                                let query = run_dbapi_prepared(client, entry, &[], deferred);
+                                let query = async {
+                                    if entry.stmt.params().is_empty() {
+                                        run_dbapi_prepared(client, entry, &[], deferred).await
+                                    } else {
+                                        run_dbapi_query_typed(client, sql, &[]).await
+                                    }
+                                };
                                 if let Some(ctrl_sql) = exec_ctrl {
                                     let (begin, result) = runtime.block_on(pipeline_ordered(
                                         client.batch_execute(&ctrl_sql),
@@ -12397,7 +12443,7 @@ mod py_wire_v2 {
                 (should, cached)
             };
 
-            if !use_prepared {
+            let execute_unnamed = || {
                 let (pg_sql, expected_params) = if native_sql {
                     (sql.to_owned(), oids_slice.len())
                 } else {
@@ -12483,7 +12529,7 @@ mod py_wire_v2 {
                         }
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
-                return match outcome {
+                match outcome {
                     DbapiOutcome::NonQuery(affected) => {
                         Ok((PyList::empty(py).into_any(), None, affected))
                     }
@@ -12500,7 +12546,10 @@ mod py_wire_v2 {
                         text_loader,
                         deferred,
                     ),
-                };
+                }
+            };
+            if !use_prepared {
+                return execute_unnamed();
             }
 
             let mut entry = match cached_stmt {
@@ -12587,6 +12636,9 @@ mod py_wire_v2 {
                 )));
             }
 
+            if plen != entry.stmt.params().len() {
+                return execute_unnamed();
+            }
             let mut bound_params: Vec<PgDbapiBoundParam> = Vec::with_capacity(expected_params);
             for (i, ptype) in entry.stmt.params().iter().enumerate() {
                 let item = seq.get_item(i)?;
@@ -19213,6 +19265,7 @@ mod py_wire_v2 {
 
     pub fn register_wire_v2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<RustSqliteSession>()?;
+        m.add_class::<PgDumpedParam>()?;
         m.add_class::<RustPgSession>()?;
         m.add_class::<RustAsyncPgTx>()?;
         m.add_class::<RustAsyncAbortHandle>()?;
