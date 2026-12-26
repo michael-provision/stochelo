@@ -8191,7 +8191,8 @@ async def _async_create_on_target(
     ) = prepare_create_payload(schema, kwargs, prepare_value=prepare_value)
     if not ok_payload or db_params is None or all_values is None:
         if (
-            payload_reason == "unsupported_filter_or_value" and schema.is_composite_pk and "pk" in kwargs
+            payload_reason == "unsupported_filter_or_value"
+            and ("pk" in kwargs or not cls._meta._property_names.isdisjoint(kwargs))
         ) or (
             payload_reason == "has_annotations_or_expressions"
             and any(_is_save_expression(value) for value in kwargs.values())

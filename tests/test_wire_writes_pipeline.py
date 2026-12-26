@@ -285,6 +285,14 @@ class W11SimpleAccount(models.Model):
         db_table = "stochelo_w11_simple_account"
         ordering = ["id"]
 
+    @property
+    def opening_entry(self):
+        return self.balance, self.note
+
+    @opening_entry.setter
+    def opening_entry(self, entry):
+        self.balance, self.note = entry
+
 
 _ALL_MODELS = [
     W11GenericNote,
@@ -695,6 +703,27 @@ def test_bulk_update_preserves_database_default_expressions(unified_alias):
 
     assert pending.const_db is default
     assert list(rows.order_by("pk").values_list("const_db", flat=True)) == expected
+
+
+@pytest.mark.parametrize("method", ["acreate", "aget_or_create", "aupdate_or_create"])
+def test_async_insert_applies_property_setter(unified_alias, method):
+    alias, vendor = unified_alias
+    rows = W11SimpleAccount.objects.using(alias)
+    values = {"opening_entry": (123, "deposit"), "balance": 0}
+
+    async def insert():
+        scope = stochelo.aatomic(using=alias) if vendor == "postgresql" else nullcontext()
+        async with scope:
+            if method == "acreate":
+                return await rows.acreate(code="new", **values)
+            obj, created = await getattr(rows, method)(code="new", defaults=values)
+            assert created
+            return obj
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        item = asyncio.run(insert())
+    assert item.opening_entry == (123, "deposit")
+    assert rows.get(pk=item.pk).opening_entry == item.opening_entry
 
 
 def test_create_rejects_mixed_relation_aliases(unified_alias):
