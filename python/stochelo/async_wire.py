@@ -5687,12 +5687,13 @@ async def _prepare_async_prefetch_m2m_task(
         query = _build_django_query_from_native(custom_qs).chain()
         source = QuerySet(model=custom_qs.model, using=db_alias, query=query)
         manager = getattr(uncached[0], m2m.accessor_name)
-        related, get_key, *_ = manager.get_prefetch_querysets(uncached, [source])
+        related, get_key, get_parent_key, *_ = manager.get_prefetch_querysets(uncached, [source])
         m2m_exec_spec = {
             "mode": "compiled_prefetch",
             "qs": custom_qs.using(db_alias),
             "query": related.query,
             "get_key": get_key,
+            "get_parent_key": get_parent_key,
         }
     elif unique_keys:
         in_filter = NativeFilter.atom(m2m.through_from_col, "in", prepped_keys, through_join_key)
@@ -5893,7 +5894,11 @@ async def _exec_async_prefetch_db_task(
             )
             if not ok or rows is None:
                 return None
-            return rows, [spec["get_key"](obj)[0] for obj in rows]
+            parent_keys = {
+                spec["get_parent_key"](parent): getattr(parent, task["m2m"].source_attname)
+                for parent in task["uncached"]
+            }
+            return rows, [parent_keys.get(spec["get_key"](obj)) for obj in rows]
         if spec["mode"] == "models_with_key":
             raw_m2m = await _target_exec_models_with_key(
                 target,

@@ -28,6 +28,7 @@ from django.db import OperationalError, connections, models, transaction
 from django.db.models import Count, F, Prefetch
 from django.db.models.functions import Lower
 from django.db.transaction import TransactionManagementError
+from django.test.utils import isolate_apps
 import pytest
 
 import stochelo
@@ -786,6 +787,56 @@ def test_sync_custom_converters_sqlite_and_pg18_parity(sqlite_setup, pg_setup):
 # =====================================================================
 # 2. Async Direct-Wire Custom Field Converters (PostgreSQL 18)
 # =====================================================================
+
+
+@isolate_apps("django.contrib.contenttypes")
+def test_async_prefetch_matches_prepared_many_to_many_keys(pg_setup):
+    native, stock, _, _ = pg_setup
+
+    class Team(models.Model):
+        code = W23PrefixedPkField(primary_key=True, max_length=48)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_w23_team"
+
+    class Member(models.Model):
+        teams = models.ManyToManyField(Team, related_name="members")
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_w23_member"
+
+    def teams(alias):
+        members = Member.objects.using(alias).order_by("id")[:1]
+        selected = Prefetch("members", queryset=members, to_attr="selected")
+        return Team.objects.using(alias).order_by("pk").prefetch_related(selected)
+
+    def snapshot(rows):
+        return {team.pk: [member.pk for member in team.selected] for team in rows}
+
+    async def read():
+        async with stochelo.aatomic(using=native):
+            return snapshot(await stochelo.alist(teams(native)))
+
+    with connections[stock].schema_editor() as editor:
+        editor.create_model(Team)
+        editor.create_model(Member)
+    try:
+        first = Team.objects.using(stock).create(pk="PK:first")
+        second = Team.objects.using(stock).create(pk="PK:second")
+        solo = Member.objects.using(stock).create()
+        shared = Member.objects.using(stock).create()
+        solo.teams.add(first)
+        shared.teams.add(first, second)
+        expected = snapshot(teams(stock))
+        assert expected == {"PK:first": [solo.pk], "PK:second": [shared.pk]}
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert asyncio.run(read()) == expected
+    finally:
+        with connections[stock].schema_editor() as editor:
+            editor.delete_model(Member)
+            editor.delete_model(Team)
 
 
 def test_async_custom_converters_full_matrix_pg18(pg_setup):
