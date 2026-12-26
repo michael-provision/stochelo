@@ -1,7 +1,7 @@
 from _thread import LockType
 import asyncio
 from collections import Counter
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager
 import contextvars
@@ -10597,6 +10597,19 @@ async def patched_aupdate_or_create_impl(
         _apply_known_related_objects(self, rows)
         return rows[0]
 
+    async def _save_locked_object(obj: models.Model, updates: Iterable[tuple[str, Any]]) -> models.Model:
+        for name, value in updates:
+            setattr(obj, name, value)
+        fields = None
+        if not full_save:
+            fields = set(update_defaults)
+            for spec in write_meta.extra_uoc_specs:
+                fields.update((spec.name, spec.attname))
+        await patched_model_asave_impl(
+            obj, None, using=db_alias, update_fields=fields, save_target=target
+        )
+        return obj
+
     async def _run_locked_update() -> Any | None:
         if query is not None:
             rows = await _fetch_compiled_upsert_rows(self, target, query)
@@ -10604,18 +10617,7 @@ async def patched_aupdate_or_create_impl(
                 _raise_multiple_objects(cls, len(rows))
             if not rows:
                 return None
-            obj = rows[0]
-            for name, value in resolve_callables(update_defaults):
-                setattr(obj, name, value)
-            fields = None
-            if not full_save:
-                fields = set(update_defaults)
-                for spec in write_meta.extra_uoc_specs:
-                    fields.update((spec.name, spec.attname))
-            await patched_model_asave_impl(
-                obj, None, using=db_alias, update_fields=fields, save_target=target
-            )
-            return obj
+            return await _save_locked_object(rows[0], resolve_callables(update_defaults))
 
         probe_rows = None
         prepared = None
@@ -10633,30 +10635,18 @@ async def patched_aupdate_or_create_impl(
                 _raise_multiple_objects(cls, len(probe_rows))
             if not probe_rows:
                 return None
-            if full_save:
-                obj = _locked_object(probe_rows)
-                for name, value in resolve_callables(update_defaults):
-                    setattr(obj, name, value)
-                await patched_model_asave_impl(obj, None, using=db_alias, save_target=target)
-                return obj
+            if full_save or not schema.forward_fks_by_name.keys().isdisjoint(update_defaults):
+                return await _save_locked_object(
+                    _locked_object(probe_rows), resolve_callables(update_defaults)
+                )
             resolved_upd = (
                 dict(resolve_callables(update_defaults)) if has_update_callables else update_defaults
             )
             if blocked_field is not None:
                 apply_fetch_mode_to_models(probe_rows, self._fetch_mode)
                 getattr(probe_rows[0], blocked_field)
-            if not schema.forward_fks_by_name.keys().isdisjoint(resolved_upd) or any(
-                _is_save_expression(value) for value in resolved_upd.values()
-            ):
-                obj = _locked_object(probe_rows)
-                for name, value in resolved_upd.items():
-                    setattr(obj, name, value)
-                fields = set(resolved_upd)
-                fields.update(spec.name for spec in write_meta.extra_uoc_specs)
-                await patched_model_asave_impl(
-                    obj, None, using=db_alias, update_fields=fields, save_target=target
-                )
-                return obj
+            if any(_is_save_expression(value) for value in resolved_upd.values()):
+                return await _save_locked_object(_locked_object(probe_rows), resolved_upd.items())
             prepared = _prepare_async_uoc_update(
                 schema, write_meta, resolved_upd, target, preserved, prepare_value=target.prepare_field_value
             )

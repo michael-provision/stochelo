@@ -2573,6 +2573,49 @@ def test_exhausted_update_fields_does_not_insert(pg_env, mode):
         rows.delete()
 
 
+@pytest.mark.parametrize("allowed", [False, True])
+def test_async_upsert_assigns_relation_before_next_default(pg_env, monkeypatch, allowed):
+    from django.db import router
+
+    stock, unified, data = pg_env
+    first, second = data["books"][:2]
+    reviews = AwpReview.objects.using(stock)
+    original = reviews.filter(book=first).first()
+    book = AwpBook.objects.using(unified).get(pk=second.pk)
+    calls = []
+
+    class Policy:
+        def allow_relation(self, related, instance, **hints):
+            calls.append("router")
+            return allowed
+
+    def score():
+        calls.append("score")
+        return 6.25 if calls[0] == "router" else 93.25
+
+    async def update():
+        async with stochelo.aatomic(using=unified):
+            return await AwpReview.objects.using(unified).aupdate_or_create(
+                pk=original.pk, defaults={"book": book, "score": score}
+            )
+
+    monkeypatch.setattr(router, "routers", [Policy()])
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            if allowed:
+                row, created = asyncio.run(update())
+                assert not created and row.score == 6.25
+            else:
+                with pytest.raises(ValueError, match="router prevents"):
+                    asyncio.run(update())
+        assert calls == (["router", "score"] if allowed else ["router"])
+        saved = reviews.get(pk=original.pk)
+        expected = (second.pk, 6.25) if allowed else (first.pk, original.score)
+        assert (saved.book_id, saved.score) == expected
+    finally:
+        reviews.filter(pk=original.pk).update(book_id=first.pk, score=original.score)
+
+
 def test_locked_window_totals_in_async_transaction(pg_env):
     stock, unified, _ = pg_env
 
