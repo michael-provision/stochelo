@@ -279,6 +279,7 @@ from stochelo.upserts import (
     try_pg_unnest_bulk_group,
 )
 from stochelo.async_wire import (
+    _PREFETCH_GUARD,
     _get_active_async_tx,
     guard_async_fallback,
     guard_related_manager_fallback,
@@ -6537,6 +6538,19 @@ def _patched_fetch_all(self: QuerySet) -> None:
             self._prefetch_related_objects()
         return
 
+    if self._hints and (blocked := _PREFETCH_GUARD.get()):
+        alias = self.db
+        if alias in blocked:
+            raise NotSupportedError(
+                f"prefetch_related() cannot fall back to a separate connection on {alias!r}."
+            )
+        if self._db is None and alias is not None:
+            self._db = alias
+            try:
+                return _patched_fetch_all(self)
+            finally:
+                self._db = None
+
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
@@ -11551,8 +11565,10 @@ async def _patched_aiterator(self: QuerySet, chunk_size=2000):
     if not _FAST_NATIVE_OK or self._native_tuple_packs is not None:
         target = _get_async_read_fallback(self)
         if target is not None:
-            async for item in _ASYNC_QS_FALLBACKS["aiterator"](target, chunk_size=chunk_size):
-                yield item
+            stream = _ASYNC_QS_FALLBACKS["aiterator"](target, chunk_size=chunk_size)
+            async with aclosing(stream):
+                async for item in stream:
+                    yield item
             return
     stream = patched_aiterator_impl(self, _ASYNC_QS_FALLBACKS["aiterator"], chunk_size=chunk_size)
     async with aclosing(stream):
