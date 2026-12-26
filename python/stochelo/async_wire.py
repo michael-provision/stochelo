@@ -8003,9 +8003,9 @@ async def patched_acreate_impl(
     return instance
 
 
-async def _execute_compiled_update(
+def _compile_update_statement(
     qs: QuerySet, target: _AsyncExecTarget, values: dict[str, Any]
-) -> int | None:
+) -> tuple[str, tuple[Any, ...]] | None:
     from stochelo.patch import _build_django_query_from_native
 
     if not target.in_transaction or any(
@@ -8014,6 +8014,8 @@ async def _execute_compiled_update(
     ):
         return None
     query = _build_django_query_from_native(qs).chain(UpdateQuery)
+    if django.VERSION >= (6, 1) and query.distinct_fields:
+        raise TypeError("Cannot call update() after .distinct(*fields).")
     query.add_update_values(values)
     if query.related_updates:
         return None
@@ -8026,13 +8028,23 @@ async def _execute_compiled_update(
     try:
         sql_str, params = query.get_compiler(connection=target.conn).as_sql()
     except EmptyResultSet:
-        return 0
+        return "", ()
     except Exception as exc:
         target.mark_for_rollback(exc)
         raise
+    return sql_str, _PgCursorParams(params)
+
+
+async def _execute_compiled_update(
+    qs: QuerySet, target: _AsyncExecTarget, values: dict[str, Any]
+) -> int | None:
+    statement = _compile_update_statement(qs, target, values)
+    if statement is None:
+        return None
+    sql_str, params = statement
     if not sql_str:
         return 0
-    result = await _target_exec_write(target, sql_str, _PgCursorParams(params))
+    result = await _target_exec_write(target, sql_str, params)
     if result is None:
         return None
     _record_target_wire_execution(target)
@@ -9017,14 +9029,20 @@ def _bulk_update_expression_statements(
     specs: list[FieldSpec],
     size: int,
     target: _AsyncExecTarget,
+    *,
+    use_compiler: bool,
 ) -> list[tuple[str, tuple[Any, ...], None]] | None:
-    if size < 1 or not any(
+    if size < 1:
+        return None
+    if not use_compiler and not any(
         isinstance(obj.__dict__.get(spec.attname), (BaseExpression, Combinable))
         for spec in specs for obj in objs
     ):
         return None
 
     def prepare_scalar(spec: FieldSpec, value: Any) -> Any:
+        if use_compiler:
+            return value
         ok, prepared = target.prepare_write_value(spec, value)
         return prepared if ok else value
 
@@ -9041,7 +9059,7 @@ def _bulk_update_expression_statements(
             keys = [prepare_scalar(schema.pk_spec, obj.pk) for obj in batch]
         query = qs.filter(pk__in=keys)
         plan = getattr(query, "_native_plan", None)
-        if plan is None or (schema.is_composite_pk and plan.has_joins()):
+        if plan is None:
             return None
         updates = {}
         for spec in specs:
@@ -9055,6 +9073,14 @@ def _bulk_update_expression_statements(
                     value = Value(prepare_scalar(spec, value), output_field=field)
                 branches.append(When(pk=key, then=value))
             updates[spec.attname] = Cast(Case(*branches, output_field=field), output_field=field)
+
+        if use_compiler:
+            statement = _compile_update_statement(query, target, updates)
+            if statement is None:
+                return None
+            if statement[0]:
+                statements.append((*statement, None))
+            continue
 
         dbs: set[str] = set()
         assignments, reason = prepare_update_assignments(schema, updates, subquery_dbs=dbs)
@@ -9134,15 +9160,17 @@ async def patched_abulk_update_impl(
         or has_non_shadow_query(self)
         or getattr(self, "_native_combinator_plan", None) is not None
         or getattr(self, "_deferred_filter", None) is not None
+        or getattr(self, "_native_has_outer_ref", False)
+    ):
+        return await _fb("direct_query_access")
+    use_compiler = bool(
+        self._native_filtered_relations
         or plan.has_group_by()
         or plan.is_sliced()
         or plan.is_distinct()
         or plan.has_distinct_on()
-        or getattr(self, "_native_annotations", None)
-        or getattr(self, "_native_filtered_relations", None)
-        or getattr(self, "_native_has_outer_ref", False)
-    ):
-        return await _fb("direct_query_access")
+        or self._native_annotations
+    )
 
     if any(
         not (spec.fast_type_tag or spec.is_rich or spec.is_custom_presave_ok)
@@ -9179,11 +9207,16 @@ async def patched_abulk_update_impl(
         return await _fb(reason or "guard_rejected")
     conn = target.conn
 
-    ok_where, where_is_empty, extra_where_sql, extra_where_params, where_reason = (
-        _compile_bulk_update_where(self, plan, schema, conn, db_alias)
-    )
-    if not ok_where:
-        return await _fb(where_reason or "direct_query_access")
+    if use_compiler:
+        if not target.in_transaction:
+            return await _fb("direct_query_access")
+        where_is_empty, extra_where_sql, extra_where_params = False, "", ()
+    else:
+        ok_where, where_is_empty, extra_where_sql, extra_where_params, where_reason = (
+            _compile_bulk_update_where(self, plan, schema, conn, db_alias)
+        )
+        if not ok_where:
+            return await _fb(where_reason or "direct_query_access")
 
     prepare_related_fields_for_bulk(
         objs_list,
@@ -9203,7 +9236,7 @@ async def patched_abulk_update_impl(
                 if spec.attname not in obj.__dict__ and not await _load_deferred_save_fields(obj, (spec,)):
                     return await _fb("deferred_fields")
 
-    batches_params = _prepare_bulk_update_batches(
+    batches_params = None if use_compiler else _prepare_bulk_update_batches(
         conn, objs_list, schema.pk_specs, field_specs, max_batch_size, batch_size, len(extra_where_params),
         where_is_empty=where_is_empty,
         async_wire=True,
@@ -9212,9 +9245,14 @@ async def patched_abulk_update_impl(
     )
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
     if batches_params is None:
-        expr_statements = _bulk_update_expression_statements(
-            self, schema, objs_list, field_specs, size, target
-        )
+        use_compiler = use_compiler or (schema.is_composite_pk and plan.has_joins())
+        try:
+            expr_statements = _bulk_update_expression_statements(
+                self, schema, objs_list, field_specs, size, target, use_compiler=use_compiler
+            )
+        except Exception as exc:
+            target.mark_for_rollback(exc)
+            raise
         if expr_statements is None:
             return await _fb("unsupported_filter_or_value")
         statements.extend(expr_statements)
