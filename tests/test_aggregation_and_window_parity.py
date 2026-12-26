@@ -1753,6 +1753,46 @@ def test_conditional_having_subquery_in_async_transaction(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+def test_random_order_shorthand_in_async_transaction(pg_env, grouped):
+    stock, unified, _ = pg_env
+
+    def rows(alias):
+        books = AwpBook.objects.using(alias).filter(pages__gt=0)
+        if grouped:
+            books = books.values("publisher_id").annotate(n=Count("pk"))
+            return books.order_by("?").values_list("n", flat=True)
+        return books.order_by("?").values_list("pages", flat=True)
+
+    expected = sorted(rows(stock))
+    with transaction.atomic(using=stock):
+        AwpBook.objects.using(stock).filter(pages=200).update(pages=0)
+        pending = sorted(rows(stock))
+        transaction.set_rollback(True, using=stock)
+    assert pending != expected
+
+    async def compare(reference):
+        assert await rows(unified).acount() == len(reference)
+        assert await rows(unified).aexists()
+        assert sorted(await stochelo.alist(rows(unified))) == reference
+        assert sorted([v async for v in rows(unified).aiterator(chunk_size=2)]) == reference
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            await compare(expected)
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    await AwpBook.objects.using(unified).filter(pages=200).aupdate(pages=0)
+                    await compare(pending)
+                    raise RuntimeError("undo")
+            await compare(expected)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        _, sql, _ = rows(unified)._native_plan.compile_select("postgresql")
+        assert "ORDER BY RANDOM()" in sql
+        asyncio.run(verify())
+
+
 def test_hidden_subquery_ordering_in_async_transaction(pg_env):
     stock, unified, data = pg_env
     book_id = data["books"][2].pk
