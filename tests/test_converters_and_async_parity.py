@@ -1440,6 +1440,50 @@ def test_async_upserts_by_custom_keys_use_pending_rows(pg_setup, entry):
     assert not documents.filter(slug="pending").exists()
 
 
+@pytest.mark.parametrize("entry", ["native", "direct"])
+def test_async_custom_field_filters_see_pending_changes(pg_setup, entry):
+    alias = pg_setup[0]
+    docs = W23Document.objects.using(alias)
+
+    class Rollback(Exception):
+        pass
+
+    async def change():
+        existing = docs.filter(
+            secret="top-secret", flag=True, amount=Decimal("19.95"), blob=b"\x01\x02\x03\x04"
+        )
+        assert (await existing.aget()).slug == "doc-1"
+        assert await existing.aupdate(group="in-tx") == 1
+        assert (await docs.aget(slug="doc-1")).group == "in-tx"
+        saved = await docs.acreate(slug="pending", group="before", secret="draft")
+        assert await docs.aget(secret="draft") == saved
+        assert await docs.alias(value=F("secret")).filter(value__in=["draft"]).acount() == 1
+        updated, created = await docs.aupdate_or_create(
+            secret="draft", defaults={"group": "updated"}
+        )
+        assert not created and updated == saved
+        assert (await docs.aget(pk=saved.pk)).group == "updated"
+        assert await docs.filter(secret="draft").aupdate(secret="changed") == 1
+        assert not await docs.filter(secret="draft").aexists()
+        assert (await docs.aget(secret="changed")).secret == "changed"
+        assert (await docs.filter(secret__in=["changed"]).adelete())[0] == 1
+        assert not await docs.filter(pk=saved.pk).aexists()
+        raise Rollback
+
+    async def native():
+        async with stochelo.aatomic(using=alias):
+            await change()
+
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(Rollback):
+        if entry == "native":
+            asyncio.run(native())
+        else:
+            with transaction.atomic(using=alias):
+                asyncio.run(change())
+    assert docs.get(slug="doc-1").group == "alpha"
+    assert not docs.filter(slug="pending").exists()
+
+
 def test_async_ain_bulk_fk_object_and_deferred_keys_pg18(pg_setup):
     pg_uni, pg_std, _, seeded = pg_setup
     orgs = seeded["orgs"]
