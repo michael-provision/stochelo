@@ -563,6 +563,37 @@ def test_async_live_lookup_change_keeps_the_transaction(pg_aliases):
     assert not categories.exists()
 
 
+@pytest.mark.parametrize("operation", ["in", "exact", "arithmetic", "not_exists"])
+def test_async_subquery_reads_pending_expression_filter(pg_aliases, operation):
+    from django.db.models import Exists, OuterRef, Subquery
+
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for code, note, balance in [("a", "a", 4), ("b", "", 5)]:
+                await accounts.acreate(
+                    code=code, note=note, balance=balance, created_at=_base_dt()
+                )
+            matches = accounts.filter(code__in=[F("note"), "other"])
+            if operation == "in":
+                rows = accounts.filter(pk__in=matches.values("pk"))
+            elif operation == "exact":
+                rows = accounts.filter(pk=matches.values("pk")[:1])
+            elif operation == "arithmetic":
+                rows = accounts.filter(balance=Subquery(matches.values("balance")[:1]) + 1)
+            else:
+                rows = accounts.filter(~Exists(matches.filter(pk=OuterRef("pk"))))
+            expected = "a" if operation in ("in", "exact") else "b"
+            assert [row.code async for row in rows] == [expected]
+            assert await rows.aupdate(amount=10) == 1
+            return expected
+
+    expected = asyncio.run(read())
+    assert accounts.get(amount=10).code == expected
+
+
 def test_aatomic_commit_persists_all_async_writes_zero_fallbacks(pg_aliases):
     alias = pg_aliases["uni"]
 

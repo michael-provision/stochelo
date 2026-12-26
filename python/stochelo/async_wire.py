@@ -29,7 +29,9 @@ from django.db import (
 from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
-from django.db.models.expressions import BaseExpression, Col, ColPairs, Combinable, DatabaseDefault
+from django.db.models.expressions import (
+    BaseExpression, Col, ColPairs, Combinable, DatabaseDefault, NegatedExpression,
+)
 from django.db.models.fields.json import KeyTextTransform, KeyTransform
 from django.db.models.fields.related_descriptors import (
     ForwardManyToOneDescriptor,
@@ -6723,8 +6725,16 @@ def _is_compilable_field_lookup(lookup: Any) -> bool:
         return False
     if isinstance(lookup, In) and type(lookup.rhs) is models.ExpressionList:
         return True
-    if type(lookup) is Exact and type(lookup.lhs) is models.Exists and lookup.rhs is True:
-        return any(_is_compilable_field_lookup(child) for child in lookup.lhs.query.where.leaves())
+    if type(lookup.lhs) in (Col, ColPairs) and isinstance(lookup.rhs, BaseExpression):
+        if any(type(node) is sql.Query and not node.extra for node in lookup.rhs.flatten()):
+            return True
+    if type(lookup) is Exact and lookup.rhs is True:
+        lhs = lookup.lhs.expression if type(lookup.lhs) is NegatedExpression else lookup.lhs
+        if type(lhs) is models.Exists:
+            query = lhs.query
+            return getattr(query, "_stochelo_fallback_reason", None) == "has_joins_or_relations" or any(
+                _is_compilable_field_lookup(child) for child in query.where.leaves()
+            )
     if isinstance(lookup.lhs, (Extract, TruncDate, TruncTime)):
         return (
             type(lookup.lhs).__module__ == "django.db.models.functions.datetime"
