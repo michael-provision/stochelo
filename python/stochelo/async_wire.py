@@ -8682,10 +8682,9 @@ async def _exec_atomic_write_batch(
 
 
 def _resolve_async_delete_graph(
-    schema: ModelNativeSchema, alias: str
+    schema: ModelNativeSchema, *, in_transaction: bool
 ) -> CascadeGraphPlan | None:
-    active = _get_active_async_tx(alias)
-    if active is None and not schema.model._meta.many_to_many:
+    if not in_transaction and not schema.model._meta.many_to_many:
         return None
     graph, _ = build_cascade_graph(schema)
     if graph is None or graph.cycle_models or not graph.edges_by_parent[schema.model]:
@@ -8700,11 +8699,11 @@ def _resolve_async_delete_graph(
                 or type(edge.field) not in (models.ForeignKey, models.OneToOneField)
             ):
                 return None
-            if active is not None and edge.action == "set_null":
+            if in_transaction and edge.action == "set_null":
                 continue
             if edge.action != "cascade":
                 return None
-            if active is None and (
+            if not in_transaction and (
                 not edge.child_model._meta.auto_created
                 or edge.child_model not in graph.fast_deletable_leaves
             ):
@@ -8857,26 +8856,25 @@ async def patched_adelete_impl(
     del_qs = self._chain()
     del_qs._for_write = True
     db_alias = del_qs.db
-    if annotated and (
-        getattr(_get_active_async_tx(db_alias), "tx", None) is None
-        or not _has_standard_qs_methods(self, ("_raw_delete",))
-    ):
-        _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_delete_plan")
-        return await orig_adelete(self)
-    ok_del, del_reason = can_native_delete(schema)
-    delete_graph = None
-    if not ok_del:
-        delete_graph = _resolve_async_delete_graph(schema, db_alias)
-        if not delete_graph:
-            _ASYNC_WIRE_TELEMETRY.record_fallback(del_reason or "has_cascade_or_private_relations")
-            return await orig_adelete(self)
-
     target, reason = await _resolve_async_pg_target_for_db(
         db_alias, getattr(self, "_native_subquery_dbs", ())
     )
     if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return await orig_adelete(self)
+    if annotated and (
+        not target.in_transaction or not _has_standard_qs_methods(self, ("_raw_delete",))
+    ):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_delete_plan")
+        return await orig_adelete(self)
+    ok_del, del_reason = can_native_delete(schema)
+    delete_graph = None
+    if not ok_del:
+        delete_graph = _resolve_async_delete_graph(schema, in_transaction=target.in_transaction)
+        if not delete_graph:
+            _ASYNC_WIRE_TELEMETRY.record_fallback(del_reason or "has_cascade_or_private_relations")
+            return await orig_adelete(self)
+
     conn = target.conn
 
     function_flags = plan.function_flags() if retained_query is None else None
@@ -11267,16 +11265,16 @@ async def patched_model_adelete_impl(
         return await _fb("has_cascade_or_private_relations")
 
     db_alias = using or router.db_for_write(model, instance=self)
-    ok_del, del_reason = can_native_delete(schema)
-    delete_graph = None
-    if not ok_del:
-        delete_graph = _resolve_async_delete_graph(schema, db_alias)
-        if not delete_graph:
-            return await _fb(del_reason or "has_cascade_or_private_relations")
-
     target, reason = await _resolve_async_pg_target_for_db(db_alias)
     if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
+    ok_del, del_reason = can_native_delete(schema)
+    delete_graph = None
+    if not ok_del:
+        delete_graph = _resolve_async_delete_graph(schema, in_transaction=target.in_transaction)
+        if not delete_graph:
+            return await _fb(del_reason or "has_cascade_or_private_relations")
+
     conn = target.conn
 
     try:
