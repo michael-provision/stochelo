@@ -1386,6 +1386,44 @@ def test_reuse_combined_projection(pg_env, operation):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_case_with_reverse_joins(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        score = Case(
+            When(reviews__verified=True, then=F("reviews__score")),
+            default=Value(0.0),
+        )
+        fallback = Case(When(active=True, then="rating"), default="reviews__score")
+        rows = books.annotate(k=score)
+        return (
+            rows.values_list("id", "k").order_by("id", "k"),
+            rows.filter(reviews__score__gt=4).values_list("id", "k").order_by("id", "k"),
+            books.annotate(k=Sum(score)).values("id", "k").order_by("id"),
+            books.annotate(k=fallback).values("k").annotate(n=Count("reviews")).order_by("k"),
+        )
+
+    def results(alias):
+        return [(qs.count(), list(qs)) for qs in queries(alias)]
+
+    expected = results(stock)
+    assert expected[0][0] == 6
+    assert [score for _, score in expected[0][1]].count(0.0) == 2
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert results(unified) == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_hidden_ordering_across_review_groups(request, env):
     stock, unified, _ = request.getfixturevalue(env)
 
