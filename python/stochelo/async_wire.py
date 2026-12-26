@@ -10348,6 +10348,10 @@ def _prepare_async_uoc_update(
             attr_updates.append((spec.attname, raw_val))
             continue
 
+        if spec.is_foreign_key and spec.name in resolved_update_defaults and (
+            router.routers or spec.attname in resolved_update_defaults or spec.field.one_to_one
+        ):
+            return False, None, None, [], []
         if spec.attname in resolved_update_defaults:
             raw_val = resolved_update_defaults[spec.attname]
             if spec.is_foreign_key:
@@ -10358,6 +10362,8 @@ def _prepare_async_uoc_update(
                 if raw_val is None:
                     fk_cache_updates.append((spec.name, None, False))
                 elif isinstance(raw_val, spec.field.related_model):
+                    if raw_val._state.db != conn.alias:
+                        return False, None, None, [], []
                     if not raw_val._is_pk_set():
                         if prepare_value is None:
                             return False, None, None, [], []
@@ -10623,7 +10629,9 @@ async def patched_aupdate_or_create_impl(
             if blocked_field is not None:
                 apply_fetch_mode_to_models(probe_rows, self._fetch_mode)
                 getattr(probe_rows[0], blocked_field)
-            if any(_is_save_expression(value) for value in resolved_upd.values()):
+            if not schema.forward_fks_by_name.keys().isdisjoint(resolved_upd) or any(
+                _is_save_expression(value) for value in resolved_upd.values()
+            ):
                 obj = _locked_object(probe_rows)
                 for name, value in resolved_upd.items():
                     setattr(obj, name, value)
