@@ -662,9 +662,14 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
     for p in params:
         tp = type(p)
         if tp is DeferredDbPrep:
+            if (
+                conn.vendor == "sqlite"
+                and p.lookup_name in ("wide_integer", "lit")
+                and type(p.value) is int
+                and not I64_MIN <= p.value <= I64_MAX
+            ):
+                raise OverflowError("Python int too large to convert to SQLite INTEGER")
             if p.lookup_name == "wide_integer":
-                if conn.vendor == "sqlite" and not I64_MIN <= p.value <= I64_MAX:
-                    raise OverflowError("Python int too large to convert to SQLite INTEGER")
                 if conn.vendor == "postgresql" and conn.settings_dict["OPTIONS"].get("server_side_binding"):
                     _validate_pg_integer_param(conn, p.field, p.value)
                 out.append(p.value)
@@ -4465,7 +4470,7 @@ def build_native_scalar_expr(
                 )
             return None, "has_annotations_or_expressions"
         if (type(val) is int or (isinstance(val, int) and not isinstance(val, bool))) and (
-            I64_MIN <= int(val) <= I64_MAX
+            I64_MIN <= int(val) <= I64_MAX or explicit_kind in (None, "int")
         ):
             iv = int(val)
             if explicit_kind == "decimal":
@@ -4603,8 +4608,6 @@ def build_native_scalar_expr(
                 try:
                     iv_s = int(sv)
                 except ValueError:
-                    return None, "has_annotations_or_expressions"
-                if not (I64_MIN <= iv_s <= I64_MAX):
                     return None, "has_annotations_or_expressions"
                 return (
                     ScalarExprMeta(
@@ -5440,7 +5443,10 @@ def build_native_scalar_expr(
                         and "decimal" in non_null_kinds
                     ):
                         return None, "has_annotations_or_expressions"
-                elif non_null_kinds != {explicit_kind}:
+                elif non_null_kinds != {explicit_kind} and not (
+                    type(explicit_out) in (models.CharField, models.TextField)
+                    and non_null_kinds <= TEXT_ASSIGNMENT_KINDS | {"str"}
+                ):
                     return None, "has_annotations_or_expressions"
             res_kind = explicit_kind
         else:

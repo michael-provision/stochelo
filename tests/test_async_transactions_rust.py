@@ -630,6 +630,36 @@ def test_bulk_update_expression_failure(pg_aliases, engine):
     asyncio.run(write())
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer", "stock"])
+def test_text_case_preserves_numeric_branches(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    rows = AsyncTxAccount.objects.using(alias)
+    first = rows.create(code="a", balance=12, created_at=_base_dt())
+    second = rows.create(code="b", balance=24, created_at=_base_dt())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            label = models.Case(
+                models.When(pk=first.pk, then=F("balance")),
+                default=models.Value("002"),
+                output_field=models.CharField(),
+            )
+            labels = rows.annotate(label=label).order_by("pk").values_list("label", flat=True)
+            assert await stochelo.alist(labels) == [12, 2]
+            first.note = F("balance")
+            second.note = "002"
+            assert await rows.abulk_update([first, second], ["note"]) == 2
+        with pytest.raises(DataError) as raised:
+            async with stochelo.aatomic(using=alias):
+                await rows.aupdate(note="pending")
+                second.note = "invalid"
+                await rows.abulk_update([first, second], ["note"])
+        assert raised.value.__cause__.sqlstate == "22P02"
+
+    asyncio.run(write())
+    assert list(rows.order_by("pk").values_list("note", flat=True)) == ["12", "2"]
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock"])
 @pytest.mark.parametrize("method", ["aget_or_create", "aupdate_or_create"])
 @pytest.mark.parametrize("field", ["balance", "amount"])
@@ -1446,8 +1476,9 @@ def test_async_bulk_create_conversion_error(pg_aliases, backend, shape):
                 with pytest.raises(IntegrityError if shape == "conflict" else ValueError):
                     await accounts.abulk_create(objects, batch_size=batch_size)
                 if atomic:
-                    with pytest.raises(TransactionManagementError):
+                    with pytest.raises(TransactionManagementError) as blocked:
                         await accounts.acount()
+                    assert blocked.value.__cause__ is None
                 else:
                     assert await accounts.acount() == 1
             assert (await accounts.aget()).note == ("" if atomic else "pending")
@@ -1463,6 +1494,50 @@ def test_async_bulk_create_conversion_error(pg_aliases, backend, shape):
     asyncio.run(insert())
     assert list(accounts.order_by("code").values_list("code", flat=True)) == ["b", "existing"]
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("operation", ["update", "save", "bulk"])
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        (models.SmallIntegerField, 2**15),
+        (models.IntegerField, -(2**31) - 1),
+        (models.BigIntegerField, 2**63),
+    ],
+)
+def test_async_integer_expression_binding(pg_aliases, monkeypatch, backend, operation, field, value):
+    from django.db.models.functions import Cast
+
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", True)
+    rows = AsyncTxAccount.objects.using(alias)
+    row = rows.create(code="a", note="original", created_at=_base_dt())
+    label = Cast(models.Value(value, output_field=field()), models.TextField())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(DataError):
+                await rows.annotate(label=label).values_list("label", flat=True).aget()
+            assert await rows.aupdate(note="outer") == 1
+            async with stochelo.aatomic(using=alias):
+                await rows.aupdate(note="pending")
+                with pytest.raises(DataError) as rejected:
+                    if operation == "update":
+                        await rows.aupdate(note=label)
+                    elif operation == "save":
+                        row.note = label
+                        await row.asave(using=alias, update_fields=["note"])
+                    else:
+                        row.note = label
+                        await rows.abulk_update([row], ["note"])
+                with pytest.raises(TransactionManagementError) as blocked:
+                    await rows.acount()
+                assert blocked.value.__cause__ is rejected.value
+            assert (await rows.aget()).note == "outer"
+
+    asyncio.run(write())
+    assert rows.get().note == "outer"
 
 
 @pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])

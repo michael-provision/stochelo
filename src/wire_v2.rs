@@ -4709,7 +4709,8 @@ mod py_wire_v2 {
             }
             return Ok((PgType::FLOAT8.oid(), false));
         }
-        if obj.is_instance_of::<PyString>() {
+        if let Ok(text) = obj.cast::<PyString>() {
+            ensure_pg_text_has_no_nul(obj.py(), text.to_str()?)?;
             return Ok((0, false));
         }
         if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
@@ -17484,6 +17485,23 @@ mod py_wire_v2 {
         Pg(postgres::Error),
     }
 
+    fn extract_tx_wire_params(params: &Bound<'_, PyTuple>) -> PyResult<Option<Vec<WireParam>>> {
+        if let Ok(bound) = extract_wire_params(params) {
+            return Ok(Some(bound));
+        }
+        for value in params.iter() {
+            if value.is_instance_of::<PyInt>() && pg_integer_type(&value).is_some() {
+                let adapt = params.py().import("psycopg.adapt")?;
+                let format = adapt.getattr("PyFormat")?.getattr("AUTO")?;
+                adapt
+                    .getattr("Transformer")?
+                    .call0()?
+                    .call_method1("dump_sequence", ((value,), (format,)))?;
+            }
+        }
+        Ok(None)
+    }
+
     fn async_pg_tx_err_to_py(py: Python<'_>, err: AsyncPgTxErr) -> PyErr {
         match err {
             AsyncPgTxErr::Pg(e) => pg_err_to_py(py, e),
@@ -17750,7 +17768,7 @@ mod py_wire_v2 {
                 );
                 return Ok(0);
             }
-            let Ok(wire_params) = extract_wire_params(params) else {
+            let Some(wire_params) = extract_tx_wire_params(params)? else {
                 finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
                 return Ok(0);
             };
@@ -18667,7 +18685,7 @@ mod py_wire_v2 {
                 );
                 return Ok(0);
             }
-            let Ok(wire_params) = extract_wire_params(params) else {
+            let Some(wire_params) = extract_tx_wire_params(params)? else {
                 finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
                 return Ok(0);
             };
@@ -18859,7 +18877,7 @@ mod py_wire_v2 {
                     finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
                     return Ok(0);
                 };
-                let Ok(wire_params) = extract_wire_params(&params_tup) else {
+                let Some(wire_params) = extract_tx_wire_params(&params_tup)? else {
                     finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
                     return Ok(0);
                 };
@@ -19038,14 +19056,14 @@ mod py_wire_v2 {
                 );
                 return Ok(0);
             }
-            let Ok(sel_wire_params) = extract_wire_params(select_params) else {
+            let Some(sel_wire_params) = extract_tx_wire_params(select_params)? else {
                 finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
                 return Ok(0);
             };
             let upd_spec: Option<(String, Vec<super::WireParam>)> =
                 match (update_sql, update_params_prefix) {
                     (Some(usql), Some(uparms)) => {
-                        let Ok(wp) = extract_wire_params(uparms) else {
+                        let Some(wp) = extract_tx_wire_params(uparms)? else {
                             finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None());
                             return Ok(0);
                         };

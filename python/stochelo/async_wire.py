@@ -852,6 +852,7 @@ class _AsyncTxState:
     savepoint_seq: int = 0
     pending_upsert_release: str | None = None
     needs_rollback: bool = False
+    rollback_exc: Exception | None = None
     active_scope: object | None = None
     local_scope: contextvars.ContextVar[object | None] = field(
         default_factory=lambda: contextvars.ContextVar("stochelo_savepoint", default=None)
@@ -1600,6 +1601,7 @@ class AsyncAtomic:
                     )
         finally:
             if is_outer:
+                tx_state.rollback_exc = None
                 _ACTIVE_ASYNC_TX.reset(cv_token)
             else:
                 tx_state.depth -= 1
@@ -1678,6 +1680,7 @@ class AsyncAtomic:
                         await _await_tx_op(
                             tx_state.tx, "rollback_to_savepoint_async", sid, True
                         )
+                    tx_state.rollback_exc = None
                 except BaseException:
                     tx_state.needs_rollback = True
                     if exc_type is None:
@@ -1793,6 +1796,8 @@ class _AsyncExecTarget:
                 self.conn.rollback_exc = exc
         if self.tx_state is not None:
             self.tx_state.needs_rollback = True
+            if exc is not None:
+                self.tx_state.rollback_exc = exc
 
 
 async def _wait_for_transaction_write(lock: asyncio.Lock, alias: str) -> None:
@@ -1818,10 +1823,15 @@ async def _write_scope(target: _AsyncExecTarget) -> AsyncIterator[None]:
 def _serialize_transaction_write(operation: Any) -> Any:
     @functools.wraps(operation)
     async def write(target: _AsyncExecTarget, *args: Any, **kwargs: Any) -> Any:
-        if target.write_lock is None or target.writing:
+        if target.tx_state is None and target.write_lock is None:
             return await operation(target, *args, **kwargs)
         async with _write_scope(target):
-            return await operation(target, *args, **kwargs)
+            try:
+                return await operation(target, *args, **kwargs)
+            except Exception as exc:
+                if target.tx_state is not None and kwargs.get("mark_rollback", True):
+                    target.mark_for_rollback(exc)
+                raise
 
     return write
 
@@ -3323,7 +3333,9 @@ async def _exec_write_batch_sequential(
         end, apply_group = insert_groups
         results = []
         for with_pk, batch in ((True, statements[:end]), (False, statements[end:])):
-            part = await _target_exec_write_batch(exec_target, batch, False, client_binding=client_binding)
+            part = await _target_exec_write_batch(
+                exec_target, batch, False, client_binding=client_binding, mark_rollback=False
+            )
             if part is None:
                 return None
             apply_group(with_pk, part)
@@ -3359,6 +3371,7 @@ async def _target_exec_write_batch(
     *,
     insert_groups: _InsertGroups | None = None,
     client_binding: bool = False,
+    mark_rollback: bool = True,
 ) -> list[tuple[int, Any]] | None:
     target.last_short_circuited = False
     if client_binding:
@@ -4110,7 +4123,7 @@ async def _resolve_async_pg_target_for_db(
             raise TransactionManagementError(
                 "An error occurred in the current transaction. You can't "
                 "execute queries until the end of the 'atomic' block."
-            )
+            ) from active_tx.rollback_exc
         if active_tx.tx.is_closed:
             raise TransactionManagementError("Cannot execute queries on a closed async transaction.")
         obs, obs_err = _get_tx_obs_context(active_tx)
@@ -8204,6 +8217,7 @@ async def _exec_bulk_create_groups(
             atomic,
             insert_groups=(with_pk_end, apply_group) if mixed else None,
             client_binding=client_binding,
+            mark_rollback=False,
         )
         if results is None:
             return False
@@ -9170,6 +9184,7 @@ async def _upsert_savepoint(target: _AsyncExecTarget) -> AsyncIterator[None]:
             state.needs_rollback = True
         else:
             state.needs_rollback = False
+            state.rollback_exc = None
         raise
 
 

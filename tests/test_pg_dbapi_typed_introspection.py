@@ -390,6 +390,38 @@ def test_pg_substring_int_overload_dbapi_and_orm(pg_pair):
             assert wsnap.direct_wire_fallbacks == 0, (alias, wsnap)
 
 
+@pytest.mark.parametrize("method", ["execute", "batch", "named"])
+@pytest.mark.parametrize("value,error", [("a\x00b", psycopg.DataError), ("\ud800", UnicodeEncodeError)])
+def test_pg_invalid_text_is_rejected_before_prepare(pg_pair, method, value, error):
+    stock, unified, _ = pg_pair
+
+    def write(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(prepare_threshold=0, server_side_binding=True)
+            conn.ensure_connection()
+            db = conn.connection
+            with db.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE pending_text (id integer)")
+                conn.set_autocommit(False)
+                cur.execute("INSERT INTO pending_text VALUES (1)")
+                sql = "SELECT pg_typeof(%s)"
+                with pytest.raises(error):
+                    if method == "batch":
+                        cur.executemany(sql, [(value,)])
+                    elif method == "named":
+                        with db.cursor(name="invalid_text") as named:
+                            named.execute(sql, (value,))
+                    else:
+                        cur.execute(sql, (value,))
+                cur.execute("INSERT INTO pending_text VALUES (2)")
+                conn.commit()
+                cur.execute("SELECT id FROM pending_text ORDER BY id")
+                return cur.fetchall()
+
+    assert write(stock) == [(1,), (2,)]
+    assert write(unified) == [(1,), (2,)]
+
+
 @pytest.mark.parametrize("server_binding", [False, True])
 @pytest.mark.parametrize("finish", ["rollback", "savepoint", "api", "commit"])
 def test_pg_prepared_literals_respect_transaction_scope(pg_pair, server_binding, finish):

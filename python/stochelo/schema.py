@@ -2,6 +2,7 @@ import copy
 from dataclasses import dataclass, field
 import datetime
 from decimal import Decimal
+from functools import lru_cache
 import keyword
 import math
 import sys
@@ -137,7 +138,12 @@ def pg_requires_cursor(conn: Any) -> bool:
     raw = getattr(conn, "connection", None)
     if raw is None:
         options = getattr(conn, "settings_dict", {}).get("OPTIONS")
-        return has_pg_factory_options(options) or _has_connection_hooks(conn)
+        if has_pg_factory_options(options) or _has_connection_hooks(conn):
+            return True
+        pg = sys.modules.get("django.db.backends.postgresql.base")
+        if not getattr(pg, "is_psycopg3", False):
+            return False
+        return any(pg_template_overrides(pg.get_adapters_template(settings.USE_TZ, conn.timezone)))
     factory = getattr(raw, "row_factory", None)
     if factory is not None and factory is not getattr(
         sys.modules.get("psycopg.rows"), "tuple_row", None
@@ -162,6 +168,61 @@ def _registered_pg_dumpers(dumpers: dict) -> set[tuple[str, type]]:
         (f"{key.__module__}.{key.__qualname__}" if isinstance(key, type) else key, value)
         for key, value in dumpers.items()
     }
+
+
+@lru_cache
+def _default_pg_adapters(for_django: bool):
+    from django.db.backends.postgresql import psycopg_any as pg
+    from psycopg import dbapi20, postgres
+    from psycopg.adapt import AdaptersMap
+    from psycopg.types.array import register_all_arrays
+
+    defaults = AdaptersMap(types=postgres.types)
+    postgres.register_default_adapters(defaults)
+    dbapi20.register_dbapi20_adapters(defaults)
+    register_all_arrays(defaults)
+    if for_django:
+        for name in ("jsonb", "inet", "cidr"):
+            defaults.register_loader(name, pg.TextLoader)
+        defaults.register_dumper(pg.Range, pg.DjangoRangeDumper)
+    return defaults
+
+
+def pg_template_overrides(template: Any) -> tuple[frozenset[type], frozenset[int]]:
+    """Identify custom conversions inherited before connection-local registration."""
+    cached = getattr(template, "_stochelo_overrides", None)
+    if cached is not None and _same_pg_adapters(template, cached[0]):
+        return cached[1]
+
+    from django.db.backends.postgresql import psycopg_any as pg
+    from psycopg import adapters
+    from psycopg.adapt import AdaptersMap
+    from psycopg.pq import Format
+
+    snapshot = AdaptersMap(template)
+    defaults = _default_pg_adapters(template is not adapters)
+    dumpers = set()
+    for fmt, live in snapshot._dumpers.items():
+        diff = _registered_pg_dumpers(live) - _registered_pg_dumpers(defaults._dumpers[fmt])
+        dumpers.update(value for _, value in diff)
+    for fmt, live in enumerate(snapshot._dumpers_by_oid):
+        expected = defaults._dumpers_by_oid[fmt]
+        dumpers.update(value for oid, value in live.items() if expected.get(oid) is not value)
+    expected = defaults._loaders[Format.TEXT]
+    loaders = set()
+    for oid, loader in snapshot._loaders[Format.TEXT].items():
+        if expected.get(oid) is loader:
+            continue
+        if (
+            oid == defaults.types["timestamptz"].oid
+            and issubclass(loader, pg.BaseTzLoader)
+            and getattr(pg, "orig_tz_loader_cls", expected[oid]) is expected[oid]
+        ):
+            continue
+        loaders.add(oid)
+    overrides = frozenset(dumpers), frozenset(loaders)
+    template._stochelo_overrides = snapshot, overrides
+    return overrides
 
 
 def _same_pg_adapters(live: Any, expected: Any) -> bool:
@@ -189,6 +250,9 @@ def _has_custom_pg_adapters(conn: Any, raw: Any, pg: Any) -> bool:
 
     snapshot = AdaptersMap(live)
     expected = pg.get_adapters_template(settings.USE_TZ, conn.timezone)
+    if any(pg_template_overrides(expected)):
+        raw._stochelo_pg_adapters = snapshot, True
+        return True
     hstore = snapshot.types.get("hstore")
     citext = snapshot.types.get("citext")
     if hstore or citext:
