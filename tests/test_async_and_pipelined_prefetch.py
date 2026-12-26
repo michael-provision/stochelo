@@ -521,6 +521,62 @@ def test_pipelined_multi_lookup_prefetch_sqlite_standard_and_unified(sqlite_alia
         assert wsnap.direct_wire_fallbacks == 0, (alias, wsnap)
 
 
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("kind", ["slice", "group", "window", "manager"])
+def test_ranked_m2m_prefetch_inside_transaction(pg_unified_alias, pg_standard_alias, reverse, kind):
+    from django.db.models.functions import DenseRank
+
+    unified, _ = pg_unified_alias
+    if reverse:
+        model, related, lookup, back = W15Tag, W15Author, "authors", "tags"
+    else:
+        model, related, lookup, back = W15Author, W15Tag, "tags", "authors"
+
+    def rows(alias):
+        children = related.objects.using(alias).order_by("-pk")
+        if reverse:
+            children = children.select_related("home_pub")
+        if kind == "group":
+            children = children.annotate(n=Count(back))
+        elif kind == "window":
+            children = children.annotate(n=models.Window(DenseRank(), order_by=F("pk").asc()))
+        else:
+            children = children[:1]
+        dest = None if kind == "manager" else "picked"
+        return model.objects.using(alias).order_by("pk").prefetch_related(
+            Prefetch(lookup, queryset=children, to_attr=dest)
+        )
+
+    def snapshot(objects):
+        return [
+            (
+                obj.pk,
+                [
+                    (child.pk, getattr(child, "n", None), child.home_pub.pk if reverse else child.slug)
+                    for child in obj.picked
+                ],
+            )
+            for obj in objects
+        ]
+
+    if kind == "manager":
+        with pytest.raises(TypeError, match="Cannot filter a query once a slice"):
+            list(rows(pg_standard_alias))
+    else:
+        expected = snapshot(rows(pg_standard_alias))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            if kind == "manager":
+                with pytest.raises(TypeError, match="Cannot filter a query once a slice"):
+                    await stochelo.alist(rows(unified))
+            else:
+                assert snapshot(await stochelo.alist(rows(unified))) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
 def test_pipelined_multi_lookup_prefetch_postgres_standard_and_unified(
     pg_unified_alias, pg_standard_alias
 ):
