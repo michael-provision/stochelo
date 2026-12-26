@@ -3288,6 +3288,8 @@ def _apply_native_annotate(
                 next_plan = next_plan.with_group_by([p for _, p in group_terms])
             else:
                 next_plan = next_plan.with_group_by_items(_group_by_items_to_rust(group_terms))
+                if not next_plan.has_group_by():
+                    return _fallback("ungrouped_aggregate")
             if self._native_has_expr_order and next_plan.has_ungrouped_ordering_expression():
                 return _fallback("grouped_expression_ordering")
             next_group_by = tuple(group_terms)

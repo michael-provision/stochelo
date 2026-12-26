@@ -723,6 +723,61 @@ def _run_agg_func_and_random_suite(stock_alias: str, native_alias: str) -> None:
         assert 0.0 <= val < 1.0
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("projected", [False, True])
+def test_random_annotation_preserves_aggregate_groups(request, env, projected):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def rows(alias):
+        publishers = AwpPublisher.objects.using(alias).annotate(rnd=Random())
+        if projected:
+            publishers = publishers.values("name", "rnd")
+        return publishers.annotate(n=Count("books")).order_by("rnd")
+
+    def snapshot(objects):
+        data = [row if projected else vars(row) for row in objects]
+        assert all(0 <= row["rnd"] < 1 for row in data)
+        return sorted((row["name"], row["n"]) for row in data)
+
+    expected = snapshot(rows(stock))
+    assert [count for _, count in expected] == [0, 3, 2]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert snapshot(await stochelo.alist(rows(unified))) == expected
+            assert await rows(unified).acount() == len(expected)
+            assert not await rows(unified)[len(expected):].aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert snapshot(rows(unified)) == expected
+        assert rows(unified).count() == len(expected)
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+def test_random_annotation_preserves_aggregate_groups_without_columns(pg_env):
+    stock, unified, _ = pg_env
+
+    def rows(alias):
+        return (
+            AwpPublisher.objects.using(alias)
+            .order_by()
+            .values(rnd=Random())
+            .annotate(n=Count("books"))
+            .filter(n__gt=0)
+        )
+
+    assert rows(stock).count() == 1
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert await rows(unified).acount() == 1
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert rows(unified).count() == 1
+        asyncio.run(verify())
+
+
 def _run_window_suite(stock_alias: str, native_alias: str) -> None:
     _assert_parity(
         lambda a: list(

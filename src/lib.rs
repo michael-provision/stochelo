@@ -560,6 +560,9 @@ pub(crate) mod py_bindings {
     }
 
     fn can_group_ordering(expr: &ScalarExpr) -> bool {
+        if crate::compiler::is_random_projection(expr) {
+            return true;
+        }
         if !crate::compiler::groupable_projection(expr)
             || expr.contains_subquery()
             || crate::windows::scalar_window_flags(expr).0
@@ -5187,6 +5190,9 @@ pub(crate) mod py_bindings {
                     }
                     "expr" => {
                         let expr_ref: PyRef<'_, NativeExpr> = payload.extract()?;
+                        if crate::compiler::is_random_projection(&expr_ref.expr) {
+                            continue;
+                        }
                         let mut cloned = expr_ref.clone_with_py(py);
                         let map = merge_opaque_values(&mut next.opaque_values, cloned.opaque_values);
                         remap_opaque_scalar(&mut cloned.expr, &map);
