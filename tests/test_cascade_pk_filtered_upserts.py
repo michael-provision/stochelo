@@ -1187,6 +1187,50 @@ def test_cfu_filtered_upserts_and_bulk_update_postgres_unified(pg_unified_db):
     _run_filtered_upserts_and_bulk_update_suite(pg_unified_db)
 
 
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_async_raw_sql_array_parameters(pg_unified_db, monkeypatch, server_binding, wrapped):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_unified_db
+    _clear_tables(alias)
+    conn = connections[alias]
+    monkeypatch.setitem(conn.settings_dict["OPTIONS"], "server_side_binding", server_binding)
+    rows = CfuOrg.objects.using(alias)
+    first = rows.create(name="first")
+    second = rows.create(name="second")
+    names = ["pending", "O'Brien", None, "100%"]
+    observed = []
+
+    def observe(execute, sql, params, many, context):
+        if "ANY(" in sql:
+            observed.append(params[0])
+        return execute(sql, params, many, context)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.filter(pk=first.pk).aupdate(name="pending")
+            matches = rows.filter(RawSQL("name = ANY(%s)", [names], output_field=models.BooleanField()))
+            assert await matches.acount() == 1
+            assert await matches.aexists()
+            assert (await matches.aget()).pk == first.pk
+            label = RawSQL("pg_typeof(%s)::text", [[[True, None], [False, True]]])
+            assert (await matches.annotate(label=label).aget()).label == "boolean[]"
+            first.name = RawSQL("array_to_string(%s::text[], ',')", [names], output_field=models.CharField())
+            second.name = "changed"
+            assert await rows.abulk_update([first, second], ["name"], batch_size=1) == 2
+            assert (await rows.aget(pk=first.pk)).name == "pending,O'Brien,100%"
+            raise RuntimeError("roll back")
+
+    wrapper = conn.execute_wrapper(observe) if wrapped else nullcontext()
+    with stochelo.patch_django(), stochelo.direct_driver(), wrapper:
+        with pytest.raises(RuntimeError, match="roll back"):
+            async_to_sync(write)()
+    if wrapped:
+        assert observed[:3] == [names] * 3
+    assert list(rows.values_list("name", flat=True)) == ["first", "second"]
+
+
 def test_cfu_fallback_safety_guards_sqlite(sqlite_db):
     _run_fallback_safety_guards_suite(sqlite_db)
 
