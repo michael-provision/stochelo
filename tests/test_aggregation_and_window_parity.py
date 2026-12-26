@@ -2566,6 +2566,40 @@ def test_grouped_subquery_ordering_inside_transaction(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("raw", [False, True])
+def test_correlated_exists_keeps_scalar_group_keys(request, env, raw):
+    from django.db.models.expressions import RawSQL
+
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        publishers = AwpPublisher.objects.using(alias).order_by("name")
+        key = RawSQL("RANDOM()", []) if raw else -Random()
+        per_book = (
+            publishers.filter(pk=OuterRef("pk"))
+            .annotate(n=Count("books"), group_key=key)
+            .values("n", "group_key")
+        )
+        second = Exists(per_book[1:])
+        return (
+            publishers.annotate(multiple=second).values_list("multiple", flat=True),
+            publishers.filter(second).values_list("name", flat=True),
+        )
+
+    expected = [list(qs) for qs in queries(stock)]
+    assert expected == [[False, True, True], ["North Press", "South House"]]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert [await stochelo.alist(qs) for qs in queries(unified)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(qs) for qs in queries(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_combined_foreign_key_hidden_ordering(pg_env, monkeypatch):
     stock, unified, _ = pg_env
     monkeypatch.setattr(AwpPublisher._meta, "ordering", ["-name"])
