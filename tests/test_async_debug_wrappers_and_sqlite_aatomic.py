@@ -53,6 +53,14 @@ from stochelo.async_wire import (
 from stochelo.wire import DirectWireCursorWrapper
 
 
+class AsyncObsJson(models.Model):
+    payload = models.JSONField()
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_aobs_json"
+
+
 class AsyncObsGroup(models.Model):
     code = models.CharField(max_length=48, unique=True)
     name = models.CharField(max_length=64)
@@ -695,6 +703,221 @@ def test_pg_async_aatomic_and_rust_session_debug_logging_and_errors(pg_seeded):
             del conn.__dict__["make_debug_cursor"]
 
         assert get_pool_stats().in_use_connections == 0
+
+
+@pytest.fixture
+def pg_rewrite_alias(pg_seeded):
+    alias = "aobs_rewrite"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"]["prepare_threshold"] = None
+    cfg["TIME_ZONE"] = "America/Toronto"
+    _register_alias(alias, cfg)
+    try:
+        connections[alias].ensure_connection()
+        yield alias
+    finally:
+        _unregister_alias(alias)
+
+
+def _read_rewritten(alias, path, rewrite):
+    async def read():
+        query = AsyncObsItem.objects.using(alias).values_list("code", flat=True)
+        if path == "async":
+            async with stochelo.aatomic(using=alias):
+                return await stochelo.alist(query)
+        return await stochelo.alist(query)
+
+    with stochelo.patch_django(), stochelo.direct_driver(), connections[alias].execute_wrapper(rewrite):
+        if path == "sync":
+            with transaction.atomic(using=alias):
+                return async_to_sync(read)()
+        return async_to_sync(read)()
+
+
+@pytest.mark.parametrize("path", ["pool", "sync", "async"])
+def test_pg_async_wrapper_decodes_the_first_execution(pg_rewrite_alias, path):
+    alias = pg_rewrite_alias
+    group = AsyncObsGroup.objects.using(alias).first()
+    calls = []
+
+    def rewrite(execute, sql, params, many, context):
+        if _is_tx_control_sql(sql):
+            return execute(sql, params, many, context)
+        calls.append(sql)
+        return execute(
+            "UPDATE stochelo_aobs_group SET name = name || %s WHERE id = %s RETURNING point(1, 2)",
+            ("!", group.pk),
+            many,
+            context,
+        )
+
+    result = _read_rewritten(alias, path, rewrite)
+    current = AsyncObsGroup.objects.using(alias).get(pk=group.pk)
+    assert current.name == group.name + "!"
+    assert result == ["(1,2)"]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("path", ["pool", "sync", "async"])
+@pytest.mark.parametrize(
+    ("value", "params", "flag"),
+    [("'100%'", (), False), ("%s", [("first",), ("second",)], True)],
+)
+def test_pg_async_wrapper_validates_before_writing(pg_rewrite_alias, path, value, params, flag):
+    alias = pg_rewrite_alias
+
+    def rewrite(execute, sql, args, many, context):
+        if _is_tx_control_sql(sql):
+            return execute(sql, args, many, context)
+        return execute(
+            f"INSERT INTO stochelo_aobs_group(code, name) VALUES ({value}, 'extra') RETURNING code",
+            params,
+            flag,
+            context,
+        )
+
+    with pytest.raises(DatabaseError):
+        _read_rewritten(alias, path, rewrite)
+    assert not AsyncObsGroup.objects.using(alias).filter(name="extra").exists()
+
+
+@pytest.mark.parametrize("path", ["pool", "sync", "async"])
+def test_pg_async_wrapper_keeps_result_timezone_and_statement_order(pg_rewrite_alias, path):
+    alias = pg_rewrite_alias
+    observed = []
+
+    def rewrite(execute, sql, args, many, context):
+        if _is_tx_control_sql(sql):
+            return execute(sql, args, many, context)
+        result = execute(
+            "SELECT %(time value)s::timestamptz AS t; SELECT 1",
+            {"time value": "2024-07-01 12:00+00"},
+            many,
+            context,
+        )
+        observed.append(context["cursor"].description[0].name)
+        return result
+
+    rows = _read_rewritten(alias, path, rewrite)
+    assert [value.isoformat() for value in rows] == ["2024-07-01T08:00:00-04:00"]
+    assert observed == ["t"]
+
+
+@pytest.mark.parametrize("path", ["pool", "sync", "async"])
+def test_pg_async_wrapper_converts_json_after_reading(pg_rewrite_alias, path):
+    alias = pg_rewrite_alias
+    conn = connections[alias]
+    query = AsyncObsJson.objects.using(alias).filter(pk=1)
+    payload = {"key": "2", "count": 42}
+
+    def instrument(execute, sql, params, many, context):
+        if not _is_tx_control_sql(sql):
+            sql += " /* instrumented */"
+        return execute(sql, params, many, context)
+
+    async def read():
+        [obj] = await stochelo.alist(query.all())
+        assert obj.payload == payload
+        assert await stochelo.alist(query.values("payload")) == [{"payload": payload}]
+        pairs = query.values_list("payload__key", "payload__count")
+        assert await stochelo.alist(pairs) == [("2", 42)]
+
+    async def read_in_transaction():
+        async with stochelo.aatomic(using=alias):
+            await read()
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "CREATE VIEW stochelo_aobs_json AS SELECT 1 AS id, "
+            "jsonb_build_object('key', '2', 'count', 42) AS payload"
+        )
+        try:
+            with stochelo.patch_django(), stochelo.direct_driver(), conn.execute_wrapper(instrument):
+                if path == "sync":
+                    with transaction.atomic(using=alias):
+                        async_to_sync(read)()
+                else:
+                    async_to_sync(read_in_transaction if path == "async" else read)()
+        finally:
+            cur.execute("DROP VIEW stochelo_aobs_json")
+
+
+@pytest.mark.parametrize("path", ["pool", "async"])
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        ("date '2025-03-09'", datetime.date(2025, 3, 9)),
+        ("interval '1 day 02:00:00'", datetime.timedelta(days=1, hours=2)),
+    ],
+)
+def test_pg_async_wrapper_uses_result_connection_formats(pg_seeded, path, expr, expected):
+    alias = "aobs_formats"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"]["options"] = "-c DateStyle=SQL,DMY -c IntervalStyle=postgres"
+
+    def rewrite(execute, sql, params, many, context):
+        if _is_tx_control_sql(sql):
+            return execute(sql, params, many, context)
+        return execute(f"SELECT {expr}", (), many, context)
+
+    _register_alias(alias, cfg)
+    try:
+        connections[alias].ensure_connection()
+        assert _read_rewritten(alias, path, rewrite) == [expected]
+    finally:
+        _unregister_alias(alias)
+
+
+@pytest.mark.parametrize("error", [False, True])
+def test_pg_async_wrapper_never_lends_an_open_transaction(pg_rewrite_alias, error):
+    alias = pg_rewrite_alias
+    group = AsyncObsGroup.objects.using(alias).first()
+
+    def rewrite(execute, sql, params, many, context):
+        batch = (
+            "SELECT 'ok'; /* second statement */ START TRANSACTION; "
+            "UPDATE stochelo_aobs_group SET name = 'pending' WHERE id = %s"
+        )
+        if error:
+            batch += "; SELECT 1 / 0"
+        return execute(batch, (group.pk,), many, context)
+
+    async def following():
+        async with stochelo.aatomic(using=alias):
+            return (await AsyncObsGroup.objects.using(alias).aget(pk=group.pk)).name
+
+    try:
+        if error:
+            with pytest.raises(DatabaseError) as exc:
+                _read_rewritten(alias, "pool", rewrite)
+            assert exc.value.__cause__.sqlstate == "22012"
+        else:
+            assert _read_rewritten(alias, "pool", rewrite) == ["ok"]
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert async_to_sync(following)() == group.name
+        assert AsyncObsGroup.objects.using(alias).get(pk=group.pk).name == group.name
+    finally:
+        close_async_wire_pools()
+
+
+@pytest.mark.parametrize("path", ["pool", "async"])
+def test_pg_async_wrapper_isolates_session_settings(pg_rewrite_alias, path):
+    alias = pg_rewrite_alias
+
+    def set_name(execute, sql, params, many, context):
+        if _is_tx_control_sql(sql):
+            return execute(sql, params, many, context)
+        return execute("SELECT set_config('application_name', 'aobs_custom', false)", (), many, context)
+
+    def read_name(execute, sql, params, many, context):
+        return execute("SELECT current_setting('application_name')", (), many, context)
+
+    try:
+        before = _read_rewritten(alias, "pool", read_name)
+        assert _read_rewritten(alias, path, set_name) == ["aobs_custom"]
+        assert _read_rewritten(alias, "pool", read_name) == before
+    finally:
+        close_async_wire_pools()
 
 
 def test_pg_async_execute_wrappers_single_stacked_combined_and_edge_cases(pg_seeded):
