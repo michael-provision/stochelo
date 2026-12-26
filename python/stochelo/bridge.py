@@ -204,6 +204,7 @@ TEXT_LOOKUPS = frozenset(
 EXPR_CMP_LOOKUPS = frozenset({"exact", "gt", "gte", "lt", "lte"})
 NUMERIC_KINDS = frozenset({"int", "float"})
 COMPARABLE_NUMERIC_KINDS = NUMERIC_KINDS | {"decimal"}
+TEXT_ASSIGNMENT_KINDS = COMPARABLE_NUMERIC_KINDS | {"raw"}
 RICH_VALUE_KINDS = frozenset({"decimal", "date", "datetime", "time", "uuid", "duration"})
 CONCAT_SCALAR_KINDS = frozenset({"str", "int", "float", "decimal", "uuid", "bool"})
 ARITH_OPS = frozenset({"+", "-", "*", "/", "%%", "^"})
@@ -11943,6 +11944,10 @@ def prepare_update_assignments(
                 if (
                     lhs_kind in ("str", "bool", "decimal", "datetime", "time", "uuid", "duration", "json")
                     and expr_meta.value_kind != lhs_kind
+                    and not (
+                        type(spec.field) in (models.CharField, models.TextField)
+                        and expr_meta.value_kind in TEXT_ASSIGNMENT_KINDS
+                    )
                 ):
                     return None, "has_annotations_or_expressions"
             assignments.append((spec.column, expr_meta.native_expr))
