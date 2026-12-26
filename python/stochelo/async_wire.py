@@ -1274,7 +1274,7 @@ class AsyncAtomic:
             existing.active_scope = object()
             token = existing.local_scope.set(existing.active_scope)
             try:
-                if self.savepoint and not existing.requires_rollback:
+                if self.savepoint and not existing.needs_rollback:
                     existing.savepoint_seq += 1
                     sid = f"stochelo_sp_{existing.savepoint_seq}"
                     obs, _ = _get_tx_obs_context(existing)
@@ -1617,7 +1617,7 @@ class AsyncAtomic:
     ) -> bool:
         if sid is not None:
             tx_state.pending_upsert_release = None
-        if exc_type is None and not tx_state.requires_rollback:
+        if exc_type is None and not tx_state.needs_rollback:
             if sid is not None:
                 start = time.monotonic() if log_tx else 0.0
                 try:
@@ -4114,7 +4114,7 @@ async def _resolve_async_pg_target_for_db(
         related_write = active_tx.related_writer is asyncio.current_task()
         if not related_write:
             await _wait_for_transaction_write(active_tx.write_lock, db_alias)
-        if active_tx.requires_rollback:
+        if active_tx.needs_rollback:
             raise TransactionManagementError(
                 "An error occurred in the current transaction. You can't "
                 "execute queries until the end of the 'atomic' block."
