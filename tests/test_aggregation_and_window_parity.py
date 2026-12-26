@@ -2537,6 +2537,42 @@ def test_asave_field_iterator_on_expression_fallback(pg_env, invalid):
         verify(unified)
 
 
+@pytest.mark.parametrize("mode", ["sync", "async", "transaction"])
+def test_exhausted_update_fields_does_not_insert(pg_env, mode):
+    from contextlib import nullcontext
+
+    stock, unified, _ = pg_env
+    rows = AwpPublisher.objects.using(stock).filter(name="unintended insert")
+
+    def verify(alias):
+        obj = AwpPublisher(name="unintended insert")
+
+        async def save():
+            scope = stochelo.aatomic(using=alias) if mode == "transaction" else nullcontext()
+            async with scope:
+                with pytest.raises(AssertionError):
+                    await obj.asave(using=alias, update_fields=iter(()))
+                await obj.asave(using=alias, update_fields=[])
+
+        if mode == "sync":
+            with pytest.raises(AssertionError):
+                obj.save(using=alias, update_fields=iter(()))
+            obj.save(using=alias, update_fields=[])
+        else:
+            asyncio.run(save())
+        assert obj.pk is None
+        assert obj._state.adding
+        assert not rows.exists()
+
+    try:
+        if mode != "transaction":
+            verify(stock)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            verify(unified)
+    finally:
+        rows.delete()
+
+
 def test_locked_window_totals_in_async_transaction(pg_env):
     stock, unified, _ = pg_env
 
