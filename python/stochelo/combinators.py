@@ -359,8 +359,6 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
     if qs._iterable_class is ModelIterable and anns and any(a.selected for a in anns.values()):
         if plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False):
             return False
-        if not _DJANGO_61 and qs._prefetch_related_lookups:
-            return False
         joins = getattr(qs, "_native_joins", {})
         for a in anns.values():
             if not a.selected:
