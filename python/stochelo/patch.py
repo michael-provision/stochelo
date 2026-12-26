@@ -1543,6 +1543,21 @@ def _prepare_function_plan(
     return exec_plan
 
 
+def _needs_inherited_lock_compiler(qs: QuerySet, *, for_exists: bool) -> bool:
+    schema = qs._native_schema
+    if schema.is_mti and (for_exists or qs._fields is not None or qs._native_deferred[0]):
+        return True
+    return any(
+        not edge.is_mti_parent and edge.target_schema.is_mti
+        for edge in chain(
+            qs._native_joins.values(),
+            qs._native_order_joins.values(),
+            qs._native_related_joins.values(),
+            () if qs._native_order_explicit else schema.default_ordering_edges,
+        )
+    )
+
+
 def _references_joined_table(qs: QuerySet) -> bool:
     base = qs._native_schema.table.lower()
     joined_tables = {
@@ -1564,6 +1579,7 @@ def _can_execute_plan(
     db_alias: str | None = None,
     conn: Any = None,
     is_async: bool = False,
+    for_exists: bool = False,
 ) -> tuple[bool, str | None, Any]:
     plan = (
         qs._native_plan
@@ -1669,6 +1685,13 @@ def _can_execute_plan(
             )
         ) and (not feats.has_json_object_function or not feats.supports_json_field):
             return False, "has_annotations_or_expressions", None
+
+    if (
+        qs._native_for_update is not None
+        and feats.has_select_for_update
+        and _needs_inherited_lock_compiler(qs, for_exists=for_exists)
+    ):
+        return False, "model_inheritance_or_proxy", None
 
     if (qs._native_raw_sqls or qs._native_order_raw_sqls) and _references_joined_table(qs):
         return False, "has_annotations_or_expressions", None
@@ -7152,7 +7175,7 @@ def _patched_exists_impl(self: QuerySet) -> bool:
         return comb_ex
 
     db_alias = _resolve_qs_db(self)
-    ok, reason, conn = _can_execute_plan(self, db_alias=db_alias)
+    ok, reason, conn = _can_execute_plan(self, db_alias=db_alias, for_exists=True)
     if not ok:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
