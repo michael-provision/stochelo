@@ -10011,6 +10011,8 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     if plan.is_sliced():
         raise TypeError("Cannot update a query once a slice has been taken.")
 
+    if django.VERSION >= (6, 1) and self._native_distinct_fields:
+        raise TypeError("Cannot call update() after .distinct(*fields).")
     if "pk" in kwargs:
         validate_update_fields(schema, kwargs)
     update_annotations = self._native_annotations
