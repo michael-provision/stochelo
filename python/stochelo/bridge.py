@@ -572,6 +572,13 @@ _SYNTH_DATETIME_FIELD = models.DateTimeField()
 _SYNTH_TIME_FIELD = models.TimeField()
 _SYNTH_UUID_FIELD = models.UUIDField()
 _SYNTH_DURATION_FIELD = models.DurationField()
+_AGGREGATE_DEFAULT_FIELDS = {
+    "int": _SYNTH_INTEGER_FIELD,
+    "float": _SYNTH_FLOAT_FIELD,
+    "decimal": _SYNTH_DECIMAL_FIELD,
+    "bool": models.BooleanField(),
+    "str": models.TextField(),
+}
 
 
 @dataclass(frozen=True)
@@ -6133,6 +6140,8 @@ def build_native_agg(
             cnt_coerce, cnt_vk = "avg_float", "float"
         elif explicit_kind == "decimal":
             cnt_coerce, cnt_vk = "decimal", "decimal"
+        elif pg_terminal and explicit_kind in ("str", "bool"):
+            cnt_coerce, cnt_vk = "none", explicit_kind
         else:
             return None, "has_annotations_or_expressions"
         return (
@@ -6473,6 +6482,45 @@ def build_native_agg(
     )
     if reason is not None or src_meta is None or src_meta.contains_window:
         return None, reason or "has_annotations_or_expressions"
+
+    if (
+        pg_terminal
+        and agg_type in (Sum, Avg, Min, Max)
+        and src_meta.value_kind in ("int", "float", "decimal", "str", "bool", "raw")
+        and explicit_kind in (None, "int", "float", "decimal", "str", "bool")
+        and (
+            explicit_kind in ("str", "bool")
+            or src_meta.value_kind in ("str", "bool", "raw")
+            or (has_default and type(def_val) not in (int, float, Decimal))
+        )
+    ):
+        kind = explicit_kind or src_meta.value_kind
+        if agg_type is Avg and explicit_kind is None and kind == "int":
+            kind = "float"
+        def_param = None
+        if has_default:
+            value = def_val
+            if type(raw_default) is not Value and kind != "raw":
+                field = explicit_out or _AGGREGATE_DEFAULT_FIELDS[kind]
+                value = field.get_prep_value(value)
+            ok, def_param = _prep_raw_sql_param(sys.modules[__name__], value)
+            if not ok:
+                return None, "has_annotations_or_expressions"
+        return (
+            AggMeta(
+                alias=alias,
+                native_agg=NativeAgg.make(
+                    alias, agg_type.function.lower(), src_meta.native_expr, is_distinct,
+                    def_param, native_agg_filter,
+                ),
+                coerce_kind=kind if kind in COMPARABLE_NUMERIC_KINDS else "none",
+                empty_default=def_val,
+                nullable=def_val is None,
+                value_kind=src_meta.value_kind if kind in COMPARABLE_NUMERIC_KINDS else kind,
+                output_type=type(explicit_out) if explicit_out is not None else src_meta.output_type,
+            ),
+            None,
+        )
 
     if agg_type in (Sum, Avg) and src_meta.value_kind != "duration":
         if src_meta.value_kind not in ("int", "float", "decimal"):

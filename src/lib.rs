@@ -5462,12 +5462,16 @@ pub(crate) mod py_bindings {
             }) {
                 return Ok((true, String::new(), PyTuple::empty(py)));
             }
+            let projection = crate::compiler::aggregate_items_with_defaults(
+                &outer.select_items,
+                Dialect::Postgres,
+            );
             let (mut sql, mut params, _) = crate::compiler::aggregate_projection(
                 &self.schema,
                 "subquery",
                 &[],
                 Dialect::Postgres,
-                &outer.select_items,
+                &projection,
             );
             sql.push_str(" FROM (");
             sql.push_str(&inner.sql);
@@ -5486,6 +5490,9 @@ pub(crate) mod py_bindings {
                     crate::compiler::quote_identifier(&mut sql, name);
                 }
                 sql.push(')');
+            }
+            if matches!(projection, std::borrow::Cow::Owned(_)) {
+                sql.push_str(" LIMIT 1");
             }
             params.extend(inner.params);
             let compiled = CompiledQuery {

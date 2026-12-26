@@ -3815,6 +3815,39 @@ pub(crate) fn aggregate_projection(
     (sql, params, subq_counter)
 }
 
+pub(crate) fn aggregate_items_with_defaults(
+    items: &[SelectItem],
+    dialect: Dialect,
+) -> std::borrow::Cow<'_, [SelectItem]> {
+    let mut projection = std::borrow::Cow::Borrowed(items);
+    for (idx, item) in items.iter().enumerate() {
+        let SelectItem::Agg(agg) = item else {
+            continue;
+        };
+        if !agg.has_empty_filter(dialect)
+            || matches!(
+                agg.func,
+                AggFunc::ArrayAgg { .. } | AggFunc::JSONBAgg { .. }
+            )
+        {
+            continue;
+        }
+        let expr = match (&agg.func, &agg.default_val) {
+            (AggFunc::CountStar | AggFunc::Count { .. }, _) => ScalarExpr::Lit(SqlParam::Int(0)),
+            (_, Some(value)) => ScalarExpr::Coalesce(vec![
+                ScalarExpr::Lit(SqlParam::Null),
+                ScalarExpr::Lit(value.clone()),
+            ]),
+            _ => ScalarExpr::Lit(SqlParam::Null),
+        };
+        projection.to_mut()[idx] = SelectItem::Expr {
+            alias: agg.alias.clone(),
+            expr,
+        };
+    }
+    projection
+}
+
 pub fn compile_aggregate_items(
     schema: &TableSchema,
     joins: &[JoinSpec],
@@ -3847,32 +3880,7 @@ pub fn compile_aggregate_items(
         &simplified
     };
     let resolved_joins = resolve_joins(joins, join_filter);
-    let mut projection = std::borrow::Cow::Borrowed(items);
-    for (idx, item) in items.iter().enumerate() {
-        let SelectItem::Agg(agg) = item else {
-            continue;
-        };
-        if !agg.has_empty_filter(dialect)
-            || matches!(
-                agg.func,
-                AggFunc::ArrayAgg { .. } | AggFunc::JSONBAgg { .. }
-            )
-        {
-            continue;
-        }
-        let expr = match (&agg.func, &agg.default_val) {
-            (AggFunc::CountStar | AggFunc::Count { .. }, _) => ScalarExpr::Lit(SqlParam::Int(0)),
-            (_, Some(value)) => ScalarExpr::Coalesce(vec![
-                ScalarExpr::Lit(SqlParam::Null),
-                ScalarExpr::Lit(value.clone()),
-            ]),
-            _ => ScalarExpr::Lit(SqlParam::Null),
-        };
-        projection.to_mut()[idx] = SelectItem::Expr {
-            alias: agg.alias.clone(),
-            expr,
-        };
-    }
+    let projection = aggregate_items_with_defaults(items, dialect);
     let (mut sql, mut params, mut subq_counter) =
         aggregate_projection(schema, &schema.table, &resolved_joins, dialect, &projection);
     push_from_and_joins(

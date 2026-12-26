@@ -7775,7 +7775,9 @@ async def patched_aaggregate_impl(
         coercions_b,
         empty_defaults,
         coerce_kinds=tuple(ck for ck, _vk in coerce_value_pairs),
-        use_cursor=bool(function_flags & FUNCTION_RAW_SQL),
+        use_cursor=bool(function_flags & FUNCTION_RAW_SQL) or any(
+            vk in ("str", "bool") and ck in ("float", "int", "decimal") for ck, vk in coerce_value_pairs
+        ),
     )
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")

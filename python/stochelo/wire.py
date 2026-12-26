@@ -2859,7 +2859,7 @@ def _map_agg_coercion(
     if coerce_kind in ("array", "json_array"):
         return None if is_sqlite else COERCE_ARRAY
     if coerce_kind == "none":
-        if value_kind not in _PRIMITIVE_VALUE_KINDS:
+        if value_kind not in _PRIMITIVE_VALUE_KINDS and (is_sqlite or value_kind != "raw"):
             return None
         return COERCE_NONE
     return None
