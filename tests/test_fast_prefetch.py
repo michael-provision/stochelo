@@ -1063,6 +1063,48 @@ def test_prefetch_duplicate_parent_backlinks(request, aliases, custom):
 
 
 @pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("lookup", ["home_pub", "profile"])
+def test_prefetch_keeps_existing_annotation(request, aliases, lookup):
+    standard, native, _ = request.getfixturevalue(aliases)
+    target = W16Publisher if lookup == "home_pub" else W16Profile
+
+    def authors(alias):
+        empty = target.objects.using(alias).filter(pk__lt=0)
+        return (
+            W16Author.objects.using(alias)
+            .annotate(selection=models.Value("kept"))
+            .order_by("pk")
+            .prefetch_related(Prefetch(lookup, queryset=empty, to_attr="selection"))
+        )
+
+    def snapshot(rows):
+        return [(author.selection, getattr(getattr(author, lookup, None), "pk", None)) for author in rows]
+
+    expected = snapshot(list(authors(standard)))
+    assert expected[0][0] == "kept" and expected[0][1] is not None
+
+    async def read():
+        async with stochelo.aatomic(using=native):
+            return snapshot(await stochelo.alist(authors(native)))
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows = list(authors(native))
+        with CaptureQueriesContext(connections[native]) as reads:
+            assert snapshot(rows) == expected
+        assert len(reads) == 0
+        if aliases == "pg_aliases":
+            assert asyncio.run(read()) == expected
+
+    if django.VERSION >= (6, 1):
+        from django.core.exceptions import FieldFetchBlocked
+
+        with pytest.raises(FieldFetchBlocked):
+            list(authors(standard).fetch_mode(models.FETCH_RAISE))
+        with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(FieldFetchBlocked):
+            list(authors(native).fetch_mode(models.FETCH_RAISE))
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
 @pytest.mark.parametrize("load_author", [True, False])
 def test_nested_prefetch_only_runs_for_fetched_authors(request, aliases, load_author):
     standard, native, _ = request.getfixturevalue(aliases)
