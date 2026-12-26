@@ -2067,7 +2067,10 @@ def _resolve_wire_params(
 
             for p in resolved:
                 if _contains_naive_dt(p):
-                    return None
+                    if use_tz or not allow_client_binding:
+                        return None
+                    if type(p) is not datetime.datetime:
+                        return _PgCursorParams(resolved)
     return resolved
 
 

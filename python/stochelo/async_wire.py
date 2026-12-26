@@ -9478,7 +9478,7 @@ def _resolve_bulk_insert_params(
     if rows == 1:
         if type(params[0]) is not list or len(params) != len(specs):
             return resolved
-        return tuple(
+        return type(resolved)(
             [0.0] if spec.is_fast_float and type(column) is list and column == [0.0] else column
             for spec, column in zip(specs, resolved)
         )
@@ -9492,7 +9492,7 @@ def _resolve_bulk_insert_params(
                     return resolved
                 adjusted = list(resolved)
             adjusted[index] = value
-    return tuple(adjusted) if adjusted is not None else resolved
+    return type(resolved)(adjusted) if adjusted is not None else resolved
 
 
 async def patched_abulk_create_impl(
