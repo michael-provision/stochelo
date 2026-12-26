@@ -2989,6 +2989,7 @@ def _apply_native_annotate(
         if not select and self._fields is not None and alias in self._native_select_keys:
             return _fallback("has_annotations_or_expressions")
 
+    refresh_order = self._native_order_explicit and not incoming.keys().isdisjoint(self._native_annotations)
     merged_annotations: dict[str, AnnotationMeta] = dict(self._native_annotations)
     merged_filtered_relations = dict(self._native_filtered_relations)
     required_joins: dict[str, JoinEdge] = {}
@@ -3349,6 +3350,10 @@ def _apply_native_annotate(
     new_ann_raw_sqls = get_raw_sqls_since(raw_sql_seq_before)
     if new_ann_raw_sqls:
         clone._native_raw_sqls = self._native_raw_sqls + new_ann_raw_sqls
+    if refresh_order:
+        clone = _project_ordering(clone)
+        if clone._native_plan is None:
+            return clone
     return _with_correlated_groups(clone, plan)
 
 
@@ -5022,7 +5027,9 @@ def _patched_none(self: QuerySet) -> QuerySet:
     return _clone_native_queryset(self, next_plan, next_ops)
 
 
-def _project_related_ordering(qs: QuerySet, previous_keys: tuple[str, ...]) -> QuerySet:
+def _project_ordering(
+    qs: QuerySet, previous_keys: tuple[str, ...] | None = None
+) -> QuerySet:
     if qs._native_plan is None:
         return qs
     schema = qs._native_schema
@@ -5038,6 +5045,8 @@ def _project_related_ordering(qs: QuerySet, previous_keys: tuple[str, ...]) -> Q
         fields = schema.model._meta.ordering
 
     def changed(term: Any) -> bool:
+        if previous_keys is None:
+            return True
         if not isinstance(term, str):
             return False
         name = term.removeprefix("-")
@@ -5047,18 +5056,22 @@ def _project_related_ordering(qs: QuerySet, previous_keys: tuple[str, ...]) -> Q
 
     if not any(changed(field) for field in fields):
         return qs
-    items, joins, reason, _ = build_native_order_by(
+    selected_aliases = frozenset(
+        k for k, ann in qs._native_annotations.items() if ann.is_agg and ann.selected
+    )
+    if previous_keys is None:
+        selected_aliases = selected_aliases.intersection(qs._native_plan.order_by_aliases())
+    items, joins, reason, has_non_col = build_native_order_by(
         schema, fields, qs._native_annotations,
-        selected_agg_aliases=frozenset(
-            k for k, ann in qs._native_annotations.items() if ann.is_agg and ann.selected
-        ),
-        selected_fields=qs._native_select_keys,
+        selected_agg_aliases=selected_aliases,
+        selected_fields=qs._native_select_keys if qs._fields is not None else (),
         filtered_relations=qs._native_filtered_relations,
     )
     if reason is not None or items is None:
         _materialize_django_query(qs, reason or "has_joins_or_relations")
         return qs
     qs._native_plan = qs._native_plan.with_order_by_items(items, explicit=explicit)
+    qs._native_has_expr_order = has_non_col
     qs._native_order_joins = joins
     if joins:
         qs._native_state_mask |= _MASK_JOINS
@@ -5182,7 +5195,7 @@ def _try_fast_local_values_clone(
     cd["_native_select_refs"] = col_refs
     cd["_native_select_items"] = select_items
     cd["_native_select_related"] = ()
-    return _project_related_ordering(clone, previous_keys)
+    return _project_ordering(clone, previous_keys)
 
 
 def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
@@ -5305,7 +5318,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         clone._native_state_mask |= _MASK_JOINS
     clone._native_multi_valued_joins = merged_mv
     clone._native_select_related = ()
-    return _project_related_ordering(_with_correlated_groups(clone, plan), previous_keys)
+    return _project_ordering(_with_correlated_groups(clone, plan), previous_keys)
 
 
 def _patched_values_list(
@@ -5507,7 +5520,7 @@ def _patched_values_list(
         clone._native_state_mask |= _MASK_JOINS
     clone._native_multi_valued_joins = merged_mv
     clone._native_select_related = ()
-    return _project_related_ordering(_with_correlated_groups(clone, plan), previous_keys)
+    return _project_ordering(_with_correlated_groups(clone, plan), previous_keys)
 
 
 def _patched_getitem(self: QuerySet, k: int | slice) -> Any:

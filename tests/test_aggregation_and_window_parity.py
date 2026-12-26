@@ -2062,6 +2062,36 @@ def test_combined_annotated_prefetch(pg_env, operation):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_replaced_annotation_ordering(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        by_reviews = books.alias(rank=Count("reviews")).order_by("-rank", "pk")
+        by_pages = books.annotate(rank=F("pages") + 1).order_by(F("rank").asc(), "pk")
+        return (
+            by_reviews.annotate(rank=Max("pages")).values_list("pk", "rank"),
+            by_reviews.alias(rank=Max("pages")).values_list("pk", flat=True),
+            by_pages.annotate(rank=-F("pages")).values("pk", "rank"),
+            by_pages.reverse()[:3].annotate(rank=F("pk")).values_list("pk", flat=True),
+            by_reviews.values_list("pk", flat=True),
+        )
+
+    expected = [list(rows) for rows in queries(stock)]
+    assert expected[1] != expected[-1]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for rows, result in zip(queries(unified), expected, strict=True):
+                assert await stochelo.alist(rows) == result
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(rows) for rows in queries(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_implicit_flat_field_after_combination(request, env):
     stock, unified, _ = request.getfixturevalue(env)
 
