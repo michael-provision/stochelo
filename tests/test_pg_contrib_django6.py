@@ -1308,6 +1308,47 @@ def test_pg_range_fields(pg_env, mode):
         assert wire_snap.direct_wire_fallbacks == 0, wire_snap.fallback_reasons
 
 
+@pytest.mark.parametrize("lookup", ["startswith", "endswith", "startswith__in"])
+def test_excluded_range_bounds_check_the_range_column(pg_env, lookup):
+    rows = W16RangeRow.objects.using(pg_env["stock"])
+    rows.all().delete()
+    for i, span in enumerate((None, Range(empty=True), (None, 5), (1, None), (1, 5), (2, 6))):
+        rows.create(label=str(i), int_range=span)
+    value = {"startswith": 1, "endswith": 5, "startswith__in": [1, None]}[lookup]
+    condition = {f"int_range__{lookup}": value}
+    expected = list(rows.exclude(**condition).values_list("pk", flat=True))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        selected = W16RangeRow.objects.using(pg_env["uni"]).exclude(**condition)
+        assert selected.update(label="changed") == len(expected)
+    assert list(rows.filter(label="changed").values_list("pk", flat=True)) == expected
+
+
+@pytest.mark.parametrize("lookup", ["data__env", "data__env__lower"])
+def test_excluded_hstore_key_keeps_missing_keys_out_of_updates(pg_env, lookup):
+    from django.db.models.functions import Lower
+    from django.test.utils import register_lookup
+
+    if not pg_env["has_hstore"]:
+        pytest.skip("hstore is unavailable")
+    rows = W16HStoreRow.objects.using(pg_env["stock"])
+    rows.all().delete()
+    values = (None, {}, {"env": None}, {"env": "dev"}, {"env": "prod"}, {"env": "PROD"})
+    for i, data in enumerate(values):
+        rows.create(label=str(i), data=data)
+    condition = {lookup: "prod"}
+
+    async def update():
+        async with stochelo.aatomic(using=pg_env["uni"]):
+            selected = W16HStoreRow.objects.using(pg_env["uni"]).exclude(**condition)
+            return await selected.aupdate(label="changed")
+
+    with register_lookup(models.TextField, Lower):
+        expected = list(rows.exclude(**condition).values_list("pk", flat=True))
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert asyncio.run(update()) == len(expected)
+    assert list(rows.filter(label="changed").values_list("pk", flat=True)) == expected
+
+
 @pytest.mark.skipif(not PG_AVAILABLE, reason="PostgreSQL 18 is not reachable")
 @pytest.mark.parametrize("mode", ["patch", "direct_driver", "unified_wire"])
 @override_settings(USE_TZ=False)
