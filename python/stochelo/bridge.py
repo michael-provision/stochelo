@@ -2783,6 +2783,30 @@ def _single_select_item_meta(
     return None
 
 
+def projected_model_groups(
+    schema: ModelNativeSchema,
+    groups: tuple[tuple[str, Any], ...],
+    annotations: dict[str, AnnotationMeta],
+    required: Iterable[tuple[str | None, str]],
+) -> tuple[tuple[str, Any], ...]:
+    columns = set(schema.select_refs)
+    columns.update(required)
+    for ann in annotations.values():
+        if not ann.selected or ann.scalar is None:
+            continue
+        if ann.is_agg:
+            columns.update(ann.scalar.ungrouped_col_refs)
+        elif ann.scalar.col_ref is not None:
+            columns.add(ann.scalar.col_ref)
+
+    def selected(kind, payload):
+        if kind == "col":
+            return payload in columns
+        return annotations[payload[0]].selected
+
+    return tuple(item for item in groups if selected(*item))
+
+
 def can_project_post_agg_values(
     select_items: tuple[tuple[str, Any], ...],
     group_by_items: tuple[tuple[str, Any], ...],
@@ -2864,6 +2888,8 @@ def _replay_inner_ops_with_outer(
     select_items: tuple[tuple[str, Any], ...] = tuple(("col", ref) for ref in inner_schema.select_refs)
     select_keys: tuple[str, ...] = inner_schema.attnames
     group_by_items: tuple[tuple[str, Any], ...] = ()
+    having_columns: set[tuple[str | None, str]] = set()
+    masked_columns: set[tuple[str | None, str]] = set()
     has_values = False
     has_agg = False
     order_explicit = False
@@ -2945,6 +2971,16 @@ def _replay_inner_ops_with_outer(
                     plan = plan.with_filter(wf, negate)
                 if hf is not None:
                     plan = plan.with_having(hf, negate)
+                    if not has_values:
+                        having_columns.update(hf.ungrouped_col_refs())
+                    elif masked_columns:
+                        restored = tuple(
+                            ("col", ref) for ref in hf.ungrouped_col_refs() if ref in masked_columns
+                        )
+                        if restored:
+                            masked_columns.difference_update(ref for _, ref in restored)
+                            group_by_items += restored
+                            plan = plan.with_group_by_items(_group_by_items_to_rust(group_by_items))
                 new_mv = frozenset(
                     _mv_edge_entry(edge) for edge in req_joins.values() if edge.is_multi_valued
                 )
@@ -3000,6 +3036,17 @@ def _replay_inner_ops_with_outer(
             else:
                 plan = plan.with_select_items(_select_items_to_rust(items))
             mask_unselected_annotations(annotations, fields)
+            if not has_values and len(group_by_items) > len(inner_schema.select_refs):
+                projected = projected_model_groups(
+                    inner_schema, group_by_items, annotations, having_columns
+                )
+                if projected != group_by_items:
+                    masked_columns = {
+                        ref for kind, ref in group_by_items
+                        if kind == "col" and (kind, ref) not in projected
+                    }
+                    group_by_items = projected
+                    plan = plan.with_group_by_items(_group_by_items_to_rust(projected))
             select_keys = keys
             select_items = items
             has_values = True
@@ -3201,6 +3248,7 @@ def _replay_inner_ops_with_outer(
                     else:
                         plan = plan.with_group_by_items(_group_by_items_to_rust(group_terms))
                     group_by_items = tuple(group_terms)
+                    masked_columns.clear()
                 select_keys = tuple(keys_list)
                 select_items = tuple(items_list)
                 plan = plan.with_select_items(_select_items_to_rust(select_items))
