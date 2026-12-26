@@ -320,6 +320,24 @@ def test_pg_composed_query_uses_qualified_identifiers(pg_ready, named):
     assert read(unified) == read(stock) == ("O'Brien",)
 
 
+@pytest.mark.parametrize("named", [False, True])
+def test_pg_server_binding_reorders_mapping_parameters(pg_ready, named):
+    from contextlib import closing
+
+    for alias in pg_ready:
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["server_side_binding"] = True
+            conn.ensure_connection()
+            name = "w16_mapping" if named else None
+            query = "SELECT %(v)s::int, %(k)s::int, %(v)s::int"
+            with conn.create_cursor(name=name) as cur:
+                with pytest.raises(psycopg.ProgrammingError):
+                    cur.execute(query, {"k": 3})
+            with conn.create_cursor(name=name) as cur:
+                cur.execute(query, {"k": 3, "v": 7})
+                assert cur.fetchone() == (7, 3, 7)
+
+
 def test_pg_named_cursor_fetches_leave_iterator_page_intact(pg_ready):
     def read(alias):
         conn = connections[alias]

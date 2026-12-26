@@ -85,9 +85,12 @@ from stochelo.wire import (
 )
 
 if psycopg_version() < (3, 2):
+    from psycopg._queries import _validate_and_reorder_params
     from psycopg.copy import _parse_row_text, format_row_text
 else:
     from psycopg._copy_base import _parse_row_text, format_row_text
+
+    _validate_and_reorder_params = PostgresQuery.validate_and_reorder_params
 
 
 register_fork_handler()
@@ -618,7 +621,7 @@ def _server_params(sql: str, params: Any, transformer=None) -> tuple[str, Sequen
     else:
         parse = _query2pg_nocache
     statement, _, order, parts = parse(query, "utf-8")
-    return statement.decode(), PostgresQuery.validate_and_reorder_params(parts, params, order)
+    return statement.decode(), _validate_and_reorder_params(parts, params, order)
 
 
 def _batch_requires_conversion(sql: str, rows: Sequence[Any]) -> bool:
