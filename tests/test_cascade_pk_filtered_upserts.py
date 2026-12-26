@@ -1214,6 +1214,45 @@ def test_filtered_writes_keep_postgresql_literal_types(pg_unified_db, operation,
     ]
 
 
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("use_alias", [False, True])
+def test_async_raw_sql_comparison_types(pg_unified_db, monkeypatch, server_binding, use_alias):
+    from django.db import DatabaseError
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_unified_db
+    _clear_tables(alias)
+    monkeypatch.setitem(connections[alias].settings_dict["OPTIONS"], "server_side_binding", server_binding)
+    rows = CfuOrg.objects.using(alias)
+    original = rows.create(name="original")
+    pending = "O'Brien 15%"
+
+    def filtered(sql, value):
+        expr = RawSQL(sql, [value], output_field=models.IntegerField())
+        if use_alias:
+            return rows.alias(label=models.F("name")).filter(label=expr)
+        return rows.filter(name=expr)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.filter(pk=original.pk).aupdate(name=pending)
+            matches = filtered("%s::text", pending)
+            assert await matches.aexists()
+            assert await matches.acount() == 1
+            for sql in ("%s::int", "CAST(%s AS integer)"):
+                with pytest.raises(DatabaseError) as exc:
+                    async with stochelo.aatomic(using=alias):
+                        await filtered(sql, "invalid").aupdate(name="bad")
+                assert exc.value.__cause__.sqlstate == ("42883" if server_binding else "22P02")
+            assert await matches.aupdate(name="changed") == 1
+            assert (await rows.aget()).name == "changed"
+            raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(RuntimeError, match="roll back"):
+        asyncio.run(write())
+    assert rows.get().name == "original"
+
+
 def test_cfu_filtered_upserts_and_bulk_update_sqlite(sqlite_db):
     _run_filtered_upserts_and_bulk_update_suite(sqlite_db)
 

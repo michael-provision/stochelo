@@ -404,7 +404,7 @@ fn pg_untyped_argument_start(sql: &str, name: &str, end: usize) -> Option<usize>
     }
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "select" | "returning" | "row" | "concat" | "concat_ws" | "count" | "format"
+        "select" | "returning" | "row" | "cast" | "concat" | "concat_ws" | "count" | "format"
             | "num_nulls" | "num_nonnulls"
             | "pg_typeof" | "pg_column_size" | "pg_column_compression" | "pg_collation_for"
             | "pg_column_toast_chunk_id" | "json_build_array" | "jsonb_build_array"
@@ -579,11 +579,13 @@ pub(crate) fn pg_needs_client_binding_for_params(sql: &str, has_untyped: bool) -
                 while bytes.get(pos) == Some(&b')') {
                     pos = skip_pg_ws_and_comments(bytes, pos + 1);
                 }
-                if read_pg_keyword(sql, pos).is_some_and(|(kw, _)| {
-                    kw.eq_ignore_ascii_case("IS")
-                        || kw.eq_ignore_ascii_case("ISNULL")
-                        || kw.eq_ignore_ascii_case("NOTNULL")
-                }) {
+                if bytes.get(pos..pos + 2) == Some(b"::")
+                    || read_pg_keyword(sql, pos).is_some_and(|(kw, _)| {
+                        kw.eq_ignore_ascii_case("IS")
+                            || kw.eq_ignore_ascii_case("ISNULL")
+                            || kw.eq_ignore_ascii_case("NOTNULL")
+                    })
+                {
                     return true;
                 }
                 j = next + 1;
@@ -21480,6 +21482,8 @@ mod tests {
     fn pg_client_binding_keeps_untyped_operands_in_context() {
         for sql in [
             "SELECT %s IS NULL",
+            "SELECT name FROM t WHERE x = %s::int",
+            "SELECT name FROM t WHERE x = CAST(%s AS integer)",
             "SELECT name FROM t WHERE (%(key)s) /* x */ IS NOT NULL",
             "SELECT jsonb_build_object('answer', %s)",
             "SELECT count(%s)",

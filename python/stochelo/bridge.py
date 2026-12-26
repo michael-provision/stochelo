@@ -7466,7 +7466,7 @@ def _build_col_vs_expr_filter(
             ),
             None,
         )
-    if not _kinds_comparable(lhs_kind, rhs_meta.value_kind):
+    if not _kinds_comparable(lhs_kind, "raw" if rhs_meta.is_raw_sql else rhs_meta.value_kind):
         return None, "has_annotations_or_expressions"
     predicate = NativeFilter.expr_cmp(
         lhs_expr,
@@ -8134,7 +8134,7 @@ def _build_annotation_filter(
                 or rhs_meta.requires_lookup_fallback(lookup_name)
             ):
                 return None, None, None, reason or "has_annotations_or_expressions"
-            if not _kinds_comparable(scalar_meta.value_kind, rhs_meta.value_kind):
+            if not _kinds_comparable(scalar_meta.value_kind, "raw" if rhs_meta.is_raw_sql else rhs_meta.value_kind):
                 return None, None, None, "has_annotations_or_expressions"
             if text_key is not None and not rhs_meta.is_col and (lookup_name == "exact" or not _DJANGO_61):
                 return None, None, None, "has_annotations_or_expressions"
