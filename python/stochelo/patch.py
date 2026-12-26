@@ -146,6 +146,7 @@ from stochelo.bridge import (
     prepare_internal_update_assignments,
     prepare_pg_update_binding,
     retire_overlapping_mv_joins,
+    selected_join_columns,
     prepare_update_assignments,
     resolve_db_params,
     resolve_join_path,
@@ -2842,7 +2843,7 @@ def _filter_or_exclude_inplace_materialized(
             self._native_state_mask |= _MASK_STICKY_MV
         if having_filter is not None:
             _with_correlated_groups(self, plan)
-        if did_split_mv and ann_changed and self._native_order_explicit:
+        if did_split_mv and self._native_order_explicit and (ann_changed or self._fields is not None):
             _project_ordering(self)
         return
 
@@ -4647,6 +4648,7 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
         allowed_grouped_expr_aliases=allowed_grp_exprs,
         grouped_columns=grp_col_set,
         selected_fields=self._native_select_keys if self._fields is not None else (),
+        selected_columns=_projected_order_columns(self),
         filtered_relations=self._native_filtered_relations,
     )
     if reason is not None or order_items is None:
@@ -5115,6 +5117,14 @@ def _patched_none(self: QuerySet) -> QuerySet:
     return _clone_native_queryset(self, next_plan, next_ops)
 
 
+def _projected_order_columns(qs: QuerySet) -> dict[str, tuple[str, str]] | None:
+    if qs._fields is None or not qs._native_multi_valued_joins or qs._native_has_outer_ref:
+        return None
+    return selected_join_columns(
+        qs._native_select_keys, qs._native_select_items, qs._native_tuple_packs
+    )
+
+
 def _project_ordering(
     qs: QuerySet, previous_keys: tuple[str, ...] | None = None
 ) -> QuerySet:
@@ -5133,7 +5143,7 @@ def _project_ordering(
         fields = schema.model._meta.ordering
 
     def changed(term: Any) -> bool:
-        if previous_keys is None:
+        if previous_keys is None or qs._native_multi_valued_joins:
             return True
         if not isinstance(term, str):
             inner = term.expression if isinstance(term, models.OrderBy) else term
@@ -5157,6 +5167,7 @@ def _project_ordering(
         schema, fields, qs._native_annotations,
         selected_agg_aliases=selected_aliases,
         selected_fields=qs._native_select_keys if qs._fields is not None else (),
+        selected_columns=_projected_order_columns(qs),
         filtered_relations=qs._native_filtered_relations,
     )
     if reason is not None or items is None:

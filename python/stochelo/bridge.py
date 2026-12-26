@@ -3075,8 +3075,8 @@ def _replay_inner_ops_with_outer(
                         group_by_items,
                         ann_changed,
                     ) = retire_res
+                    refresh_order = did_split and order_explicit and (ann_changed or has_values)
                     if did_split and ann_changed:
-                        refresh_order = order_explicit
                         wf, hf, req_joins, reason, is_empty = build_native_filter(
                             inner_schema,
                             f_args,
@@ -3181,6 +3181,7 @@ def _replay_inner_ops_with_outer(
             select_keys = keys
             select_items = items
             has_values = True
+            refresh_order = order_explicit and bool(mv_joins)
         elif op_kind in ("annotate", "alias"):
             is_selected = op_kind == "annotate"
             is_post_slice = plan.is_sliced()
@@ -3465,6 +3466,9 @@ def _replay_inner_ops_with_outer(
                 allowed_grouped_expr_aliases=allowed_grp_exprs,
                 grouped_columns=grp_col_set,
                 selected_fields=inner_qs._fields or (),
+                selected_columns=(
+                    selected_join_columns(select_keys, select_items) if has_values and mv_joins else None
+                ),
                 filtered_relations=filtered_relations,
             )
             if reason is not None or order_items is None:
@@ -10481,6 +10485,18 @@ def _literal_order_target(
     return "literal", DeferredDbPrep(literal.output_field, literal.value, "order_by")
 
 
+def selected_join_columns(
+    keys: tuple[str, ...],
+    items: tuple[tuple[str, Any], ...],
+    packs: tuple[tuple[str, int | tuple[int, ...]], ...] | None = None,
+) -> dict[str, tuple[str, str]]:
+    if packs is None:
+        pairs = zip(keys, items, strict=True)
+    else:
+        pairs = ((name, items[index]) for name, index in packs if isinstance(index, int))
+    return {name: ref for name, (kind, ref) in pairs if kind == "col" and ref[0] is not None}
+
+
 def build_native_order_by(
     schema: ModelNativeSchema,
     field_names: tuple[Any, ...],
@@ -10492,6 +10508,7 @@ def build_native_order_by(
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
     grouped_columns: set[tuple[str | None, str]] | None = None,
     selected_fields: tuple[str, ...] = (),
+    selected_columns: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[
     list[tuple[str, Any, bool]] | None,
     dict[str, JoinEdge],
@@ -10514,6 +10531,7 @@ def build_native_order_by(
                 allowed_grouped_expr_aliases=allowed_grouped_expr_aliases,
                 grouped_columns=grouped_columns,
                 selected_fields=selected_fields,
+                selected_columns=selected_columns,
             )
         finally:
             _FR_TLS.current = prev_fr
@@ -10539,6 +10557,13 @@ def build_native_order_by(
                 return None, {}, "has_annotations_or_expressions", False
             inner = item.expression
             desc = bool(item.descending)
+            if selected_columns and type(inner) is F and inner.name in selected_columns:
+                if nulls_first is None:
+                    items.append(("col", selected_columns[inner.name], desc))
+                else:
+                    items.append(("col", selected_columns[inner.name], desc, nulls_first))
+                    has_non_col = True
+                continue
             if schema.is_composite_pk and type(inner) is F and inner.name == "pk":
                 for pks in schema.pk_specs:
                     if nulls_first is None:
@@ -10619,6 +10644,9 @@ def build_native_order_by(
             continue
 
         if type(item) is F:
+            if selected_columns and item.name in selected_columns:
+                items.append(("col", selected_columns[item.name], False))
+                continue
             if schema.is_composite_pk and item.name == "pk":
                 for pks in schema.pk_specs:
                     items.append(("col", (pks.parent_join_key, pks.column), False))
@@ -10702,6 +10730,9 @@ def build_native_order_by(
         descending = item.startswith("-")
         raw = item[1:] if descending else item
 
+        if selected_columns and raw in selected_columns:
+            items.append(("col", selected_columns[raw], descending))
+            continue
         if raw in ann_map:
             ann = ann_map[raw]
             if ann.scalar is not None and ann.scalar.is_empty_subquery:
