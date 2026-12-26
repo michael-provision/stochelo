@@ -5480,6 +5480,7 @@ def build_native_scalar_expr(
                 outer_ctx=outer_ctx,
                 allow_antijoin=False,
                 subquery_dbs=subquery_dbs,
+                for_join_on=allow_multi_valued,
                 merge_having_into_where=allow_aggregates,
             )
             if cond_reason is not None or cond_hf is not None or cond_empty or cond_wf is None:
@@ -7575,6 +7576,7 @@ def _build_col_vs_expr_filter(
     outer_ctx: OuterRefContext | None = None,
     subquery_dbs: set[str] | None = None,
     allow_aggregates: bool = False,
+    allow_multi_valued: bool = False,
 ) -> tuple[NativeFilter | None, str | None]:
     if lookup_name not in EXPR_CMP_LOOKUPS and lookup_name not in TEXT_LOOKUPS:
         return None, "has_annotations_or_expressions"
@@ -7588,7 +7590,7 @@ def _build_col_vs_expr_filter(
         value,
         annotations,
         required_joins,
-        allow_multi_valued=False,
+        allow_multi_valued=allow_multi_valued,
         outer_ctx=outer_ctx,
         subquery_dbs=subquery_dbs,
         allow_aggregates=allow_aggregates,
@@ -8634,6 +8636,7 @@ def _build_atom_filter(
                 outer_ctx,
                 subquery_dbs=subquery_dbs,
                 allow_aggregates=allow_aggregates,
+                allow_multi_valued=for_join_on,
             )
         if target_spec.is_json and lookup_name not in ("isnull", "exact"):
             return build_json_path_filter(
