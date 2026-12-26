@@ -8964,7 +8964,7 @@ def _patched_bulk_create(
                 self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
             )
 
-    objs_with_pk, objs_without_pk = prepare_bulk_create_groups(objs_list, schema, db_alias)
+    objs_with_pk, objs_without_pk = prepare_bulk_create_groups(objs_list, schema)
 
     if objs_without_pk and (
         (not schema.insert_columns_without_pk and not schema.generated_fields)

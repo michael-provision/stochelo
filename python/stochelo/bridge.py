@@ -19,7 +19,7 @@ import django
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.base import File
-from django.db import NotSupportedError, models, router
+from django.db import NotSupportedError, models
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value, sql
 from django.db.models.aggregates import (
     AggregateFilter,
@@ -11504,7 +11504,6 @@ def prepare_related_fields_for_bulk(
     objs: list[Any],
     schema: ModelNativeSchema,
     operation_name: str,
-    db_alias: str,
     *,
     field_specs: list[FieldSpec] | tuple[FieldSpec, ...] | None = None,
     field_objs: list[models.Field] | None = None,
@@ -11563,20 +11562,6 @@ def prepare_related_fields_for_bulk(
                     "%s() prohibited to prevent data loss due to unsaved "
                     "related object '%s'." % (operation_name, spec.name)
                 )
-            rel_db = rel_obj._state.db
-            if rel_db is not None and rel_db != db_alias:
-                prev_db = obj._state.db
-                if prev_db != db_alias:
-                    obj._state.db = db_alias
-                try:
-                    if not router.allow_relation(rel_obj, obj):
-                        raise ValueError(
-                            'Cannot assign "%r": the current database router prevents this '
-                            "relation." % rel_obj
-                        )
-                finally:
-                    if prev_db != db_alias:
-                        obj._state.db = prev_db
             cur_val = obj_dict.get(spec.attname)
             if cur_val in fk.empty_values:
                 setattr(obj, spec.name, rel_obj)

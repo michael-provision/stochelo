@@ -9181,7 +9181,7 @@ async def patched_abulk_create_impl(
         if type(obj) is not model_cls:
             return await _fb("unsupported_filter_or_value")
 
-    objs_with_pk, objs_without_pk = prepare_bulk_create_groups(objs_list, schema, db_alias)
+    objs_with_pk, objs_without_pk = prepare_bulk_create_groups(objs_list, schema)
 
     if objs_without_pk and not schema.insert_columns_without_pk:
         return await _fb("unsupported_write_option")
@@ -9780,7 +9780,6 @@ async def patched_abulk_update_impl(
         objs_list,
         schema,
         "bulk_update",
-        db_alias,
         field_specs=field_specs,
         field_objs=field_objs,
     )
