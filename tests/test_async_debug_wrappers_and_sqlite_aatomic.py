@@ -613,6 +613,77 @@ def test_pg_async_capture_queries_debug_true_and_assert_num_queries(pg_seeded, b
         assert snap_fdc.async_wire_fallbacks == 0
 
 
+
+
+@pytest.mark.parametrize("path", ["sync", "async", "async_tx"])
+@pytest.mark.parametrize("warm", [False, True])
+def test_direct_save_observes_psycopg_dumper(pg_seeded, path, warm):
+    import psycopg
+
+    class Redirect(psycopg.adapt.Dumper):
+        def dump(self, value):
+            return b"grp-1" if value == "grp-2" else value.encode()
+
+    alias = pg_seeded["std"]
+    conn = connections[alias]
+    conn.ensure_connection()
+    groups = AsyncObsGroup.objects.using(alias)
+
+    async def save():
+        group = await groups.aget(code="grp-2")
+        group.name = "updated"
+        await group.asave(using=alias, update_fields=["name"])
+
+    async def in_transaction():
+        async with stochelo.aatomic(using=alias):
+            await save()
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            if warm:
+                assert groups.get(code="grp-2").name == "Edge"
+            conn.connection.adapters.register_dumper(str, Redirect)
+            if path == "sync":
+                group = groups.get(code="grp-2")
+                group.name = "updated"
+                group.save(using=alias, update_fields=["name"])
+            else:
+                async_to_sync(in_transaction if path == "async_tx" else save)()
+        with connections[pg_seeded["uni"]].cursor() as observer:
+            observer.execute("SELECT code, name FROM stochelo_aobs_group ORDER BY id")
+            assert observer.fetchall() == [("grp-1", "updated"), ("grp-2", "Edge")]
+    finally:
+        conn.close()
+        stochelo.close_direct_connections()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_direct_reads_follow_psycopg_loader_registration(pg_seeded, use_async):
+    import psycopg
+
+    class Label(psycopg.adapt.Loader):
+        def load(self, data):
+            return "label:" + bytes(data).decode()
+
+    alias = pg_seeded["std"]
+    conn = connections[alias]
+    conn.ensure_connection()
+
+    def read():
+        rows = AsyncObsGroup.objects.using(alias).values_list("code", flat=True)
+        return async_to_sync(stochelo.alist)(rows) if use_async else list(rows)
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert read() == ["grp-1", "grp-2"]
+            conn.connection.adapters.register_loader("varchar", Label)
+            assert read() == ["label:grp-1", "label:grp-2"]
+            conn.close()
+            conn.ensure_connection()
+            assert read() == ["grp-1", "grp-2"]
+    finally:
+        conn.close()
+        stochelo.close_direct_connections()
 def test_pg_async_aatomic_and_rust_session_debug_logging_and_errors(pg_seeded):
     uni = pg_seeded["uni"]
     seeded = pg_seeded["seeded"]
