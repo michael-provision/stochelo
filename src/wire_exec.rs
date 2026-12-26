@@ -2507,6 +2507,10 @@ pub(crate) fn pg_requires_text_input(ty: &Type) -> bool {
             | Type::TIMESTAMP
             | Type::TIMESTAMPTZ
             | Type::INTERVAL
+            | Type::INT2
+            | Type::INT4
+            | Type::INT8
+            | Type::NUMERIC
             | Type::FLOAT4
             | Type::FLOAT8
     )
@@ -6803,7 +6807,6 @@ mod tests {
         assert_eq!(bound[10], PgBoundParam::Jsonb("{\"k\":1}".to_string()));
         assert_eq!(bound[11], PgBoundParam::Json("{\"k\":2}".to_string()));
 
-        // Aware datetime must be rejected for naive TIMESTAMP; invalid numeric rejected
         assert_eq!(
             bind_pg_params(
                 &[WireParam::DateTime {
@@ -6817,13 +6820,17 @@ mod tests {
         );
         assert_eq!(
             bind_pg_params(&[WireParam::Str("not-a-number".to_string())], &[Type::NUMERIC]),
-            Err(WireError::UnsupportedParam)
+            Ok(vec![PgBoundParam::TextFmt("not-a-number".into())])
         );
     }
 
     #[test]
     fn pg_scalar_array_strings_keep_server_parsing() {
         for (ty, array_ty, text) in [
+            (Type::INT2, Type::INT2_ARRAY, "-32769"),
+            (Type::INT4, Type::INT4_ARRAY, "0x10"),
+            (Type::INT8, Type::INT8_ARRAY, "9223372036854775808"),
+            (Type::NUMERIC, Type::NUMERIC_ARRAY, "1_000.2"),
             (Type::FLOAT4, Type::FLOAT4_ARRAY, "1e50"),
             (Type::FLOAT8, Type::FLOAT8_ARRAY, "1e-999"),
             (Type::DATE, Type::DATE_ARRAY, "20250201"),
