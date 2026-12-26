@@ -410,6 +410,29 @@ def _partition_uncached(
     )
 
 
+def _partition_model_prefetch(
+    instances: list[Model],
+    cur_model: type[Model],
+    cache_name: str,
+    to_attr: str | None,
+    custom_qs: QuerySet | None,
+    *,
+    is_multi: bool,
+) -> tuple[list[Model], list[Model], str | None, QuerySet | None]:
+    pending, cached = _partition_uncached(
+        instances, cur_model, cache_name, to_attr, is_multi=is_multi
+    )
+    if to_attr is not None and not pending and not is_multi:
+        if HAS_FETCH_MODES and instances[0]._state.fetch_mode is models.FETCH_RAISE:
+            for instance in instances:
+                getattr(instance, cache_name)
+        pending, cached = _partition_uncached(
+            instances, cur_model, cache_name, None, is_multi=False
+        )
+        return pending, cached, None, None
+    return pending, cached, to_attr, custom_qs
+
+
 def _extract_and_prep_keys(
     uncached: list[Model],
     attr_name: str,
@@ -1113,6 +1136,12 @@ def _prefetch_forward_fk(
     ):
         return False, [], ()
 
+    uncached, already_objs, to_attr, custom_qs = _partition_model_prefetch(
+        instances, cur_model, fk.fk_name, to_attr, custom_qs, is_multi=False
+    )
+    if not uncached:
+        return True, already_objs, ()
+
     source_qs: QuerySet | None = None
     base_joins: dict[str, Any] = {}
     if custom_qs is not None:
@@ -1162,12 +1191,6 @@ def _prefetch_forward_fk(
     target_spec = target_schema.fields_by_column.get(fk.target_join_col)
     if target_spec is None or not _is_supported_pk_spec(target_spec):
         return False, [], ()
-
-    uncached, already_objs = _partition_uncached(
-        instances, cur_model, fk.fk_name, to_attr, is_multi=False
-    )
-    if not uncached:
-        return True, already_objs, ()
 
     ok_keys, unique_keys, prepped_keys, _ = _extract_and_prep_keys(
         uncached, fk.fk_attname, target_spec, need_exact_map=False
@@ -1295,6 +1318,12 @@ def _prefetch_reverse_o2o(
     ):
         return False, [], ()
 
+    uncached, already_objs, to_attr, custom_qs = _partition_model_prefetch(
+        instances, cur_model, rev.cache_name, to_attr, custom_qs, is_multi=False
+    )
+    if not uncached:
+        return True, already_objs, ()
+
     source_qs: QuerySet | None = None
     base_joins: dict[str, Any] = {}
     if custom_qs is not None:
@@ -1350,12 +1379,6 @@ def _prefetch_reverse_o2o(
         or not _is_supported_pk_spec(target_fk_spec)
     ):
         return False, [], ()
-
-    uncached, already_objs = _partition_uncached(
-        instances, cur_model, rev.cache_name, to_attr, is_multi=False
-    )
-    if not uncached:
-        return True, already_objs, ()
 
     ok_keys, unique_keys, prepped_keys, _ = _extract_and_prep_keys(
         uncached, rev.source_attname, target_fk_spec, need_exact_map=False

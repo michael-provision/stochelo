@@ -168,6 +168,7 @@ from stochelo.prefetch import (
     _is_supported_pk_spec,
     _m2m_cache_edge,
     _maybe_recover_prefetch_qs,
+    _partition_model_prefetch,
     _partition_uncached,
     _qs_needs_rich_exec,
     _set_m2m_cache_filter,
@@ -5328,6 +5329,22 @@ async def _prepare_async_prefetch_model_task(
     if not src_key_ok or target_key_spec is None:
         return False, None, "prefetch_unsupported_key"
 
+    uncached, already_objs, to_attr, custom_qs = _partition_model_prefetch(
+        instances, cur_model, cache_name, to_attr, custom_qs, is_multi=is_multi
+    )
+    if not uncached:
+        return (
+            True,
+            {
+                "kind": kind,
+                "needs_db": False,
+                "no_attach": True,
+                "already_objs": already_objs,
+                "extra_lookups": (),
+            },
+            None,
+        )
+
     target = await _resolve_async_prefetch_target(
         target_schema.model, instances[0], custom_qs, targets
     )
@@ -5359,22 +5376,6 @@ async def _prepare_async_prefetch_model_task(
 
     if kind == "reverse_fk" and target_schema.has_unsupported_default_ordering and not order_explicit:
         return False, None, "unsupported_default_ordering"
-
-    uncached, already_objs = _partition_uncached(
-        instances, cur_model, cache_name, to_attr, is_multi=is_multi
-    )
-    if not uncached:
-        return (
-            True,
-            {
-                "kind": kind,
-                "needs_db": False,
-                "no_attach": True,
-                "already_objs": already_objs,
-                "extra_lookups": (),
-            },
-            None,
-        )
 
     if not await _load_async_prefetch_key(uncached, parent_attr, targets):
         return False, None, "prefetch_deferred_source_attr"
