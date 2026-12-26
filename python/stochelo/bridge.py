@@ -1308,8 +1308,6 @@ def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any =
         return int(val)
     if coerce_kind in ("sum_float", "float"):
         return float(val)
-    if coerce_kind == "str":
-        return str(val)
     if coerce_kind == "bool":
         return bool(val)
     if coerce_kind in ("bool_cast", "bool_sqlite"):

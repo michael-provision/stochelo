@@ -535,6 +535,15 @@ def _run_any_value_suite(stock_alias: str, native_alias: str) -> None:
     if not connections[stock_alias].features.supports_any_value:
         return
 
+    from django.db.models.expressions import RawSQL
+
+    _assert_parity(
+        lambda a: AwpBook.objects.using(a).filter(title="Algorithms").aggregate(
+            sample=AnyValue(RawSQL("pages", [], output_field=models.TextField()))
+        ),
+        stock_alias,
+        native_alias,
+    )
     _assert_parity(
         lambda a: list(
             AwpBook.objects.using(a)
