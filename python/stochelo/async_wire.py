@@ -37,7 +37,7 @@ from django.db.models.fields.related_descriptors import (
     ReverseManyToOneDescriptor,
     ReverseOneToOneDescriptor,
 )
-from django.db.models.functions import Cast
+from django.db.models.functions import Cast, Extract, TruncDate, TruncTime
 from django.db.models.lookups import Exact, In, Lookup
 from django.db.models.manager import BaseManager
 from django.db.models.query import (
@@ -6718,8 +6718,17 @@ def _is_pg_field_column(expr: Any) -> bool:
     )
 
 
-def _is_pg_field_lookup(lookup: Any) -> bool:
-    if not isinstance(lookup, Lookup) or not _is_pg_field_column(lookup.lhs):
+def _is_compilable_field_lookup(lookup: Any) -> bool:
+    if not isinstance(lookup, Lookup):
+        return False
+    if type(lookup) is Exact and type(lookup.lhs) is models.Exists and lookup.rhs is True:
+        return any(_is_compilable_field_lookup(child) for child in lookup.lhs.query.where.leaves())
+    if isinstance(lookup.lhs, (Extract, TruncDate, TruncTime)):
+        return (
+            type(lookup.lhs).__module__ == "django.db.models.functions.datetime"
+            and lookup.rhs_is_direct_value()
+        )
+    if not _is_pg_field_column(lookup.lhs):
         return False
     rhs = lookup.rhs
     return (
@@ -6737,7 +6746,7 @@ def _has_compilable_filter(query: sql.Query) -> bool:
     ):
         return False
     return any(
-        _is_pg_field_lookup(lookup)
+        _is_compilable_field_lookup(lookup)
         or (reason == "has_unsupported_lookup" and _is_custom_key_lookup(lookup))
         for lookup in query.where.leaves()
     )
@@ -10326,7 +10335,7 @@ def _prepare_async_upsert_lookup(
             try:
                 query.add_q(models.Q(**kwargs))
                 if lookup_reason == "unsupported_filter_or_value" and any(
-                    _is_custom_key_lookup(lookup) or _is_pg_field_lookup(lookup)
+                    _is_custom_key_lookup(lookup) or _is_compilable_field_lookup(lookup)
                     for lookup in query.where.leaves()
                 ):
                     lookup_reason = "compiled_lookup"
