@@ -332,7 +332,7 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
 
     comb = getattr(qs, "_native_combinator_plan", None)
     if comb is not None:
-        return True
+        return not _can_extend_combined_ordering(qs)
 
     plan = getattr(qs, "_native_plan", None)
     schema = getattr(qs, "_native_schema", None)
@@ -1123,13 +1123,9 @@ def apply_combinator_order_by(
         rebuilt = _build_combinator_with_extra_order_cols(qs, parsed, next_ops)
         if rebuilt is None:
             schema = qs._native_schema
-            if (
-                qs._fields
-                and any(branch._fields for branch in qs._native_combinator_branches)
-                and not schema.is_composite_pk
-                and not schema.has_unsupported_default_ordering
-                and all(_combined_order_field(schema, raw) is not None for raw, _ in parsed)
-            ):
+            if not schema.is_composite_pk and not schema.has_unsupported_default_ordering:
+                if any(raw not in schema.fields_by_lookup_name for raw, _ in parsed):
+                    build_combinator_django_query(qs).add_ordering(*field_names)
                 result = clone_combinator_queryset(qs, comb_plan.with_order_by([]), next_ops)
                 result._native_combinator_default_order_error = True
                 return result
@@ -1179,12 +1175,14 @@ def _reapply_combinator_ordering(
 
 
 def _can_extend_combined_ordering(qs: QuerySet) -> bool:
-    return bool(
-        qs._native_combinator_default_order_error
-        and not qs._native_order_explicit
-        and qs._native_schema.default_ordering_edges
-        and not any(branch._fields for branch in qs._native_combinator_branches)
-    )
+    if not qs._native_combinator_default_order_error:
+        return False
+    if qs._native_order_explicit:
+        for operation, fields in reversed(qs._native_combinator_ops):
+            if operation == "order_by":
+                terms = _parse_combinator_order_items(fields) or ()
+                return any(raw not in qs._native_schema.fields_by_lookup_name for raw, _ in terms)
+    return bool(qs._native_schema.default_ordering_edges)
 
 
 def apply_combinator_values(
