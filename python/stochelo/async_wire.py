@@ -2019,8 +2019,8 @@ def _execute_wrapper_cursor(
     from psycopg.adapt import Transformer
     from psycopg.pq import Format
     from stochelo.backends.postgresql.base import (
-        Column, _render_pg_composable, _resolve_pg_type_display, _resolve_wrapper_tz, _server_params,
-        _text_transformer, _uses_server_side_binding,
+        Column, _render_pg_composable, _resolve_pg_type_display, _resolve_session_zoneinfo,
+        _resolve_wrapper_tz, _server_params, _text_transformer, _uses_server_side_binding,
     )
 
     if target.kind == "rust_session" or (target.kind == "pool" and many):
@@ -2096,6 +2096,8 @@ def _execute_wrapper_cursor(
                     return tx.get_loader(oid, Format.TEXT).load(value.encode())
 
                 use_tz, tz = _resolve_wrapper_tz(obs_conn)
+                if not use_tz:
+                    tz = _resolve_session_zoneinfo(formats.parameter_status("TimeZone"))
                 rows = data.rows(0, len(data), use_tz, tz, load_text)
 
     if fetch_mode != "write_rowcount" and shim.description is None:
