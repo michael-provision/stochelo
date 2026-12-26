@@ -4049,26 +4049,79 @@ def _aggregate_subquery_plan(
     return plan if plan.is_sliced() else plan.with_order_by([])
 
 
-def _django_aggregate_subquery(qs: QuerySet, expressions: dict[str, Any]) -> sql.Query:
+def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.Query | None:
+    from django.db.models.expressions import CombinedExpression, RawSQL
+
+    supported = (
+        Count, Sum, Avg, Min, Max, Value, Star, RawSQL, Coalesce, CombinedExpression,
+        AggregateFilter, models.Case, models.When,
+    )
+
+    def can_compile(expr: Any) -> bool:
+        if type(expr) is F:
+            return True
+        if type(expr) is Q:
+            return all(can_compile(c[1] if isinstance(c, tuple) else c) for c in expr.children)
+        if type(expr) not in supported:
+            return not hasattr(expr, "resolve_expression")
+        if not can_compile(getattr(expr, "default", None)):
+            return False
+        return all(can_compile(child) for child in expr.get_source_expressions())
+
+    if not all(can_compile(expr) for expr in expressions.values()):
+        return None
+    return _django_aggregate_query(qs, expressions)
+
+
+def _django_aggregate_query(qs: QuerySet, expressions: dict[str, Any]) -> sql.Query:
     from django.db.models.expressions import Ref
     from django.db.models.sql.subqueries import AggregateQuery
 
     inner = _build_django_query_from_native(qs)
-    aggregates = {
-        name: expr.resolve_expression(inner, summarize=True)
-        for name, expr in expressions.items()
-    }
-    for name in aggregates:
-        inner.annotations.pop(name, None)
-    inner.set_annotation_mask([name for name in inner.annotation_select if name not in aggregates])
-    inner.subquery = True
+    mask = inner.annotation_select_mask
+    replacements = {}
+    referenced_subquery = False
+    for name, expr in expressions.items():
+        inner.check_alias(name)
+        resolved = expr.resolve_expression(inner, summarize=True)
+        if not resolved.contains_aggregate:
+            raise TypeError(f"{name} is not an aggregate expression")
+        inner.append_annotation_mask([name])
+        for ref in resolved.get_refs():
+            value = inner.annotations[ref]
+            if getattr(value, "contains_subquery", False) or getattr(value, "contains_over_clause", True):
+                referenced_subquery = True
+        resolved = resolved.replace_expressions(replacements)
+        inner.annotations[name] = resolved
+        replacements[Ref(name, resolved)] = resolved
+    aggregates = {name: inner.annotations.pop(name) for name in expressions}
+    inner.set_annotation_mask(mask)
+    _, having, qualify = inner.where.split_having_qualify()
+    grouped = having or any(e.contains_aggregate for e in inner.annotations.values())
     inner.select_for_update = False
     inner.select_related = False
+
+    if not (
+        inner.is_sliced or inner.distinct or isinstance(inner.group_by, tuple)
+        or grouped or qualify or referenced_subquery
+    ):
+        inner.select = ()
+        inner.selected = None
+        inner.default_cols = False
+        refs = {Ref(name, expr): expr for name, expr in inner.annotations.items()}
+        inner.annotations = {
+            name: expr.replace_expressions(refs) for name, expr in aggregates.items()
+        }
+        inner.set_annotation_mask(aggregates)
+        inner.clear_ordering(force=True)
+        return inner
+
+    inner.subquery = True
+    inner.set_annotation_mask(inner.annotation_select)
     if django.VERSION < (6, 1) or inner.orderby_issubset_groupby:
         inner.clear_ordering(force=False)
     if not inner.distinct:
-        _, having, qualify = inner.where.split_having_qualify()
-        if inner.default_cols and (having or any(e.contains_aggregate for e in inner.annotations.values())):
+        if inner.default_cols and grouped:
             inner.group_by = (inner.model._meta.pk.get_col(inner.get_initial_alias()),)
         inner.default_cols = False
         if not qualify:
@@ -4114,6 +4167,7 @@ def prepare_aggregate_for_async(
         int,
         sql.Query | None,
     ]
+    | sql.Query
     | None
 ):
     ok, _reason, _conn = _can_execute_plan(qs, db_alias=db_alias, is_async=True)
@@ -4178,20 +4232,17 @@ def prepare_aggregate_for_async(
             )
 
     args, kwargs = materialize_annotate_args_kwargs(args, kwargs)
-    for val in (*args, *kwargs.values()):
-        if not isinstance(val, (BaseExpression, Combinable)):
-            return None
-
+    qs._validate_values_are_expressions((*args, *kwargs.values()), method_name="aggregate")
     agg_kwargs = dict(kwargs)
     for arg in args:
         try:
             alias = arg.default_alias
         except (AttributeError, TypeError):
-            return None
+            raise TypeError("Complex aggregates require an alias")
         agg_kwargs[alias] = arg
 
     if _aggregate_alias_conflict(all_annotations, agg_kwargs):
-        return None
+        return _compiled_async_aggregate(qs, agg_kwargs)
 
     if all_annotations:
         if not over_select:
@@ -4256,7 +4307,7 @@ def prepare_aggregate_for_async(
     agg_metas: list[AggregateItemMeta] = []
     for alias, expr in agg_kwargs.items():
         if not _is_safe_native_alias(alias):
-            return None
+            return _compiled_async_aggregate(qs, agg_kwargs)
         if type(expr) in SUPPORTED_AGG_TYPES:
             agg_meta, agg_reason = build_native_agg(
                 schema,
@@ -4271,7 +4322,7 @@ def prepare_aggregate_for_async(
                 pg_terminal=True,
             )
             if agg_reason is not None or agg_meta is None:
-                return None
+                return _compiled_async_aggregate(qs, agg_kwargs)
             if agg_meta.bit_agg_name is not None:
                 validate_bit_agg_features(
                     agg_meta.bit_agg_name, agg_meta.bit_agg_has_default, _conn
@@ -4318,7 +4369,7 @@ def prepare_aggregate_for_async(
                 or scalar_meta.ungrouped_col_refs
                 or scalar_meta.value_kind in ("other", "null")
             ):
-                return None
+                return _compiled_async_aggregate(qs, agg_kwargs)
             empty_val = expr_empty_result_set_value(expr)
             elidable = empty_val is not NotImplemented
             if scalar_meta.coerce_kind is not None:
@@ -4364,7 +4415,7 @@ def prepare_aggregate_for_async(
             function_flags |= m.native_expr.function_flags()
     compiler_query = None
     if over_select and (projected_plan is None or function_flags & FUNCTION_RAW_SQL):
-        compiler_query = _django_aggregate_subquery(qs, agg_kwargs)
+        compiler_query = _django_aggregate_query(qs, agg_kwargs)
     elide_empty = all(m.elidable for m in agg_metas)
     rust_items = [
         ("agg", m.native_agg) if m.kind == "agg" else ("expr", (m.alias, m.native_expr))
