@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import nullcontext
 import datetime
 from decimal import Decimal
@@ -1194,6 +1195,30 @@ def test_duj_deferred_upserts_sqlite(sqlite_db):
 
 def test_duj_deferred_upserts_sqlite_unified(sqlite_unified_db):
     _run_deferred_upserts_suite(sqlite_unified_db)
+
+
+@pytest.mark.parametrize("field", ["raw", "ip", "meta"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_async_field_subqueries_read_pending_values(pg_db, pg_unified_db, field, explicit):
+    _clear_tables(pg_db)
+    docs = DujDocument.objects.using(pg_db)
+    docs.create(code="first", raw=b"a\x00", ip="2001:db8::1", meta={"slot": 1})
+    docs.create(code="other", raw=b"b\x00", ip="192.0.2.1", meta={"slot": 2})
+
+    async def update():
+        async with stochelo.aatomic(using=pg_unified_db):
+            rows = DujDocument.objects.using(pg_unified_db)
+            await rows.filter(code="first").aupdate(note="pending")
+            keys = rows.filter(note="pending").values(field)
+            if explicit:
+                keys = models.Subquery(keys)
+            selected = rows.filter(**{f"{field}__in": keys})
+            assert [row.code async for row in selected] == ["first"]
+            assert await selected.aupdate(flag=True) == 1
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(update())
+    assert list(docs.filter(flag=True).values_list("code", flat=True)) == ["first"]
 
 
 def test_duj_deferred_upserts_postgres(pg_db):

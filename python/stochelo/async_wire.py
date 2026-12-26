@@ -6711,7 +6711,7 @@ def _is_pg_field_column(expr: Any) -> bool:
         return False
     field = expr.target
     return (
-        type(field) is models.JSONField
+        type(field) in (models.JSONField, models.BinaryField, models.GenericIPAddressField)
         or _is_standard_pg_array_field(field)
         or _is_standard_pg_range_field(field)
         or _is_standard_pg_hstore_field(field)
@@ -6735,7 +6735,7 @@ def _is_compilable_field_lookup(lookup: Any) -> bool:
     rhs = lookup.rhs
     return (
         lookup.rhs_is_direct_value()
-        or type(rhs) in (Value, Col, Cast)
+        or type(rhs) in (Value, Col, Cast, models.ExpressionList, models.Subquery, sql.Query)
         or (type(rhs) is models.Func and rhs.extra.get("function") == "ARRAY")
         or _is_pg_field_column(rhs)
     )
