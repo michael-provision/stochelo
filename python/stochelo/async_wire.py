@@ -7721,7 +7721,7 @@ async def patched_aaggregate_impl(
             for item_kind, item in rust_items
         ]
 
-    if elide_empty and exec_plan.is_known_empty():
+    if elide_empty and exec_plan.is_known_empty(aggregate=True):
         record_native_execution(empty_short_circuit=True)
         _ASYNC_WIRE_TELEMETRY.record_execution()
         record_external_wire_execution()

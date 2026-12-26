@@ -3410,7 +3410,7 @@ def _execute_native_aggregate(
         )
         for m in agg_metas
     ]
-    if elide_empty and exec_plan.is_known_empty():
+    if elide_empty and exec_plan.is_known_empty(aggregate=True):
         if conn.vendor == "sqlite":
             exec_plan.validate_sqlite_aggregate_items(rust_items)
         record_native_execution(empty_short_circuit=True)
@@ -3464,7 +3464,7 @@ def _execute_fast_native_aggregate(
     empty_defaults: tuple[Any, ...],
     elide_empty: bool,
 ) -> dict[str, Any]:
-    if elide_empty and exec_plan.is_known_empty():
+    if elide_empty and exec_plan.is_known_empty(aggregate=True):
         if conn.vendor == "sqlite":
             exec_plan.validate_sqlite_aggregate_items(rust_items)
         record_native_execution(empty_short_circuit=True)

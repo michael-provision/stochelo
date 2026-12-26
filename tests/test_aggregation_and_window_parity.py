@@ -868,6 +868,83 @@ def _run_fallback_and_error_suite(stock_alias: str, native_alias: str) -> None:
     )
 
 
+@pytest.mark.parametrize("shape", ["slice", "distinct", "group"])
+def test_async_empty_aggregate_filter_in_subquery(pg_env, shape):
+    stock, unified, _ = pg_env
+
+    def query(alias):
+        books = AwpBook.objects.using(alias)
+        if shape == "slice":
+            return books.order_by("pk")[:2]
+        if shape == "distinct":
+            return books.distinct()
+        return books.annotate(peak=Max("pages"))
+
+    def metrics():
+        return {
+            "empty": {
+                "matches": Count("pk", filter=Q(pk__in=[]), output_field=FloatField()),
+                "total": Sum("pages"),
+            },
+            "predicate": {
+                "matches": Count("pk", filter=Q(Exists(AwpBook.objects.none()))),
+                "total": Sum("pages"),
+            },
+            "unmatched": {
+                "matches": Count("pk", filter=Q(pages__lt=0), output_field=FloatField()),
+                "total": Sum("pages"),
+            },
+            "default": {
+                "matches": Sum("pages", filter=Q(pk__in=[]), default=5),
+                "total": Sum("pages"),
+            },
+        }
+
+    expected = {k: query(stock).aggregate(**v) for k, v in metrics().items()}
+    assert expected["empty"] == {"matches": 0, "total": None}
+    assert expected["unmatched"]["total"] > 0
+    assert expected["default"]["total"] > 0
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for key, exprs in metrics().items():
+                result = await query(unified).aaggregate(**exprs)
+                assert result == expected[key]
+                assert type(result["matches"]) is type(expected[key]["matches"])
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_empty_aggregate_filter_skips_its_argument(request, env):
+    from django.db.models.expressions import RawSQL
+
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def metrics(alias):
+        books = AwpBook.objects.using(alias)
+        never = Q(pk__in=[]) & Q(active=True)
+        unused = RawSQL("missing_column + %s", [42], output_field=IntegerField())
+        mixed = books.aggregate(
+            skipped=Min(unused, filter=never),
+            fallback=Sum(unused, filter=never, default=7),
+            total=Sum("pages", filter=Q(pages__gt=1)),
+        )
+        counts = []
+        for query in (books.all(), books.filter(pages__lt=0)):
+            value = query.aggregate(n=Count("pages", filter=never, output_field=FloatField()))["n"]
+            counts.append((type(value), value))
+        return mixed, counts
+
+    expected = metrics(stock)
+    assert expected[0]["total"] > 0
+    assert expected[1] == [(float, 0.0), (int, 0)]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for _ in range(2):
+            assert metrics(unified) == expected
+
+
 def test_aggregation_and_window_parity_sqlite(sqlite_env):
     stock_alias, uni_alias, _ = sqlite_env
     for native_alias in (stock_alias, uni_alias):

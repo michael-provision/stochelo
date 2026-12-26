@@ -617,7 +617,7 @@ fn hash_agg(h: &mut FastHasher, schema: &TableSchema, joins: &[JoinSpec], agg: &
             true
         }
         Some(f) => {
-            if f.needs_simplify() {
+            if f.needs_simplify() || matches!(f.as_ref(), FilterNode::AlwaysFalse) {
                 return false;
             }
             if matches!(f.as_ref(), FilterNode::AlwaysTrue) {
@@ -2500,6 +2500,45 @@ mod tests {
         assert!(!original.contains(r#""books"."id""#));
         assert_eq!(expanded, count("id"));
         assert_eq!(original, count("score"));
+    }
+
+    #[test]
+    fn empty_aggregate_filter_keeps_only_the_projected_parameters() {
+        let items = [SelectItem::Agg(AggSpec {
+            alias: "n".into(),
+            func: AggFunc::Count {
+                expr: ScalarExpr::Lit(SqlParam::Int(42)),
+                distinct: false,
+            },
+            default_val: None,
+            filter: Some(Box::new(FilterNode::AlwaysFalse)),
+        })];
+        let schema = test_schema(false);
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            for id in [1, 2] {
+                let filter = FilterNode::Atom {
+                    col_ref: ColRef::base("id"),
+                    lookup: Lookup::Exact(SqlParam::Int(id)),
+                };
+                let query = compile_aggregate_items_cached(
+                    &schema,
+                    &[],
+                    dialect,
+                    &items,
+                    &filter,
+                    false,
+                    true,
+                )
+                .unwrap_or_else(|| {
+                    compile_aggregate_items(&schema, &[], dialect, &items, &filter, false, true)
+                });
+                assert_eq!(
+                    query.sql,
+                    r#"SELECT %s AS "n" FROM "books" WHERE "books"."id" = %s LIMIT 1"#
+                );
+                assert_eq!(query.params, vec![SqlParam::Int(0), SqlParam::Int(id)]);
+            }
+        }
     }
 
     #[test]

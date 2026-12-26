@@ -4220,11 +4220,18 @@ pub(crate) mod py_bindings {
             Ok((next, combined_joins.rhs_remap, combined_joins.promoted_keys))
         }
 
-        fn is_known_empty(&self) -> bool {
+        #[pyo3(signature = (aggregate=false))]
+        fn is_known_empty(&self, aggregate: bool) -> bool {
             self.force_empty
                 || self.slice.is_empty()
                 || if self.filter.needs_simplify() {
-                    matches!(self.filter.clone().simplify(), FilterNode::AlwaysFalse)
+                    let filter = self.filter.clone();
+                    let simplified = if aggregate {
+                        filter.simplify_for_aggregate(None)
+                    } else {
+                        filter.simplify()
+                    };
+                    matches!(simplified, FilterNode::AlwaysFalse)
                 } else {
                     matches!(self.filter, FilterNode::AlwaysFalse)
                 }
@@ -4354,7 +4361,7 @@ pub(crate) mod py_bindings {
             self.has_qualify()
                 && self.qualify.needs_simplify()
                 && matches!(self.qualify.clone().simplify(), FilterNode::AlwaysTrue)
-                && !self.is_known_empty()
+                && !self.is_known_empty(false)
         }
 
         fn has_qualify(&self) -> bool {
@@ -4465,7 +4472,7 @@ pub(crate) mod py_bindings {
                     flags |= crate::coverage_ext::function_flags_in_filter(eo);
                 }
             }
-            if flags & crate::coverage_ext::FUNCTION_ANY_VALUE != 0 && self.is_known_empty() {
+            if flags & crate::coverage_ext::FUNCTION_ANY_VALUE != 0 && self.is_known_empty(false) {
                 flags &= !crate::coverage_ext::FUNCTION_ANY_VALUE;
             }
             flags |= crate::coverage_ext::function_flags_in_filter(&self.filter);
@@ -5418,7 +5425,7 @@ pub(crate) mod py_bindings {
         ) -> PyResult<(bool, String, Bound<'py, PyTuple>)> {
             let mut inner = self.compile_select_compiled(Dialect::Postgres);
             if inner.empty_result_set {
-                if elide_empty {
+                if elide_empty && (!self.filter.contains_subquery() || self.is_known_empty(true)) {
                     return compiled_to_py(py, inner, &self.opaque_values);
                 }
                 let (items, groups) = self.select_grouping(false);
@@ -5445,6 +5452,12 @@ pub(crate) mod py_bindings {
                 SelectItem::Col(_) => true,
             }) {
                 return Err(PyValueError::new_err("expected an aggregate"));
+            }
+            if outer.select_items.iter().any(|item| {
+                matches!(item, SelectItem::Agg(agg)
+                    if agg.default_val.is_none() && agg.has_empty_filter(Dialect::Postgres))
+            }) {
+                return Ok((true, String::new(), PyTuple::empty(py)));
             }
             let (mut sql, mut params, _) = crate::compiler::aggregate_projection(
                 &self.schema,
