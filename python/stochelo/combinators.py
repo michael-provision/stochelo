@@ -357,15 +357,19 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
         return False
     anns = getattr(qs, "_native_annotations", None)
     if qs._iterable_class is ModelIterable and anns and any(a.selected for a in anns.values()):
-        if plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False):
-            return False
         joins = getattr(qs, "_native_joins", {})
         for a in anns.values():
             if not a.selected:
                 continue
-            if a.is_agg or a.scalar is None or a.scalar.contains_window:
+            if a.is_agg and a.agg is not None:
+                if a.agg.bit_agg_name is not None:
+                    return False
+                item = ("agg", a.agg)
+            elif a.scalar is not None and not a.scalar.contains_window:
+                item = ("expr", (a.alias, a.scalar))
+            else:
                 return False
-            ok_item, _ = _combinator_item_kind(("expr", (a.alias, a.scalar)), schema, joins)
+            ok_item, _ = _combinator_item_kind(item, schema, joins)
             if not ok_item:
                 return False
     if plan.is_distinct():
@@ -1681,6 +1685,8 @@ def _clear_count_branch_ordering(qs: QuerySet, plan: NativeCombinatorPlan) -> bo
     while first._native_combinator_op is not None:
         first = first._native_combinator_branches[0]
     if first._native_plan.has_group_by():
+        if qs._fields is None:
+            return True
         for op, payload in reversed(qs._native_combinator_ops):
             if op != "order_by":
                 continue
@@ -1712,6 +1718,7 @@ def _compile_combinator_count(qs: QuerySet, plan: NativeCombinatorPlan, vendor: 
     if (
         qs._fields is not None
         and not qs._native_schema.has_unsupported_default_ordering
+        and not _can_extend_combined_ordering(qs)
         and _has_combinator_order_error(
             qs, vendor, clear_ordering=clear_branches or (not _DJANGO_61 and not plan.is_sliced())
         )

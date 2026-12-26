@@ -1413,6 +1413,57 @@ def test_combined_hidden_related_column(request, env, kind, monkeypatch):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_combined_model_aggregates(request, env, operation):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def query(alias, *, clear=True):
+        books = AwpBook.objects.using(alias)
+        if clear:
+            books = books.order_by()
+        branch = books.annotate(
+            total=Count("reviews"), best=Max("reviews__score"), amount=Sum("price")
+        )
+        subset = branch.filter(total__gt=0)
+        return getattr(branch, operation)(subset).order_by("-total", "pk")
+
+    def snapshot(rows):
+        return [(b.pk, b.total, b.best, b.amount) for b in rows]
+
+    expected = snapshot(query(stock))
+    projected = query(stock).values_list("pk", flat=True)
+    expected_count = projected.count()
+    expected_keys = list(projected)
+
+    def default_count(alias):
+        if env == "sqlite_env" and django.VERSION < (6, 1):
+            with pytest.raises(DatabaseError, match="ORDER BY"):
+                query(alias, clear=False).count()
+            return None
+        return query(alias, clear=False).count()
+
+    expected_default = default_count(stock)
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = query(unified)
+            assert await rows.acount() == len(expected)
+            assert await rows.aexists() == bool(expected)
+            assert snapshot(await stochelo.alist(rows)) == expected
+            ids = query(unified).values_list("pk", flat=True)
+            assert await ids.acount() == expected_count
+            assert await stochelo.alist(ids) == expected_keys
+            assert await query(unified, clear=False).acount() == expected_default
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert snapshot(query(unified)) == expected
+        assert default_count(unified) == expected_default
+        assert query(unified).values_list("pk", flat=True).count() == expected_count
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 @pytest.mark.parametrize("shape", ["slice", "distinct", "group"])
 def test_async_raw_aggregate_column_visibility(pg_env, shape):
     from django.db import ProgrammingError
