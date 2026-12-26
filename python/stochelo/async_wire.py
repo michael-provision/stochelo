@@ -22,7 +22,7 @@ import weakref
 from asgiref.sync import AsyncToSync, SyncToAsync, sync_to_async
 import django
 from django.conf import settings
-from django.core.exceptions import EmptyResultSet, FieldError, ValidationError
+from django.core.exceptions import EmptyResultSet, FieldDoesNotExist, FieldError, ValidationError
 from django.db import (
     DEFAULT_DB_ALIAS, DataError, IntegrityError, NotSupportedError, ProgrammingError, connections, models, router,
 )
@@ -4829,7 +4829,7 @@ def _preflight_async_prefetch_lookups(
                     return False, "prefetch_unsupported_model"
             is_leaf = idx == len(parts) - 1
             cur_to_attr = leaf_to_attr if is_leaf else None
-            if cur_to_attr is not None:
+            if cur_to_attr is not None and not _ACTIVE_ASYNC_TX.get():
                 try:
                     cur_model._meta.get_field(cur_to_attr)
                     return False, "prefetch_to_attr_conflict"
@@ -6079,12 +6079,43 @@ async def _run_async_prefetch_related(
             if cur_schema is None:
                 return False, "prefetch_unsupported_model"
 
-            if cur_to_attr is not None:
+            if cur_to_attr is not None and hasattr(cur_model, attr_name):
                 try:
-                    cur_model._meta.get_field(cur_to_attr)
-                    return False, "prefetch_to_attr_conflict"
-                except Exception:
+                    field = cur_model._meta.get_field(cur_to_attr)
+                except FieldDoesNotExist:
                     pass
+                else:
+                    if not target.in_transaction:
+                        return False, "prefetch_to_attr_conflict"
+                    if cur_to_attr == attr_name:
+                        if field.is_relation and all(field.is_cached(o) for o in cursor.instances):
+                            cursor.instances = []
+                            continue
+                        if getattr(field, "attname", None) != attr_name and field.concrete:
+                            if not await _load_async_prefetch_key(
+                                cursor.instances, field.attname, db_alias, target
+                            ):
+                                return False, "prefetch_deferred_source_attr"
+                        raise ValueError(
+                            f"to_attr={cur_to_attr} conflicts with a field on the {cur_model.__name__} model."
+                        )
+                    if not field.concrete or field.attname != cur_to_attr:
+                        return False, "prefetch_to_attr_conflict"
+                    if not await _load_async_prefetch_key(
+                        cursor.instances, cur_to_attr, db_alias, target
+                    ):
+                        return False, "prefetch_deferred_source_attr"
+                    reverse = get_reverse_rels_by_accessor(cur_schema).get(attr_name)
+                    if (reverse and not reverse.is_one_to_one) or (
+                        attr_name in get_m2m_rels_by_accessor(cur_schema)
+                    ):
+                        cursor.instances = []
+                        continue
+                    if HAS_FETCH_MODES and cursor.instances[0]._state.fetch_mode is models.FETCH_RAISE:
+                        for obj in cursor.instances:
+                            getattr(obj, attr_name)
+                    cur_to_attr = None
+                    cur_custom_qs = None
 
             edge_key = (cur_model, attr_name)
             task: dict[str, Any] | None = None
