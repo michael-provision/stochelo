@@ -622,6 +622,65 @@ def test_exec_plan_aggregate_parity_sqlite_unified(sqlite_unified_alias):
     _assert_agg_parity(sqlite_unified_alias, data)
 
 
+@pytest.mark.parametrize("mode", ["sync", "async", "async_tx"])
+@pytest.mark.parametrize(
+    "factor,expected",
+    [
+        ("9223372036854775808::numeric", 2**63),
+        ("(-9223372036854775809.75)::numeric", -(2**63) - 1),
+        ("1e60::numeric", 10**60),
+        ("9.1e20::float8", int(9.1e20)),
+    ],
+)
+def test_pg_large_integer_aggregate_executes_once(pg_unified_alias, mode, factor, expected):
+    from asgiref.sync import async_to_sync
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_unified_alias
+    _reset_and_seed(alias)
+    expr = RawSQL(
+        f"nextval('w12_aggregate_calls') * {factor}",
+        [],
+        output_field=models.BigIntegerField(),
+    )
+
+    async def read():
+        if mode == "async_tx":
+            async with stochelo.aatomic(using=alias):
+                return await qs.aaggregate(total=Sum(expr))
+        return await qs.aaggregate(total=Sum(expr))
+
+    with connections[alias].cursor() as cur:
+        cur.execute("CREATE SEQUENCE w12_aggregate_calls")
+        try:
+            with stochelo.patch_django(), stochelo.direct_driver():
+                qs = W12LedgerEntry.objects.using(alias).filter(code="E-001")
+                result = qs.aggregate(total=Sum(expr)) if mode == "sync" else async_to_sync(read)()
+                assert type(result["total"]) is int
+                assert result == {"total": expected}
+            cur.execute("SELECT last_value, is_called FROM w12_aggregate_calls")
+            assert cur.fetchone() == (1, True)
+        finally:
+            cur.execute("DROP SEQUENCE w12_aggregate_calls")
+
+
+def test_pg_bigint_sum_beyond_i64_in_async_transaction(pg_unified_alias):
+    from asgiref.sync import async_to_sync
+
+    alias = pg_unified_alias
+    _reset_and_seed(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            qs = W12LedgerEntry.objects.using(alias)
+            return await qs.aaggregate(total=Sum(Value(2**62, output_field=models.BigIntegerField())))
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        result = async_to_sync(read)()
+    assert type(result["total"]) is int
+    assert result["total"] == 2**64
+
+
 def test_exec_plan_aggregate_parity_and_savepoints_pg18(pg_unified_alias):
     alias = pg_unified_alias
     data = _reset_and_seed(alias)
