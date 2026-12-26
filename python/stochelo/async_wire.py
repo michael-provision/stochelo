@@ -238,7 +238,7 @@ from stochelo.upserts import (
     prepare_bulk_create_groups,
     prepare_bulk_create_returning_group,
     prepare_save_insert,
-    requires_relation_assignment,
+    requires_model_init,
     try_fast_create_instance_and_params,
 )
 from stochelo.wire import (
@@ -8135,7 +8135,7 @@ async def _async_create_on_target(
             % ", ".join(reverse_o2o_fields)
         )
 
-    if requires_relation_assignment(schema, kwargs, db_alias):
+    if requires_model_init(schema, kwargs, db_alias):
         return await _async_create_from_model(target, db_alias, cls(**kwargs))
 
     fast_res = try_fast_create_instance_and_params(

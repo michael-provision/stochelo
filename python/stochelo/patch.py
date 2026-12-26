@@ -271,7 +271,7 @@ from stochelo.upserts import (
     needs_bulk_returning_plan,
     prepare_bulk_create_groups,
     prepare_bulk_create_returning_group,
-    requires_relation_assignment,
+    requires_model_init,
     suppress_nested_fallback_telemetry,
     try_fast_create_instance_and_params,
     try_pg_copy_bulk_group,
@@ -8737,8 +8737,8 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
         with suppress_nested_fallback_telemetry():
             return _ORIG_METHODS["create"](self, **kwargs)
 
-    assign_relations = requires_relation_assignment(schema, kwargs, db_alias)
-    if assign_relations or not can_fast_direct_create(schema) or (
+    init_required = requires_model_init(schema, kwargs, db_alias)
+    if init_required or not can_fast_direct_create(schema) or (
         schema.file_fields and kwargs_has_uncommitted_file(schema, kwargs)
     ):
         reverse_one_to_one_fields = frozenset(kwargs).intersection(
@@ -8750,7 +8750,7 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
                 % ", ".join(reverse_one_to_one_fields)
             )
         obj = None
-        if not assign_relations and can_hydrate_model_natively(schema):
+        if not init_required and can_hydrate_model_natively(schema):
             fast_inst = try_fast_create_instance_and_params(
                 schema, kwargs, db_alias, conn, extract_params=False, adding=True
             )
