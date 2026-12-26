@@ -1780,6 +1780,39 @@ def test_combined_foreign_key_hidden_ordering(pg_env, monkeypatch):
 
 
 @pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_change_combined_projection_inside_transaction(pg_env, operation):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        rows = AwpBook.objects.using(alias).order_by().values("id", "publisher_id")
+        combined = getattr(rows, operation)(rows.filter(pages__gt=350)).order_by("id")
+        return (
+            combined.values("publisher_id", "id"),
+            combined.values_list("id", flat=True),
+            combined.values_list("publisher_id", "id", named=True)[1:3],
+        )
+
+    def results():
+        return [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+
+    expected = results()
+    assert expected[0][0] > 1
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, exists, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await qs.aexists() == exists
+                assert await qs.aaggregate(n=Count("*")) == {"n": count}
+                assert [item async for item in qs.aiterator(chunk_size=2)] == rows
+            names = await stochelo.alist(queries(unified)[-1])
+            assert names[0]._fields == ("publisher_id", "id")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
 def test_combined_select_related(pg_env, operation):
     stock, unified, _ = pg_env
 
