@@ -6721,6 +6721,8 @@ def _is_pg_field_column(expr: Any) -> bool:
 def _is_compilable_field_lookup(lookup: Any) -> bool:
     if not isinstance(lookup, Lookup):
         return False
+    if isinstance(lookup, In) and type(lookup.rhs) is models.ExpressionList:
+        return True
     if type(lookup) is Exact and type(lookup.lhs) is models.Exists and lookup.rhs is True:
         return any(_is_compilable_field_lookup(child) for child in lookup.lhs.query.where.leaves())
     if isinstance(lookup.lhs, (Extract, TruncDate, TruncTime)):

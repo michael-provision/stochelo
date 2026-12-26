@@ -1248,6 +1248,31 @@ def test_pg_sliced_distinct_exists_keeps_related_join(pg_seeded, distinct_fields
             cursor.execute("DROP VIEW stochelo_aobs_view")
 
 
+@pytest.mark.parametrize("negative", [False, True])
+def test_pg_async_membership_with_column_expressions(pg_seeded, negative):
+    alias = pg_seeded["uni"]
+    condition = {"title__in": [F("code"), F("group__name"), "Archived"]}
+    expected = ["item-2"] if negative else ["item-1", "item-3"]
+
+    async def update():
+        async with stochelo.aatomic(using=alias):
+            rows = AsyncObsItem.objects.using(alias)
+            assert await rows.filter(code="item-1").aupdate(title=F("code")) == 1
+            selected = rows.exclude(**condition) if negative else rows.filter(**condition)
+            assert [item.code async for item in selected] == expected
+            assert await selected.aupdate(score=42) == len(expected)
+            item, created = await rows.aupdate_or_create(
+                code="item-1", title__in=[F("code")], defaults={"active": False}
+            )
+            assert not created and not item.active
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(update())
+    saved = AsyncObsItem.objects.using(pg_seeded["std"])
+    assert list(saved.filter(score=42).values_list("code", flat=True)) == expected
+    assert not saved.get(code="item-1").active
+
+
 def test_pg_unmanaged_annotated_counts(pg_seeded):
     alias = pg_seeded["uni"]
 
