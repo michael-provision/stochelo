@@ -7,6 +7,7 @@ from decimal import Decimal
 from functools import lru_cache
 import getpass
 import json
+import math
 import os
 import re
 from typing import Any
@@ -502,6 +503,7 @@ class _PsycopgAdaptContext:
 
 def _needs_client_side_params(sql_str: str, params: Any, *, many: bool = False) -> bool:
     has_untyped = False
+    check_sign = "::" in sql_str or "-" in sql_str
     for row in params if many else (params,):
         values = row.values() if isinstance(row, Mapping) else row
         for value in values:
@@ -509,6 +511,12 @@ def _needs_client_side_params(sql_str: str, params: Any, *, many: bool = False) 
                 return True
             if value is None or type(value) is str:
                 has_untyped = True
+            elif check_sign and (
+                (isinstance(value, int) and value < 0)
+                or (type(value) is float and math.copysign(1.0, value) < 0)
+                or (type(value) is Decimal and value.is_signed())
+            ):
+                return True
     return (
         _needs_pg_client_side_binding(sql_str, has_untyped)
         or _MATCHES_PARAMS_BY_EXPRESSION_RE.search(sql_str) is not None
