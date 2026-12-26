@@ -766,6 +766,7 @@ class ScalarExprMeta:
     raw_sql_needs_cursor: bool = False
     trimmed_join: str | None = None
     is_empty_subquery: bool = False
+    is_uncorrelated_subquery: bool = False
 
     def requires_lookup_fallback(self, lookup_name: str) -> bool:
         return self.contains_window or (
@@ -2341,6 +2342,7 @@ def _rename_scalar_meta(
         has_frame_exclusion=sm.has_frame_exclusion,
         has_bounded_value_range=sm.has_bounded_value_range,
         is_literal=sm.is_literal,
+        is_uncorrelated_subquery=sm.is_uncorrelated_subquery,
         contains_agg=sm.contains_agg,
         ungrouped_col_refs=new_ungrouped,
         col_target_nullable=sm.col_target_nullable,
@@ -3174,7 +3176,7 @@ def _replay_inner_ops_with_outer(
                             else:
                                 if expr_meta.contains_window:
                                     return None, None, {}, {}, False, False, False, "has_annotations_or_expressions"
-                                if expr_meta.is_literal or (
+                                if expr_meta.is_literal or expr_meta.is_uncorrelated_subquery or (
                                     expr_meta.is_col and expr_meta.col_ref is None
                                 ):
                                     continue
@@ -3311,6 +3313,11 @@ _SUBQUERY_WIN_TLS = threading.local()
 
 def get_subquery_window_seq() -> int:
     return getattr(_SUBQUERY_WIN_TLS, "seq", 0)
+
+
+def _is_uncorrelated_subquery(expr: Subquery | QuerySet) -> bool:
+    qs = expr if isinstance(expr, QuerySet) else expr._native_subquery_qs
+    return not getattr(qs, "_native_has_outer_ref", False)
 
 
 def build_native_subquery_plan(
@@ -5611,6 +5618,7 @@ def build_native_scalar_expr(
             ScalarExprMeta(
                 native_expr=NativeExpr.subquery(sub_plan),
                 is_empty_subquery=is_empty,
+                is_uncorrelated_subquery=_is_uncorrelated_subquery(expr),
                 output_type=column.output_type,
                 value_kind=sub_kind,
                 is_col=False,
@@ -5636,6 +5644,7 @@ def build_native_scalar_expr(
         return (
             ScalarExprMeta(
                 native_expr=NativeExpr.exists(sub_plan),
+                is_uncorrelated_subquery=_is_uncorrelated_subquery(expr),
                 value_kind="bool",
                 is_col=False,
                 nullable=False,
