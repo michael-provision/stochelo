@@ -1374,7 +1374,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
             _, col_meta = self._session.fetch_server_cursor(
                 self.name, 0, use_tz=use_tz, tz=tz
             )
-            self._col_meta = col_meta
+            self._col_meta = col_meta if self._result_size is None else (col_meta or [])
         if self._description_cache is None and self._col_meta is not None:
             self._description_cache = [
                 Column(
