@@ -997,6 +997,42 @@ def test_refresh_keeps_generator_fields_on_fallback(pg_aliases, model, use_async
     assert obj.name == "stored"
 
 
+def test_async_inherited_join_locks_each_fetched_row(pg_aliases):
+    import psycopg
+
+    stock, unified = pg_aliases
+    _seed_mti_graph(stock)
+    params = connections[stock].get_connection_params()
+
+    def unlocked():
+        with psycopg.connect(**params) as conn:
+            rows = conn.execute(
+                "SELECT code FROM stochelo_w14_booking ORDER BY code FOR UPDATE SKIP LOCKED"
+            )
+            return [row[0] for row in rows]
+
+    async def verify():
+        rows = W14Booking.objects.using(unified)
+        async with stochelo.aatomic(using=unified):
+            selected = rows.exclude(diamond__city="other").order_by("code")
+            stream = selected.select_for_update(of=("self",)).aiterator(chunk_size=1)
+            try:
+                assert (await anext(stream)).code == "B1"
+                assert await asyncio.to_thread(unlocked) == ["B2", "B3"]
+                assert (await anext(stream)).code == "B2"
+                assert await asyncio.to_thread(unlocked) == ["B3"]
+            finally:
+                await stream.aclose()
+            assert await asyncio.to_thread(unlocked) == ["B3"]
+        assert await asyncio.to_thread(unlocked) == ["B1", "B2", "B3"]
+        async with stochelo.aatomic(using=unified):
+            assert await rows.filter(diamond__city="Leiden").select_for_update().aexists()
+            assert await asyncio.to_thread(unlocked) == ["B2", "B3"]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_async_reads_through_inherited_join(pg_aliases):
     stock, unified = pg_aliases
     _seed_mti_graph(stock)
