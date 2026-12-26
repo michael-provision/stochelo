@@ -879,19 +879,29 @@ def test_async_prefetch_scalar_keys(pg_aliases, field, value):
 
     class Child(models.Model):
         parent = models.ForeignKey(Parent, null=True, related_name="children", on_delete=models.CASCADE)
+        groups = models.ManyToManyField(Parent, related_name="members")
 
         class Meta:
             app_label = "contenttypes"
             db_table = f"stochelo_prefetch_child_{suffix}"
 
     async def read():
+        children = Child.objects.using(alias).order_by("pk").prefetch_related("parent")
+        linked, unlinked = await stochelo.alist(children)
+        assert linked.parent.pk == value
+        assert unlinked.parent is None
+        selected = models.Prefetch(
+            "members", queryset=Child.objects.using(alias).order_by("pk")[:1], to_attr="first_members"
+        )
+        parents = Parent.objects.using(alias).prefetch_related("children", "members", selected)
+        (parent,) = await stochelo.alist(parents)
+        assert list(parent.children.all()) == [linked]
+        assert list(parent.members.all()) == [unlinked]
+        assert parent.first_members == [unlinked]
+
+    async def native():
         async with stochelo.aatomic(using=alias):
-            children = Child.objects.using(alias).order_by("pk").prefetch_related("parent")
-            linked, unlinked = await stochelo.alist(children)
-            assert linked.parent.pk == value
-            assert unlinked.parent is None
-            parent = await Parent.objects.using(alias).prefetch_related("children").aget()
-            assert list(parent.children.all()) == [linked]
+            await read()
 
     conn = connections[alias]
     with conn.schema_editor() as editor:
@@ -900,8 +910,12 @@ def test_async_prefetch_scalar_keys(pg_aliases, field, value):
     try:
         parent = Parent.objects.using(alias).create(pk=value)
         Child.objects.using(alias).create(parent=parent)
-        Child.objects.using(alias).create(parent=None)
-        asyncio.run(read())
+        member = Child.objects.using(alias).create(parent=None)
+        member.groups.add(parent)
+        assert list(parent.members.all()) == [member]
+        asyncio.run(native())
+        with transaction.atomic(using=alias):
+            async_to_sync(read)()
     finally:
         with conn.schema_editor() as editor:
             editor.delete_model(Child)

@@ -5028,6 +5028,7 @@ def _preflight_async_prefetch_lookups(
                     c_plan = getattr(custom_qs, "_native_plan", None)
                     if c_plan is None or (
                         (c_plan.is_sliced() or c_plan.has_distinct_on() or c_plan.has_qualify())
+                        and not target.in_transaction
                         and not _ACTIVE_ASYNC_TX.get()
                         and not any(_has_sync_transaction(_get_same_thread_sync_conn(db)) for db in connections)
                     ):
@@ -5573,7 +5574,7 @@ async def _prepare_async_prefetch_m2m_task(
         return False, None, "unsupported_default_ordering"
 
     src_spec = cur_schema.fields_by_column.get(m2m.source_col)
-    if src_spec is None or not _is_supported_pk_spec(src_spec):
+    if src_spec is None or not _is_supported_model_prefetch_key(src_spec):
         return False, None, "prefetch_unsupported_key"
     target_pk_spec = target_schema.fields_by_column.get(m2m.target_pk_col)
     if target_pk_spec is None:
@@ -5705,6 +5706,7 @@ async def _prepare_async_prefetch_m2m_task(
             "query": related.query,
             "get_key": get_key,
             "get_parent_key": get_parent_key,
+            "binary_key": src_spec.is_binary,
         }
     elif unique_keys:
         in_filter = NativeFilter.atom(m2m.through_from_col, "in", prepped_keys, through_join_key)
@@ -5905,6 +5907,8 @@ async def _exec_async_prefetch_db_task(
             )
             if not ok or rows is None:
                 return None
+            if spec["binary_key"]:
+                return rows, [bytes(spec["get_key"](obj)[0].obj) for obj in rows]
             parent_keys = {
                 spec["get_parent_key"](parent): getattr(parent, task["m2m"].source_attname)
                 for parent in task["uncached"]
