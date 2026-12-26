@@ -2537,6 +2537,38 @@ def test_async_prefetch_field_destinations(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("project", [False, True])
+def test_grouped_exists_keeps_selected_scalar_expressions(request, env, project):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def groups(alias):
+        publishers = AwpPublisher.objects.using(alias).order_by("pk")
+        rows = publishers.annotate(n=Count("books")).annotate(key=-Random())
+        if project:
+            return rows.values("pk", "n", "key")
+        return rows
+
+    expected = len(list(groups(stock)))
+    assert expected == 6
+    assert groups(stock)[3:].exists()
+    assert groups(stock).values("n")[3:].exists() is project
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert await groups(unified)[3:].aexists()
+            assert not await groups(unified)[expected:].aexists()
+            assert await groups(unified).values("n")[3:].aexists() is project
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert groups(unified).count() == expected
+        assert groups(unified)[3:].exists()
+        assert not groups(unified)[expected:].exists()
+        assert groups(unified).values("n")[3:].exists() is project
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_grouped_subquery_ordering_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
