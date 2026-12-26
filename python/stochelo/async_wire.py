@@ -8167,7 +8167,8 @@ def _compile_update_statement(
         for value in values.values()
     ):
         return None
-    query = _build_django_query_from_native(qs).chain(UpdateQuery)
+    source = _materialized_window_query(qs)
+    query = (source if source is not None else _build_django_query_from_native(qs)).chain(UpdateQuery)
     if django.VERSION >= (6, 1) and query.distinct_fields:
         raise TypeError("Cannot call update() after .distinct(*fields).")
     query.add_update_values(values)
@@ -8179,8 +8180,14 @@ def _compile_update_statement(
         if getattr(annotation, "contains_aggregate", False):
             raise FieldError(f"Cannot update when ordering by an aggregate: {annotation}")
     query.clear_select_clause()
+    conn = target.conn
+    if query.select_for_update:
+        from copy import copy
+
+        conn = copy(conn)
+        conn.get_autocommit = lambda: False
     try:
-        sql_str, params = query.get_compiler(connection=target.conn).as_sql()
+        sql_str, params = query.get_compiler(connection=conn).as_sql()
     except EmptyResultSet:
         return "", ()
     except Exception as exc:
@@ -8222,18 +8229,23 @@ async def patched_aupdate_impl(
     self = _prepare_async_queryset(self, "update", for_write=True)
     plan = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
+    window_query = None
     if plan is None or schema is None or has_non_shadow_query(self):
-        _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
-        return await orig_aupdate(self, **kwargs)
+        window_query = _materialized_window_query(self)
+        schema = get_native_schema(self.model) if window_query is not None else None
+        if window_query is None or schema is None or schema.is_composite_pk:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
+            return await orig_aupdate(self, **kwargs)
 
-    if plan.is_sliced():
+    sliced = window_query.is_sliced if window_query is not None else plan.is_sliced()
+    if sliced:
         raise TypeError("Cannot update a query once a slice has been taken.")
 
     if django.VERSION >= (6, 1) and getattr(self, "_native_distinct_fields", ()):
         raise TypeError("Cannot call update() after .distinct(*fields).")
     validate_update_fields(schema, kwargs)
     update_annotations = getattr(self, "_native_annotations", {})
-    has_blocking_annotations = bool(
+    has_blocking_annotations = window_query is not None or bool(
         update_annotations
         and any(
             ann.is_agg
@@ -8277,7 +8289,7 @@ async def patched_aupdate_impl(
         source._result_cache = None
         return result
 
-    if plan.is_distinct() or plan.has_distinct_on() or plan.has_group_by() or has_blocking_annotations:
+    if has_blocking_annotations or plan.is_distinct() or plan.has_distinct_on() or plan.has_group_by():
         return await compiled_update("unsupported_update_plan")
 
     assign_subquery_dbs: set[str] = set()
@@ -9263,7 +9275,7 @@ def _bulk_update_expression_statements(
             keys = [prepare_scalar(schema.pk_spec, obj.pk) for obj in batch]
         query = qs.filter(pk__in=keys)
         plan = getattr(query, "_native_plan", None)
-        if plan is None:
+        if plan is None and not (use_compiler and _materialized_window_query(query) is not None):
             return None
         updates = {}
         for spec in specs:
@@ -9359,16 +9371,17 @@ async def patched_abulk_update_impl(
     if schema is None or schema.is_mti:
         return await _fb("model_inheritance_or_proxy")
 
+    window_query = _materialized_window_query(self)
     if (
-        plan is None
-        or has_non_shadow_query(self)
+        ((plan is None or has_non_shadow_query(self)) and window_query is None)
         or getattr(self, "_native_combinator_plan", None) is not None
         or getattr(self, "_deferred_filter", None) is not None
         or getattr(self, "_native_has_outer_ref", False)
     ):
         return await _fb("direct_query_access")
     use_compiler = bool(
-        self._native_filtered_relations
+        window_query is not None
+        or self._native_filtered_relations
         or plan.has_group_by()
         or plan.is_sliced()
         or plan.is_distinct()

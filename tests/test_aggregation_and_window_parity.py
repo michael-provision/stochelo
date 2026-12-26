@@ -1835,6 +1835,73 @@ def test_grouped_projection_inside_transaction(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("bulk", [False, True])
+def test_ranked_update_inside_transaction(pg_env, bulk):
+    stock, unified, _ = pg_env
+
+    def ranked(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .annotate(n=Count("reviews"))
+            .annotate(pos=Window(RowNumber(), order_by=[F("n").desc(), F("pk").asc()]))
+            .filter(pos__lte=2)
+        )
+
+    def result(alias):
+        return AwpBook.objects.using(alias).order_by("pk").values_list("pk", "bonus")
+
+    before = list(result(stock))
+    books = list(AwpBook.objects.using(stock).order_by("pk"))
+    for book in books:
+        book.bonus = book.pages + 2
+    with transaction.atomic(using=stock):
+        rows = ranked(stock)
+        if bulk:
+            expected = rows.bulk_update(books, ["bonus"], batch_size=3)
+        else:
+            expected = rows.update(bonus=F("pages") + 2)
+        after = list(result(stock))
+        transaction.set_rollback(True, using=stock)
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                rows = ranked(unified)
+                if bulk:
+                    count = await rows.abulk_update(books, ["bonus"], batch_size=3)
+                else:
+                    assert await stochelo.alist(rows)
+                    count = await rows.aupdate(bonus=F("pages") + 2)
+                    assert rows._result_cache is None
+                assert count == expected
+                assert await stochelo.alist(result(unified)) == after
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert list(result(stock)) == before
+
+
+def test_ranked_update_preserves_postgres_lock_error(pg_env):
+    _, unified, _ = pg_env
+
+    async def verify():
+        with pytest.raises(NotSupportedError) as caught:
+            async with stochelo.aatomic(using=unified):
+                await (
+                    AwpBook.objects.using(unified)
+                    .annotate(n=Count("reviews"))
+                    .annotate(pos=Window(RowNumber(), order_by=F("n").desc()))
+                    .filter(pos=1)
+                    .select_for_update()
+                    .aupdate(bonus=1)
+                )
+        assert caught.value.__cause__.sqlstate == "0A000"
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_window_delete_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
