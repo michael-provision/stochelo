@@ -2011,6 +2011,53 @@ def test_combined_joined_ordering(pg_env, operation):
         asyncio.run(verify())
 
 
+def test_ungrouped_aggregate_projection(pg_env):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        totals = books.annotate(n=Count("reviews")).values("n").annotate(high=Max("price"))
+        return (
+            totals.order_by("n"),
+            totals.filter(n__gt=0).values_list("high", "n", named=True),
+            totals.values_list("high", flat=True),
+            totals.values("n").distinct(),
+            totals.values().order_by("pk"),
+            totals[1:],
+            totals.none(),
+        )
+
+    def results():
+        return [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+
+    expected = results()
+    with transaction.atomic(using=stock):
+        AwpBook.objects.using(stock).update(price=Decimal("99.25"))
+        pending = results()
+        transaction.set_rollback(True, using=stock)
+    assert expected[0] != pending[0]
+
+    async def compare(reference):
+        for qs, (count, exists, rows) in zip(queries(unified), reference, strict=True):
+            assert await qs.acount() == count
+            assert await qs.aexists() == exists
+            assert await stochelo.alist(qs) == rows
+            assert [row async for row in qs.aiterator(chunk_size=1)] == rows
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            await compare(expected)
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    await AwpBook.objects.using(unified).aupdate(price=Decimal("99.25"))
+                    await compare(pending)
+                    raise RuntimeError("undo")
+            await compare(expected)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_async_aggregate_alias_errors(pg_env):
     stock, unified, _ = pg_env
     failures = (

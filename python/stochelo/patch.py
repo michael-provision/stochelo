@@ -3230,7 +3230,7 @@ def _apply_native_annotate(
                         seen_cols.add(u_ref)
                         group_terms.append(("col", u_ref))
             if not group_terms:
-                return _fallback("has_annotations_or_expressions")
+                return _fallback("ungrouped_aggregate")
             if (
                 was_agg
                 and not select
@@ -4087,10 +4087,13 @@ def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.
 
 
 def _django_aggregate_query(qs: QuerySet, expressions: dict[str, Any]) -> sql.Query:
+    return _aggregate_query(_build_django_query_from_native(qs), expressions)
+
+
+def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query:
     from django.db.models.expressions import Ref
     from django.db.models.sql.subqueries import AggregateQuery
 
-    inner = _build_django_query_from_native(qs)
     mask = inner.annotation_select_mask
     replacements = {}
     referenced_subquery = False
@@ -4149,7 +4152,7 @@ def _django_aggregate_query(qs: QuerySet, expressions: dict[str, Any]) -> sql.Qu
                     selected.update(expr.get_refs())
             inner.set_annotation_mask(selected)
 
-    outer = AggregateQuery(qs.model, inner)
+    outer = AggregateQuery(inner.model, inner)
     refs = {}
     for name, expr in aggregates.items():
         for column in inner._gen_cols([expr], resolve_refs=False):
