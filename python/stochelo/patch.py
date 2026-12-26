@@ -4062,6 +4062,21 @@ def _aggregate_subquery_plan(
     return plan if plan.is_sliced() else plan.with_order_by([])
 
 
+def _async_aggregate_expressions(
+    qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    args, kwargs = materialize_annotate_args_kwargs(args, kwargs)
+    qs._validate_values_are_expressions((*args, *kwargs.values()), method_name="aggregate")
+    agg_kwargs = dict(kwargs)
+    for arg in args:
+        try:
+            alias = arg.default_alias
+        except (AttributeError, TypeError):
+            raise TypeError("Complex aggregates require an alias")
+        agg_kwargs[alias] = arg
+    return agg_kwargs
+
+
 def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.Query | None:
     from django.db.models.expressions import CombinedExpression, RawSQL
 
@@ -4083,6 +4098,8 @@ def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.
 
     if not all(can_compile(expr) for expr in expressions.values()):
         return None
+    if qs._native_plan is None:
+        return _aggregate_query(qs._query.clone(), expressions)
     return _django_aggregate_query(qs, expressions)
 
 
@@ -4247,15 +4264,7 @@ def prepare_aggregate_for_async(
                 None,
             )
 
-    args, kwargs = materialize_annotate_args_kwargs(args, kwargs)
-    qs._validate_values_are_expressions((*args, *kwargs.values()), method_name="aggregate")
-    agg_kwargs = dict(kwargs)
-    for arg in args:
-        try:
-            alias = arg.default_alias
-        except (AttributeError, TypeError):
-            raise TypeError("Complex aggregates require an alias")
-        agg_kwargs[alias] = arg
+    agg_kwargs = _async_aggregate_expressions(qs, args, kwargs)
 
     if _aggregate_alias_conflict(all_annotations, agg_kwargs):
         return _compiled_async_aggregate(qs, agg_kwargs)

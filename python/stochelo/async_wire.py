@@ -7893,6 +7893,19 @@ async def patched_aaggregate_impl(
         return await orig_aaggregate(self, *args, **kwargs)
 
     self = _prepare_async_queryset(self, "aggregate")
+    if getattr(self, "_native_plan", None) is None:
+        target = await _ungrouped_aggregate_target(self)
+        if target is not None:
+            from stochelo.patch import _async_aggregate_expressions, _compiled_async_aggregate
+
+            expressions = _async_aggregate_expressions(self, args, kwargs)
+            if not expressions:
+                return {}
+            query = _compiled_async_aggregate(self, expressions)
+            if query is not None:
+                return await _execute_compiled_aggregate(target, query)
+            _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_aggregate")
+            return await orig_aaggregate(self, *args, **kwargs)
     target, reason = await _resolve_async_pg_target(self)
     if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")

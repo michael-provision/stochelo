@@ -2058,6 +2058,42 @@ def test_ungrouped_aggregate_projection(pg_env):
         asyncio.run(verify())
 
 
+def test_aggregate_over_ungrouped_annotations(pg_env):
+    stock, unified, _ = pg_env
+
+    def totals(alias):
+        return (
+            AwpBook.objects.using(alias).order_by()
+            .annotate(n=Count("reviews")).values("n").annotate(high=Max("price"))
+        )
+
+    def expressions():
+        return {"total": Sum("n"), "peak": Max("high"), "rows": Count("*")}
+
+    expected = totals(stock).aggregate(**expressions())
+    empty = totals(stock).none().aggregate(**expressions())
+    sliced = totals(stock)[:1].aggregate(Count("n"))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            qs = totals(unified)
+            assert await qs.aaggregate(**expressions()) == expected
+            assert await qs.none().aaggregate(**expressions()) == empty
+            assert await qs[:1].aaggregate(Count("n")) == sliced
+            assert await qs.aaggregate() == {}
+            with pytest.raises(TypeError, match="Complex aggregates require an alias"):
+                await qs.aaggregate(Count("*"))
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    await AwpBook.objects.using(unified).aupdate(price=Decimal("99.25"))
+                    assert await qs.aaggregate(peak=Max("high")) == {"peak": Decimal("99.25")}
+                    raise RuntimeError("undo")
+            assert await qs.aaggregate(**expressions()) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_async_aggregate_alias_errors(pg_env):
     stock, unified, _ = pg_env
     failures = (
