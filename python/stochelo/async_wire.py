@@ -8261,7 +8261,9 @@ async def patched_ain_bulk_impl(
                 _ASYNC_WIRE_TELEMETRY.record_fallback("fk_object_in_bulk_key")
                 return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
-    if load_key and deferred and deferred[0]:
+    deferred_key = load_key and bool(deferred and deferred[0])
+    combined_key = deferred_key and retained is not None and bool(retained.combinator)
+    if deferred_key and not combined_key:
         ok_def, base_specs, _ = resolve_deferred_projection(
             schema,
             deferred,
@@ -8276,9 +8278,7 @@ async def patched_ain_bulk_impl(
             _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
             return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
         if field_spec is not None and not any(s.attname == field_spec.attname for s in base_specs):
-            if (field_spec.is_foreign_key and field_name != field_spec.attname) or (
-                retained is not None and retained.combinator
-            ):
+            if field_spec.is_foreign_key and field_name != field_spec.attname:
                 _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
                 return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
             names, is_defer = deferred
@@ -8327,6 +8327,13 @@ async def patched_ain_bulk_impl(
             return {get_key(obj): get_obj(obj) for obj in rows}
         if relation is not None:
             await _load_in_bulk_relations(rows, relation, relation_target)
+        elif combined_key and field_spec is not None:
+            target, _ = await _resolve_async_pg_target(self)
+            if target is None or not await _load_async_prefetch_key(
+                rows, field_spec.attname, {target.conn.alias: target}
+            ):
+                _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
+                return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
         return {getattr(obj, field_name): obj for obj in rows}
     return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 

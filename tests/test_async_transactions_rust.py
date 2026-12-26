@@ -680,6 +680,31 @@ def test_async_subquery_reads_pending_expression_filter(pg_aliases, operation):
     assert accounts.get(amount=10).code == expected
 
 
+@pytest.mark.parametrize(
+    "operation, expected",
+    [("union", ["a", "b", "c"]), ("intersection", ["b"]), ("difference", ["a"])],
+)
+def test_async_combined_bulk_loads_missing_keys(pg_aliases, operation, expected):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for balance, code in enumerate(("a", "b", "c")):
+                await accounts.acreate(code=code, balance=balance, created_at=_base_dt())
+            rows = accounts.only("balance")
+            left = rows.filter(balance__lte=1)
+            right = rows.filter(balance__gte=1)
+            combined = getattr(left, operation)(right).order_by("balance")
+            indexed = await combined.ain_bulk(field_name="code")
+            assert list(indexed) == expected
+            for code, row in indexed.items():
+                assert code == row.code
+                assert "note" in row.get_deferred_fields()
+
+    asyncio.run(read())
+
+
 def test_aatomic_commit_persists_all_async_writes_zero_fallbacks(pg_aliases):
     alias = pg_aliases["uni"]
 
