@@ -5843,7 +5843,7 @@ def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[M
         all_targets, m2m_pair_src, m2m_key_col = raw_result
 
     if all_targets and HAS_FETCH_MODES:
-        m2m_spec = task.get("m2m_spec")
+        m2m_spec = task.get("m2m_exec_spec")
         rel_h = m2m_spec.get("rel_payload_hydrate") if isinstance(m2m_spec, dict) else None
         apply_fetch_mode_to_models(
             all_targets,
