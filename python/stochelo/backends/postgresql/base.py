@@ -21,7 +21,7 @@ from psycopg.adapt import AdaptersMap, PyFormat, Transformer
 from psycopg.pq import ExecStatus, Format
 from psycopg.rows import tuple_row
 from psycopg.types.array import ListDumper
-from psycopg.types.datetime import TimestamptzLoader
+from psycopg.types.datetime import DateLoader, IntervalLoader, TimestampLoader, TimestamptzLoader
 from psycopg.types.json import Json, Jsonb
 from psycopg.types.numeric import Int2, Int4, Int8, IntNumeric
 from django.conf import settings
@@ -469,11 +469,23 @@ class _DatetimeListDumper(ListDumper):
         return sample
 
 
-class _PsycopgAdaptContext:
-    connection = None
+class _PgTextParameters:
+    def __init__(self, session: RustPgSession) -> None:
+        self._session = session
 
-    def __init__(self, adapters: AdaptersMap) -> None:
+    def parameter_status(self, name: bytes) -> bytes | None:
+        value = self._session.parameter_status(name.decode())
+        return value.encode() if value is not None else None
+
+
+class _PsycopgAdaptContext:
+    def __init__(self, adapters: AdaptersMap, session: RustPgSession | None = None) -> None:
         self.adapters = adapters
+        self.pgconn = _PgTextParameters(session) if session is not None else None
+
+    @property
+    def connection(self):
+        return self if self.pgconn is not None else None
 
 
 def _needs_client_side_params(sql_str: str, params: Any, *, many: bool = False) -> bool:
@@ -1563,6 +1575,21 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         self.close()
 
 
+def _build_temporal_loader(loader, session, context, setting):
+    class TemporalLoader(psycopg.adapt.Loader):
+        _decoder = None
+        _style = None
+
+        def load(self, data):
+            style = session.parameter_status(setting)
+            if self._decoder is None or style != self._style:
+                self._decoder = loader(self.oid, context)
+                self._style = style
+            return self._decoder.load(data)
+
+    return TemporalLoader
+
+
 def _build_timestamptz_loader(wrapper: "DatabaseWrapper") -> type[TimestamptzLoader]:
     class WrapperTimestamptzLoader(TimestamptzLoader):
         def load(self, data: Any) -> datetime.datetime:
@@ -1625,7 +1652,23 @@ class _RustPgDbapiConnection:
     def load_text(self, type_oid: int, value: str) -> Any:
         if self._text_transformer is None:
             adapters = AdaptersMap(self.adapters)
-            adapters.register_loader("timestamptz", _build_timestamptz_loader(self._wrapper))
+            context = _PsycopgAdaptContext(self.adapters, self._session)
+            for name, loader in (
+                ("date", DateLoader),
+                ("timestamp", TimestampLoader),
+                ("timestamptz", _build_timestamptz_loader(self._wrapper)),
+                ("interval", IntervalLoader),
+            ):
+                oid = adapters.types[name].oid
+                if (
+                    name != "timestamptz"
+                    and adapters.get_loader(oid, Format.TEXT) is not psycopg.adapters.get_loader(oid, Format.TEXT)
+                ):
+                    continue
+                setting = "IntervalStyle" if name == "interval" else "DateStyle"
+                adapters.register_loader(
+                    oid, _build_temporal_loader(loader, self._session, context, setting)
+                )
             self._text_transformer = Transformer(_PsycopgAdaptContext(adapters))
         return self._text_transformer.get_loader(type_oid, Format.TEXT).load(value.encode())
 

@@ -413,6 +413,65 @@ def test_pg_parameter_status_follows_transaction_scope(pg_pair):
     assert read(unified) == expected
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+def test_pg_temporal_loaders_follow_session_changes(pg_pair, threshold):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["prepare_threshold"] = threshold
+            with conn.cursor() as cur:
+                cur.execute("SET DateStyle TO 'SQL, MDY'")
+                cur.execute("SET IntervalStyle TO postgres")
+
+                def read_date():
+                    cur.execute(
+                        "SELECT pg_typeof(1), date '2025-09-03', "
+                        "ARRAY[timestamp '2025-09-03 11:16:54.414124', NULL]"
+                    )
+                    return cur.fetchone()
+
+                first = read_date()
+                cur.execute("BEGIN")
+                cur.execute("SET LOCAL DateStyle TO 'SQL, DMY'")
+                second = read_date()
+                cur.execute("SET LOCAL IntervalStyle TO iso_8601")
+                for query in (
+                    "SELECT pg_typeof(1), interval '2 days'",
+                    "SELECT ARRAY[interval '2 days', NULL]",
+                    "SELECT timestamptz '2025-09-03 11:16:54+00'",
+                ):
+                    with pytest.raises(NotImplementedError):
+                        cur.execute(query)
+                        cur.fetchone()
+                cur.execute("ROLLBACK")
+                after = read_date()
+                cur.execute("SELECT pg_typeof(1), interval '2 days'")
+                return first, second, after, cur.fetchone()
+
+    expected = read(stock)
+    assert expected[0] == expected[1] == expected[2]
+    assert expected[0][1] == datetime.date(2025, 9, 3)
+    assert expected[3][1] == datetime.timedelta(days=2)
+    assert read(unified) == expected
+
+
+def test_pg_text_results_load_intervals_with_session_settings(pg_pair):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["prepare_threshold"] = 0
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_typeof(1), interval '-1 mon 02:55:13.456789', "
+                    "ARRAY[interval '-3 days', NULL]"
+                )
+                return cur.fetchone()
+
+    assert read(unified) == read(stock)
+
+
 @pytest.mark.parametrize("params", [None, (), {}])
 @pytest.mark.parametrize("server_binding, threshold", [(True, 0), (True, None), (True, 2), (False, 0)])
 def test_pg_batch_respects_server_preparation_before_writing(pg_pair, params, server_binding, threshold):
