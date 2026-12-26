@@ -1845,7 +1845,7 @@ def _execute_wrapper_cursor(
     from psycopg.adapt import Transformer
     from psycopg.pq import Format
     from stochelo.backends.postgresql.base import (
-        Column, _resolve_pg_type_display, _resolve_wrapper_tz, _server_params,
+        Column, _render_pg_composable, _resolve_pg_type_display, _resolve_wrapper_tz, _server_params,
         _text_transformer, _uses_server_side_binding,
     )
 
@@ -1868,7 +1868,7 @@ def _execute_wrapper_cursor(
     else:
         template = get_adapters_template(settings.USE_TZ, obs_conn.timezone)
         if isinstance(sql, psycopg.sql.Composable):
-            sql = sql.as_string(template)
+            sql = _render_pg_composable(sql, template)
         elif isinstance(sql, bytes):
             sql = sql.decode()
 
