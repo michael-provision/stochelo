@@ -1485,6 +1485,35 @@ def test_async_raw_aggregate_column_visibility(pg_env, shape):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_project_after_combined_annotation_sort(pg_env, operation):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by().annotate(rank=F("pages") + 1)
+        rows = getattr(books, operation)(books.filter(pages__gte=350))
+        ordered = rows.order_by("-rank", "pk")
+        return (
+            ordered.values("title", "pk"),
+            ordered.values_list("pk", flat=True)[:2],
+            rows.order_by(F("rank").desc(), "pk").values_list("title", "pk"),
+            ordered.values_list("pk", flat=True).order_by("pk"),
+        )
+
+    expected = [(q.count(), q.exists(), list(q)) for q in queries(stock)]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for rows, (count, exists, result) in zip(queries(unified), expected, strict=True):
+                assert await rows.acount() == count
+                assert await rows.aexists() == exists
+                assert await stochelo.alist(rows) == result
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [(q.count(), q.exists(), list(q)) for q in queries(unified)] == expected
+        asyncio.run(verify())
+
+
 @pytest.mark.parametrize("shape", ["slice", "distinct", "group", "values", "empty"])
 def test_async_joined_aggregate_subquery(pg_env, shape):
     stock, unified, _ = pg_env
