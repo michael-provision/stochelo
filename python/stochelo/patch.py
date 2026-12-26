@@ -10477,6 +10477,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
         or plan.has_group_by()
         or self._native_annotations
         or self._native_has_outer_ref
+        or (self._native_raw_sqls and _references_joined_table(self))
     ):
         if not _is_nested_fallback():
             record_fallback_execution(
@@ -10585,6 +10586,7 @@ def _patched_raw_delete(self: QuerySet, using: str) -> int | None:
         or plan.has_group_by()
         or self._native_annotations
         or self._native_has_outer_ref
+        or (self._native_raw_sqls and _references_joined_table(self))
     ):
         return _ORIG_METHODS["_raw_delete"](self, using)
 

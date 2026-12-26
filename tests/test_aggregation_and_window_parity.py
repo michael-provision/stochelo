@@ -1979,6 +1979,71 @@ def test_raw_sql_joined_filter_get(request, env):
             asyncio.run(verify())
 
 
+def _books_with_publisher_offset(alias):
+    from django.db.models.expressions import RawSQL
+
+    return AwpBook.objects.using(alias).filter(
+        RawSQL(
+            '"stochelo_awp_publisher"."base_offset" < %s',
+            [15],
+            output_field=models.BooleanField(),
+        ),
+        publisher__base_offset__gt=0,
+    )
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_joined_raw_sql_delete(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def delete(alias):
+        with transaction.atomic(using=alias):
+            result = _books_with_publisher_offset(alias).delete()
+            remaining = AwpBook.objects.using(alias).count()
+            transaction.set_rollback(True, using=alias)
+        return result, remaining
+
+    expected = delete(stock)
+    assert expected[0][0] == 6
+    assert expected[1] == 2
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    assert await _books_with_publisher_offset(unified).adelete() == expected[0]
+                    assert await AwpBook.objects.using(unified).acount() == expected[1]
+                    raise RuntimeError("undo")
+            assert await _books_with_publisher_offset(unified).acount() == 3
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert delete(unified) == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+def test_joined_raw_sql_async_upsert(pg_env):
+    _, unified, data = pg_env
+    sample = data["books"][0]
+
+    async def verify():
+        books = _books_with_publisher_offset(unified)
+        async with stochelo.aatomic(using=unified):
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    obj, created = await books.aget_or_create(pk=sample.pk)
+                    assert (obj.pk, created) == (sample.pk, False)
+                    obj, created = await books.aupdate_or_create(
+                        pk=sample.pk, defaults={"bonus": 87}
+                    )
+                    assert (obj.pk, obj.bonus, created) == (sample.pk, 87, False)
+                    raise RuntimeError("undo")
+            assert (await books.aget(pk=sample.pk)).bonus == sample.bonus
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_async_terminal_aggregate_conversion_errors(pg_env):
     stock, unified, _ = pg_env
     books = AwpBook.objects.using(stock)
