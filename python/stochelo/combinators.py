@@ -1699,7 +1699,7 @@ def _clear_count_branch_ordering(qs: QuerySet, plan: NativeCombinatorPlan) -> bo
 def _needs_django_combined_count(qs: QuerySet, plan: NativeCombinatorPlan) -> bool:
     return plan.is_sliced() and (
         _can_extend_combined_ordering(qs)
-        or (not _DJANGO_61 and bool(qs._native_deferred[0]) and plan.is_ordered())
+        or (not _DJANGO_61 and qs._fields is None and plan.is_ordered())
     )
 
 
