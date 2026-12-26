@@ -3321,10 +3321,8 @@ def _apply_native_annotate(
             for ann in merged_annotations.values()
         ):
             return _fallback("has_annotations_or_expressions")
-        base_col_set = set(schema.select_refs)
         model_group_terms: list[tuple[str, Any]] = [("col", ref) for ref in schema.select_refs]
         seen_model_group_cols = set(schema.select_refs)
-        seen_model_group_exprs: set[str] = set()
         model_items: list[tuple[str, Any]] = [("col", ref) for ref in schema.select_refs]
         for alias, ann in merged_annotations.items():
             if ann.scalar is not None:
@@ -3338,15 +3336,8 @@ def _apply_native_annotate(
                         if ann.scalar.col_ref not in seen_model_group_cols:
                             seen_model_group_cols.add(ann.scalar.col_ref)
                             model_group_terms.append(("col", ann.scalar.col_ref))
-                    elif (
-                        ann.uses_joins
-                        or ann.scalar.is_raw_sql
-                        or any(u_ref not in base_col_set for u_ref in ann.scalar.ungrouped_col_refs)
-                        or _scalar_has_subquery(ann.scalar.native_expr)
-                    ):
-                        if alias not in seen_model_group_exprs:
-                            seen_model_group_exprs.add(alias)
-                            model_group_terms.append(("expr", (alias, ann.scalar)))
+                    else:
+                        model_group_terms.append(("expr", (alias, ann.scalar)))
             if not ann.selected:
                 continue
             if ann.agg is not None:
