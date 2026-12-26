@@ -1176,9 +1176,33 @@ def guard_related_manager_fallback(bridge: Any) -> Any:
     return guarded
 
 
+def _guard_prefetch_fallback(qs: QuerySet) -> None:
+    if not _ACTIVE_ASYNC_TX.get() and not any(
+        _has_sync_transaction(_get_same_thread_sync_conn(db)) for db in connections
+    ):
+        return
+    pending = list(qs._prefetch_related_lookups)
+    seen: set[int] = set()
+    while pending:
+        lookup = pending.pop()
+        if not isinstance(lookup, Prefetch) or id(lookup) in seen:
+            continue
+        seen.add(id(lookup))
+        for source in lookup.get_current_querysets(lookup.prefetch_through.count("__")) or ():
+            if source is None:
+                continue
+            if source._db is not None:
+                _guard_fallback_alias(source._db, "prefetch_related")
+            pending.extend(source._prefetch_related_lookups)
+
+
 def guard_async_fallback(method: Any) -> Any:
     """Keep synchronous fallbacks on the connection that owns the transaction."""
     is_write = getattr(method, "alters_data", False)
+    fetches_rows = method.__name__ in (
+        "__aiter__", "aiterator", "aget", "afirst", "alast", "aearliest", "alatest",
+        "ain_bulk", "aget_or_create", "aupdate_or_create",
+    )
 
     @functools.wraps(method)
     def fallback(instance: Any, /, *args: Any, **kwargs: Any) -> Any:
@@ -1197,6 +1221,8 @@ def guard_async_fallback(method: Any) -> Any:
                     route = router.db_for_write if is_write else router.db_for_read
                     alias = route(type(instance), instance=instance)
             _guard_fallback_alias(alias, method.__name__)
+            if fetches_rows and isinstance(instance, QuerySet) and instance._prefetch_related_lookups:
+                _guard_prefetch_fallback(instance)
         return method(instance, *args, **kwargs)
 
     return fallback
@@ -7718,6 +7744,7 @@ def patched_aiter_impl(self: QuerySet, orig_aiter: Any):
 
 @guard_async_fallback
 async def _prefetch_iterator_batch_with_django(qs: QuerySet, batch: list[Model]) -> None:
+    _guard_prefetch_fallback(qs)
     await aprefetch_related_objects(batch, *qs._prefetch_related_lookups)
 
 
