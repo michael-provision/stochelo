@@ -2011,6 +2011,43 @@ def test_combined_joined_ordering(pg_env, operation):
         asyncio.run(verify())
 
 
+def test_ungrouped_aggregate_row_methods(pg_env):
+    stock, unified, _ = pg_env
+
+    def totals(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .annotate(n=Count("reviews"))
+            .values_list("n", named=True)
+            .annotate(high=Max("price"))
+            .order_by("-high")
+        )
+
+    expected = totals(stock).get(n__gte=0)
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            qs = totals(unified)
+            assert await qs.aget(n__gte=0) == expected
+            assert await qs.afirst() == expected
+            assert await qs.alast() == expected
+            assert await qs.aearliest("n") == expected
+            assert await qs.alatest("high") == expected
+            assert await qs.none().afirst() is None
+            with pytest.raises(AwpBook.DoesNotExist):
+                await qs.aget(n__lt=0)
+            with pytest.raises(TypeError):
+                await qs[:1].alatest("high")
+            if django.VERSION >= (6, 1):
+                assert await qs.order_by().alast() == expected
+            else:
+                with pytest.raises(TypeError):
+                    await qs.order_by().alast()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_ungrouped_aggregate_projection(pg_env):
     stock, unified, _ = pg_env
 

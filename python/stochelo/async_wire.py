@@ -6238,24 +6238,28 @@ async def _prefetch_first_async_batch(
     return True
 
 
-async def _ungrouped_aggregate_target(qs: QuerySet) -> _AsyncExecTarget | None:
+def _is_ungrouped_aggregate_projection(qs: QuerySet) -> bool:
     query = qs._query
-    if (
-        not _ACTIVE_ASYNC_TX.get()
-        or type(qs) is not QuerySet
-        or type(query) is not sql.Query
-        or getattr(query, "_stochelo_fallback_reason", None) != "ungrouped_aggregate"
-        or query.group_by != ()
-        or query.combinator
-        or query.extra
-        or query.select_for_update
-        or query.distinct_fields
-        or not query.annotation_select
-        or not all(expr.contains_aggregate for expr in query.annotation_select.values())
-        or qs._iterable_class not in (
+    return (
+        bool(_ACTIVE_ASYNC_TX.get())
+        and type(qs) is QuerySet
+        and type(query) is sql.Query
+        and getattr(query, "_stochelo_fallback_reason", None) == "ungrouped_aggregate"
+        and query.group_by == ()
+        and not query.combinator
+        and not query.extra
+        and not query.select_for_update
+        and not query.distinct_fields
+        and bool(query.annotation_select)
+        and all(expr.contains_aggregate for expr in query.annotation_select.values())
+        and qs._iterable_class in (
             ValuesIterable, ValuesListIterable, FlatValuesListIterable, NamedValuesListIterable
         )
-    ):
+    )
+
+
+async def _ungrouped_aggregate_target(qs: QuerySet) -> _AsyncExecTarget | None:
+    if not _is_ungrouped_aggregate_projection(qs):
         return None
     target, _ = await _resolve_async_pg_target(qs)
     return target if target is not None and target.in_transaction else None
@@ -7174,11 +7178,20 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
                     f"get() returned more than one {self.model._meta.object_name} -- "
                     f"it returned {returned_desc}!"
                 )
-        elif getattr(self, "_native_plan", None) is not None:
+        elif (
+            getattr(self, "_native_plan", None) is not None
+            or _is_ungrouped_aggregate_projection(self)
+        ):
             clone = self.filter(*args, **kwargs)
-            if getattr(clone, "_native_plan", None) is not None:
-                if not clone._native_plan.is_sliced():
-                    if not clone._native_plan.has_distinct_on():
+            plan = getattr(clone, "_native_plan", None)
+            if plan is not None or _is_ungrouped_aggregate_projection(clone):
+                if plan is None:
+                    if clone._query.can_filter():
+                        clone = clone.order_by()
+                    clone._query.set_limits(high=MAX_GET_RESULTS)
+                    limit = MAX_GET_RESULTS
+                elif not plan.is_sliced():
+                    if not plan.has_distinct_on():
                         clone = clone.order_by()
                     clone = clone[:MAX_GET_RESULTS]
                     limit = MAX_GET_RESULTS
@@ -7225,6 +7238,13 @@ async def patched_aexists_impl(self: QuerySet, orig_aexists: Any) -> bool:
     return await orig_aexists(self)
 
 
+def _ungrouped_first_last_preserves_ordering(qs: QuerySet, method: str) -> bool:
+    if qs.ordered or (django.VERSION >= (6, 1) and not qs._query.default_ordering):
+        return True
+    qs._check_ordering_first_last_queryset_aggregation(method=method)
+    return False
+
+
 async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
     if not _has_standard_read_methods(self, "first"):
         return await orig_afirst(self)
@@ -7239,8 +7259,13 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
             ok, rows = await try_async_wire_select(qs[:1])
             if ok and rows is not None:
                 return rows[0] if rows else None
-        elif getattr(self, "_native_plan", None) is not None:
-            if not preserves_order and self._native_plan.has_group_by():
+        elif (
+            getattr(self, "_native_plan", None) is not None
+            or _is_ungrouped_aggregate_projection(self)
+        ):
+            if self._native_plan is None:
+                preserves_order = _ungrouped_first_last_preserves_ordering(self, "first")
+            elif not preserves_order and self._native_plan.has_group_by():
                 _validate_group_ordering(self, "first")
             if (
                 preserves_order
@@ -7266,10 +7291,15 @@ async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
             ok, rows = await try_async_wire_select(qs[:1])
             if ok and rows is not None:
                 return rows[0] if rows else None
-        elif getattr(self, "_native_plan", None) is not None:
-            if self._native_plan.is_force_empty() and not self._native_plan.is_sliced():
+        elif (
+            getattr(self, "_native_plan", None) is not None
+            or _is_ungrouped_aggregate_projection(self)
+        ):
+            if self._native_plan is None:
+                preserves_order = _ungrouped_first_last_preserves_ordering(self, "last")
+            elif self._native_plan.is_force_empty() and not self._native_plan.is_sliced():
                 return None
-            if not preserves_order and self._native_plan.has_group_by():
+            elif not preserves_order and self._native_plan.has_group_by():
                 _validate_group_ordering(self, "last")
             qs = self.reverse() if preserves_order else self.order_by("-pk")
             ok, rows = await try_async_wire_select(qs[:1])
@@ -7581,9 +7611,10 @@ async def _patched_aearliest_or_alatest_impl(
     if (
         _is_async_wire_active()
         and _has_standard_read_methods(self, method_name)
-        and plan is not None
+        and (plan is not None or _is_ungrouped_aggregate_projection(self))
     ):
-        if plan.is_sliced():
+        is_sliced = plan.is_sliced() if plan is not None else self._query.is_sliced
+        if is_sliced:
             raise TypeError("Cannot change a query once a slice has been taken.")
         if fields:
             order_by: Any = fields
@@ -7602,6 +7633,7 @@ async def _patched_aearliest_or_alatest_impl(
         if (
             getattr(ordered, "_native_plan", None) is not None
             or getattr(ordered, "_native_combinator_plan", None) is not None
+            or _is_ungrouped_aggregate_projection(ordered)
         ):
             ok, rows = await try_async_wire_select(ordered[:1])
             if ok and rows is not None:
