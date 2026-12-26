@@ -4672,6 +4672,26 @@ mod py_wire_v2 {
         }
     }
 
+    #[pyclass(frozen)]
+    struct PgDumpedParam {
+        oid: u32,
+        value: Option<PgDumpedValue>,
+    }
+
+    #[derive(FromPyObject)]
+    enum PgDumpedValue {
+        Text(String),
+        Binary(Vec<u8>),
+    }
+
+    #[pymethods]
+    impl PgDumpedParam {
+        #[new]
+        fn new(oid: u32, value: Option<PgDumpedValue>) -> Self {
+            Self { oid, value }
+        }
+    }
+
     fn infer_pg_scalar_oid_py(
         obj: &Bound<'_, PyAny>,
         client_binding: bool,
@@ -4725,6 +4745,9 @@ mod py_wire_v2 {
         }
         if obj.is_instance_of::<PyDelta>() {
             return Ok((PgType::INTERVAL.oid(), false));
+        }
+        if let Ok(param) = obj.cast::<PgDumpedParam>() {
+            return Ok((param.get().oid, false));
         }
         let type_name = obj.get_type().name()?;
         let oid = match type_name.to_str()? {
@@ -8445,6 +8468,13 @@ mod py_wire_v2 {
             let b: Vec<u8> = obj.extract()?;
             return Ok(PgDbapiBoundParam::Bytes(b));
         }
+        if let Ok(param) = obj.cast::<PgDumpedParam>() {
+            return Ok(match &param.get().value {
+                None => PgDbapiBoundParam::Null,
+                Some(PgDumpedValue::Text(s)) => PgDbapiBoundParam::TextFmt(s.clone()),
+                Some(PgDumpedValue::Binary(b)) => PgDbapiBoundParam::Bytes(b.clone()),
+            });
+        }
 
         if let Ok(dt) = obj.cast::<PyDateTime>() {
             let year = dt.get_year();
@@ -10021,6 +10051,15 @@ mod py_wire_v2 {
         if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
             let b: Vec<u8> = obj.extract()?;
             return Ok((PgUnnamedParam::Bytes(b), PgType::BYTEA));
+        }
+        if let Ok(param) = obj.cast::<PgDumpedParam>() {
+            let param = param.get();
+            let value = match &param.value {
+                None => PgUnnamedParam::Null,
+                Some(PgDumpedValue::Text(s)) => PgUnnamedParam::UntypedText(s.clone()),
+                Some(PgDumpedValue::Binary(b)) => PgUnnamedParam::Bytes(b.clone()),
+            };
+            return Ok((value, pg_type_from_hint_oid(param.oid)));
         }
         if let Ok(dt) = obj.cast::<PyDateTime>() {
             let year = dt.get_year();
@@ -19088,6 +19127,7 @@ mod py_wire_v2 {
 
     pub fn register_wire_v2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<RustSqliteSession>()?;
+        m.add_class::<PgDumpedParam>()?;
         m.add_class::<RustPgSession>()?;
         m.add_class::<RustAsyncPgTx>()?;
         m.add_class::<RustAsyncAbortHandle>()?;
