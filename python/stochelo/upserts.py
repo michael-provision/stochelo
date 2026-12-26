@@ -1985,11 +1985,13 @@ def native_bulk_create_with_conflicts(
         return objs
 
     opts = qs.model._meta
+    unique_fields = tuple(unique_fields) if unique_fields else None
     resolved_unique_fields = (
         [opts.get_field(opts.pk.name if name == "pk" else name) for name in unique_fields]
         if unique_fields
         else None
     )
+    update_fields = tuple(update_fields) if update_fields else None
     resolved_update_fields = (
         [opts.get_field(name) for name in update_fields]
         if update_fields

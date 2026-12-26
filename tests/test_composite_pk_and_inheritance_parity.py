@@ -1794,6 +1794,41 @@ def test_composite_bulk_update_partial_failure(pg_read_env):
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_bulk_conflict_field_iterators(request, fixture, use_async):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def verify(alias):
+        entries = CpiImplicitKey.objects.using(alias)
+        entries.create(number=451, code="before", label="old")
+        batch = [
+            CpiImplicitKey(number=451, code="before", label=Value("updated")),
+            CpiImplicitKey(number=451, code="after", label=Value("inserted")),
+        ]
+        options = {
+            "update_conflicts": True,
+            "unique_fields": iter(["number", "code"]),
+            "update_fields": iter(["label"]),
+        }
+        selected = entries.filter(number=451)
+        try:
+            if use_async:
+                asyncio.run(entries.abulk_create(batch, **options))
+            else:
+                entries.bulk_create(batch, **options)
+            assert list(selected.order_by("code").values_list("code", "label")) == [
+                ("after", "inserted"),
+                ("before", "updated"),
+            ]
+        finally:
+            selected.delete()
+
+    verify(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        verify(native)
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
 def test_create_missing_key_components(request, fixture):
     stock, native, _ = request.getfixturevalue(fixture)
 
