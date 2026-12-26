@@ -770,7 +770,7 @@ class ScalarExprMeta:
     trimmed_join: str | None = None
     is_empty_subquery: bool = False
     is_uncorrelated_subquery: bool = False
-    boolean_spec: FieldSpec | None = None
+    column_spec: FieldSpec | None = None
 
     def requires_lookup_fallback(self, lookup_name: str) -> bool:
         return self.contains_window or (
@@ -4176,7 +4176,7 @@ def build_native_scalar_expr(
                     ungrouped_col_refs=((spec.parent_join_key, spec.column),),
                     col_target_nullable=spec.nullable,
                     output_type=_column_output_type(spec),
-                    boolean_spec=spec if spec.is_boolean else None,
+                    column_spec=spec,
                 ),
                 None,
             )
@@ -4363,7 +4363,7 @@ def build_native_scalar_expr(
                             nullable=eff_nullable,
                             col_ref=(eff_jk, target_spec.column),
                             output_type=_column_output_type(target_spec),
-                            boolean_spec=target_spec if target_spec.is_boolean else None,
+                            column_spec=target_spec,
                             ungrouped_col_refs=((eff_jk, target_spec.column),),
                             col_target_nullable=col_target_nullable,
                             trimmed_join=original_key if original_key != join_key else None,
@@ -4517,7 +4517,7 @@ def build_native_scalar_expr(
                     ungrouped_col_refs=((spec.parent_join_key, spec.column),),
                     col_target_nullable=spec.nullable,
                     output_type=_column_output_type(spec),
-                    boolean_spec=spec if spec.is_boolean else None,
+                    column_spec=spec,
                 ),
                 None,
             )
@@ -6912,6 +6912,37 @@ def _integer_overflow_filter(
     ), None
 
 
+def _build_json_exact_filter(
+    spec: FieldSpec,
+    value: Any,
+    join_key: str | None,
+    *,
+    guard_col_null: bool,
+) -> tuple[NativeFilter | None, str | None]:
+    if spec.field.get_lookup("exact") is not JSONExact:
+        return None, "has_unsupported_lookup"
+    prep_lookup = "json_exact_none" if _DJANGO_61 and value is None else "exact"
+    if is_json_null(value):
+        value = None
+    elif isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+        return None, "has_annotations_or_expressions"
+    target = spec.field
+    while isinstance(target, models.ForeignKey):
+        target = target.target_field
+    if target.encoder is None and not _is_valid_json_value(value):
+        return None, "has_unsupported_lookup"
+    param = DeferredDbPrep(target, value, prep_lookup)
+    if not guard_col_null:
+        return NativeFilter.expr_cmp(
+            NativeExpr.col(spec.column, join_key),
+            "exact",
+            NativeExpr.lit(param),
+            guard_lhs_null=False,
+            guard_rhs_null=False,
+        ), None
+    return NativeFilter.atom(spec.column, "exact", param, join_key), None
+
+
 def _build_lookup_atom(
     spec: FieldSpec,
     lookup_name: str,
@@ -6929,29 +6960,9 @@ def _build_lookup_atom(
                 return None, "has_unsupported_lookup"
             return NativeFilter.atom(spec.column, "isnull", value, join_key), None
         if lookup_name == "exact":
-            if spec.field.get_lookup("exact") is not JSONExact:
-                return None, "has_unsupported_lookup"
-            implicit_null = value is None
-            prep_lookup = "json_exact_none" if _DJANGO_61 and implicit_null else "exact"
-            if is_json_null(value):
-                value = None
-            elif isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
-                return None, "has_annotations_or_expressions"
-            target = spec.field
-            while isinstance(target, models.ForeignKey):
-                target = target.target_field
-            if target.encoder is None and not _is_valid_json_value(value):
-                return None, "has_unsupported_lookup"
-            param = DeferredDbPrep(target, value, prep_lookup)
-            if implicit_null and current_negated:
-                return NativeFilter.expr_cmp(
-                    NativeExpr.col(spec.column, join_key),
-                    "exact",
-                    NativeExpr.lit(param),
-                    guard_lhs_null=False,
-                    guard_rhs_null=False,
-                ), None
-            return NativeFilter.atom(spec.column, "exact", param, join_key), None
+            return _build_json_exact_filter(
+                spec, value, join_key, guard_col_null=not (value is None and current_negated)
+            )
         return None, "has_unsupported_lookup"
 
     if spec.is_binary and lookup_name not in ("exact", "isnull", "in"):
@@ -7964,8 +7975,12 @@ def _build_reverse_rel_in_subquery(
 def _prep_annotation_value(
     meta: ScalarExprMeta | AggMeta, value: Any, lookup_name: str
 ) -> tuple[bool, Any]:
-    if isinstance(meta, ScalarExprMeta) and meta.boolean_spec is not None:
-        return _prep_scalar_value(meta.boolean_spec, value, lookup_name)
+    if (
+        isinstance(meta, ScalarExprMeta)
+        and meta.column_spec is not None
+        and meta.column_spec.is_boolean
+    ):
+        return _prep_scalar_value(meta.column_spec, value, lookup_name)
     if meta.value_kind == "float" and not (isinstance(meta, ScalarExprMeta) and meta.is_col):
         ok, prepared = _prep_kind_value("float", value)
         return (True, DeferredFloat(prepared)) if ok else (False, None)
@@ -8086,6 +8101,17 @@ def _build_annotation_filter(
                 guard_lhs_null=False,
             )
             return wf_sv, None, None, r_sv
+
+        if (
+            lookup_name == "exact"
+            and scalar_meta.column_spec is not None
+            and scalar_meta.column_spec.is_json
+            and scalar_meta.col_ref is not None
+        ):
+            flt, reason = _build_json_exact_filter(
+                scalar_meta.column_spec, value, scalar_meta.col_ref[0], guard_col_null=False
+            )
+            return flt, None, None, reason
 
         if scalar_meta.json_key is not None and not scalar_meta.json_key[3]:
             if is_qualify or is_having:
