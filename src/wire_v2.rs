@@ -2102,112 +2102,6 @@ pub(crate) fn pg_type_has_native_binary_decoder(ty: &postgres::types::Type) -> b
 }
 
 #[cfg(any(feature = "python", test))]
-pub(crate) fn format_pg_sql_str_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push('\'');
-        }
-        out.push(ch);
-    }
-    out.push('\'');
-    out
-}
-
-#[cfg(any(feature = "python", test))]
-pub(crate) fn render_pg_sql_with_literals(pg_sql: &str, literals: &[String]) -> Option<String> {
-    if literals.is_empty() {
-        return Some(pg_sql.to_owned());
-    }
-    let bytes = pg_sql.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(pg_sql.len() + literals.len() * 16);
-    let mut i = 0usize;
-    while i < len {
-        let b = bytes[i];
-        if b == b'\'' || b == b'"' {
-            let start = i;
-            let q = b;
-            i += 1;
-            while i < len {
-                if bytes[i] == q {
-                    if i + 1 < len && bytes[i + 1] == q {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            out.push_str(&pg_sql[start..i]);
-        } else if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            let start = i;
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&pg_sql[start..i]);
-        } else if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            let start = i;
-            let mut depth = 1usize;
-            i += 2;
-            while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push_str(&pg_sql[start..i]);
-        } else if b == b'$' {
-            if let Some(tag_end) = match_pg_dollar_tag(bytes, i) {
-                let start = i;
-                let tag = &bytes[i..tag_end];
-                i = tag_end;
-                while i + tag.len() <= len {
-                    if &bytes[i..i + tag.len()] == tag {
-                        i += tag.len();
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push_str(&pg_sql[start..i]);
-            } else if i + 1 < len && bytes[i + 1].is_ascii_digit() {
-                let digit_start = i + 1;
-                let mut digit_end = digit_start;
-                while digit_end < len && bytes[digit_end].is_ascii_digit() {
-                    digit_end += 1;
-                }
-                let param_idx: usize = pg_sql[digit_start..digit_end].parse().ok()?;
-                if param_idx == 0 || param_idx > literals.len() {
-                    return None;
-                }
-                out.push_str(&literals[param_idx - 1]);
-                i = digit_end;
-            } else {
-                out.push('$');
-                i += 1;
-            }
-        } else {
-            let start = i;
-            i += 1;
-            while i < len && !matches!(bytes[i], b'\'' | b'"' | b'-' | b'/' | b'$') {
-                i += 1;
-            }
-            out.push_str(&pg_sql[start..i]);
-        }
-    }
-    Some(out)
-}
-
-#[cfg(any(feature = "python", test))]
 pub(crate) fn decode_pg_binary_ltree(raw: &[u8]) -> Option<String> {
     let payload = raw.strip_prefix(&[1u8])?;
     std::str::from_utf8(payload).ok().map(str::to_owned)
@@ -4672,22 +4566,19 @@ mod py_wire_v2 {
         contains_ascii_ignore_case, days_from_civil, decode_pg_binary_array_nd,
         decode_pg_binary_hstore, decode_pg_binary_ltree, decode_pg_binary_range,
         decode_pg_binary_tsvector, decode_pg_binary_vector, decode_pg_text_bytea, encode_pg_inet,
-        encode_pg_numeric_vec, encode_wire_params_unnamed,
-        first_sql_keyword, format_pg_db_error_message, format_pg_hstore_text, format_pg_inet,
-        format_pg_range_text_wire, format_pg_sql_str_literal, has_multiple_sql_statements,
-        infer_wire_param_oids_inline, invalidates_sqlite_stmt_cache,
-        is_cacheable_sqlite_dbapi_keyword, is_dml_keyword, is_pg_alter_sequence_restart_only,
-        is_pg_fatal_or_transport_err, is_pg_no_binary_output_err,
-        is_pg_no_row_ddl_or_control_keyword,
-        is_pg_stale_plan_err, is_pg_stale_plan_or_prepare_err, is_rollback_to_savepoint, is_valid_ymd,
-        join_sql_flush_batch, map_sqlite_wire_err, multi_stmt_invalidates_prepared,
-        multi_stmt_may_change_ddl, parse_iso_date, parse_iso_datetime, parse_iso_time,
-        parse_max_prepared_statements, parse_pg_text_array, parse_prepare_threshold,
-        parse_uuid_bytes, pg_days_to_ymd, pg_fallback_exception_name, pg_interval_to_dsu,
-        pg_micros_to_ymdhmsu, pg_range_subtype, pg_type_from_hint_oid,
-        pg_transaction_command, pg_type_has_native_binary_decoder, pipeline_all, pipeline_ordered,
-        push_pg_array_text_str,
-        quote_pg_savepoint_ident, render_pg_sql_with_literals, rewrite_django_sql,
+        encode_pg_numeric_vec, encode_wire_params_unnamed, first_sql_keyword,
+        format_pg_db_error_message, format_pg_hstore_text, format_pg_inet,
+        format_pg_range_text_wire, has_multiple_sql_statements, infer_wire_param_oids_inline,
+        invalidates_sqlite_stmt_cache, is_cacheable_sqlite_dbapi_keyword, is_dml_keyword,
+        is_pg_alter_sequence_restart_only, is_pg_fatal_or_transport_err,
+        is_pg_no_row_ddl_or_control_keyword, is_pg_stale_plan_err, is_pg_stale_plan_or_prepare_err,
+        is_rollback_to_savepoint, is_valid_ymd, join_sql_flush_batch, map_sqlite_wire_err,
+        multi_stmt_invalidates_prepared, multi_stmt_may_change_ddl, parse_iso_date,
+        parse_iso_datetime, parse_iso_time, parse_max_prepared_statements, parse_pg_text_array,
+        parse_prepare_threshold, parse_uuid_bytes, pg_days_to_ymd, pg_fallback_exception_name,
+        pg_interval_to_dsu, pg_micros_to_ymdhmsu, pg_range_subtype, pg_transaction_command,
+        pg_type_from_hint_oid, pg_type_has_native_binary_decoder, pipeline_all, pipeline_ordered,
+        push_pg_array_text_str, quote_pg_savepoint_ident, rewrite_django_sql,
         run_async_pg_query_with_threshold, scalar_oid_to_array_oid, stmt_keyword_may_change_ddl,
         try_elide_pending_savepoint_commit, try_local_savepoint_rollback, widen_pg_int_oid,
         ymdhmsu_to_pg_micros, Limit, OpenCursorEntry, ParamOids,
@@ -9559,178 +9450,6 @@ mod py_wire_v2 {
         }
     }
 
-    fn render_pg_dbapi_sql(
-        py: Python<'_>,
-        sql: &str,
-        params: &Bound<'_, PySequence>,
-        oids: &[u32],
-    ) -> PyResult<String> {
-        let mut literals = Vec::with_capacity(oids.len());
-        for (idx, &oid) in oids.iter().enumerate() {
-            let item = params.get_item(idx)?;
-            let literal = format_py_param_sql_literal(py, &item)?;
-            literals.push(match PgType::from_oid(oid) {
-                Some(ty) => format!("({literal})::pg_catalog.{}", ty.name()),
-                None => literal,
-            });
-        }
-        render_pg_sql_with_literals(sql, &literals)
-            .ok_or_else(|| PyValueError::new_err("failed to render SQL parameters"))
-    }
-
-    fn format_py_param_sql_literal(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<String> {
-        if obj.is_none() {
-            return Ok("NULL".to_owned());
-        }
-        if obj.is_instance_of::<PyBool>() {
-            let b: bool = obj.extract()?;
-            return Ok(if b { "true" } else { "false" }.to_owned());
-        }
-        if obj.is_instance_of::<PyInt>() {
-            let s: String = obj.str()?.extract()?;
-            return Ok(s);
-        }
-        if obj.is_instance_of::<PyFloat>() {
-            let f: f64 = obj.extract()?;
-            if f.is_nan() {
-                return Ok("'NaN'::float8".to_owned());
-            }
-            if f.is_infinite() {
-                return Ok(if f.is_sign_positive() {
-                    "'Infinity'::float8".to_owned()
-                } else {
-                    "'-Infinity'::float8".to_owned()
-                });
-            }
-            return Ok(format!("{f:?}"));
-        }
-        if let Ok(py_str) = obj.cast::<PyString>() {
-            let s = py_str.to_str()?;
-            return Ok(format_pg_sql_str_literal(s));
-        }
-        if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
-            let b: Vec<u8> = obj.extract()?;
-            let mut hex = String::with_capacity(b.len() * 2 + 12);
-            hex.push_str("'\\x");
-            for byte in b {
-                use std::fmt::Write;
-                let _ = write!(hex, "{byte:02x}");
-            }
-            hex.push_str("'::bytea");
-            return Ok(hex);
-        }
-        if obj.is_instance_of::<PyDateTime>()
-            || obj.is_instance_of::<PyDate>()
-            || obj.is_instance_of::<PyTime>()
-        {
-            let iso: String = obj.call_method0("isoformat")?.extract()?;
-            return Ok(format_pg_sql_str_literal(&iso));
-        }
-        if let Ok(td) = obj.cast::<PyDelta>() {
-            let days = td.get_days();
-            let secs = td.get_seconds();
-            let us = td.get_microseconds();
-            return Ok(format!("'{days} days {secs} seconds {us} microseconds'::interval"));
-        }
-        if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
-            let mut literal = String::new();
-            format_pg_array_text_literal_py(py, obj, &mut literal)?;
-            return Ok(format_pg_sql_str_literal(&literal));
-        }
-        if obj.is_instance_of::<PyDict>() {
-            let dict = obj.cast::<PyDict>()?;
-            let mut entries = Vec::with_capacity(dict.len());
-            for (k, v) in dict.iter() {
-                let ks: String = k.str()?.extract()?;
-                let vs: Option<String> = if v.is_none() {
-                    None
-                } else {
-                    Some(v.str()?.extract()?)
-                };
-                entries.push((ks, vs));
-            }
-            return Ok(format_pg_sql_str_literal(&format_pg_hstore_text(&entries)));
-        }
-        let type_name = obj.get_type().name()?;
-        let type_name_str = type_name.to_str()?;
-        if type_name_str == "Jsonb" || type_name_str == "Json" {
-            let inner_obj = obj.getattr("obj")?;
-            let dumps = obj.getattr("dumps")?;
-            let json_str: String = if !dumps.is_none() {
-                dumps.call1((inner_obj,))?.extract()?
-            } else {
-                let json_dumps = get_cached_json_dumps(py)
-                    .map_err(|_| PyRuntimeError::new_err("failed to import json.dumps"))?;
-                json_dumps.call1((inner_obj,))?.extract()?
-            };
-            let suffix = if type_name_str == "Jsonb" {
-                "::jsonb"
-            } else {
-                "::json"
-            };
-            return Ok(format!("{}{suffix}", format_pg_sql_str_literal(&json_str)));
-        }
-        if type_name_str == "memoryview" {
-            let b: Vec<u8> = obj.call_method0("tobytes")?.extract()?;
-            let mut hex = String::with_capacity(b.len() * 2 + 12);
-            hex.push_str("'\\x");
-            for byte in b {
-                use std::fmt::Write;
-                let _ = write!(hex, "{byte:02x}");
-            }
-            hex.push_str("'::bytea");
-            return Ok(hex);
-        }
-        if type_name_str == "Binary" {
-            let inner = obj.getattr("obj")?;
-            let b: Vec<u8> = if inner.is_instance_of::<PyBytes>() || inner.is_instance_of::<PyByteArray>() {
-                inner.extract()?
-            } else {
-                inner.call_method0("tobytes")?.extract()?
-            };
-            let mut hex = String::with_capacity(b.len() * 2 + 12);
-            hex.push_str("'\\x");
-            for byte in b {
-                use std::fmt::Write;
-                let _ = write!(hex, "{byte:02x}");
-            }
-            hex.push_str("'::bytea");
-            return Ok(hex);
-        }
-        if matches!(
-            type_name_str,
-            "Range" | "NumericRange" | "DateRange" | "DateTimeRange" | "DateTimeTZRange"
-        ) {
-            if let Ok(WireParam::Range {
-                empty,
-                lower_inc,
-                upper_inc,
-                lower,
-                upper,
-            }) = extract_wire_param_item(py, obj, false)
-                && let Ok(lit) = format_pg_range_text_wire(
-                    empty,
-                    lower_inc,
-                    upper_inc,
-                    lower.as_deref(),
-                    upper.as_deref(),
-                )
-            {
-                return Ok(format_pg_sql_str_literal(&lit));
-            }
-        }
-        if type_name_str == "Decimal" {
-            let s: String = obj.str()?.extract()?;
-            return Ok(format!("{}::numeric", format_pg_sql_str_literal(&s)));
-        }
-        if type_name_str == "UUID" {
-            let s: String = obj.str()?.extract()?;
-            return Ok(format!("{}::uuid", format_pg_sql_str_literal(&s)));
-        }
-        let s: String = obj.str()?.extract()?;
-        Ok(format_pg_sql_str_literal(&s))
-    }
-
     fn decode_pg_text_array_node<'py>(
         py: Python<'py>,
         node: &PgTextArrayNode,
@@ -9941,73 +9660,29 @@ mod py_wire_v2 {
         text_loader: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
         let out_rows = PyList::empty(py);
-        let mut command_affected: Option<i64> = None;
-        let mut saw_row_desc = !col_meta.is_empty();
-        let mut fallback_meta: Option<Vec<PgColDesc>> = None;
-
         for msg in msgs {
-            match msg {
-                SimpleQueryMessage::CommandComplete(n) => {
-                    command_affected = Some(n as i64);
-                }
-                SimpleQueryMessage::RowDescription(cols) => {
-                    saw_row_desc = true;
-                    if col_meta.is_empty() {
-                        fallback_meta = Some(
-                            cols.iter()
-                                .map(|c| (c.name().to_owned(), 25u32, None, None, None, None))
-                                .collect(),
-                        );
-                    }
-                }
-                SimpleQueryMessage::Row(srow) => {
-                    saw_row_desc = true;
-                    let ncols = if !col_types.is_empty() {
-                        col_types.len()
-                    } else {
-                        srow.columns().len()
-                    };
-                    let tup_ptr = unsafe { ffi::PyTuple_New(ncols as isize) };
-                    if tup_ptr.is_null() {
-                        return Err(PyErr::fetch(py));
-                    }
-                    let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
-                    for idx in 0..ncols {
-                        let py_val = if let Some(ty) = col_types.get(idx) {
-                            decode_pg_text_cell(py, srow.get(idx), ty, use_tz, tz, text_loader)?
-                        } else {
-                            match srow.get(idx) {
-                                None => py.None().into_bound(py),
-                                Some(s) => s.into_pyobject(py)?.into_any(),
-                            }
-                        };
-                        unsafe {
-                            ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, py_val.into_ptr());
-                        }
-                    }
-                    unsafe {
-                        if ffi::PyList_Append(out_rows.as_ptr(), tup.as_ptr()) != 0 {
-                            return Err(PyErr::fetch(py));
-                        }
-                    }
-                }
-                _ => {}
+            let SimpleQueryMessage::Row(srow) = msg else {
+                continue;
+            };
+            let tup_ptr = unsafe { ffi::PyTuple_New(col_types.len() as isize) };
+            if tup_ptr.is_null() {
+                return Err(PyErr::fetch(py));
             }
-        }
-
-        if !saw_row_desc {
-            return Ok((PyList::empty(py), None, command_affected.unwrap_or(0)));
+            let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
+            for (idx, ty) in col_types.iter().enumerate() {
+                let value = decode_pg_text_cell(py, srow.get(idx), ty, use_tz, tz, text_loader)?;
+                unsafe {
+                    ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, value.into_ptr());
+                }
+            }
+            unsafe {
+                if ffi::PyList_Append(out_rows.as_ptr(), tup.as_ptr()) != 0 {
+                    return Err(PyErr::fetch(py));
+                }
+            }
         }
         let rowcount = out_rows.len() as i64;
-        let out_meta = if !col_meta.is_empty() {
-            match Arc::try_unwrap(col_meta) {
-                Ok(v) => v,
-                Err(arc) => (*arc).clone(),
-            }
-        } else {
-            fallback_meta.unwrap_or_default()
-        };
-        Ok((out_rows, Some(out_meta), rowcount))
+        Ok((out_rows, Some(Arc::unwrap_or_clone(col_meta)), rowcount))
     }
 
     enum PgExecErr {
@@ -10166,8 +9841,8 @@ mod py_wire_v2 {
         pg_sql: &str,
         params: &[(PgUnnamedParam, PgType)],
     ) -> Result<DbapiOutcome, postgres::Error> {
-        let stream = client
-            .query_typed_raw(
+        let (statement, stream) = client
+            .query_typed_text(
                 pg_sql,
                 params
                     .iter()
@@ -10176,15 +9851,20 @@ mod py_wire_v2 {
             .await?;
         let mut stream = std::pin::pin!(stream);
         let mut rows = Vec::new();
-        while let Some(row) = stream.try_next().await? {
-            rows.push(row);
+        while let Some(message) = stream.try_next().await? {
+            if matches!(message, SimpleQueryMessage::Row(_)) {
+                rows.push(message);
+            }
         }
-        match stream.row_description() {
-            Some(cols) => Ok(DbapiOutcome::Rows(
+        match statement.row_description() {
+            Some(cols) => Ok(DbapiOutcome::TextRows(
                 Arc::new(super::extract_pg_col_desc(cols)),
+                Arc::new(cols.iter().map(|c| c.type_().clone()).collect()),
                 rows,
             )),
-            None => Ok(DbapiOutcome::NonQuery(stream.rows_affected().unwrap_or(0))),
+            None => Ok(DbapiOutcome::NonQuery(
+                stream.command_row_count().unwrap_or(0),
+            )),
         }
     }
 
@@ -12150,7 +11830,8 @@ mod py_wire_v2 {
                             .map_err(|_| PgExecErr::LockPoisoned)
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
-            if is_multi_stmt && !prepare_batch && !many {
+            let introspect_cursors = no_params && contains_ascii_ignore_case(sql, "pg_cursors");
+            if (is_multi_stmt || introspect_cursors) && !prepare_batch && !many {
                 let clear_stmts = multi_stmt_invalidates_prepared(sql);
                 let ddl_changed = multi_stmt_may_change_ddl(sql);
                 let msgs = py
@@ -12311,44 +11992,8 @@ mod py_wire_v2 {
                             guard.savepoints_tracked = false;
                             guard.known_savepoints.clear();
                         }
-                        if contains_ascii_ignore_case(sql, "pg_cursors") {
-                            let needs_begin = !guard.autocommit && !guard.in_tx;
-                            let ctrl = build_pg_control_batch(
-                                needs_begin,
-                                &guard.begin_sql,
-                                &guard.pending_savepoint_ops,
-                            );
-                            guard.pending_savepoint_ops.clear();
-                            let PgSessionCore {
-                                runtime,
-                                client,
-                                in_tx,
-                                tx_aborted,
-                                io_errored,
-                                ..
-                            } = &mut *guard;
-                            let client = client.as_ref().ok_or(PgExecErr::Closed)?;
-                            return runtime
-                                .block_on(async {
-                                    if let Some(ctrl_sql) = ctrl {
-                                        client.batch_execute(&ctrl_sql).await?;
-                                        *in_tx |= needs_begin;
-                                    }
-                                    let stmt = client.prepare(sql).await?;
-                                    let col_meta =
-                                        Arc::new(super::extract_pg_col_desc(stmt.columns()));
-                                    let col_types: Arc<Vec<PgType>> = Arc::new(
-                                        stmt.columns().iter().map(|c| c.type_().clone()).collect(),
-                                    );
-                                    drop(stmt);
-                                    let msgs = client.simple_query(sql).await?;
-                                    Ok(DbapiOutcome::TextRows(col_meta, col_types, msgs))
-                                })
-                                .map_err(|e| {
-                                    record_pg_query_err(e, in_tx, tx_aborted, io_errored)
-                                });
-                        }
                         let skip_prepare = client_literal
+                            || kw.eq_ignore_ascii_case("FETCH")
                             || kw.eq_ignore_ascii_case("EXPLAIN")
                             || kw.eq_ignore_ascii_case("EXECUTE")
                             || (client_binding && kw.eq_ignore_ascii_case("UPDATE"));
@@ -12408,39 +12053,6 @@ mod py_wire_v2 {
                                     }
                                     guard.record_unnamed_hit(sql, PgSqlMode::RawNoParam, &[]);
                                     Ok(outcome)
-                                }
-                                Err(e) if !*in_tx && is_pg_no_binary_output_err(&e) => {
-                                    let (col_meta, col_types) =
-                                        match runtime.block_on(client.prepare(sql)) {
-                                            Ok(tmp_stmt) => {
-                                                let meta = Arc::new(super::extract_pg_col_desc(
-                                                    tmp_stmt.columns(),
-                                                ));
-                                                let types = Arc::new(
-                                                    tmp_stmt
-                                                        .columns()
-                                                        .iter()
-                                                        .map(|c| c.type_().clone())
-                                                        .collect::<Vec<_>>(),
-                                                );
-                                                drop(tmp_stmt);
-                                                (meta, types)
-                                            }
-                                            Err(_) => (Arc::new(Vec::new()), Arc::new(Vec::new())),
-                                        };
-                                    match runtime.block_on(client.simple_query(sql)) {
-                                        Ok(msgs) => {
-                                            guard.record_unnamed_hit(
-                                                sql,
-                                                PgSqlMode::RawNoParam,
-                                                &[],
-                                            );
-                                            Ok(DbapiOutcome::TextRows(col_meta, col_types, msgs))
-                                        }
-                                        Err(e2) => Err(record_pg_query_err(
-                                            e2, in_tx, tx_aborted, io_errored,
-                                        )),
-                                    }
                                 }
                                 Err(e) => Err(record_pg_query_err(
                                     e, in_tx, tx_aborted, io_errored,
@@ -12725,131 +12337,73 @@ mod py_wire_v2 {
                     unnamed_params.push(bind_pg_dbapi_param_unnamed(py, &item, client_binding)?);
                 }
 
-                enum UnnamedRetry {
-                    NoBinaryOutput(postgres::Error),
-                    Fatal(PgExecErr),
-                }
-
-                let first_try = py.detach(|| -> Result<DbapiOutcome, UnnamedRetry> {
-                    let mut guard = self
-                        .inner
-                        .lock()
-                        .map_err(|_| UnnamedRetry::Fatal(PgExecErr::LockPoisoned))?;
-                    let autocommit = guard.autocommit;
-                    let needs_begin = !autocommit && !guard.in_tx;
-                    let ctrl = build_pg_control_batch(
-                        needs_begin,
-                        &guard.begin_sql,
-                        &guard.pending_savepoint_ops,
-                    );
-                    guard.pending_savepoint_ops.clear();
-                    let PgSessionCore {
-                        runtime,
-                        client,
-                        timezone_name,
-                        tz_changed_in_tx,
-                        in_tx,
-                        tx_aborted,
-                        io_errored,
-                        ..
-                    } = &mut *guard;
-                    let client = client
-                        .as_ref()
-                        .ok_or(UnnamedRetry::Fatal(PgExecErr::Closed))?;
-                    let res = if let Some(ctrl_sql) = ctrl {
-                        let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                            client.batch_execute(&ctrl_sql),
-                            run_dbapi_query_typed(client, &pg_sql, &unnamed_params),
-                        ));
-                        match b_res {
-                            Ok(()) => {
-                                if needs_begin {
-                                    *in_tx = true;
-                                }
-                            }
-                            Err(e) => {
-                                return Err(UnnamedRetry::Fatal(record_pg_query_err(
-                                    e, in_tx, tx_aborted, io_errored,
-                                )));
-                            }
-                        }
-                        q_res
-                    } else {
-                        runtime.block_on(run_dbapi_query_typed(client, &pg_sql, &unnamed_params))
-                    };
-                    match res {
-                        Ok(outcome) => {
-                            if is_set_tz {
-                                if *in_tx {
-                                    *tz_changed_in_tx = true;
-                                }
-                                refresh_pg_timezone(
-                                    &self.tz_is_utc,
-                                    runtime,
-                                    client,
-                                    timezone_name,
-                                );
-                            }
-                            guard.record_unnamed_hit(sql, PgSqlMode::Dbapi, oids_slice);
-                            Ok(outcome)
-                        }
-                        Err(e) if !*in_tx && is_pg_no_binary_output_err(&e) => {
-                            Err(UnnamedRetry::NoBinaryOutput(e))
-                        }
-                        Err(e) => Err(UnnamedRetry::Fatal(record_pg_query_err(
-                            e, in_tx, tx_aborted, io_errored,
-                        ))),
-                    }
-                });
-
-                let outcome = match first_try {
-                    Ok(o) => o,
-                    Err(UnnamedRetry::Fatal(e)) => return Err(pg_exec_err_to_py(py, e)),
-                    Err(UnnamedRetry::NoBinaryOutput(_orig_err)) => {
-                        let rendered_sql = render_pg_dbapi_sql(py, &pg_sql, seq, oids_slice)?;
-                        py.detach(|| {
-                            let mut guard =
-                                self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                            let PgSessionCore {
-                                runtime,
-                                client,
-                                in_tx,
-                                tx_aborted,
-                                io_errored,
-                                ..
-                            } = &mut *guard;
-                            let client = client.as_ref().ok_or(PgExecErr::Closed)?;
-                            let (col_meta, col_types) =
-                                match runtime.block_on(client.prepare(&pg_sql)) {
-                                    Ok(tmp_stmt) => {
-                                        let meta = Arc::new(super::extract_pg_col_desc(
-                                            tmp_stmt.columns(),
-                                        ));
-                                        let types = Arc::new(
-                                            tmp_stmt
-                                                .columns()
-                                                .iter()
-                                                .map(|c| c.type_().clone())
-                                                .collect::<Vec<_>>(),
-                                        );
-                                        drop(tmp_stmt);
-                                        (meta, types)
+                let outcome = py
+                    .detach(|| -> Result<DbapiOutcome, PgExecErr> {
+                        let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                        let autocommit = guard.autocommit;
+                        let needs_begin = !autocommit && !guard.in_tx;
+                        let ctrl = build_pg_control_batch(
+                            needs_begin,
+                            &guard.begin_sql,
+                            &guard.pending_savepoint_ops,
+                        );
+                        guard.pending_savepoint_ops.clear();
+                        let PgSessionCore {
+                            runtime,
+                            client,
+                            timezone_name,
+                            tz_changed_in_tx,
+                            in_tx,
+                            tx_aborted,
+                            io_errored,
+                            ..
+                        } = &mut *guard;
+                        let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                        let res = if let Some(ctrl_sql) = ctrl {
+                            let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                                client.batch_execute(&ctrl_sql),
+                                run_dbapi_query_typed(client, &pg_sql, &unnamed_params),
+                            ));
+                            match b_res {
+                                Ok(()) => {
+                                    if needs_begin {
+                                        *in_tx = true;
                                     }
-                                    Err(_) => (Arc::new(Vec::new()), Arc::new(Vec::new())),
-                                };
-                            match runtime.block_on(client.simple_query(&rendered_sql)) {
-                                Ok(msgs) => {
-                                    guard.record_unnamed_hit(sql, PgSqlMode::Dbapi, oids_slice);
-                                    Ok(DbapiOutcome::TextRows(col_meta, col_types, msgs))
                                 }
-                                Err(err) => {
-                                    Err(record_pg_query_err(err, in_tx, tx_aborted, io_errored))
+                                Err(e) => {
+                                    return Err(record_pg_query_err(
+                                        e, in_tx, tx_aborted, io_errored,
+                                    ));
                                 }
                             }
-                        })
-                        .map_err(|e| pg_exec_err_to_py(py, e))?
-                    }
-                };
+                            q_res
+                        } else {
+                            runtime.block_on(run_dbapi_query_typed(
+                                client,
+                                &pg_sql,
+                                &unnamed_params,
+                            ))
+                        };
+                        match res {
+                            Ok(outcome) => {
+                                if is_set_tz {
+                                    if *in_tx {
+                                        *tz_changed_in_tx = true;
+                                    }
+                                    refresh_pg_timezone(
+                                        &self.tz_is_utc,
+                                        runtime,
+                                        client,
+                                        timezone_name,
+                                    );
+                                }
+                                guard.record_unnamed_hit(sql, PgSqlMode::Dbapi, oids_slice);
+                                Ok(outcome)
+                            }
+                            Err(e) => Err(record_pg_query_err(e, in_tx, tx_aborted, io_errored)),
+                        }
+                    })
+                    .map_err(|e| pg_exec_err_to_py(py, e))?;
                 return match outcome {
                     DbapiOutcome::NonQuery(affected) => {
                         Ok((PyList::empty(py), None, affected as i64))
@@ -16635,7 +16189,7 @@ mod py_wire_v2 {
                             }
                         } else {
                             match runtime.block_on(run_dbapi_query_typed(client, &fetch_sql, &[])) {
-                                Ok(DbapiOutcome::Rows(meta, _)) if !meta.is_empty() => {
+                                Ok(DbapiOutcome::TextRows(meta, _, _)) if !meta.is_empty() => {
                                     Ok(Some(Arc::unwrap_or_clone(meta)))
                                 }
                                 Ok(_) => Ok(None),
@@ -16649,14 +16203,18 @@ mod py_wire_v2 {
                 return Ok((PyList::empty(py), col_meta));
             }
 
-            let pg_rows = fetch_server_cursor_rows_inner(&self.inner, py, &fetch_sql)?;
-            if pg_rows.is_empty() {
-                return Ok((PyList::empty(py), None));
-            }
-            let col_meta = Arc::new(super::extract_pg_col_desc(pg_rows[0].columns()));
-            let (rows_list, out_meta, _rc) =
-                decode_pg_dbapi_rows(py, self, &pg_rows, col_meta, use_tz, tz, text_loader)?;
-            Ok((rows_list, out_meta))
+            let (rows, meta, _) = self.dbapi_execute(
+                py,
+                &fetch_sql,
+                None,
+                use_tz,
+                tz,
+                text_loader,
+                false,
+                None,
+                false,
+            )?;
+            Ok((rows, meta))
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -22398,17 +21956,6 @@ mod tests {
         );
         assert!(!pg_type_has_native_binary_decoder(&custom_ext));
 
-        assert_eq!(
-            format_pg_sql_str_literal("it's ok"),
-            "'it''s ok'".to_owned()
-        );
-        assert_eq!(
-            render_pg_sql_with_literals(
-                "SELECT $1, '$1', $$ $2 $$, $2 -- $1\n",
-                &["'a'".to_owned(), "42".to_owned()]
-            ),
-            Some("SELECT 'a', '$1', $$ $2 $$, 42 -- $1\n".to_owned())
-        );
         assert_eq!(
             decode_pg_binary_ltree(b"\x01Top.Science.Astronomy"),
             Some("Top.Science.Astronomy".to_owned())
