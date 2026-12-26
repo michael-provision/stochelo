@@ -145,9 +145,11 @@ from stochelo.schema import (
     BitXorCls as _BitXor,
     STANDARD_LOOKUP_CLASSES,
     FieldSpec,
+    ForwardFkSpec,
     JoinEdge,
     ModelNativeSchema,
     MultiColJoinEdge,
+    _chain_target_ordering,
     _int_field_safe_bounds,
     build_mti_target_parent_edges,
     can_join_mti_target,
@@ -10204,6 +10206,50 @@ def _requires_django_aggregate_ordering(
     return False
 
 
+def _append_fk_ordering(
+    fk: ForwardFkSpec,
+    prefix: str | None,
+    descending: bool,
+    selected: bool,
+    items: list[tuple[str, Any, bool]],
+    required_joins: dict[str, JoinEdge],
+    *,
+    path_is_left: bool = False,
+) -> bool:
+    parent = resolve_mti_join_key(prefix, fk.parent_join_key)
+    if selected:
+        items.append(("col", (parent, fk.fk_col), descending))
+        return True
+    target = get_native_schema(fk.target_model)
+    if (
+        target is None
+        or not can_join_mti_target(target, fk.target_join_col)
+        or target.has_unsupported_default_ordering
+    ):
+        return False
+    if not target.default_ordering:
+        items.append(("col", (parent, fk.fk_col), descending))
+        return True
+    key = f"{prefix}__{fk.fk_name}" if prefix else fk.fk_name
+    edge = JoinEdge(
+        join_key=key,
+        parent_join_key=parent,
+        left_col=fk.fk_col,
+        target_schema=target,
+        right_col=fk.target_join_col,
+        nullable=fk.nullable,
+        is_multi_valued=False,
+        cache_name=fk.fk_name,
+        reverse_cache_name=fk.reverse_cache_name,
+    )
+    ordering: list[tuple[str | None, str, bool]] = []
+    _chain_target_ordering(
+        key, edge, target, descending, required_joins, ordering, path_is_left=path_is_left
+    )
+    items.extend(("col", (jk, col), desc) for jk, col, desc in ordering)
+    return True
+
+
 def build_native_order_by(
     schema: ModelNativeSchema,
     field_names: tuple[Any, ...],
@@ -10468,6 +10514,15 @@ def build_native_order_by(
                 and join_key is not None
             ):
                 target_field_name = parts[-1]
+                nested_fk = target_schema.forward_fks_by_name.get(target_field_name)
+                if nested_fk is not None:
+                    _record_edges(required_joins, edges)
+                    if not _append_fk_ordering(
+                        nested_fk, join_key, descending, raw in selected_fields, items,
+                        required_joins, path_is_left=any(edge.nullable for edge in edges),
+                    ):
+                        return None, {}, "has_joins_or_relations", False
+                    continue
                 target_spec = target_schema.fields_by_lookup_name.get(target_field_name)
                 if target_spec is not None and not (
                     target_spec.is_foreign_key and target_field_name == target_spec.name
@@ -10525,71 +10580,10 @@ def build_native_order_by(
 
         fk_spec = schema.forward_fks_by_name.get(raw)
         if fk_spec is not None:
-            if raw in selected_fields:
-                items.append(("col", (fk_spec.parent_join_key, fk_spec.fk_col), descending))
-                continue
-            target_schema = get_native_schema(fk_spec.target_model)
-            if (
-                target_schema is None
-                or not can_join_mti_target(target_schema, fk_spec.target_join_col)
-                or target_schema.has_unsupported_default_ordering
+            if not _append_fk_ordering(
+                fk_spec, None, descending, raw in selected_fields, items, required_joins
             ):
                 return None, {}, "has_joins_or_relations", False
-            if not target_schema.default_ordering:
-                items.append(("col", (fk_spec.parent_join_key, fk_spec.fk_col), descending))
-            else:
-                edge = JoinEdge(
-                    join_key=fk_spec.fk_name,
-                    parent_join_key=fk_spec.parent_join_key,
-                    left_col=fk_spec.fk_col,
-                    target_schema=target_schema,
-                    right_col=fk_spec.target_join_col,
-                    nullable=fk_spec.nullable,
-                    is_multi_valued=False,
-                    cache_name=fk_spec.fk_name,
-                    reverse_cache_name=fk_spec.reverse_cache_name,
-                )
-                chained_edges: list[JoinEdge] = [edge]
-                if target_schema.is_mti:
-                    chained_edges.extend(
-                        build_mti_target_parent_edges(
-                            target_schema, fk_spec.fk_name, path_is_left=fk_spec.nullable
-                        )
-                    )
-                for sub_edge in target_schema.default_ordering_edges:
-                    if sub_edge.parent_join_key is None or sub_edge.parent_join_key.startswith(
-                        "__mti_"
-                    ):
-                        chained_parent = resolve_mti_join_key(
-                            fk_spec.fk_name, sub_edge.parent_join_key
-                        )
-                    else:
-                        chained_parent = f"{fk_spec.fk_name}__{sub_edge.parent_join_key}"
-                    chained_edges.append(
-                        JoinEdge(
-                            join_key=f"{fk_spec.fk_name}__{sub_edge.join_key}",
-                            parent_join_key=chained_parent,
-                            left_col=sub_edge.left_col,
-                            target_schema=sub_edge.target_schema,
-                            right_col=sub_edge.right_col,
-                            nullable=(
-                                (fk_spec.nullable or sub_edge.nullable)
-                                if sub_edge.is_mti_parent
-                                else sub_edge.nullable
-                            ),
-                            is_multi_valued=False,
-                            cache_name=sub_edge.cache_name,
-                            reverse_cache_name=sub_edge.reverse_cache_name,
-                            is_mti_parent=sub_edge.is_mti_parent,
-                        )
-                    )
-                _record_edges(required_joins, chained_edges)
-                for t_jk, t_col, t_desc in target_schema.default_ordering:
-                    if t_jk is None or t_jk.startswith("__mti_"):
-                        eff_jk = resolve_mti_join_key(fk_spec.fk_name, t_jk)
-                    else:
-                        eff_jk = f"{fk_spec.fk_name}__{t_jk}"
-                    items.append(("col", (eff_jk, t_col), t_desc ^ descending))
             continue
 
         if schema.is_composite_pk and raw == "pk":

@@ -5023,11 +5023,6 @@ def _project_related_ordering(qs: QuerySet, previous_keys: tuple[str, ...]) -> Q
     explicit = qs._native_order_explicit
     if not explicit and not schema.default_ordering_edges:
         return qs
-    if not any(
-        (name in previous_keys) != (name in qs._native_select_keys)
-        for name in schema.forward_fks_by_name
-    ):
-        return qs
     if explicit:
         ops = _iter_ops(qs._native_ops, stop_at="order_by")
         if not ops or ops[0][0] != "order_by":
@@ -5035,10 +5030,16 @@ def _project_related_ordering(qs: QuerySet, previous_keys: tuple[str, ...]) -> Q
         fields = ops[0][1]
     else:
         fields = schema.model._meta.ordering
-    if not any(
-        isinstance(f, str) and f.removeprefix("-") in schema.forward_fks_by_name
-        for f in fields
-    ):
+
+    def changed(term: Any) -> bool:
+        if not isinstance(term, str):
+            return False
+        name = term.removeprefix("-")
+        return (name in schema.forward_fks_by_name or "__" in name) and (
+            (name in previous_keys) != (name in qs._native_select_keys)
+        )
+
+    if not any(changed(field) for field in fields):
         return qs
     items, joins, reason, _ = build_native_order_by(
         schema, fields, qs._native_annotations,
