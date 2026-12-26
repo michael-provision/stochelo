@@ -1079,6 +1079,34 @@ def test_async_terminal_aggregate_fields(pg_env, shape):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("project", [False, True])
+def test_combined_explain_with_related_ordering(request, env, project, monkeypatch):
+    import json
+
+    stock, unified, _ = request.getfixturevalue(env)
+    monkeypatch.setattr(AwpBook._meta, "ordering", ["publisher"])
+
+    def explain(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        if project:
+            books = books.values()
+        combined = books.filter(pages__lt=400).union(books.filter(pages__gte=400))
+        if env == "pg_env":
+            plan = json.loads(combined.explain(format="json", costs=False))[0]["Plan"]
+            assert "Total Cost" not in plan
+            result = plan["Node Type"]
+        else:
+            result = bool(combined.explain())
+        assert combined._result_cache is None
+        return result
+
+    expected = explain(stock)
+    assert expected
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert explain(unified) == expected
+
+
 def test_async_terminal_aggregate_conversion_errors(pg_env):
     stock, unified, _ = pg_env
     books = AwpBook.objects.using(stock)

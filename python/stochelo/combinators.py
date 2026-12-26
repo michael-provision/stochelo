@@ -1762,13 +1762,8 @@ def execute_combinator_explain(
         return orig_explain(qs, format=explain_format, **options)
 
     if _has_combinator_order_error(qs, conn.vendor):
-        if qs._fields is not None and not schema.has_unsupported_default_ordering:
-            raise DatabaseError(
-                "ORDER BY term does not match any column in the result set."
-            )
         record_fallback_execution("unsupported_default_ordering")
-        orig_fetch_all(qs)
-        return
+        return orig_explain(qs, format=explain_format, **options)
 
     err_code, is_empty, sql_str, params = comb_plan.compile_select(conn.vendor)
     if err_code is not None:
