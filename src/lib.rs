@@ -171,9 +171,9 @@ pub(crate) mod py_bindings {
                 let param = sql_param_to_py(py, value, opaque_values)?;
                 Ok(py.import("stochelo.bridge")?.getattr("DeferredIExact")?.call1((param,))?.unbind())
             }
-            SqlParam::OpaqueIndex(idx) | SqlParam::DecimalDefault { index: idx, .. } => {
-                Ok(opaque_values[*idx].clone_ref(py))
-            }
+            SqlParam::OpaqueIndex(idx)
+            | SqlParam::OrderLiteral(idx)
+            | SqlParam::DecimalDefault { index: idx, .. } => Ok(opaque_values[*idx].clone_ref(py)),
         }
     }
 
@@ -211,7 +211,10 @@ pub(crate) mod py_bindings {
     }
 
     fn map_opaque_param(param: &mut SqlParam, map_idx: &impl Fn(usize) -> usize) {
-        if let SqlParam::OpaqueIndex(idx) | SqlParam::DecimalDefault { index: idx, .. } = param {
+        if let SqlParam::OpaqueIndex(idx)
+        | SqlParam::OrderLiteral(idx)
+        | SqlParam::DecimalDefault { index: idx, .. } = param
+        {
             *idx = map_idx(*idx);
         }
     }
@@ -5226,6 +5229,16 @@ pub(crate) mod py_bindings {
                         OrderTarget::Col(ColRef { join_key: jk, col })
                     }
                     "alias" => OrderTarget::Alias(payload.extract::<String>()?),
+                    "literal" => {
+                        let param = if payload.is_none() {
+                            SqlParam::Null
+                        } else {
+                            let idx = next.opaque_values.len();
+                            next.opaque_values.push(payload.unbind());
+                            SqlParam::OrderLiteral(idx)
+                        };
+                        OrderTarget::Expr(ScalarExpr::Lit(param))
+                    }
                     "expr" => {
                         let e_ref: PyRef<'_, NativeExpr> = payload.extract()?;
                         let mut cloned = e_ref.clone_with_py(py);

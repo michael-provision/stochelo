@@ -1010,6 +1010,50 @@ def test_pg_negative_raw_sql_keeps_wrapper_params_and_transaction(pg_seeded, bac
     assert not AsyncObsGroup.objects.using(pg_seeded["std"]).filter(name="-0").exists()
 
 
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_explicit_value_ordering(pg_seeded, server_binding):
+    stock, native = "aobs_literal_std", "aobs_literal_uni"
+
+    def queries(alias):
+        items = AsyncObsItem.objects.using(alias).filter(pk__gt=0)
+        position = models.Value(1)
+        ordered = items.order_by(position.desc(), "pk")
+        hidden = items.annotate(n=position).order_by(F("n").desc(), "pk")
+        queries = [
+            ordered[1:],
+            ordered.values_list("id", flat=True),
+            hidden.values_list("id", flat=True),
+            ordered.annotate(n=position).values("id", "n"),
+            items.order_by(position, "pk").values_list("id", flat=True),
+        ]
+        if not server_binding:
+            queries.append(ordered.values("id").distinct())
+        return queries
+
+    async def verify(expected):
+        async with stochelo.aatomic(using=native):
+            for qs, rows in zip(queries(native), expected, strict=True):
+                assert await stochelo.alist(qs) == rows
+
+    for alias, engine in (
+        (stock, "django.db.backends.postgresql"),
+        (native, "stochelo.backends.postgresql"),
+    ):
+        cfg = _pg_cfg(engine)
+        cfg["OPTIONS"]["server_side_binding"] = server_binding
+        _register_alias(alias, cfg)
+    try:
+        expected = [list(qs) for qs in queries(stock)]
+        assert expected[1] == ([1, 2, 3] if server_binding else [3, 2, 1])
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert [list(qs) for qs in queries(native)] == expected
+            asyncio.run(verify(expected))
+    finally:
+        close_async_wire_pools()
+        for alias in (stock, native):
+            _unregister_alias(alias)
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_distinct_cursor_keeps_only_requested_tuple_columns(pg_seeded, wrapped):
     from django.db.models.expressions import RawSQL

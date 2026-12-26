@@ -3018,7 +3018,10 @@ def _apply_native_annotate(
         if not select and self._fields is not None and alias in self._native_select_keys:
             return _fallback("has_annotations_or_expressions")
 
-    refresh_order = self._native_order_explicit and not incoming.keys().isdisjoint(self._native_annotations)
+    refresh_order = self._native_order_explicit and (
+        not incoming.keys().isdisjoint(self._native_annotations)
+        or (self._native_has_expr_order and any(type(expr) is Value for expr in incoming.values()))
+    )
     merged_annotations: dict[str, AnnotationMeta] = dict(self._native_annotations)
     merged_filtered_relations = dict(self._native_filtered_relations)
     required_joins: dict[str, JoinEdge] = {}
@@ -3147,6 +3150,7 @@ def _apply_native_annotate(
                 scalar=scalar_meta,
                 selected=select,
                 uses_joins=bool(expr_joins),
+                literal=expr if type(expr) is Value else None,
             )
             if is_expr_agg:
                 added_has_agg = True
@@ -5089,7 +5093,11 @@ def _project_ordering(
         if previous_keys is None:
             return True
         if not isinstance(term, str):
-            return False
+            inner = term.expression if isinstance(term, models.OrderBy) else term
+            if type(inner) is F:
+                ann = qs._native_annotations.get(inner.name)
+                return ann is not None and ann.literal is not None
+            return type(inner) is Value and bool(qs._native_annotations)
         name = term.removeprefix("-")
         return (name in schema.forward_fks_by_name or "__" in name) and (
             (name in previous_keys) != (name in qs._native_select_keys)
