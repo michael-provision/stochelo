@@ -731,6 +731,26 @@ def test_custom_boolean_filters_preserve_matching_rows(request, fixture):
         assert write(unified) == expected
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_setup", "pg_setup"])
+def test_custom_boolean_aliases_keep_field_conversion(request, fixture):
+    unified, stock, *_ = request.getfixturevalue(fixture)
+
+    def write(alias):
+        docs = W23Document.objects.using(alias).order_by("pk").alias(enabled=F("flag"))
+        links = W23ChoiceLink.objects.using(alias).annotate(enabled=F("choice__code"))
+        with transaction.atomic(using=alias):
+            docs.exclude(enabled=True).update(group="updated")
+            changed = list(docs.filter(group="updated").values_list("slug", flat=True))
+            selected = list(links.filter(enabled__in=[False]).values_list("choice_id", flat=True))
+            transaction.set_rollback(True, using=alias)
+        return changed, selected
+
+    expected = write(stock)
+    assert expected == (["doc-2"], [False])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert write(unified) == expected
+
+
 def test_foreign_key_to_custom_boolean_uses_target_converter(sqlite_setup):
     unified, stock, _ = sqlite_setup
 
