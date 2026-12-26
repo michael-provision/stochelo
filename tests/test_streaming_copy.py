@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import datetime
 from decimal import Decimal
 import os
@@ -428,6 +428,68 @@ def test_pg_negative_client_fetch_is_not_end_of_results(pg_ready):
         with pytest.raises(InterfaceError):
             cur.fetchmany(-1)
         assert cur.fetchone() == (1,)
+
+
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("hold", [False, True])
+def test_pg_scroll_preserves_position_after_invalid_mode(pg_ready, named, hold):
+    def read(alias):
+        conn = connections[alias]
+        conn.ensure_connection()
+        options = {"name": 'w16_"move', "scrollable": True, "withhold": hold} if named else {}
+        with nullcontext() if hold else transaction.atomic(using=alias):
+            with conn.connection.cursor(**options) as cur:
+                cur.execute("SELECT n FROM generate_series(1, 7) AS t(n)")
+                cur.scroll(2)
+                events = [cur.rownumber, cur.fetchone()]
+                cur.scroll(-2)
+                with pytest.raises(ValueError):
+                    cur.scroll(3, "bad")
+                events.extend([cur.rownumber, cur.fetchmany(2)])
+                cur.scroll(4, mode="absolute")
+                events.extend([cur.rownumber, cur.fetchall()])
+                cur.scroll(0, mode="absolute")
+                events.extend([cur.rownumber, cur.fetchone()])
+                return events
+
+    unified, stock = pg_ready
+    assert read(unified) == read(stock) == [2, (3,), 1, [(2,), (3,)], 4, [(5,), (6,), (7,)], 0, (1,)]
+
+
+def test_pg_client_scroll_requires_a_valid_row(pg_ready):
+    for alias in pg_ready:
+        conn = connections[alias]
+        conn.ensure_connection()
+        with conn.connection.cursor() as cur:
+            with pytest.raises(psycopg.ProgrammingError):
+                cur.scroll(0)
+            cur.execute("SELECT 1 WHERE FALSE")
+            with pytest.raises(IndexError):
+                cur.scroll(0)
+            cur.execute("VALUES (1), (2)")
+            assert cur.fetchone() == (1,)
+            for value in (-2, 1):
+                with pytest.raises(IndexError):
+                    cur.scroll(value)
+                assert cur.rownumber == 1
+            assert cur.fetchone() == (2,)
+            cur.scroll(-1)
+            assert cur.fetchone() == (2,)
+        with pytest.raises(psycopg.InterfaceError):
+            cur.scroll(0)
+
+
+def test_pg_named_scroll_respects_forward_only_cursor(pg_ready):
+    for alias in pg_ready:
+        conn = connections[alias]
+        with transaction.atomic(using=alias):
+            with conn.connection.cursor(name="w16_forward", scrollable=False) as cur:
+                cur.execute("SELECT n FROM generate_series(1, 4) AS t(n)")
+                cur.scroll(2)
+                with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState):
+                    cur.scroll(-1)
+                assert cur.rownumber == 2
+            transaction.set_rollback(True, using=alias)
 
 
 def test_pg_named_cursor_can_fetch_backwards(pg_ready):
