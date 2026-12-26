@@ -3181,7 +3181,9 @@ def _apply_native_annotate(
                 is_agg=is_expr_agg,
                 scalar=scalar_meta,
                 selected=select,
-                uses_joins=bool(expr_joins),
+                uses_joins=bool(expr_joins) or any(
+                    join_key is not None for join_key, _ in scalar_meta.ungrouped_col_refs
+                ),
                 literal=expr if type(expr) is Value else None,
             )
             if is_expr_agg:

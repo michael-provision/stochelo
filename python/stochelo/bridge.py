@@ -2344,27 +2344,13 @@ def _rename_scalar_meta(
         j_spec, j_ref, j_path, j_as_text = sm.json_key
         new_j_ref = (remap.get(j_ref[0], j_ref[0]) if j_ref[0] is not None else None, j_ref[1])
         new_json_key = (j_spec, new_j_ref, j_path, j_as_text)
-    return ScalarExprMeta(
+    return replace(
+        sm,
         native_expr=sm.native_expr.rename_join_keys(remap),
-        value_kind=sm.value_kind,
-        is_col=sm.is_col,
-        nullable=sm.nullable,
         col_ref=new_col_ref,
-        coerce_kind=sm.coerce_kind,
-        contains_window=sm.contains_window,
-        has_frame_exclusion=sm.has_frame_exclusion,
-        has_bounded_value_range=sm.has_bounded_value_range,
-        is_literal=sm.is_literal,
-        is_uncorrelated_subquery=sm.is_uncorrelated_subquery,
-        contains_agg=sm.contains_agg,
         ungrouped_col_refs=new_ungrouped,
-        col_target_nullable=sm.col_target_nullable,
         json_key=new_json_key,
-        needs_output_field=sm.needs_output_field,
-        output_type=sm.output_type,
-        is_year_lookup=sm.is_year_lookup,
-        year_lookup_explicit_tz=sm.year_lookup_explicit_tz,
-        pg_search_config=sm.pg_search_config,
+        trimmed_join=remap.get(sm.trimmed_join, sm.trimmed_join) if sm.trimmed_join else None,
     )
 
 

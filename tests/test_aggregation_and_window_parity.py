@@ -1230,6 +1230,55 @@ def test_nested_cascade_inside_transaction(pg_env, instance):
     assert [list(qs) for qs in remaining(stock)] == before
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_related_alias_keeps_original_values(request, env):
+    stock, native, _ = request.getfixturevalue(env)
+
+    def pages(alias, minimum):
+        publishers = AwpPublisher.objects.using(alias).alias(original=F("books__pages"))
+        adjusted = publishers.annotate(adjusted=F("original") + 10)
+        rows = adjusted.filter(books__title="Compilers", adjusted__gte=minimum)
+        return rows.order_by("adjusted").values_list("adjusted", flat=True)
+
+    expected = list(pages(stock, 0))
+    assert expected == [210, 410, 610]
+    assert pages(stock, 300).count() == 2
+
+    async def read():
+        async with stochelo.aatomic(using=native):
+            assert [value async for value in pages(native, 0)] == expected
+            assert await pages(native, 300).acount() == 2
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert list(pages(native, 0)) == expected
+        assert pages(native, 300).count() == 2
+        if env == "pg_env":
+            asyncio.run(read())
+
+
+def test_joined_json_alias_delete_ignores_sql_null(pg_env):
+    stock, native, _ = pg_env
+
+    def selected(alias):
+        rows = AwpPublisher.objects.using(alias).alias(data=F("books__meta"))
+        return rows.filter(Q(data=None) | Q(books__title="Algorithms"))
+
+    expected = set(selected(stock).values_list("name", flat=True))
+    assert expected == {"South House"}
+
+    async def delete():
+        async with stochelo.aatomic(using=native):
+            _, deleted = await selected(native).adelete()
+            assert deleted["contenttypes.AwpPublisher"] == 1
+            remaining = AwpPublisher.objects.using(native).order_by("name")
+            assert [row.name async for row in remaining] == ["Empty Ink", "North Press"]
+            raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(RuntimeError, match="roll back"):
+            asyncio.run(delete())
+
+
 def test_nested_cascade_rolls_back_partial_delete(pg_env):
     stock, unified, _ = pg_env
     before = list(AwpReview.objects.using(stock).order_by("pk").values_list("pk", flat=True))
