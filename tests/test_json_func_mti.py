@@ -378,6 +378,32 @@ def _compare_pair(stock_alias: str, test_alias: str, query_fn, *, expect_native:
 # =============================================================================
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_aliases", "pg_aliases"])
+def test_json_key_exclusion_distinguishes_none_from_explicit_null(request, fixture):
+    stock, unified = request.getfixturevalue(fixture)
+    _clear_tables(stock)
+    docs = W13Doc.objects.using(stock)
+    missing = docs.create(data=None)
+    docs.create(data={})
+    docs.create(data={"k": None})
+    other = docs.create(data={"k": False})
+    null = models.JSONNull() if hasattr(models, "JSONNull") else Value(None, JSONField())
+
+    def excluded(alias, value):
+        rows = W13Doc.objects.using(alias).exclude(data__k=value)
+        return list(rows.values_list("pk", flat=True))
+
+    assert excluded(stock, None) == [other.pk]
+    assert excluded(stock, null) == [missing.pk, other.pk]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert excluded(unified, None) == [other.pk]
+        assert W13Doc.objects.using(unified).exclude(data__k=null).update(label="changed") == 2
+    assert list(docs.filter(label="changed").values_list("pk", flat=True)) == [
+        missing.pk,
+        other.pk,
+    ]
+
+
 def _seed_json_docs(alias: str) -> tuple[uuid.UUID, uuid.UUID]:
     _clear_tables(alias)
     u1 = uuid.UUID("11111111-1111-1111-1111-111111111111")

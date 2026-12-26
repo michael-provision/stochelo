@@ -1890,15 +1890,7 @@ pub fn compile_coverage_ext_filter(
                 path: path.clone(),
                 op: op.clone(),
             }));
-            let needs_col_not_null = match op {
-                JsonLookupOp::IsNull(_) => false,
-                JsonLookupOp::Exact {
-                    json_str,
-                    is_datatype_val: true,
-                    ..
-                } if json_str == "null" => false,
-                _ => *guard_col_null,
-            };
+            let needs_col_not_null = *guard_col_null && !matches!(op, JsonLookupOp::IsNull(_));
             if under_negation
                 && needs_col_not_null
                 && col_ref_effective_nullable(schema, joins, col_ref)
@@ -6623,34 +6615,38 @@ mod tests {
             .sql
             .contains("(\"events\".\"payload\" #> ARRAY[%s, %s]::text[]) = %s"));
 
-        // Negated JSON null exact must NOT add IS NOT NULL; negated non-null MUST add IS NOT NULL
-        let neg_null = FilterNode::Not(Box::new(FilterNode::CoverageExt(Box::new(
-            CoverageExtFilter::JsonLookup {
-                col_ref: ColRef::base("payload"),
-                path: vec!["k".to_string()],
-                op: JsonLookupOp::Exact {
-                    json_str: "null".to_string(),
-                    is_datatype_val: true,
-                    pg_param: SqlParam::Null,
+        for guard_col_null in [false, true] {
+            let neg_null = FilterNode::Not(Box::new(FilterNode::CoverageExt(Box::new(
+                CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef::base("payload"),
+                    path: vec!["k".to_string()],
+                    op: JsonLookupOp::Exact {
+                        json_str: "null".to_string(),
+                        is_datatype_val: true,
+                        pg_param: SqlParam::Null,
+                    },
+                    guard_col_null,
                 },
-                guard_col_null: true,
-            },
-        ))));
-        let sq_nn = compile_select(
-            &schema,
-            &[],
-            Dialect::Sqlite,
-            &[SelectItem::Col(ColRef::base("id"))],
-            &neg_null,
-            &[],
-            &FilterNode::AlwaysTrue,
-            &[],
-            false,
-            false,
-            SliceSpec::default(),
-            false,
-        );
-        assert!(!sq_nn.sql.contains("\"events\".\"payload\" IS NOT NULL"));
+            ))));
+            let sq_nn = compile_select(
+                &schema,
+                &[],
+                Dialect::Sqlite,
+                &[SelectItem::Col(ColRef::base("id"))],
+                &neg_null,
+                &[],
+                &FilterNode::AlwaysTrue,
+                &[],
+                false,
+                false,
+                SliceSpec::default(),
+                false,
+            );
+            assert_eq!(
+                sq_nn.sql.contains("\"events\".\"payload\" IS NOT NULL"),
+                guard_col_null
+            );
+        }
 
         let neg_non_null = FilterNode::Not(Box::new(nested_exact));
         let sq_n = compile_select(
