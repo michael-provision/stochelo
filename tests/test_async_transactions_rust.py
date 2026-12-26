@@ -622,6 +622,42 @@ def test_async_bulk_reads_deferred_key(pg_aliases, shape):
     asyncio.run(read())
 
 
+@pytest.mark.parametrize("lookup", ["or", "comparison"])
+def test_async_related_having_uses_pending_accounts(pg_aliases, lookup):
+    from django.db.models import Q
+
+    alias = pg_aliases["uni"]
+    categories = AsyncTxCategory.objects.using(alias)
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def change():
+        async with stochelo.aatomic(using=alias):
+            for slug, balances in [("many", [1, 1]), ("single", [3]), ("special", [10])]:
+                group = await categories.acreate(slug=slug, title="original")
+                for i, balance in enumerate(balances):
+                    await accounts.acreate(
+                        code=f"{slug}-{i}", balance=balance, category=group, created_at=_base_dt()
+                    )
+            groups = categories.annotate(size=Count("accounts", distinct=True))
+            if lookup == "or":
+                rows = groups.filter(Q(size__gt=1) | Q(accounts__balance=10))
+                expected = ["many", "special"]
+            else:
+                rows = groups.filter(size__gt=F("accounts__balance"))
+                expected = ["many"]
+            assert await rows.acount() == len(expected)
+            assert [g.slug async for g in rows.order_by("slug")] == expected
+            assert await rows.aupdate(title="selected") == len(expected)
+            changed = categories.filter(title="selected").order_by("slug")
+            assert [g.slug async for g in changed] == expected
+            assert (await rows.adelete())[0] == len(expected)
+            detached = accounts.filter(category=None).order_by("code")
+            assert [a.code async for a in detached] == sorted([f"{slug}-0" for slug in expected] + ["many-1"])
+            assert await categories.filter(title="original").acount() == 3 - len(expected)
+
+    asyncio.run(change())
+
+
 def test_correlated_having_reads_uncommitted_outer_values(pg_aliases):
     from django.db.models import Exists, OuterRef
 
