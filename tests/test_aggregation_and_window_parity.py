@@ -1755,6 +1755,36 @@ def test_combined_distinct_hidden_ordering(pg_env, operation):
         asyncio.run(verify())
 
 
+def test_grouped_projection_inside_transaction(pg_env):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by("id")
+        groups = books.values("publisher_id").annotate(n=Count("reviews")).order_by("publisher_id")
+        return (
+            groups.values("n", publisher_key=F("publisher_id")),
+            groups.values_list("n", F("publisher__name"), named=True),
+            groups.values_list("n", "n")[1:],
+            books.annotate(n=Count("reviews")).values_list(F("n") + F("pages"), flat=True),
+        )
+
+    expected = [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+    assert all(rows for _, _, rows in expected)
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, exists, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await qs.aexists() == exists
+                actual = await stochelo.alist(qs)
+                assert actual == rows
+                if hasattr(rows[0], "_fields"):
+                    assert actual[0]._fields == rows[0]._fields
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_grouped_subquery_ordering_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
