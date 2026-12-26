@@ -4,6 +4,7 @@ from collections import namedtuple
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import datetime
 from decimal import Decimal
+from functools import lru_cache
 import getpass
 import json
 import os
@@ -16,7 +17,14 @@ import django
 import psycopg
 from psycopg import sql as psycopg_sql
 from psycopg._copy_base import _parse_row_text, format_row_text
-from psycopg._queries import PostgresClientQuery
+from psycopg._queries import (
+    MAX_CACHED_STATEMENT_LENGTH,
+    MAX_CACHED_STATEMENT_PARAMS,
+    PostgresClientQuery,
+    PostgresQuery,
+    _query2pg,
+    _query2pg_nocache,
+)
 from psycopg.adapt import AdaptersMap, PyFormat, Transformer
 from psycopg.pq import ExecStatus, Format
 from psycopg.rows import tuple_row
@@ -54,6 +62,7 @@ from django.utils.functional import empty as _EMPTY_SETTING
 from stochelo._native import (
     RustPgSession,
     pg_needs_client_side_binding as _needs_pg_client_side_binding,
+    pg_positional_count,
 )
 from stochelo.apps import get_pg_max_prepared_statements
 from stochelo.backends._signals import send_parent_connection_created
@@ -558,15 +567,28 @@ def _compose_pg_sql(sql_str: str, params: Any) -> str:
     return "".join(out)
 
 
-def _convert_named_pg_params(sql_str: str, params: Mapping[str, Any]) -> tuple[str, list[Any]]:
-    ordered: list[Any] = []
+_cached_positional_count = lru_cache()(pg_positional_count)
 
-    def _repl(m: re.Match[str]) -> str:
-        ordered.append(params[m.group(1)])
-        return "%s"
 
-    rewritten = _NAMED_PARAM_RE.sub(_repl, sql_str)
-    return rewritten, ordered
+def _positional_count(sql: str) -> int | None:
+    if len(sql) > MAX_CACHED_STATEMENT_LENGTH:
+        return pg_positional_count(sql)
+    return _cached_positional_count(sql)
+
+
+def _server_params(sql: str, params: Any) -> tuple[str, Sequence[Any]]:
+    query = sql.encode()
+    if len(query) <= MAX_CACHED_STATEMENT_LENGTH and len(params) <= MAX_CACHED_STATEMENT_PARAMS:
+        parse = _query2pg
+    else:
+        parse = _query2pg_nocache
+    statement, _, order, parts = parse(query, "utf-8")
+    return statement.decode(), PostgresQuery.validate_and_reorder_params(parts, params, order)
+
+
+def _batch_requires_conversion(sql: str, rows: Sequence[Any]) -> bool:
+    count = _positional_count(sql)
+    return count is None or any(type(row) not in (list, tuple) or len(row) != count for row in rows)
 
 
 class RustPgOperations(DjangoPgDatabaseOperations):
@@ -1135,18 +1157,26 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
     def _execute(self, sql_str: str, params: Any, *, many: bool) -> list[tuple]:
         exec_params = params
         client_binding = self._bind_on_client()
-        if params and client_binding and _needs_client_side_params(sql_str, params):
-            sql_str = self.connection.compose_client_sql(sql_str, params)
-            exec_params = None
-        if isinstance(exec_params, Mapping):
-            sql_str, exec_params = _convert_named_pg_params(sql_str, exec_params)
-        if exec_params and client_binding:
-            exec_params = pg_client_numeric_params(exec_params)
+        native_sql = False
+        if params is not None:
+            convert = type(params) not in (list, tuple) or len(params) != _positional_count(sql_str)
+            if client_binding:
+                if convert or (params and _needs_client_side_params(sql_str, params)):
+                    sql_str = self.connection.compose_client_sql(sql_str, params)
+                    exec_params = None
+                elif params:
+                    exec_params = pg_client_numeric_params(params)
+            elif convert:
+                native_sql = True
         self._last_sql = sql_str
         self._last_params = tuple(exec_params) if type(exec_params) is list else exec_params
         self._last_query_cache = None
 
         use_tz, tz = _resolve_wrapper_tz(self._wrapper)
+        if native_sql:
+            sql_str, exec_params = _server_params(sql_str, params)
+            if not exec_params:
+                exec_params = None
         results = []
         first = self._session.dbapi_execute(
             sql_str,
@@ -1157,6 +1187,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             client_binding=client_binding,
             nextsets=results,
             many=many,
+            native_sql=native_sql,
         )
         results.insert(0, first)
         return results
@@ -1193,17 +1224,13 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         sql_str = self._to_query_text(query)
         streamed = type(param_list) not in (list, tuple)
         rows = param_list
-        if not streamed and rows and isinstance(rows[0], Mapping):
-            named_sql = sql_str
-            sql_str, _ = _convert_named_pg_params(named_sql, rows[0])
-            rows = [_convert_named_pg_params(named_sql, row)[1] for row in rows]
         client_binding = self._bind_on_client()
         owns_transaction = (streamed or len(rows) > 1) and self._session.suspend_autocommit_for_batch(sql_str)
         try:
             if (
                 returning
                 or streamed
-                or (rows and not rows[0])
+                or (rows and _batch_requires_conversion(sql_str, rows))
                 or (client_binding and _needs_client_side_params(sql_str, rows, many=True))
             ):
                 rowcount = 0
@@ -1466,14 +1493,14 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         if params is not None and not _uses_server_side_binding(self._wrapper):
             sql_str = self.connection.compose_client_sql(sql_str, params)
             exec_params = None
-        if isinstance(exec_params, Mapping):
-            sql_str, exec_params = _convert_named_pg_params(sql_str, exec_params)
-
         self._last_sql = sql_str
         self._last_params = tuple(exec_params) if isinstance(exec_params, list) else exec_params
         self._last_query_cache = None
 
         _, tz = self._resolve_tz()
+        native_sql = exec_params is not None
+        if native_sql:
+            sql_str, exec_params = _server_params(sql_str, exec_params)
         self._session.declare_server_cursor(
             self.name,
             sql_str,
@@ -1482,6 +1509,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
             tz,
             with_hold=self.withhold,
             scrollable=self.scrollable,
+            native_sql=native_sql,
         )
         self._declared = True
         self.rowcount = -1

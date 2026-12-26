@@ -1975,6 +1975,9 @@ pub(crate) fn is_pg_fatal_or_transport_err(e: &postgres::Error) -> bool {
             if sev.eq_ignore_ascii_case("FATAL") || sev.eq_ignore_ascii_case("PANIC") {
                 return true;
             }
+            if db_err.code().code() == "08P01" && db_err.routine() == Some("exec_bind_message") {
+                return false;
+            }
             is_pg_fatal_sqlstate(db_err.code().code())
         }
     }
@@ -2931,9 +2934,12 @@ impl PgSessionCore {
         let pg_sql: &str = pg_sql_owned.as_deref().unwrap_or(sql);
         let prep_types = match mode {
             PgSqlMode::RawNoParam => Vec::new(),
-            PgSqlMode::Django | PgSqlMode::Dbapi | PgSqlMode::Native => {
-                build_pg_prepare_types(param_oids)
-            }
+            PgSqlMode::Native => param_oids
+                .iter()
+                .copied()
+                .map(crate::wire_exec::pg_type_from_hint_oid)
+                .collect(),
+            PgSqlMode::Django | PgSqlMode::Dbapi => build_pg_prepare_types(param_oids),
         };
         if stmts.max_entries() > 0 && stmts.len() >= stmts.max_entries() {
             let evicted = stmts.evict_to(stmts.max_entries().saturating_sub(1));
@@ -11626,7 +11632,7 @@ mod py_wire_v2 {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (sql, params=None, use_tz=false, tz=None, text_loader=None, client_binding=false, nextsets=None, many=false))]
+        #[pyo3(signature = (sql, params=None, use_tz=false, tz=None, text_loader=None, client_binding=false, nextsets=None, many=false, native_sql=false))]
         fn dbapi_execute<'py>(
             &self,
             py: Python<'py>,
@@ -11638,6 +11644,7 @@ mod py_wire_v2 {
             client_binding: bool,
             nextsets: Option<&Bound<'py, PyList>>,
             many: bool,
+            native_sql: bool,
         ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -11653,7 +11660,9 @@ mod py_wire_v2 {
             } else {
                 pg_transaction_command(sql)
             };
-            if !no_params && (command.is_some() || is_batch)
+            if !native_sql
+                && !no_params
+                && (command.is_some() || is_batch)
                 && let Some(values) = params
                 && values.is_empty()?
             {
@@ -11669,6 +11678,7 @@ mod py_wire_v2 {
                         client_binding,
                         nextsets,
                         many,
+                        false,
                     );
                 }
             }
@@ -11830,8 +11840,19 @@ mod py_wire_v2 {
                             .map_err(|_| PgExecErr::LockPoisoned)
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
+            let unbound = no_params && native_sql;
+            let simple_unbound = unbound
+                && !many
+                && py
+                    .detach(|| {
+                        self.inner
+                            .lock()
+                            .map(|core| !core.should_prepare(sql, PgSqlMode::RawNoParam, &[]))
+                            .map_err(|_| PgExecErr::LockPoisoned)
+                    })
+                    .map_err(|e| pg_exec_err_to_py(py, e))?;
             let introspect_cursors = no_params && contains_ascii_ignore_case(sql, "pg_cursors");
-            if (is_multi_stmt || introspect_cursors) && !prepare_batch && !many {
+            if (is_multi_stmt || introspect_cursors || simple_unbound) && !prepare_batch && !many {
                 let clear_stmts = multi_stmt_invalidates_prepared(sql);
                 let ddl_changed = multi_stmt_may_change_ddl(sql);
                 let msgs = py
@@ -11943,6 +11964,9 @@ mod py_wire_v2 {
                                 *ddl_changed_in_tx = true;
                             }
                         }
+                        if simple_unbound && !is_multi_stmt {
+                            guard.record_unnamed_hit(sql, PgSqlMode::RawNoParam, &[]);
+                        }
                         Ok(msgs)
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -11993,6 +12017,7 @@ mod py_wire_v2 {
                             guard.known_savepoints.clear();
                         }
                         let skip_prepare = client_literal
+                            || unbound
                             || kw.eq_ignore_ascii_case("FETCH")
                             || kw.eq_ignore_ascii_case("EXPLAIN")
                             || kw.eq_ignore_ascii_case("EXECUTE")
@@ -12298,6 +12323,11 @@ mod py_wire_v2 {
             let param_oids = infer_pg_seq_oids_py(seq, client_binding)?;
             let oids_slice = param_oids.as_slice();
 
+            let mode = if native_sql {
+                PgSqlMode::Native
+            } else {
+                PgSqlMode::Dbapi
+            };
             let (use_prepared, cached_stmt) = if client_literal {
                 (false, None)
             } else {
@@ -12305,25 +12335,25 @@ mod py_wire_v2 {
                     .inner
                     .lock()
                     .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-                let cached = guard
-                    .stmts
-                    .get_mut(sql, PgSqlMode::Dbapi, oids_slice)
-                    .map(|e| {
-                        (
-                            e.stmt.clone(),
-                            e.expected_params,
-                            Arc::clone(&e.col_meta),
-                            Arc::clone(&e.col_types),
-                            e.has_text_fallback_cols,
-                        )
-                    });
-                let should =
-                    cached.is_some() || guard.should_prepare(sql, PgSqlMode::Dbapi, oids_slice);
+                let cached = guard.stmts.get_mut(sql, mode, oids_slice).map(|e| {
+                    (
+                        e.stmt.clone(),
+                        e.expected_params,
+                        Arc::clone(&e.col_meta),
+                        Arc::clone(&e.col_types),
+                        e.has_text_fallback_cols,
+                    )
+                });
+                let should = cached.is_some() || guard.should_prepare(sql, mode, oids_slice);
                 (should, cached)
             };
 
             if !use_prepared {
-                let (pg_sql, expected_params) = rewrite_django_sql(sql, WireDialect::Postgres);
+                let (pg_sql, expected_params) = if native_sql {
+                    (sql.to_owned(), oids_slice.len())
+                } else {
+                    rewrite_django_sql(sql, WireDialect::Postgres)
+                };
                 let plen = seq.len()?;
                 if plen != expected_params {
                     return Err(PyValueError::new_err(format!(
@@ -12397,7 +12427,7 @@ mod py_wire_v2 {
                                         timezone_name,
                                     );
                                 }
-                                guard.record_unnamed_hit(sql, PgSqlMode::Dbapi, oids_slice);
+                                guard.record_unnamed_hit(sql, mode, oids_slice);
                                 Ok(outcome)
                             }
                             Err(e) => Err(record_pg_query_err(e, in_tx, tx_aborted, io_errored)),
@@ -12449,7 +12479,7 @@ mod py_wire_v2 {
                                 client,
                                 stmts,
                                 sql,
-                                PgSqlMode::Dbapi,
+                                mode,
                                 oids_slice,
                                 ctrl.as_deref(),
                                 cur_needs_begin,
@@ -12474,7 +12504,7 @@ mod py_wire_v2 {
                                         client,
                                         stmts,
                                         sql,
-                                        PgSqlMode::Dbapi,
+                                        mode,
                                         oids_slice,
                                         retry_ctrl.as_deref(),
                                         retry_begin,
@@ -12692,18 +12722,8 @@ mod py_wire_v2 {
                                 {
                                     stmts.clear();
                                     let entry = PgSessionCore::prepare_and_cache(
-                                        runtime,
-                                        client,
-                                        stmts,
-                                        sql,
-                                        PgSqlMode::Dbapi,
-                                        oids_slice,
-                                        None,
-                                        false,
-                                        in_tx,
-                                        tx_aborted,
-                                        io_errored,
-                                        false,
+                                        runtime, client, stmts, sql, mode, oids_slice, None, false,
+                                        in_tx, tx_aborted, io_errored, false,
                                     )
                                     .map_err(|_| PgExecErr::Pg(e))?;
                                     cur_stmt = entry.stmt.clone();
@@ -12759,18 +12779,8 @@ mod py_wire_v2 {
                                 {
                                     stmts.clear();
                                     let entry = PgSessionCore::prepare_and_cache(
-                                        runtime,
-                                        client,
-                                        stmts,
-                                        sql,
-                                        PgSqlMode::Dbapi,
-                                        oids_slice,
-                                        None,
-                                        false,
-                                        in_tx,
-                                        tx_aborted,
-                                        io_errored,
-                                        false,
+                                        runtime, client, stmts, sql, mode, oids_slice, None, false,
+                                        in_tx, tx_aborted, io_errored, false,
                                     )
                                     .map_err(|_| PgExecErr::Pg(e))?;
                                     cur_stmt = entry.stmt.clone();
@@ -12848,6 +12858,7 @@ mod py_wire_v2 {
                         client_binding,
                         None,
                         true,
+                        false,
                     )?;
                 }
                 return Ok(0);
@@ -15830,7 +15841,7 @@ mod py_wire_v2 {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (name, sql, params=None, param_types=None, tz=None, with_hold=false, scrollable=Some(false)))]
+        #[pyo3(signature = (name, sql, params=None, param_types=None, tz=None, with_hold=false, scrollable=Some(false), native_sql=false))]
         fn declare_server_cursor<'py>(
             &self,
             py: Python<'py>,
@@ -15841,6 +15852,7 @@ mod py_wire_v2 {
             tz: Option<&Bound<'py, PyAny>>,
             with_hold: bool,
             scrollable: Option<bool>,
+            native_sql: bool,
         ) -> PyResult<()> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -15861,7 +15873,9 @@ mod py_wire_v2 {
             };
 
             if params_seq_opt.is_none() {
-                let final_sql = if params.is_some_and(|p| !p.is_none()) && declare_sql.contains("%%")
+                let final_sql = if !native_sql
+                    && params.is_some_and(|p| !p.is_none())
+                    && declare_sql.contains("%%")
                 {
                     let (rewritten, count) = rewrite_django_sql(&declare_sql, WireDialect::Postgres);
                     if count != 0 {
@@ -15932,7 +15946,11 @@ mod py_wire_v2 {
             }
 
             let seq = params_seq_opt.expect("checked non-empty");
-            let (pg_sql, expected_params) = rewrite_django_sql(&declare_sql, WireDialect::Postgres);
+            let (pg_sql, expected_params) = if native_sql {
+                (declare_sql, seq.len()?)
+            } else {
+                rewrite_django_sql(&declare_sql, WireDialect::Postgres)
+            };
             let plen = seq.len()?;
             if plen != expected_params {
                 return Err(PyValueError::new_err(format!(
@@ -16212,6 +16230,7 @@ mod py_wire_v2 {
                 text_loader,
                 false,
                 None,
+                false,
                 false,
             )?;
             Ok((rows, meta))
