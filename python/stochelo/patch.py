@@ -10712,7 +10712,20 @@ def _combine_native_querysets(
             rhs = rec
             rhs_plan = rec._native_plan
     if lhs_plan is None or rhs_plan is None:
-        return orig_fn(lhs, rhs)
+        combined = orig_fn(lhs, rhs)
+        if (
+            lhs_plan is not None
+            and type(lhs) is type(rhs) is QuerySet
+            and lhs._db == rhs._db == combined._db
+            and combined is not lhs
+            and combined is not rhs
+        ):
+            reason = getattr(rhs._query, "_stochelo_fallback_reason", None)
+            if reason in (
+                "has_joins_or_relations", "has_annotations_or_expressions", "has_unsupported_lookup"
+            ):
+                _materialize_django_query(combined, reason)
+        return combined
 
     lhs_empty = lhs_plan.is_force_empty()
     rhs_empty = rhs_plan.is_force_empty()
