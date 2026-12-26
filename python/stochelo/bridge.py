@@ -2799,10 +2799,7 @@ def can_project_post_agg_values(
     group_by_expr_aliases = {payload[0] for kind, payload in group_by_items if kind == "expr"}
     all_base_grouped = all(ref in group_by_col_set for ref in schema.select_refs)
     for kind, payload in select_items:
-        if kind == "col":
-            if payload[0] is not None and payload not in group_by_col_set:
-                return False
-        elif kind == "agg":
+        if kind in ("col", "agg"):
             continue
         elif kind == "expr":
             alias, scalar_meta = payload

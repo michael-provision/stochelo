@@ -1869,6 +1869,38 @@ def test_combined_prefetch(pg_env, operation):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_grouped_joined_projection(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        grouped = books.values("publisher_id").annotate(n=Count("pk"))
+        reviewed = books.annotate(n=Count("reviews"))
+        return (
+            grouped.values("publisher__name", "n").order_by("publisher__name"),
+            grouped.values_list("reviews__verified", "publisher_id", "n")
+            .order_by("reviews__verified", "publisher_id", "n"),
+            reviewed.values_list("reviews__score", flat=True).order_by("reviews__score")[1:4],
+            reviewed.filter(n__gt=0).values("publisher__name").order_by("publisher__name").distinct(),
+        )
+
+    expected = [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+    assert any(verified is None for verified, _, _ in expected[1][2])
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, exists, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await qs.aexists() == exists
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [(qs.count(), qs.exists(), list(qs)) for qs in queries(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_async_joined_aggregate_validation(pg_env):
     stock, unified, _ = pg_env
 
