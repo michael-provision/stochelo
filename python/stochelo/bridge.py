@@ -3509,14 +3509,11 @@ def build_native_subquery_plan(
             inner_plan = inner_plan.with_order_by([])
             inner_order_joins = {}
             order_explicit = True
-            has_expr_order = False
         else:
             inner_plan, inner_joins = attach_default_ordering_joins(
                 inner_plan, inner_schema, inner_joins, order_explicit, inner_order_joins
             )
         if not has_values:
-            if inner_plan.is_sliced() and has_expr_order:
-                return None, None, "has_annotations_or_expressions"
             if in_target_column is not None:
                 target_spec = inner_schema.fields_by_column.get(in_target_column)
                 if target_spec is None:
@@ -3528,12 +3525,6 @@ def build_native_subquery_plan(
             target_kind = _field_value_kind(target_spec)
             if target_kind == "other":
                 return None, None, "has_annotations_or_expressions"
-            if inner_plan.is_distinct():
-                selected_refs = {target_ref}
-                if has_expr_order or any(
-                    ref not in selected_refs for ref in inner_plan.effective_order_refs()
-                ):
-                    return None, None, "distinct_on_fields"
             if local_sub_dbs and subquery_dbs is not None:
                 subquery_dbs.update(local_sub_dbs)
             column = _SubqueryColumn(
@@ -3545,14 +3536,6 @@ def build_native_subquery_plan(
         meta = _single_select_item_meta(inner_schema, inner_select_items[0], inner_joins)
         if meta is None:
             return None, None, "has_annotations_or_expressions"
-        if inner_plan.is_distinct():
-            selected_refs = {
-                payload for kind, payload in inner_select_items if kind == "col"
-            }
-            if has_expr_order or any(
-                ref not in selected_refs for ref in inner_plan.effective_order_refs()
-            ):
-                return None, None, "distinct_on_fields"
         if local_sub_dbs and subquery_dbs is not None:
             subquery_dbs.update(local_sub_dbs)
         return inner_plan, meta, None
@@ -3569,12 +3552,6 @@ def build_native_subquery_plan(
     inner_plan, inner_joins = attach_default_ordering_joins(
         inner_plan, inner_schema, inner_joins, order_explicit, inner_order_joins
     )
-    if inner_plan.is_distinct():
-        selected_refs = {payload for kind, payload in inner_select_items if kind == "col"}
-        if has_expr_order or any(
-            ref not in selected_refs for ref in inner_plan.effective_order_refs()
-        ):
-            return None, None, "distinct_on_fields"
     meta = _single_select_item_meta(inner_schema, inner_select_items[0], inner_joins)
     if meta is None:
         return None, None, "has_annotations_or_expressions"
