@@ -237,6 +237,7 @@ from stochelo.wire import (
     _DjangoCursorDebugWrapper,
     _DjangoCursorWrapper,
     _LOGGING_DEBUG,
+    _PG_CURSOR_COLUMN,
     _STOCK_CURSOR_WRAPPER__EXECUTE,
     _STOCK_CURSOR_WRAPPER_EXECUTE,
     _apply_flat_converters_fast,
@@ -1923,7 +1924,7 @@ async def _run_async_wrapped_exec(
     target: _AsyncExecTarget,
     sql_str: str,
     params: tuple[Any, ...],
-    rust_sync_fn: Callable[[str, tuple[Any, ...]], Any],
+    rust_sync_fn: Callable[[str, tuple[Any, ...]], Any] | None,
     *,
     fetch_mode: str,
     mark_rollback: bool = False,
@@ -1942,7 +1943,7 @@ async def _run_async_wrapped_exec(
     def _run_in_worker() -> tuple[str, Any]:
         def _execute(eff_sql, eff_params, eff_many, cursor):
             with obs_conn.wrap_database_errors:
-                if not eff_many and eff_sql is sql_str and eff_params is params:
+                if rust_sync_fn is not None and not eff_many and eff_sql is sql_str and eff_params is params:
                     res = rust_sync_fn(eff_sql, params)
                     if res is not None:
                         if rowcount_fn is not None:
@@ -2219,7 +2220,8 @@ async def _target_exec_models(
 ) -> list[Any] | None:
     target.last_short_circuited = False
     obs = target.obs
-    if obs.has_wrappers:
+    use_cursor = _PG_CURSOR_COLUMN in coercions_b
+    if obs.has_wrappers or use_cursor:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -2241,7 +2243,7 @@ async def _target_exec_models(
             target,
             sql_str,
             params,
-            rust_fn,
+            None if use_cursor else rust_fn,
             fetch_mode="all",
             rowcount_fn=len,
             cancel_state=c_state,
@@ -2292,20 +2294,21 @@ async def _target_exec_models(
                     coercions_b,
                     use_inline,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_models,
-            target.dsn,
-            sql_str,
-            params,
-            model_cls,
-            ModelState,
-            db_alias,
-            attnames,
-            coercions_b,
-            use_inline,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_models,
+                target.dsn,
+                sql_str,
+                params,
+                model_cls,
+                ModelState,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -2330,7 +2333,10 @@ async def _target_exec_models_with_relations(
 ) -> list[Any] | None:
     target.last_short_circuited = False
     obs = target.obs
-    if obs.has_wrappers:
+    use_cursor = _PG_CURSOR_COLUMN in base_coercions_b or any(
+        _PG_CURSOR_COLUMN in rp[3] for rp in rel_payload
+    )
+    if obs.has_wrappers or use_cursor:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -2380,7 +2386,7 @@ async def _target_exec_models_with_relations(
             target,
             sql_str,
             params,
-            rust_fn,
+            None if use_cursor else rust_fn,
             fetch_mode="all",
             rowcount_fn=len,
             cancel_state=c_state,
@@ -2443,21 +2449,22 @@ async def _target_exec_models_with_relations(
                     base_use_inline,
                     rel_payload,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_models_with_relations,
-            target.dsn,
-            sql_str,
-            params,
-            model_cls,
-            ModelState,
-            db_alias,
-            base_attnames,
-            base_coercions_b,
-            base_use_inline,
-            rel_payload,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_models_with_relations,
+                target.dsn,
+                sql_str,
+                params,
+                model_cls,
+                ModelState,
+                db_alias,
+                base_attnames,
+                base_coercions_b,
+                base_use_inline,
+                rel_payload,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -2481,7 +2488,8 @@ async def _target_exec_models_with_key(
 ) -> tuple[list[Any], list[Any]] | None:
     target.last_short_circuited = False
     obs = target.obs
-    if obs.has_wrappers:
+    use_cursor = _PG_CURSOR_COLUMN in coercions_b
+    if obs.has_wrappers or use_cursor:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -2503,7 +2511,7 @@ async def _target_exec_models_with_key(
             target,
             sql_str,
             params,
-            rust_fn,
+            None if use_cursor else rust_fn,
             fetch_mode="all",
             rowcount_fn=lambda r: len(r[0]),
             cancel_state=c_state,
@@ -2558,20 +2566,21 @@ async def _target_exec_models_with_key(
                     coercions_b,
                     use_inline,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_models_with_key,
-            target.dsn,
-            sql_str,
-            params,
-            model_cls,
-            ModelState,
-            db_alias,
-            attnames,
-            coercions_b,
-            use_inline,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_models_with_key,
+                target.dsn,
+                sql_str,
+                params,
+                model_cls,
+                ModelState,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -2592,7 +2601,8 @@ async def _target_exec_values(
 ) -> list[dict[str, Any]] | None:
     target.last_short_circuited = False
     obs = target.obs
-    if obs.has_wrappers:
+    use_cursor = _PG_CURSOR_COLUMN in coercions_b
+    if obs.has_wrappers or use_cursor:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -2612,7 +2622,7 @@ async def _target_exec_values(
             target,
             sql_str,
             params,
-            rust_fn,
+            None if use_cursor else rust_fn,
             fetch_mode="all",
             rowcount_fn=len,
             cancel_state=c_state,
@@ -2653,16 +2663,17 @@ async def _target_exec_values(
                     field_names,
                     coercions_b,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_values,
-            target.dsn,
-            sql_str,
-            params,
-            field_names,
-            coercions_b,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_values,
+                target.dsn,
+                sql_str,
+                params,
+                field_names,
+                coercions_b,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -2683,7 +2694,8 @@ async def _target_exec_values_list(
 ) -> list[Any] | None:
     target.last_short_circuited = False
     obs = target.obs
-    if obs.has_wrappers:
+    use_cursor = _PG_CURSOR_COLUMN in coercions_b
+    if obs.has_wrappers or use_cursor:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -2703,7 +2715,7 @@ async def _target_exec_values_list(
             target,
             sql_str,
             params,
-            rust_fn,
+            None if use_cursor else rust_fn,
             fetch_mode="all",
             rowcount_fn=len,
             cancel_state=c_state,
@@ -2744,16 +2756,17 @@ async def _target_exec_values_list(
                     coercions_b,
                     flat,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_values_list,
-            target.dsn,
-            sql_str,
-            params,
-            coercions_b,
-            flat,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_values_list,
+                target.dsn,
+                sql_str,
+                params,
+                coercions_b,
+                flat,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -2789,14 +2802,15 @@ async def _target_exec_count_raw(
                 sql_str,
                 params,
             )
-    return await loop.run_in_executor(
-        executor,
-        async_wire_exec_count,
-        target.dsn,
-        sql_str,
-        params,
-        target.prepare_threshold,
-    )
+    with target.conn.wrap_database_errors:
+        return await loop.run_in_executor(
+            executor,
+            async_wire_exec_count,
+            target.dsn,
+            sql_str,
+            params,
+            target.prepare_threshold,
+        )
 
 
 async def _target_exec_count(
@@ -2917,14 +2931,15 @@ async def _target_exec_exists(
                     sql_str,
                     params,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_exists,
-            target.dsn,
-            sql_str,
-            params,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_exists,
+                target.dsn,
+                sql_str,
+                params,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -3027,17 +3042,18 @@ async def _target_exec_aggregate(
                     coercions_b,
                     empty_defaults,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_aggregate,
-            target.dsn,
-            sql_str,
-            params,
-            aliases,
-            coercions_b,
-            empty_defaults,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_aggregate,
+                target.dsn,
+                sql_str,
+                params,
+                aliases,
+                coercions_b,
+                empty_defaults,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -3481,7 +3497,12 @@ async def _target_exec_select_for_update_and_write(
 ) -> tuple[list[Any], int, list[Any] | None] | None:
     target.last_short_circuited = False
     obs = target.obs
-    if locked_rows is not None or returning_coercions is not None or not obs.is_plain_fast_path:
+    if (
+        locked_rows is not None
+        or returning_coercions is not None
+        or not obs.is_plain_fast_path
+        or _PG_CURSOR_COLUMN in coercions_b
+    ):
 
         async def _run_on_tx(exec_target: _AsyncExecTarget) -> tuple[list[Any], int, list[Any] | None] | None:
             rows = locked_rows
@@ -4426,7 +4447,7 @@ async def _prepare_async_model_select_spec(
 
     if not exec_items and not ann_aliases and not rel_offsets and not is_deferred_active:
         eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
-            schema, conn
+            schema, conn, allow_cursor=True
         )
         if not eligible:
             return False, None, "non_primitive_or_converter"
@@ -4450,7 +4471,7 @@ async def _prepare_async_model_select_spec(
         )
 
     v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
-        schema, exec_items, joins_by_key, conn
+        schema, exec_items, joins_by_key, conn, allow_cursor=True
     )
     if not v_eligible:
         return False, None, "non_primitive_or_converter"
@@ -5367,7 +5388,7 @@ async def _prepare_async_prefetch_m2m_task(
                 return False, None, "non_primitive_or_converter"
 
             base_eligible, base_coercions_b, base_converters = _get_items_wire_coercions_hybrid(
-                target_schema, exec_items[:-1], joins_by_key, conn
+                target_schema, exec_items[:-1], joins_by_key, conn, allow_cursor=True
             )
             if not base_eligible:
                 return False, None, "non_primitive_or_converter"
@@ -6141,7 +6162,7 @@ async def _try_async_wire_combinator_select(
         if ann_aliases:
             exec_items = qs._native_select_items
             v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
-                schema, exec_items, joins_by_key, conn
+                schema, exec_items, joins_by_key, conn, allow_cursor=True
             )
             if not v_eligible:
                 _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
@@ -6152,7 +6173,7 @@ async def _try_async_wire_combinator_select(
             )
         else:
             eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
-                schema, conn
+                schema, conn, allow_cursor=True
             )
             if not eligible:
                 _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
@@ -6178,7 +6199,7 @@ async def _try_async_wire_combinator_select(
         exec_items = qs._native_select_items
         visible_cols = qs._native_combinator_visible_cols
         v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
-            schema, exec_items[:visible_cols], joins_by_key, conn
+            schema, exec_items[:visible_cols], joins_by_key, conn, allow_cursor=True
         )
         if visible_cols is not None:
             coercions_b += bytes(len(exec_items) - visible_cols)
@@ -6571,7 +6592,7 @@ async def try_async_wire_select(
         return False, None
 
     v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
-        schema, exec_items, joins_by_key, conn
+        schema, exec_items, joins_by_key, conn, allow_cursor=True
     )
     if not v_eligible:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
@@ -8977,7 +8998,7 @@ def _prepare_async_upsert_lookup(
     if is_deferred_active:
         exec_items = tuple(("col", (None, s.column)) for s in selected_specs)
         v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
-            schema, exec_items, {}, conn
+            schema, exec_items, {}, conn, allow_cursor=True
         )
         if not v_eligible:
             return False, False, "", (), (), b"", False, (), "non_primitive_or_converter"
@@ -8987,7 +9008,7 @@ def _prepare_async_upsert_lookup(
         )
     else:
         eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
-            schema, conn
+            schema, conn, allow_cursor=True
         )
         if not eligible:
             return False, False, "", (), (), b"", False, (), "non_primitive_or_converter"
@@ -10357,7 +10378,9 @@ async def patched_model_arefresh_from_db_impl(
         schema.attnames if is_full_refresh else tuple(s.attname for s in target_specs)
     )
     if is_full_refresh:
-        eligible, coercions_b, _, refresh_converters = _get_model_wire_meta_hybrid(schema, conn)
+        eligible, coercions_b, _, refresh_converters = _get_model_wire_meta_hybrid(
+            schema, conn, allow_cursor=True
+        )
         if not eligible:
             return await _fb("non_primitive_or_converter")
         write_meta = _get_write_meta(schema)
@@ -10365,7 +10388,7 @@ async def patched_model_arefresh_from_db_impl(
     else:
         exec_items = tuple(("col", (None, s.column)) for s in target_specs)
         v_eligible, coercions_b, refresh_converters = _get_items_wire_coercions_hybrid(
-            schema, exec_items, {}, conn
+            schema, exec_items, {}, conn, allow_cursor=True
         )
         if not v_eligible:
             return await _fb("non_primitive_or_converter")

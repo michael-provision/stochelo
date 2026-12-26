@@ -114,6 +114,7 @@ COERCE_RANGE = 17
 COERCE_HSTORE = 18
 COERCE_RANGE_NAIVE = 19
 COERCE_TRUNC_DATE = 20
+_PG_CURSOR_COLUMN = 21
 COERCE_DECIMAL_Q_BASE = 128
 COERCE_DECIMAL_Q_MAX_PLACES = 30
 _SQLITE_DECIMAL_MAX_DIGITS = 38
@@ -1480,6 +1481,33 @@ def run_with_execute_wrappers(
                 else:
                     _record_debug_query(conn, sql, params, duration)
 
+    def _execute(eff_sql, eff_params, eff_many, cursor):
+        unchanged = not eff_many and eff_sql is sql and eff_params is params
+        if unchanged:
+            try:
+                result = rust_executor(sql, params)
+            except Exception:
+                with conn.wrap_database_errors:
+                    raise
+            if result is not None:
+                if rowcount_fn is not None:
+                    cursor.rowcount = rowcount_fn(result)
+                return "wire", result
+        if fallback_executor is None:
+            return "miss", None
+        result = fallback_executor(eff_sql, eff_params, bool(eff_many), cursor)
+        if (
+            not unchanged
+            and not eff_many
+            and isinstance(eff_sql, str)
+            and (eff_params is None or isinstance(eff_params, (tuple, list)))
+            and getattr(conn, "_stochelo_rust_session", None) is not None
+        ):
+            _WIRE_EXEC_INC()
+        else:
+            _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
+        return "fallback", result
+
     if cursor_instrumented or debug_instrumented:
         state: list[Any] = [False, "short_circuit", None]
 
@@ -1488,41 +1516,7 @@ def run_with_execute_wrappers(
             if conn.needs_rollback:
                 conn.validate_no_broken_transaction()
             span_cursor._record_executed(eff_sql, eff_params)
-            can_rust = not eff_many and isinstance(eff_sql, str)
-            wire_params: tuple[Any, ...] | None = None
-            if can_rust:
-                if eff_params is params:
-                    wire_params = params
-                elif eff_params is None:
-                    wire_params = ()
-                elif isinstance(eff_params, (tuple, list)):
-                    try:
-                        wire_params = _resolve_wire_params(eff_params, conn)
-                    except Exception:
-                        wire_params = None
-                    if wire_params is None:
-                        can_rust = False
-                else:
-                    can_rust = False
-            if can_rust and wire_params is not None:
-                try:
-                    res = rust_executor(eff_sql, wire_params)
-                except Exception:
-                    with conn.wrap_database_errors:
-                        raise
-                if res is not None:
-                    state[1] = "wire"
-                    state[2] = res
-                    if rowcount_fn is not None:
-                        span_cursor.rowcount = rowcount_fn(res)
-                    return None
-            if fallback_executor is not None:
-                fb_res = fallback_executor(eff_sql, eff_params, eff_many, span_cursor)
-                state[1] = "fallback"
-                state[2] = fb_res
-                return None
-            state[1] = "miss"
-            state[2] = None
+            state[1], state[2] = _execute(eff_sql, eff_params, eff_many, span_cursor)
             return None
 
         span_cursor = _DirectWireSpanCursor(conn, sql, _exec_direct, debug_logged=queries_logged)
@@ -1602,7 +1596,7 @@ def run_with_execute_wrappers(
     state = [False, "short_circuit", None]
     eff_info: list[Any] = [sql, params]
 
-    def _base_exec(eff_sql: Any, eff_params: Any, eff_many: Any, eff_context: Any) -> Any:
+    def _base_exec(eff_sql: Any, eff_params: Any, eff_many: Any = None, eff_context: Any = None) -> Any:
         state[0] = True
         if conn.needs_rollback:
             conn.validate_no_broken_transaction()
@@ -1616,48 +1610,13 @@ def run_with_execute_wrappers(
                 eff_cursor.last_query = shim.last_query
             except Exception:
                 pass
-        can_rust = not eff_many and isinstance(eff_sql, str)
-        wire_params: tuple[Any, ...] | None = None
-        if can_rust:
-            if eff_params is params:
-                wire_params = params
-            elif eff_params is None:
-                wire_params = ()
-            elif isinstance(eff_params, (tuple, list)):
-                try:
-                    wire_params = _resolve_wire_params(eff_params, conn)
-                except Exception:
-                    wire_params = None
-                if wire_params is None:
-                    can_rust = False
-            else:
-                can_rust = False
-        if can_rust and wire_params is not None:
+        state[1], state[2] = _execute(eff_sql, eff_params, many, shim)
+        if eff_cursor is not shim:
             try:
-                res = rust_executor(eff_sql, wire_params)
+                eff_cursor.rowcount = shim.rowcount
             except Exception:
-                with conn.wrap_database_errors:
-                    raise
-            if res is not None:
-                state[1] = "wire"
-                state[2] = res
-                if rowcount_fn is not None:
-                    rc = rowcount_fn(res)
-                    shim.rowcount = rc
-                    if eff_cursor is not shim:
-                        try:
-                            eff_cursor.rowcount = rc
-                        except Exception:
-                            pass
-                return shim
-        if fallback_executor is not None:
-            fb_res = fallback_executor(eff_sql, eff_params, bool(eff_many), shim)
-            state[1] = "fallback"
-            state[2] = fb_res
-            return shim
-        state[1] = "miss"
-        state[2] = None
-        return shim
+                pass
+        return shim if state[1] != "miss" else None
 
     executor: Any = _base_exec
     for wrapper in reversed(tuple(wrappers)):
@@ -2346,11 +2305,50 @@ def _needs_session_timezone(
     )
 
 
+def _can_describe_pg_columns(conn: Any) -> bool:
+    if conn.vendor != "postgresql" or _resolve_wire_pg_prepare_threshold(conn) != 0:
+        return False
+    options = conn.settings_dict.get("OPTIONS") or {}
+    capacity = options.get("max_prepared_statements")
+    if capacity is None:
+        from stochelo.apps import get_pg_max_prepared_statements
+
+        capacity = get_pg_max_prepared_statements()
+    return capacity > 0
+
+
+def _requires_pg_cursor_column(spec: FieldSpec, conn: Any) -> bool:
+    field = spec.field
+    if isinstance(field, (models.CharField, models.TextField)) and not field.model._meta.managed:
+        return True
+    target = field.target_field if spec.is_foreign_key else field
+    if spec.is_generated:
+        target = field.output_field
+    if (
+        _is_standard_field(target)
+        or type(target).db_type is models.Field.db_type
+        or spec.is_pg_array
+        or spec.is_pg_range
+        or spec.is_pg_hstore
+        or spec.is_pg_search_vector
+    ):
+        return False
+    db_type = _safe_db_type(target, conn)
+    if db_type == "text":
+        return False
+    base, _, width = db_type.partition("(")
+    return base not in ("char", "character", "varchar", "character varying") or (
+        bool(width) and not width.removesuffix(")").isdigit()
+    )
+
+
 def _field_wire_coercion(
     spec: FieldSpec, table: str, conn: Any, tz_key: tuple[Any, ...] | None = None
 ) -> int | None:
     field = spec.field
     is_sqlite = conn.vendor == "sqlite"
+    if not is_sqlite and _requires_pg_cursor_column(spec, conn):
+        return None
     if spec.is_pg_array:
         if is_sqlite:
             return None
@@ -2514,6 +2512,10 @@ def _field_hybrid_wire_coercion(
     col_convs = col_expr.get_db_converters(conn)
     ops_convs = conn.ops.get_db_converters(col_expr)
 
+    if not is_sqlite and _requires_pg_cursor_column(spec, conn):
+        combined = ops_convs + col_convs
+        return _PG_CURSOR_COLUMN, ((col_expr, combined) if combined else None)
+
     if _is_standard_field(field) and _is_standard_field(target):
         if conn.vendor == "postgresql" and spec.is_datetime and not col_convs and not ops_convs:
             return COERCE_DATETIME_UTC, (col_expr, [_convert_pg_datetime])
@@ -2656,6 +2658,17 @@ def _get_model_wire_meta_hybrid(
     schema: ModelNativeSchema,
     conn: Any,
     tz_key: tuple[Any, ...] | None = None,
+    *,
+    allow_cursor: bool = False,
+) -> tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]]:
+    entry = _get_model_column_plan(schema, conn, tz_key)
+    if not allow_cursor and _PG_CURSOR_COLUMN in entry[1] and not _can_describe_pg_columns(conn):
+        return False, b"", False, ()
+    return entry
+
+
+def _get_model_column_plan(
+    schema: ModelNativeSchema, conn: Any, tz_key: tuple[Any, ...] | None
 ) -> tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]]:
     cache = schema._wire_meta_hybrid_cache
     if _schema_has_tz_sensitive_hybrid(schema):
@@ -3179,10 +3192,12 @@ def _get_select_related_wire_meta(
                     refs_valid = False
                     break
             if refs_valid:
+                if _PG_CURSOR_COLUMN in cached[1][1] and not _can_describe_pg_columns(conn):
+                    return None
                 return cached[1]
         del sr_cache[full_key]
 
-    base_eligible, base_coercions_b, base_use_inline, base_converters = _get_model_wire_meta_hybrid(
+    base_eligible, base_coercions_b, base_use_inline, base_converters = _get_model_column_plan(
         schema, conn, eff_tz
     )
     if not base_eligible:
@@ -3206,7 +3221,7 @@ def _get_select_related_wire_meta(
         parent_rel_idx = entry[3]
         target_schema = edge.target_schema
         target_wrefs_list.append(weakref.ref(target_schema))
-        t_eligible, t_coercions_b, t_use_inline, t_converters = _get_model_wire_meta_hybrid(
+        t_eligible, t_coercions_b, t_use_inline, t_converters = _get_model_column_plan(
             target_schema, conn, eff_tz
         )
         if not t_eligible:
@@ -3244,6 +3259,8 @@ def _get_select_related_wire_meta(
     if len(sr_cache) >= _WIRE_PER_SCHEMA_CACHE_MAX:
         sr_cache.clear()
     sr_cache[full_key] = (tuple(target_wrefs_list), result_entry)
+    if _PG_CURSOR_COLUMN in result_entry[1] and not _can_describe_pg_columns(conn):
+        return None
     return result_entry
 
 
@@ -3253,6 +3270,21 @@ def _get_items_wire_coercions_hybrid(
     joins_by_key: dict[str, JoinEdge],
     conn: Any,
     tz_key: tuple[Any, ...] | None = None,
+    *,
+    allow_cursor: bool = False,
+) -> tuple[bool, bytes, tuple[tuple[int, Any, list[Any]], ...]]:
+    entry = _get_items_column_plan(schema, exec_items, joins_by_key, conn, tz_key)
+    if not allow_cursor and _PG_CURSOR_COLUMN in entry[1] and not _can_describe_pg_columns(conn):
+        return False, b"", ()
+    return entry
+
+
+def _get_items_column_plan(
+    schema: ModelNativeSchema,
+    exec_items: tuple[tuple[str, Any], ...],
+    joins_by_key: dict[str, JoinEdge],
+    conn: Any,
+    tz_key: tuple[Any, ...] | None,
 ) -> tuple[bool, bytes, tuple[tuple[int, Any, list[Any]], ...]]:
     if not exec_items:
         return False, b"", ()
@@ -3593,22 +3625,10 @@ def _run_wrapped_select_call(
     conn: Any,
     sql_str: str,
     resolved_params: tuple[Any, ...],
-    unified_session: Any,
-    vendor: str | None,
     rust_fn: Callable[[str, tuple[Any, ...]], Any],
     *,
     queries_logged: bool | None = None,
 ) -> tuple[str, Any]:
-    def _checked_rust(eff_sql: str, eff_params: tuple[Any, ...]) -> Any:
-        if (
-            unified_session is None
-            and vendor == "sqlite"
-            and eff_sql is not sql_str
-            and sql_uses_sqlite_custom_udf(eff_sql)
-        ):
-            return None
-        return rust_fn(eff_sql, eff_params)
-
     def _fb(eff_sql: Any, eff_params: Any, eff_many: bool, shim: _DirectWireCursorShim) -> Any:
         return _exec_raw_cursor_bypass_wrappers(
             conn, eff_sql, eff_params, eff_many, "all", shim
@@ -3619,7 +3639,7 @@ def _run_wrapped_select_call(
         sql_str,
         resolved_params,
         False,
-        _checked_rust,
+        rust_fn,
         fallback_executor=_fb,
         rowcount_fn=len,
         queries_logged=queries_logged,
@@ -3764,8 +3784,6 @@ def try_execute_wire_select(
                     conn,
                     sql_str,
                     resolved_params,
-                    unified_session,
-                    vendor,
                     (
                         lambda s, p: unified_session.exec_models(
                             s, p, qs.model, ModelState, db_alias, schema.attnames, coercions_b, use_inline
@@ -3781,7 +3799,6 @@ def try_execute_wire_select(
                 if status == "short_circuit":
                     return True, []
                 if status == "fallback":
-                    _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
                     return True, _hydrate_fallback_select_rows(
                         qs,
                         conn,
@@ -3830,8 +3847,6 @@ def try_execute_wire_select(
                     conn,
                     sql_str,
                     resolved_params,
-                    unified_session,
-                    vendor,
                     (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, False))
                     if unified_session is not None
                     else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, False, pt)),
@@ -3839,7 +3854,6 @@ def try_execute_wire_select(
                 if status == "short_circuit":
                     return True, []
                 if status == "fallback":
-                    _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
                     return True, _hydrate_fallback_select_rows(
                         qs,
                         conn,
@@ -3980,8 +3994,6 @@ def try_execute_wire_select(
                         conn,
                         sql_str,
                         resolved_params,
-                        unified_session,
-                        vendor,
                         (
                             lambda s, p: unified_session.exec_models_with_relations(
                                 s,
@@ -4016,7 +4028,6 @@ def try_execute_wire_select(
                     if status == "short_circuit":
                         return True, []
                     if status == "fallback":
-                        _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
                         return True, _hydrate_fallback_select_rows(
                             qs,
                             conn,
@@ -4075,8 +4086,6 @@ def try_execute_wire_select(
                     conn,
                     sql_str,
                     resolved_params,
-                    unified_session,
-                    vendor,
                     (lambda s, p: unified_session.exec_values_list(s, p, all_coercions_b, False))
                     if unified_session is not None
                     else (lambda s, p: wire_exec_values_list(vendor, target, s, p, all_coercions_b, False, pt)),
@@ -4084,7 +4093,6 @@ def try_execute_wire_select(
                 if status == "short_circuit":
                     return True, []
                 if status == "fallback":
-                    _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
                     return True, _hydrate_fallback_select_rows(
                         qs,
                         conn,
@@ -4286,8 +4294,6 @@ def try_execute_wire_select(
                     conn,
                     sql_str,
                     resolved_params,
-                    unified_session,
-                    vendor,
                     (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, False))
                     if unified_session is not None
                     else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, False, pt)),
@@ -4295,7 +4301,6 @@ def try_execute_wire_select(
                 if status == "short_circuit":
                     return True, []
                 if status == "fallback":
-                    _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
                     return True, _hydrate_fallback_select_rows(
                         qs,
                         conn,
@@ -4406,8 +4411,6 @@ def try_execute_wire_select(
                     conn,
                     sql_str,
                     resolved_params,
-                    unified_session,
-                    vendor,
                     (
                         lambda s, p: unified_session.exec_models_with_relations(
                             s,
@@ -4442,7 +4445,6 @@ def try_execute_wire_select(
                 if status == "short_circuit":
                     return True, []
                 if status == "fallback":
-                    _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
                     return True, _hydrate_fallback_select_rows(
                         qs,
                         conn,
@@ -4495,8 +4497,6 @@ def try_execute_wire_select(
                     conn,
                     sql_str,
                     resolved_params,
-                    unified_session,
-                    vendor,
                     (
                         lambda s, p: unified_session.exec_models(
                             s, p, qs.model, ModelState, db_alias, base_attnames, coercions_b, base_use_inline
@@ -4512,7 +4512,6 @@ def try_execute_wire_select(
                 if status == "short_circuit":
                     return True, []
                 if status == "fallback":
-                    _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
                     return True, _hydrate_fallback_select_rows(
                         qs,
                         conn,
@@ -4558,8 +4557,6 @@ def try_execute_wire_select(
                 conn,
                 sql_str,
                 resolved_params,
-                unified_session,
-                vendor,
                 (lambda s, p: unified_session.exec_values(s, p, select_keys, coercions_b))
                 if unified_session is not None
                 else (lambda s, p: wire_exec_values(vendor, target, s, p, select_keys, coercions_b, pt)),
@@ -4567,7 +4564,6 @@ def try_execute_wire_select(
             if status == "short_circuit":
                 return True, []
             if status == "fallback":
-                _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
                 return True, _hydrate_fallback_select_rows(
                     qs,
                     conn,
@@ -4611,8 +4607,6 @@ def try_execute_wire_select(
                 conn,
                 sql_str,
                 resolved_params,
-                unified_session,
-                vendor,
                 (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, True))
                 if unified_session is not None
                 else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, True, pt)),
@@ -4620,7 +4614,6 @@ def try_execute_wire_select(
             if status == "short_circuit":
                 return True, []
             if status == "fallback":
-                _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
                 return True, _hydrate_fallback_select_rows(
                     qs,
                     conn,
@@ -4664,8 +4657,6 @@ def try_execute_wire_select(
                 conn,
                 sql_str,
                 resolved_params,
-                unified_session,
-                vendor,
                 (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, False))
                 if unified_session is not None
                 else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, False, pt)),
@@ -4673,7 +4664,6 @@ def try_execute_wire_select(
             if status == "short_circuit":
                 return True, []
             if status == "fallback":
-                _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
                 return True, _hydrate_fallback_select_rows(
                     qs,
                     conn,
@@ -4777,13 +4767,6 @@ def try_execute_wire_count(
         pt = None if unified_session is not None else _resolve_wire_pg_prepare_threshold(conn)
 
         def _rust_count(eff_sql: str, eff_params: tuple[Any, ...]) -> Any:
-            if (
-                unified_session is None
-                and vendor == "sqlite"
-                and eff_sql is not sql_str
-                and sql_uses_sqlite_custom_udf(eff_sql)
-            ):
-                return None
             if unified_session is not None:
                 return unified_session.exec_count(eff_sql, eff_params)
             return wire_exec_count(vendor, target, eff_sql, eff_params, pt)
@@ -4806,7 +4789,6 @@ def try_execute_wire_count(
         if status == "short_circuit":
             return True, 0
         if status == "fallback":
-            _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
             return True, int(result[0]) if result else 0
 
     if result is None:
@@ -4875,13 +4857,6 @@ def try_execute_wire_exists(
         pt = None if unified_session is not None else _resolve_wire_pg_prepare_threshold(conn)
 
         def _rust_exists(eff_sql: str, eff_params: tuple[Any, ...]) -> Any:
-            if (
-                unified_session is None
-                and vendor == "sqlite"
-                and eff_sql is not sql_str
-                and sql_uses_sqlite_custom_udf(eff_sql)
-            ):
-                return None
             if unified_session is not None:
                 return unified_session.exec_exists(eff_sql, eff_params)
             return wire_exec_exists(vendor, target, eff_sql, eff_params, pt)
@@ -4904,7 +4879,6 @@ def try_execute_wire_exists(
         if status == "short_circuit":
             return True, False
         if status == "fallback":
-            _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
             return True, result is not None
 
     if result is None:
@@ -5023,13 +4997,6 @@ def try_execute_wire_aggregate(
         pt = None if unified_session is not None else _resolve_wire_pg_prepare_threshold(conn)
 
         def _rust_agg(eff_sql: str, eff_params: tuple[Any, ...]) -> Any:
-            if (
-                unified_session is None
-                and vendor == "sqlite"
-                and eff_sql is not sql_str
-                and sql_uses_sqlite_custom_udf(eff_sql)
-            ):
-                return None
             if unified_session is not None:
                 return unified_session.exec_aggregate(
                     eff_sql, eff_params, aliases_tup, coercions_b, empty_defaults_tup
@@ -5056,7 +5023,6 @@ def try_execute_wire_aggregate(
         if status == "short_circuit":
             return True, dict(zip(aliases_tup, empty_defaults_tup))
         if status == "fallback":
-            _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
             if result is None:
                 return True, dict(zip(aliases_tup, empty_defaults_tup))
             is_sqlite = conn.vendor == "sqlite"
@@ -5134,7 +5100,6 @@ def try_execute_wire_write(
         _WIRE_EXEC_INC()
         return True, result
     if status == "fallback":
-        _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
         return True, result
     if status == "short_circuit":
         return True, (0, None)
@@ -5163,7 +5128,7 @@ def _get_returning_wire_coercions(
     custom_converters: list[tuple[int, Any, list[Any]]] = []
     for idx, spec in enumerate(ret_specs):
         res = _field_hybrid_wire_coercion(spec, schema.table, conn, eff_tz)
-        if res is None:
+        if res is None or res[0] == _PG_CURSOR_COLUMN:
             entry: tuple[bytes, tuple[tuple[int, Any, list[Any]], ...]] | None = None
             break
         tag, conv_entry = res
@@ -5248,7 +5213,6 @@ def try_execute_wire_write_returning(
         _WIRE_EXEC_INC()
         return True, rows
     if status == "fallback":
-        _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
         return True, _convert_dbapi_returning_rows(schema, ret_specs, rows, conn)
     if status == "short_circuit":
         return True, []
@@ -5378,8 +5342,6 @@ def try_execute_wire_model_select(
                 conn,
                 sql_str,
                 resolved_params,
-                unified_session,
-                vendor,
                 (
                     lambda s, p: unified_session.exec_models(
                         s, p, schema.model, ModelState, db_alias, attnames, coercions_b, use_inline
@@ -5395,7 +5357,6 @@ def try_execute_wire_model_select(
             if status == "short_circuit":
                 return True, []
             if status == "fallback":
-                _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
                 return True, _hydrate_fb_models(result)
         if result is None:
             return False, None
@@ -5428,8 +5389,6 @@ def try_execute_wire_model_select(
             conn,
             sql_str,
             resolved_params,
-            unified_session,
-            vendor,
             (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, False))
             if unified_session is not None
             else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, False, pt)),
@@ -5437,7 +5396,6 @@ def try_execute_wire_model_select(
         if status == "short_circuit":
             return True, []
         if status == "fallback":
-            _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
             return True, _hydrate_fb_models(rows)
     if rows is None:
         return False, None
@@ -5529,8 +5487,6 @@ def try_execute_wire_rows(
             conn,
             sql_str,
             resolved_params,
-            unified_session,
-            vendor,
             (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, False))
             if unified_session is not None
             else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, False, pt)),
@@ -5539,7 +5495,6 @@ def try_execute_wire_rows(
         if status == "short_circuit":
             return True, []
         if status == "fallback":
-            _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
             bool_mask, fb_convs = resolve_column_converters(schema, cols_for_fb, conn)
             if fb_convs and rows:
                 rows = apply_row_converters(rows, fb_convs, conn)
@@ -6824,8 +6779,6 @@ def try_execute_wire_values_list(
             conn,
             sql_str,
             resolved_params,
-            unified_session,
-            vendor,
             (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, flat))
             if unified_session is not None
             else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, flat, pt)),
@@ -6833,7 +6786,6 @@ def try_execute_wire_values_list(
         if status == "short_circuit":
             return True, []
         if status == "fallback":
-            _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
             return True, _finish_fb(out)
     if out is None:
         return False, None
@@ -6939,8 +6891,6 @@ def try_execute_wire_coerced_rows(
         conn,
         sql_str,
         resolved_params,
-        unified_session,
-        vendor,
         (lambda s, p: unified_session.exec_values_list(s, p, coercions_b, False))
         if unified_session is not None
         else (lambda s, p: wire_exec_values_list(vendor, target, s, p, coercions_b, False, pt)),
@@ -6950,7 +6900,6 @@ def try_execute_wire_coerced_rows(
         _WIRE_EXEC_INC()
         return True, rows, False
     if status == "fallback":
-        _WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
         return True, rows, True
     if status == "short_circuit":
         return True, [], False

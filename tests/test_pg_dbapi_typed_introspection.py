@@ -2790,6 +2790,41 @@ def test_pg_unrepresentable_temporal_results_raise_data_error(pg_pair):
             assert cursor.fetchone() == (datetime.date.max, datetime.time.max)
 
 
+@pytest.mark.parametrize("threshold", [None, 0])
+@pytest.mark.parametrize(
+    "expression, value, error",
+    [("%s::text", -1, ProgrammingError), ("%s::smallint", -32768, DataError)],
+)
+def test_pg_negative_literal_cast_rejects_writes(pg_pair, threshold, expression, value, error):
+    for alias in pg_pair[:2]:
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"] = {"prepare_threshold": threshold}
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE negative_literals (value text)")
+                statement = f"INSERT INTO negative_literals SELECT ({expression})::text"
+                with pytest.raises(error):
+                    cur.execute(statement, [value])
+                with pytest.raises(error):
+                    cur.executemany(statement, [(1,), (value,)])
+                cur.execute("SELECT value FROM negative_literals")
+                assert cur.fetchall() == []
+
+
+@pytest.mark.parametrize("value", [-0.0, Decimal("-0")])
+def test_pg_negative_literal_cast_preserves_signed_zero(pg_pair, value):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cur:
+            cur.execute("SELECT (%s::float8)::text", [value])
+            assert cur.fetchone() == ("-0",)
+
+
+def test_pg_negative_literal_double_negation_uses_wider_type(pg_pair):
+    for alias in pg_pair[:2]:
+        with connections[alias].cursor() as cur:
+            cur.execute("SELECT -(%s), -(%s)", [-(2**31), -(2**63)])
+            assert cur.fetchone() == (2**31, 2**63)
+
+
 def test_pg_cursor_reads_timestamps_at_the_edge_of_the_python_range(pg_pair):
     unified = connections[pg_pair[1]]
     tz = datetime.timezone(datetime.timedelta(hours=-5))

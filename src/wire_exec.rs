@@ -37,6 +37,8 @@ pub const COERCE_RANGE: u8 = 17;
 pub const COERCE_HSTORE: u8 = 18;
 pub const COERCE_RANGE_NAIVE: u8 = 19;
 pub const COERCE_TRUNC_DATE: u8 = 20;
+#[cfg(feature = "python")]
+const COERCE_PG_CURSOR: u8 = 21;
 pub const COERCE_DECIMAL_Q_BASE: u8 = 128;
 pub const COERCE_DECIMAL_Q_MAX_PLACES: u8 = 30;
 
@@ -3004,6 +3006,14 @@ impl PgConnEntry {
             }
         }
         .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        #[cfg(feature = "python")]
+        if stmt
+            .columns()
+            .iter()
+            .any(|col| !crate::wire_v2::pg_type_has_native_binary_decoder(col.type_()))
+        {
+            return Err(WireError::UnsupportedColumnType);
+        }
         let variants = stmts.entry(django_sql.to_owned()).or_default();
         variants.push((param_oids.to_vec(), stmt, count));
         *total_stmts += 1;
@@ -4084,6 +4094,11 @@ pub mod py_wire {
                 .columns()
                 .get(idx)
                 .ok_or(WireError::UnsupportedColumnType)?;
+            let coercion = match coercion {
+                super::COERCE_PG_CURSOR if *col.type_() == PgType::JSONB => COERCE_STR,
+                super::COERCE_PG_CURSOR => COERCE_NONE,
+                tag => tag,
+            };
             unsafe {
                 match *col.type_() {
                     PgType::BOOL => match self

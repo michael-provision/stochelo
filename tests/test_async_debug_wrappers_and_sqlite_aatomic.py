@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import contextvars
 import datetime
 from decimal import Decimal
@@ -27,6 +27,7 @@ if not settings.configured:
     django.setup()
 
 from django.db import (
+    DataError,
     DatabaseError,
     IntegrityError,
     NotSupportedError,
@@ -69,6 +70,32 @@ class AsyncObsGroup(models.Model):
         app_label = "contenttypes"
         db_table = "stochelo_aobs_group"
         ordering = ["id"]
+
+
+class AsyncObsView(models.Model):
+    code = models.CharField(max_length=48)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_aobs_view"
+        managed = False
+
+
+class PointStringField(models.Field):
+    def db_type(self, connection):
+        return "point"
+
+    def from_db_value(self, value, expression, connection):
+        return f"point {value}" if value is not None else None
+
+
+class AsyncObsPoint(models.Model):
+    code = PointStringField()
+    payload = models.JSONField()
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_aobs_view"
 
 
 class AsyncObsTag(models.Model):
@@ -717,6 +744,148 @@ def pg_rewrite_alias(pg_seeded):
         yield alias
     finally:
         _unregister_alias(alias)
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("shape", ["models", "flat", "values", "count", "exists", "aggregate"])
+def test_pg_pool_propagates_first_query_error(pg_seeded, pg_rewrite_alias, prepared, shape):
+    alias = pg_seeded["uni"] if prepared else pg_rewrite_alias
+    query = AsyncObsView.objects.using(alias)
+
+    async def read():
+        if shape == "count":
+            return await query.acount()
+        if shape == "exists":
+            return await query.aexists()
+        if shape == "aggregate":
+            return await query.aaggregate(total=Sum("id"))
+        if shape == "flat":
+            return await stochelo.alist(query.values_list("code", flat=True))
+        if shape == "values":
+            return await stochelo.alist(query.values("code"))
+        return await stochelo.alist(query)
+
+    with connections[alias].cursor() as cur:
+        cur.execute("CREATE SEQUENCE aobs_calls")
+        try:
+            cur.execute(
+                "CREATE VIEW stochelo_aobs_view AS SELECT 1 AS id, 'ok'::text AS code "
+                "WHERE 10 / (nextval('aobs_calls') - 1) > 0"
+            )
+            with stochelo.patch_django(), stochelo.direct_driver():
+                with pytest.raises(DataError) as raised:
+                    async_to_sync(read)()
+                assert raised.value.__cause__.sqlstate == "22012"
+                cur.execute("SELECT last_value FROM aobs_calls")
+                assert cur.fetchone() == (1,)
+                assert async_to_sync(query.acount)() == 1
+                assert get_pool_stats().in_use_connections == 0
+        finally:
+            cur.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
+            cur.execute("DROP SEQUENCE aobs_calls")
+
+
+def test_pg_pool_refreshes_stale_plan_on_the_same_connection(pg_seeded):
+    alias = pg_seeded["uni"]
+
+    async def read():
+        return await stochelo.alist(AsyncObsView.objects.using(alias).values_list("id", "code"))
+
+    with connections[alias].cursor() as cur, stochelo.patch_django(), stochelo.direct_driver():
+        cur.execute("CREATE VIEW stochelo_aobs_view AS SELECT pg_backend_pid() AS id, 'a'::text AS code")
+        try:
+            [(pid, code)] = async_to_sync(read)()
+            assert code == "a"
+            cur.execute("DROP VIEW stochelo_aobs_view")
+            cur.execute(
+                "CREATE VIEW stochelo_aobs_view AS SELECT pg_backend_pid() AS id, 'b'::varchar(4) AS code"
+            )
+            assert async_to_sync(read)() == [(pid, "b")]
+            assert get_pool_stats().in_use_connections == 0
+        finally:
+            cur.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
+
+
+@pytest.mark.parametrize("path", ["sync", "pool", "sync_tx", "async_tx"])
+@pytest.mark.parametrize("observed", [False, True])
+@pytest.mark.parametrize("model", [AsyncObsPoint, AsyncObsView])
+def test_pg_reads_custom_columns_once(pg_rewrite_alias, path, observed, model):
+    alias = pg_rewrite_alias
+    conn = connections[alias]
+    calls = []
+
+    def observe(execute, sql, params, many, context):
+        if not _is_tx_control_sql(sql):
+            calls.append(sql)
+        return execute(sql, params, many, context)
+
+    async def read():
+        if path == "async_tx":
+            async with stochelo.aatomic(using=alias):
+                return await stochelo.alist(query)
+        return await stochelo.alist(query)
+
+    with conn.cursor() as cur:
+        cur.execute("CREATE SEQUENCE aobs_point_calls")
+        try:
+            cur.execute(
+                "CREATE VIEW stochelo_aobs_view AS SELECT 1 AS id, "
+                "point(nextval('aobs_point_calls'), 2) AS code, jsonb_build_object('a', 1) AS payload"
+            )
+            with stochelo.patch_django(), stochelo.direct_driver(), ExitStack() as stack:
+                if observed:
+                    stack.enter_context(conn.execute_wrapper(observe))
+                if path == "sync_tx":
+                    stack.enter_context(transaction.atomic(using=alias))
+                query = model.objects.using(alias).filter(pk=1)
+                if model is AsyncObsPoint:
+                    query = query.values_list("code", "payload")
+                    expected = [("point (1,2)", {"a": 1})]
+                else:
+                    query = query.values_list("code", flat=True)
+                    expected = ["(1,2)"]
+                result = list(query) if path == "sync" else async_to_sync(read)()
+            cur.execute("SELECT last_value, is_called FROM aobs_point_calls")
+            assert cur.fetchone() == (1, True)
+            assert result == expected
+            assert len(calls) == int(observed)
+        finally:
+            cur.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
+            cur.execute("DROP SEQUENCE aobs_point_calls")
+
+
+@pytest.mark.parametrize("engine", ["django.db.backends.postgresql", "stochelo.backends.postgresql"])
+@pytest.mark.parametrize("projection", ["point", "jsonb"])
+def test_pg_unmanaged_columns_follow_reopened_alias(pg_seeded, engine, projection):
+    alias = "aobs_reopened"
+    value = "nextval('aobs_view_calls')"
+    expression = f"point({value}, 2)" if projection == "point" else f"to_jsonb({value})"
+    with connections[pg_seeded["std"]].cursor() as observer:
+        observer.execute("CREATE SEQUENCE aobs_view_calls")
+        try:
+            observer.execute(
+                f"CREATE VIEW stochelo_aobs_view AS SELECT 1 AS id, {expression} AS code"
+            )
+            for threshold in (0, None, 2):
+                cfg = _pg_cfg(engine)
+                cfg["OPTIONS"]["prepare_threshold"] = threshold
+                _register_alias(alias, cfg)
+                try:
+                    observer.execute("ALTER SEQUENCE aobs_view_calls RESTART WITH 1")
+                    with stochelo.patch_django(), stochelo.direct_driver():
+                        query = AsyncObsView.objects.using(alias)
+                        first = list(query.values_list("code", flat=True))
+                        second = [row.code for row in query.all()]
+                    observer.execute("SELECT last_value FROM aobs_view_calls")
+                    assert observer.fetchone() == (2,)
+                    assert first == (["(1,2)"] if projection == "point" else ["1"])
+                    assert second == (["(2,2)"] if projection == "point" else ["2"])
+                finally:
+                    stochelo.close_direct_connections()
+                    _unregister_alias(alias)
+        finally:
+            observer.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
+            observer.execute("DROP SEQUENCE aobs_view_calls")
 
 
 def _read_rewritten(alias, path, rewrite):
