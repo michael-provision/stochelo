@@ -7591,20 +7591,16 @@ def _patched_get_impl(
     if clone._native_plan is None:
         return _ORIG_METHODS["get"](self, *args, **kwargs)
 
-    if not clone._native_plan.is_sliced():
-        if not clone._native_plan.has_distinct_on():
-            clone = clone.order_by()
-        if clone._native_plan is not None:
-            clone = _clone_native_queryset(
-                clone,
-                clone._native_plan.with_slice(0, MAX_GET_RESULTS),
-                _push_op(clone._native_ops, "slice", (0, MAX_GET_RESULTS)),
-            )
-        else:
-            clone.query.set_limits(high=MAX_GET_RESULTS)
-        limit: int | None = MAX_GET_RESULTS
+    if not clone._native_plan.is_sliced() and not clone._native_plan.has_distinct_on():
+        clone = clone.order_by()
+    if clone._native_plan is not None:
+        clone = _clone_native_queryset(
+            clone,
+            clone._native_plan.with_slice(0, MAX_GET_RESULTS),
+            _push_op(clone._native_ops, "slice", (0, MAX_GET_RESULTS)),
+        )
     else:
-        limit = None
+        clone.query.set_limits(high=MAX_GET_RESULTS)
 
     num = len(clone)
     if num == 1:
@@ -7613,7 +7609,7 @@ def _patched_get_impl(
         raise self.model.DoesNotExist(
             f"{self.model._meta.object_name} matching query does not exist."
         )
-    returned_desc = num if not limit or num < limit else f"more than {limit - 1}"
+    returned_desc = num if num < MAX_GET_RESULTS else f"more than {MAX_GET_RESULTS - 1}"
     raise self.model.MultipleObjectsReturned(
         f"get() returned more than one {self.model._meta.object_name} -- "
         f"it returned {returned_desc}!"

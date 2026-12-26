@@ -7801,10 +7801,7 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
             sliced = comb_plan.is_sliced() if comb_plan is not None else self._query.is_sliced
             if not sliced:
                 clone = clone.order_by()
-                clone = clone[:MAX_GET_RESULTS]
-                limit: int | None = MAX_GET_RESULTS
-            else:
-                limit = None
+            clone = clone[:MAX_GET_RESULTS]
             ok, rows = await try_async_wire_select(clone)
             if ok and rows is not None:
                 num = len(rows)
@@ -7814,7 +7811,7 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
                     raise self.model.DoesNotExist(
                         f"{self.model._meta.object_name} matching query does not exist."
                     )
-                returned_desc = num if not limit or num < limit else f"more than {limit - 1}"
+                returned_desc = num if num < MAX_GET_RESULTS else f"more than {MAX_GET_RESULTS - 1}"
                 raise self.model.MultipleObjectsReturned(
                     f"get() returned more than one {self.model._meta.object_name} -- "
                     f"it returned {returned_desc}!"
@@ -7830,14 +7827,10 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
                     if clone._query.can_filter() and not clone._query.distinct_fields:
                         clone = clone.order_by()
                     clone._query.set_limits(high=MAX_GET_RESULTS)
-                    limit = MAX_GET_RESULTS
-                elif not plan.is_sliced():
-                    if not plan.has_distinct_on():
+                else:
+                    if not plan.is_sliced() and not plan.has_distinct_on():
                         clone = clone.order_by()
                     clone = clone[:MAX_GET_RESULTS]
-                    limit = MAX_GET_RESULTS
-                else:
-                    limit = None
                 ok, rows = await try_async_wire_select(clone)
                 if ok and rows is not None:
                     num = len(rows)
@@ -7847,7 +7840,7 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
                         raise self.model.DoesNotExist(
                             f"{self.model._meta.object_name} matching query does not exist."
                         )
-                    returned_desc = num if not limit or num < limit else f"more than {limit - 1}"
+                    returned_desc = num if num < MAX_GET_RESULTS else f"more than {MAX_GET_RESULTS - 1}"
                     raise self.model.MultipleObjectsReturned(
                         f"get() returned more than one {self.model._meta.object_name} -- "
                         f"it returned {returned_desc}!"
