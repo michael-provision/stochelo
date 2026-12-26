@@ -257,6 +257,59 @@ def clean_tx_tables(pg_aliases):
     yield
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("method", ["create", "save", "upsert"])
+def test_expression_insert_preserves_parameter_types(pg_aliases, monkeypatch, backend, server_binding, method):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    rows = AsyncTxAccount.objects.using(alias)
+
+    async def insert(code, expression):
+        values = {"note": expression, "created_at": _base_dt()}
+        if method == "create":
+            return await rows.acreate(code=code, **values)
+        if method == "upsert":
+            obj, created = await rows.aupdate_or_create(code=code, defaults=values)
+            assert created
+            return obj
+        obj = AsyncTxAccount(code=code, **values)
+        await obj.asave(using=alias)
+        return obj
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(DataError):
+                async with stochelo.aatomic(using=alias):
+                    await insert("bad", RawSQL("%s::text[]::text", [[1, "x"]]))
+            row = await insert("ok", RawSQL("pg_typeof(%s)::text", [[True, False, None]]))
+            assert row.note == "boolean[]"
+            assert (await rows.aget()).note == row.note
+
+    asyncio.run(write())
+    assert rows.get().note == "boolean[]"
+
+
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+def test_expression_insert_preserves_negative_literal(pg_aliases, backend):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_aliases[backend]
+    rows = AsyncTxAccount.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(code="a", created_at=_base_dt())
+            await rows.acreate(code="b", created_at=_base_dt(), note=RawSQL("%s::text", [-1]))
+
+    with pytest.raises(ProgrammingError) as raised:
+        asyncio.run(write())
+    assert raised.value.__cause__.sqlstate == "42883"
+    assert not rows.exists()
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock"])
 @pytest.mark.parametrize("mode", ["one", "peers", "raise"])
 @pytest.mark.parametrize("bulk", [False, True])

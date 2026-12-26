@@ -1883,7 +1883,7 @@ def _execute_wrapper_cursor(
             if row is None:
                 statement, values = sql, ()
             elif server_binding:
-                statement, ordered = _server_params(sql, row)
+                statement, ordered = _server_params(sql, row, template)
                 values = tuple(ordered)
             else:
                 query = PostgresClientQuery(Transformer(template))
@@ -3210,6 +3210,7 @@ async def _target_exec_write_returning(
     coercions_b: bytes,
     *,
     client_binding: bool = False,
+    use_cursor: bool = False,
     mark_rollback: bool = True,
 ) -> list[Any] | None:
     target.last_short_circuited = False
@@ -3217,7 +3218,7 @@ async def _target_exec_write_returning(
     if type(params) is _PgClientParams:
         params = tuple(params)
         client_binding = True
-    if obs.has_wrappers:
+    if obs.has_wrappers or use_cursor:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -3240,7 +3241,7 @@ async def _target_exec_write_returning(
             target,
             sql_str,
             params,
-            rust_fn,
+            None if use_cursor else rust_fn,
             fetch_mode="write_returning_all",
             rowcount_fn=len,
             cancel_state=c_state,
@@ -7485,14 +7486,16 @@ async def _execute_insert_returning(
     sql: str,
     db_params: tuple[Any, ...],
     ret_specs: tuple[FieldSpec, ...],
+    *,
+    from_compiler: bool = False,
 ) -> list[tuple[FieldSpec, Any]] | None:
     conn = target.conn
     ret_meta = _get_returning_wire_coercions(schema, ret_specs, conn)
-    params = _resolve_wire_params(db_params, conn)
+    params = tuple(db_params) if from_compiler else _resolve_wire_params(db_params, conn)
     if ret_meta is None or params is None:
         return None
     coercions, converters = ret_meta
-    rows = await _target_exec_write_returning(target, sql, params, coercions)
+    rows = await _target_exec_write_returning(target, sql, params, coercions, use_cursor=from_compiler)
     if rows is None:
         return None
     if not rows:
@@ -9890,7 +9893,7 @@ async def _insert_with_expressions(
     except Exception as exc:
         target.mark_for_rollback(exc)
         raise
-    return await _execute_insert_returning(target, schema, sql, params, returning)
+    return await _execute_insert_returning(target, schema, sql, params, returning, from_compiler=True)
 
 
 async def patched_model_asave_impl(
