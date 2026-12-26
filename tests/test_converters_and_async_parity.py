@@ -1173,6 +1173,53 @@ def test_async_in_bulk_key_before_deferred_constraint_check(pg_setup, custom_key
         asyncio.run(read())
 
 
+@pytest.mark.parametrize("entry", ["native", "session", "direct"])
+def test_async_custom_key_lookups_see_pending_rows(pg_setup, entry):
+    alias, _, _, _ = pg_setup
+    orgs = W23Org.objects.using(alias)
+    documents = W23Document.objects.using(alias)
+
+    class Rollback(Exception):
+        pass
+
+    async def read():
+        org = await orgs.aget(pk="PK:pending")
+        assert org.name == "pending"
+        by_pk = await orgs.ain_bulk(["PK:pending", "PK:absent"])
+        assert list(by_pk) == ["PK:pending"]
+        rows = documents.order_by("org_id").distinct("org")
+        by_org = await rows.ain_bulk([org], field_name="org")
+        (key, document), = by_org.items()
+        assert key.pk == org.pk and document.org is key
+        assert document.slug == "new"
+        deferred = documents.filter(org=org).only("group")
+        by_slug = await deferred.ain_bulk(field_name="slug")
+        assert by_slug["new"].group == "pending"
+        assert "secret" in by_slug["new"].get_deferred_fields()
+
+    async def write():
+        await orgs.acreate(code="PK:pending", name="pending")
+        await documents.acreate(slug="new", group="pending", org_id="PK:pending")
+        await read()
+        raise Rollback
+
+    async def native():
+        async with stochelo.aatomic(using=alias):
+            await write()
+
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(Rollback):
+        if entry == "native":
+            asyncio.run(native())
+        else:
+            with transaction.atomic(using=alias):
+                if entry == "session":
+                    async_to_sync(write)()
+                else:
+                    asyncio.run(write())
+    assert not orgs.filter(pk="PK:pending").exists()
+    assert not documents.filter(slug="new").exists()
+
+
 def test_async_ain_bulk_fk_object_and_deferred_keys_pg18(pg_setup):
     pg_uni, pg_std, _, seeded = pg_setup
     orgs = seeded["orgs"]
