@@ -1455,6 +1455,53 @@ def test_invalid_bulk_update_value(pg_aliases, backend, batch_size, field, expre
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_async_bulk_create_expressions(pg_aliases, monkeypatch, backend, server_binding):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    rows = AsyncTxCategory.objects.using(alias)
+
+    class InvalidExpression(models.Func):
+        def as_sql(self, compiler, connection):
+            raise RuntimeError("invalid expression")
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            old = await rows.acreate(slug="a", title="old")
+            expression = RawSQL("pg_typeof(%s)::text", [[True, False, None]])
+            changed = AsyncTxCategory(slug="a", title=expression)
+            added = AsyncTxCategory(pk=90, slug="b", title=models.Value("added"))
+            result = await rows.abulk_create(
+                [changed, added], update_conflicts=True, update_fields=["title"], unique_fields=["slug"]
+            )
+            assert result == [changed, added]
+            assert changed.title is expression and changed.pk == old.pk
+            assert all(not obj._state.adding and obj._state.db == alias for obj in result)
+            assert (await rows.aget(slug="a")).title == "boolean[]"
+            assert (await rows.aget(pk=90)).title == "added"
+
+            invalid = AsyncTxCategory(slug="bad", title=F("slug"))
+            with pytest.raises(ValueError):
+                await rows.abulk_create([invalid])
+            assert await rows.acount() == 2
+            async with stochelo.aatomic(using=alias):
+                first = AsyncTxCategory(slug="c", title=models.Value("temporary"))
+                invalid.title = InvalidExpression()
+                with pytest.raises(RuntimeError, match="invalid expression"):
+                    await rows.abulk_create([first, invalid], batch_size=1)
+                with pytest.raises(TransactionManagementError):
+                    await rows.acount()
+            assert first.pk is None and first._state.adding
+            assert await rows.acount() == 2
+
+    asyncio.run(write())
+    assert list(rows.values_list("title", flat=True)) == ["boolean[]", "added"]
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock"])
 @pytest.mark.parametrize("shape", ["one", "single_batch", "multiple", "mixed", "conflict"])
 def test_async_bulk_create_conversion_error(pg_aliases, backend, shape):
