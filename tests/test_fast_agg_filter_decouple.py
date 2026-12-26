@@ -591,6 +591,25 @@ def test_empty_count_skips_output_conversion(db_env, operand):
     assert result[2] == ((float, 0.0), (Decimal, Decimal(0)))
 
 
+@pytest.mark.parametrize("predicate", ["value", "exists"])
+def test_count_with_false_predicate_runs_output_conversion(db_env, predicate):
+    _mode, alias, stock_alias, _data = db_env
+
+    def counts(using):
+        rows = W13Entry.objects.using(using)
+        condition = Value(False) if predicate == "value" else Exists(rows.none())
+        result = []
+        for qs in (rows.filter(condition), rows.filter(~condition), rows.filter(pk__in=[])):
+            value = qs.aggregate(n=Count("pk", output_field=models.FloatField()))["n"]
+            result.append((type(value), value))
+        return result
+
+    result = _assert_parity(lambda: counts(alias), stock_fn=lambda: counts(stock_alias))
+    assert result[0] == (float, 0.0)
+    assert result[1][1] > 0
+    assert result[2] == (int, 0)
+
+
 def test_fast_agg_parity(db_env):
     _mode, alias, stock_alias, data = db_env
     u1, u3 = data["accounts"][0], data["accounts"][2]

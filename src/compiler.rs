@@ -3824,7 +3824,7 @@ pub fn compile_aggregate_items(
     force_empty: bool,
     elide_empty: bool,
 ) -> CompiledQuery {
-    let simplified = filter.clone().simplify_for(Some(dialect));
+    let simplified = filter.clone().simplify_for_aggregate(Some(dialect));
     if items.is_empty() {
         return CompiledQuery {
             empty_result_set: true,
@@ -3847,8 +3847,34 @@ pub fn compile_aggregate_items(
         &simplified
     };
     let resolved_joins = resolve_joins(joins, join_filter);
+    let mut projection = std::borrow::Cow::Borrowed(items);
+    for (idx, item) in items.iter().enumerate() {
+        let SelectItem::Agg(agg) = item else {
+            continue;
+        };
+        if !agg.has_empty_filter(dialect)
+            || matches!(
+                agg.func,
+                AggFunc::ArrayAgg { .. } | AggFunc::JSONBAgg { .. }
+            )
+        {
+            continue;
+        }
+        let expr = match (&agg.func, &agg.default_val) {
+            (AggFunc::CountStar | AggFunc::Count { .. }, _) => ScalarExpr::Lit(SqlParam::Int(0)),
+            (_, Some(value)) => ScalarExpr::Coalesce(vec![
+                ScalarExpr::Lit(SqlParam::Null),
+                ScalarExpr::Lit(value.clone()),
+            ]),
+            _ => ScalarExpr::Lit(SqlParam::Null),
+        };
+        projection.to_mut()[idx] = SelectItem::Expr {
+            alias: agg.alias.clone(),
+            expr,
+        };
+    }
     let (mut sql, mut params, mut subq_counter) =
-        aggregate_projection(schema, &schema.table, &resolved_joins, dialect, items);
+        aggregate_projection(schema, &schema.table, &resolved_joins, dialect, &projection);
     push_from_and_joins(
         &mut sql,
         &mut params,
@@ -3873,6 +3899,10 @@ pub fn compile_aggregate_items(
             &mut subq_counter,
             &compiled,
         );
+    }
+
+    if matches!(projection, std::borrow::Cow::Owned(_)) {
+        sql.push_str(" LIMIT 1");
     }
 
     CompiledQuery {

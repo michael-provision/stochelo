@@ -9698,7 +9698,13 @@ def _build_positional_filter_expr(
     if et is Value:
         if type(expr.value) is bool:
             return (
-                NativeFilter.always_true() if expr.value else NativeFilter.always_false(),
+                NativeFilter.expr_cmp(
+                    NativeExpr.lit(expr.value),
+                    "exact",
+                    NativeExpr.lit(True),
+                    guard_lhs_null=False,
+                    guard_rhs_null=False,
+                ),
                 None,
                 None,
                 None,

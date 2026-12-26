@@ -3122,14 +3122,6 @@ pub mod py_fast_filter {
                 self.has_window = true;
             }
 
-            if subq.is_statically_empty() {
-                return Ok(Some(if eff_negated {
-                    FilterNode::AlwaysTrue
-                } else {
-                    FilterNode::AlwaysFalse
-                }));
-            }
-
             let offset = self.opaque_offset + self.new_opaque_values.len();
             crate::rebase_opaque_subquery(&mut subq, offset);
             self.new_opaque_values.extend(sub_opaque);

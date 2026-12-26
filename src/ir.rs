@@ -649,10 +649,18 @@ fn order_terms_contains_json_object(terms: &[OrderTerm]) -> bool {
 }
 
 impl AggSpec {
+    pub(crate) fn has_empty_filter(&self, dialect: Dialect) -> bool {
+        self.filter.as_deref().is_some_and(|filter| {
+            matches!(filter, FilterNode::AlwaysFalse)
+                || (filter.needs_simplify()
+                    && matches!(
+                        filter.clone().simplify_for_aggregate(Some(dialect)),
+                        FilterNode::AlwaysFalse
+                    ))
+        })
+    }
+
     pub fn subquery_columns(&self) -> Option<Vec<String>> {
-        if self.contains_subquery() {
-            return None;
-        }
         let mut cols = Vec::new();
         match &self.func {
             AggFunc::CountStar => {}
@@ -662,10 +670,18 @@ impl AggSpec {
             | AggFunc::Avg(expr)
             | AggFunc::AvgDistinct(expr)
             | AggFunc::Min(expr)
-            | AggFunc::Max(expr) => expr.collect_ungrouped_col_refs(&mut cols),
+            | AggFunc::Max(expr)
+                if !expr.contains_subquery() =>
+            {
+                expr.collect_ungrouped_col_refs(&mut cols)
+            }
             _ => return None,
         }
         if let Some(filter) = &self.filter {
+            if filter.contains_subquery() && filter.as_ref().clone().simplify().contains_subquery()
+            {
+                return None;
+            }
             filter.collect_ungrouped_col_refs(&mut cols);
         }
         cols.into_iter()
@@ -877,6 +893,14 @@ impl FilterNode {
     }
 
     pub(crate) fn simplify_for(self, dialect: Option<Dialect>) -> Self {
+        self.simplify_conditions(dialect, true)
+    }
+
+    pub(crate) fn simplify_for_aggregate(self, dialect: Option<Dialect>) -> Self {
+        self.simplify_conditions(dialect, false)
+    }
+
+    fn simplify_conditions(self, dialect: Option<Dialect>, fold_exists: bool) -> Self {
         match self {
             Self::Atom {
                 lookup: Lookup::IntegerOverflow(overflow),
@@ -906,7 +930,7 @@ impl FilterNode {
             },
             Self::AggCmp { agg, op, rhs } => Self::AggCmp { agg, op, rhs },
             Self::Exists(subq) => {
-                if subq.is_statically_empty() {
+                if fold_exists && subq.is_statically_empty() {
                     Self::AlwaysFalse
                 } else {
                     Self::Exists(subq)
@@ -943,8 +967,8 @@ impl FilterNode {
             }
             Self::CoverageExt(ext) => crate::coverage_ext::simplify_coverage_ext_filter(*ext),
             Self::And(left, right) => {
-                let l = left.simplify_for(dialect);
-                let r = right.simplify_for(dialect);
+                let l = left.simplify_conditions(dialect, fold_exists);
+                let r = right.simplify_conditions(dialect, fold_exists);
                 match (l, r) {
                     (Self::AlwaysFalse, _) | (_, Self::AlwaysFalse) => Self::AlwaysFalse,
                     (Self::AlwaysTrue, x) | (x, Self::AlwaysTrue) => x,
@@ -952,8 +976,8 @@ impl FilterNode {
                 }
             }
             Self::Or(left, right) => {
-                let l = left.simplify_for(dialect);
-                let r = right.simplify_for(dialect);
+                let l = left.simplify_conditions(dialect, fold_exists);
+                let r = right.simplify_conditions(dialect, fold_exists);
                 match (l, r) {
                     (Self::AlwaysTrue, _) | (_, Self::AlwaysTrue) => Self::AlwaysTrue,
                     (Self::AlwaysFalse, x) | (x, Self::AlwaysFalse) => x,
@@ -964,7 +988,7 @@ impl FilterNode {
                 key,
                 is_null,
                 inner,
-            } => match inner.simplify_for(dialect) {
+            } => match inner.simplify_conditions(dialect, fold_exists) {
                 constant @ (Self::AlwaysTrue | Self::AlwaysFalse) => constant,
                 other => Self::TrimmedJoin {
                     key,
@@ -976,7 +1000,7 @@ impl FilterNode {
                 let mut terms = Vec::with_capacity(nodes.len());
                 let mut odd = false;
                 for node in nodes {
-                    match node.simplify_for(dialect) {
+                    match node.simplify_conditions(dialect, fold_exists) {
                         Self::AlwaysFalse => {}
                         Self::AlwaysTrue => odd = !odd,
                         term => terms.push(term),
@@ -994,7 +1018,7 @@ impl FilterNode {
                 }
                 Self::Xor(terms)
             }
-            Self::Not(inner) => match inner.simplify_for(dialect) {
+            Self::Not(inner) => match inner.simplify_conditions(dialect, fold_exists) {
                 Self::AlwaysFalse => Self::AlwaysTrue,
                 Self::AlwaysTrue => Self::AlwaysFalse,
                 other => Self::Not(Box::new(other)),
