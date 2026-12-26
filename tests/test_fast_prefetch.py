@@ -1305,9 +1305,9 @@ def test_filtered_membership_uses_one_through_row(request, aliases):
 @pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
 def test_m2m_uses_target_field_for_relation_values(request, aliases):
     standard, native, _ = request.getfixturevalue(aliases)
-    publisher = W16Publisher.objects.using(standard).get(code="NP")
 
     def scenario(alias):
+        publisher = W16Publisher.objects.using(alias).get(code="NP")
         rows = W16Author.objects.using(alias)
         with transaction.atomic(using=alias):
             W16Contract.objects.using(alias).create(author=rows.get(name="Ada"), publisher=publisher)
