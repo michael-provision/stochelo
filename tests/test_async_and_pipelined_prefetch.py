@@ -1205,6 +1205,35 @@ def test_aatomic_recovers_prebuilt_reads(pg_unified_alias, pg_standard_alias, st
         assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+def test_prebuilt_queries_reuse_sync_transaction(pg_unified_alias):
+    alias, _ = pg_unified_alias
+    rows = W15StandaloneItem.objects.using(alias).filter(code__in=["prebuilt", "unrelated"])
+    pending = rows.filter(name="pending").order_by("score")
+    update = pending.all()
+    assert list(update) == []
+    unsafe = rows.extra(where=["1 = 0"])
+
+    async def use_prebuilt():
+        assert await pending.acount() == 1
+        assert await update.aupdate(score=F("score") + 1) == 1
+        assert update._result_cache is None
+        assert (await pending.aget()).score == 42
+        assert pending._native_plan is None
+        assert (await pending.adelete())[0] == 1
+        assert not await pending.aexists()
+        with pytest.raises(NotSupportedError, match="synchronous transaction"):
+            await unsafe.aupdate(score=0)
+
+    original = rows.create(code="prebuilt", score=41)
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=alias):
+        rows.filter(pk=original.pk).update(name="pending")
+        rows.create(code="unrelated")
+        asyncio.run(use_prebuilt())
+        assert list(rows.values_list("code", flat=True)) == ["unrelated"]
+        transaction.set_rollback(True, using=alias)
+    assert list(rows.values_list("code", "score")) == [("prebuilt", 41)]
+
+
 def test_aatomic_rejects_unsafe_prebuilt_reads(pg_unified_alias):
     alias, _ = pg_unified_alias
     items = W15StandaloneItem.objects.using(alias)
