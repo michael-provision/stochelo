@@ -747,6 +747,7 @@ class ScalarExprMeta:
     year_lookup_explicit_tz: bool = False
     pg_search_config: Any = None
     is_raw_sql: bool = False
+    raw_sql_needs_cursor: bool = False
     trimmed_join: str | None = None
     is_empty_subquery: bool = False
 
