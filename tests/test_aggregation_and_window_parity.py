@@ -2079,6 +2079,44 @@ def test_grouped_subquery_hidden_ordering(request, env):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_sliced_exists_discards_ordering(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        same_book = books.filter(pk=OuterRef("pk")).order_by("reviews__score")
+        by_publisher = (
+            books.filter(publisher_id=OuterRef("publisher_id"))
+            .values("publisher_id").annotate(n=Count("reviews"))
+        )
+        ordered = books.order_by("pk")
+        return (
+            ordered.annotate(
+                another=Exists(same_book[1:]),
+                second_group=Exists(by_publisher.order_by("pk")[1:]),
+                second_score=Exists(by_publisher.order_by(F("reviews__score") + 1)[1:]),
+            ).values_list("another", "second_group", "second_score"),
+            ordered.filter(Exists(same_book[1:])).values_list("pk", flat=True),
+            ordered.filter(~Exists(by_publisher.order_by("-n")[1:])).values_list("pk", flat=True),
+            ordered.filter(Exists(books.order_by("reviews__score")[1:])).values_list("pk", flat=True),
+        )
+
+    expected = [list(qs) for qs in queries(stock)]
+    assert expected[0] == [(False, False, False)] * 5
+    assert expected[1] == []
+    assert expected[2] == expected[3]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert [await stochelo.alist(qs) for qs in queries(unified)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(qs) for qs in queries(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_async_joined_aggregate_validation(pg_env):
     stock, unified, _ = pg_env
 

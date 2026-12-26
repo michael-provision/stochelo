@@ -2480,7 +2480,6 @@ pub mod py_fast_filter {
             inner_qs: &Bound<'py, PyAny>,
             inner_schema: &Bound<'py, PyAny>,
             inner_plan: &crate::NativeQueryPlan,
-            is_for_exists: bool,
             has_values: bool,
         ) -> PyResult<Option<(bool, bool)>> {
             let order_explicit = inner_qs
@@ -2494,10 +2493,7 @@ pub mod py_fast_filter {
                 return Ok(Some((order_explicit, has_expr_order)));
             }
 
-            if is_for_exists && inner_plan.plan_is_distinct() {
-                return Ok(None);
-            }
-            if (is_for_exists || !has_values) && has_expr_order {
+            if !has_values && has_expr_order {
                 return Ok(None);
             }
             let has_unsupported_ord = inner_schema
@@ -2669,7 +2665,6 @@ pub mod py_fast_filter {
                 inner_qs,
                 &inner_schema,
                 &inner_plan,
-                false,
                 has_values,
             )?
             else {
@@ -3058,10 +3053,7 @@ pub mod py_fast_filter {
                 return Ok(None);
             }
 
-            if self
-                .check_inner_qs_sliced_guards(&inner_qs, &inner_schema, &inner_plan, true, false)?
-                .is_none()
-            {
+            if inner_plan.plan_is_sliced() && inner_plan.plan_is_distinct() {
                 return Ok(None);
             }
 

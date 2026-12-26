@@ -532,9 +532,9 @@ fn ordered_projection<'a>(
 
 fn subquery_projection(
     subq: &SubqueryPlan,
-    exists_mode: bool,
+    omit_ordering: bool,
 ) -> std::borrow::Cow<'_, [SelectItem]> {
-    if exists_mode && !subq.slice.is_sliced() {
+    if omit_ordering {
         return std::borrow::Cow::Borrowed(&subq.select_items);
     }
     ordered_projection(
@@ -602,14 +602,8 @@ fn render_subquery_body(
     let items = subquery_projection(subq, exists_mode);
     let wrapped = items.len() > subq.select_items.len();
     if wrapped {
-        let width = if exists_mode {
-            0
-        } else {
-            subq.select_items.len()
-        };
-        push_visible_columns(out, width, exists_mode);
+        push_visible_columns(out, subq.select_items.len(), false);
     }
-    let exists_mode = exists_mode && !wrapped;
     if exists_mode {
         out.push_str("SELECT 1 AS \"a\"");
     } else {
@@ -701,11 +695,7 @@ fn render_subquery_body(
         subq_counter,
         if exists_mode { None } else { Some(&items) },
         &subq.group_by,
-        if !exists_mode || subq.slice.is_sliced() {
-            &subq.order_by
-        } else {
-            &[]
-        },
+        if exists_mode { &[] } else { &subq.order_by },
     );
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
@@ -726,31 +716,10 @@ fn render_subquery_body(
     }
 
     if exists_mode {
-        let exists_slice = if subq.slice.is_sliced() {
-            push_order_by_ctx(
-                out,
-                params,
-                dialect,
-                &subq.schema,
-                &sub_alias,
-                &resolved_joins,
-                Some(outer_ctx),
-                subq_counter,
-                &subq.order_by,
-                None,
-                subq.reversed,
-                false,
-            );
-            subq.slice.compose(SliceSpec {
-                start: 0,
-                stop: Some(1),
-            })
-        } else {
-            SliceSpec {
-                start: 0,
-                stop: Some(1),
-            }
-        };
+        let exists_slice = subq.slice.compose(SliceSpec {
+            start: 0,
+            stop: Some(1),
+        });
         push_limit_offset(out, dialect, exists_slice);
     } else {
         let remapped;
@@ -3697,7 +3666,7 @@ pub(crate) fn compile_combinator_leaf(
 
     let constant_only = matches!(projection, Projection::Exists { .. })
         && !(subq.distinct && subq.slice.is_sliced());
-    let items = subquery_projection(subq, exists_mode);
+    let items = subquery_projection(subq, exists_mode && !subq.slice.is_sliced());
     let wrapped = !subq.distinct && items.len() > subq.select_items.len();
     if wrapped {
         let width = if constant_only {
@@ -6411,6 +6380,55 @@ mod tests {
             true,
         );
         assert!(empty_elided.empty_result_set);
+    }
+
+    #[test]
+    fn sliced_exists_keeps_offset_without_ordering_or_extra_groups() {
+        let schema = sample_schema();
+        let subq = SubqueryPlan {
+            schema: schema.clone(),
+            joins: vec![],
+            select_items: vec![SelectItem::Col(ColRef::base("author_id"))],
+            filter: FilterNode::AlwaysTrue,
+            group_by: vec![GroupByTerm::Col(ColRef::base("author_id"))],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![OrderTerm {
+                target: OrderTarget::Expr(ScalarExpr::BinOp {
+                    op: ArithOp::Add,
+                    left: Box::new(ScalarExpr::Col(ColRef::base("score"))),
+                    right: Box::new(ScalarExpr::Lit(SqlParam::Int(7))),
+                }),
+                descending: false,
+                nulls_first: None,
+            }],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec {
+                start: 1,
+                stop: Some(4),
+            },
+            force_empty: false,
+        };
+        let result = compile_select(
+            &schema,
+            &[],
+            Dialect::Postgres,
+            &[SelectItem::Col(ColRef::base("id"))],
+            &FilterNode::Exists(Box::new(subq)),
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[],
+            false,
+            false,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(
+            result
+                .sql
+                .ends_with(r#"GROUP BY "u0"."author_id" LIMIT 1 OFFSET 1)"#)
+        );
+        assert!(result.params.is_empty());
     }
 
     #[test]
