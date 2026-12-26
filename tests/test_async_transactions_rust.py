@@ -814,6 +814,8 @@ def test_async_pool_evicts_stale_write_plan(pg_aliases, operation):
     [
         (models.BooleanField(primary_key=True), False),
         (models.FloatField(primary_key=True), 1.125),
+        (models.GenericIPAddressField(primary_key=True), "192.0.2.1"),
+        (models.GenericIPAddressField(primary_key=True), "2001:db8::42"),
         (models.DecimalField(primary_key=True, max_digits=20, decimal_places=4), Decimal("-12345.0625")),
         (models.BinaryField(primary_key=True), b"key\x00"),
         (models.DateField(primary_key=True), datetime.date(1980, 1, 2)),

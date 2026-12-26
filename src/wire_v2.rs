@@ -19875,6 +19875,10 @@ fn extract_pg_row_pk_wire_param(row: &PgRow, idx: usize) -> Option<WireParam> {
             .map(|n| WireParam::Float(f64::from(n))),
         Type::FLOAT8 => row.try_get::<_, f64>(idx).ok().map(WireParam::Float),
         Type::BYTEA => row.try_get::<_, Vec<u8>>(idx).ok().map(WireParam::Bytes),
+        Type::INET => {
+            let raw = row.try_get::<_, PgRawBytes>(idx).ok()?;
+            format_pg_inet(&raw.0).map(WireParam::Str)
+        }
         Type::NUMERIC => row
             .try_get::<_, crate::wire_exec::PgNumeric>(idx)
             .ok()?
