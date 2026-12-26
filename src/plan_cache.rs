@@ -1788,15 +1788,8 @@ pub fn compile_exists_cached(
         return None;
     }
 
-    let sliced_plain_distinct = distinct && distinct_on.is_empty() && slice.is_sliced();
-    let eff_select: &[SelectItem] = if sliced_plain_distinct {
-        select_items
-    } else {
-        &[]
-    };
-    let use_order = !distinct_on.is_empty() && slice.is_sliced();
-    let eff_order: &[OrderTerm] = if use_order { order_by } else { &[] };
-    let eff_reversed = if use_order { reversed } else { false };
+    let sliced_distinct = slice.is_sliced() && (distinct || !distinct_on.is_empty());
+    let eff_select: &[SelectItem] = if sliced_distinct { select_items } else { &[] };
     let eff_distinct_on: &[DistinctOnTarget] = if dialect == Dialect::Postgres {
         distinct_on
     } else {
@@ -1815,12 +1808,10 @@ pub fn compile_exists_cached(
         || !hash_filter(&mut h, schema, joins, filter, false)
         || !hash_group_by(&mut h, group_by)
         || !hash_filter(&mut h, schema, joins, having, false)
-        || !hash_order_by(&mut h, eff_order)
     {
         return None;
     }
-    h.write_bool(eff_reversed);
-    h.write_bool(sliced_plain_distinct);
+    h.write_bool(sliced_distinct);
     hash_distinct_on(&mut h, eff_distinct_on);
     hash_slice(&mut h, slice);
     hash_for_update(&mut h, for_update);
@@ -1831,8 +1822,7 @@ pub fn compile_exists_cached(
             k.mode == PlanCacheMode::Exists
                 && k.dialect == dialect
                 && k.table == schema.table
-                && k.reversed == eff_reversed
-                && k.distinct == sliced_plain_distinct
+                && k.distinct == sliced_distinct
                 && k.slice == slice
                 && k.distinct_on == eff_distinct_on
                 && k.for_update.as_ref() == for_update
@@ -1841,14 +1831,13 @@ pub fn compile_exists_cached(
                 && matches_filter(&k.filter, schema, joins, filter)
                 && matches_group_by(&k.group_by, group_by)
                 && matches_filter(&k.having, schema, joins, having)
-                && matches_order_by(&k.order_by, eff_order)
         })
     });
 
     if let Some(sql) = hit_sql {
         PLAN_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         let mut params = Vec::new();
-        if sliced_plain_distinct {
+        if sliced_distinct {
             extract_select_item_params(eff_select, dialect, &mut params);
         }
         if !matches!(filter, FilterNode::AlwaysTrue) {
@@ -1891,9 +1880,9 @@ pub fn compile_exists_cached(
             filter: build_filter_shape(schema, joins, filter),
             group_by: build_group_by_shapes(group_by),
             having: build_filter_shape(schema, joins, having),
-            order_by: build_order_by_shapes(eff_order),
-            reversed: eff_reversed,
-            distinct: sliced_plain_distinct,
+            order_by: Vec::new(),
+            reversed: false,
+            distinct: sliced_distinct,
             distinct_on: eff_distinct_on.to_vec(),
             slice,
             for_update: for_update.cloned(),
@@ -2679,6 +2668,47 @@ mod tests {
                 );
                 assert_eq!(query.params, vec![SqlParam::Int(0), SqlParam::Int(id)]);
             }
+        }
+    }
+
+    #[test]
+    fn sliced_distinct_on_exists_keeps_projection_parameters_without_ordering() {
+        clear_plan_cache_raw();
+        let schema = test_schema(true);
+        for value in [3, 8] {
+            let item = SelectItem::Expr {
+                alias: "marker".into(),
+                expr: ScalarExpr::Lit(SqlParam::Int(value)),
+            };
+            let query = compile_exists_cached(
+                &schema,
+                &[],
+                Dialect::Postgres,
+                &[item],
+                &FilterNode::AlwaysTrue,
+                &[],
+                &FilterNode::AlwaysTrue,
+                &[OrderTerm {
+                    target: OrderTarget::Col(ColRef::base("score")),
+                    descending: true,
+                    nulls_first: None,
+                }],
+                false,
+                true,
+                &[DistinctOnTarget::Col(ColRef::base("id"))],
+                SliceSpec {
+                    start: 1,
+                    stop: Some(3),
+                },
+                false,
+                None,
+            )
+            .expect("cacheable sliced exists");
+            assert_eq!(
+                query.sql,
+                r#"SELECT DISTINCT ON ("books"."id") %s AS "marker", 1 AS "a" FROM "books" LIMIT 1 OFFSET 1"#
+            );
+            assert_eq!(query.params, vec![SqlParam::Int(value)]);
         }
     }
 

@@ -2683,24 +2683,41 @@ def prepare_distinct_model_projection(
     return plan
 
 
-def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
+def validate_distinct_projection(qs: QuerySet, *, exists: bool) -> None:
+    for name in qs._native_distinct_fields:
+        ann = qs._native_annotations.get(name)
+        if ann is None or (exists and name == "a"):
+            continue
+        if ann.selected and (not exists or qs._native_plan.is_sliced()):
+            continue
+        from stochelo.patch import _build_django_query_from_native
+
+        query = _build_django_query_from_native(qs)
+        if exists:
+            query = query.exists()
+        query.get_compiler(using=qs.db).get_distinct()
+        break
+
+
+def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan | None:
     """Preserve sliced distinct projections when Query.exists() adds its constant."""
-    if qs._native_select_related and plan.has_distinct_on() and plan.is_sliced():
-        plan, joins = attach_select_related_joins(qs, plan, qs._native_joins)
-        if qs._native_deferred[0]:
-            resolve_deferred_projection(
-                qs._native_schema,
-                qs._native_deferred,
-                qs._native_select_related,
-                joins,
-                select_related_restricted=qs._native_select_related_restricted,
-                filtered_relations=qs._native_filtered_relations,
-            )
+    if "a" in qs._native_distinct_fields and "a" in qs._native_annotations:
+        targets, _, _ = build_native_distinct_fields(
+            qs._native_schema,
+            qs._native_distinct_fields,
+            filtered_relations=qs._native_filtered_relations,
+            annotations=qs._native_annotations,
+            exists=True,
+        )
+        if targets is None:
+            return None
+        plan = plan.with_distinct_on_targets(targets)
+    if qs._fields is None and plan.is_distinct() and plan.is_sliced():
+        return prepare_distinct_model_projection(qs, plan, exists=True)
     if (
         qs._fields is not None
         and plan.is_distinct()
         and plan.is_sliced()
-        and not plan.has_distinct_on()
         and "a" in qs._native_select_keys
         and (qs._fields or "a" in qs._native_annotations)
     ):
@@ -10822,6 +10839,8 @@ def build_native_distinct_fields(
     field_names: tuple[Any, ...],
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
     annotations: dict[str, AnnotationMeta] | None = None,
+    *,
+    exists: bool = False,
 ) -> tuple[list[tuple[str, Any]] | None, dict[str, JoinEdge], str | None]:
     active_fr = _get_active_filtered_relations(filtered_relations)
     ann_map = annotations or {}
@@ -10831,6 +10850,9 @@ def build_native_distinct_fields(
         if not isinstance(item, str) or not item:
             return None, {}, "distinct_on_fields"
         if item in ann_map:
+            if exists and item == "a":
+                targets.append(("alias", item))
+                continue
             ann = ann_map[item]
             if ann.is_agg or ann.scalar is None or ann.scalar.contains_window:
                 return None, {}, "distinct_on_fields"

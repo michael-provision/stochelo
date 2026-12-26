@@ -3741,6 +3741,80 @@ def test_order_before_hiding_group_key(request, env):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("shape", ["order", "constant", "hidden", "projected"])
+def test_distinct_on_exists_projection(pg_env, shape):
+    stock, unified, _ = pg_env
+
+    def rows(alias):
+        books = AwpBook.objects.using(alias).order_by("title")
+        if shape == "order":
+            return books.distinct("publisher_id")[1:]
+        if shape == "constant":
+            return books.order_by().annotate(a=F("publisher_id")).distinct("a")[1:]
+        annotated = books.annotate(score=F("pages") + 1).distinct("score")
+        return annotated if shape == "hidden" else annotated.values("title")
+
+    def verify(alias):
+        query = rows(alias)
+        if shape in ("order", "constant"):
+            assert query.exists() is (shape == "order")
+        else:
+            with pytest.raises(FieldError, match="score"):
+                query.exists()
+            if shape == "projected":
+                with pytest.raises(FieldError, match="score"):
+                    query.count()
+                with pytest.raises(FieldError, match="score"):
+                    list(query)
+                with pytest.raises(FieldError, match="score"):
+                    list(query.iterator(chunk_size=2))
+
+    async def verify_async():
+        async with stochelo.aatomic(using=unified):
+            query = rows(unified)
+            if shape in ("order", "constant"):
+                assert await query.aexists() is (shape == "order")
+            else:
+                with pytest.raises(FieldError, match="score"):
+                    await query.aexists()
+                if shape == "projected":
+                    with pytest.raises(FieldError, match="score"):
+                        await query.acount()
+                    with pytest.raises(FieldError, match="score"):
+                        await stochelo.alist(query)
+                    with pytest.raises(FieldError, match="score"):
+                        await query.none().alast()
+            assert await AwpBook.objects.using(unified).aexists()
+
+    verify(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        verify(unified)
+        asyncio.run(verify_async())
+
+
+def test_distinct_on_column_alias_ordering(pg_env):
+    stock, unified, _ = pg_env
+
+    def rows(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .annotate(PageAlias=F("pages"))
+            .distinct("PageAlias")
+            .order_by("PageAlias")
+        )
+
+    expected = [book.PageAlias for book in rows(stock)]
+    assert len(expected) == len(set(expected)) > 1
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert [book.PageAlias for book in await stochelo.alist(rows(unified))] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [book.PageAlias for book in rows(unified)] == expected
+        asyncio.run(verify())
+
+
 def test_async_aggregate_alias_errors(pg_env):
     stock, unified, _ = pg_env
     failures = (

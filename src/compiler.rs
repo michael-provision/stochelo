@@ -4364,8 +4364,8 @@ pub fn compile_exists_with_distinct_targets(
     filter: &FilterNode,
     group_by: &[GroupByTerm],
     having: &FilterNode,
-    order_by: &[OrderTerm],
-    reversed: bool,
+    _order_by: &[OrderTerm],
+    _reversed: bool,
     distinct: bool,
     distinct_on: &[DistinctOnTarget],
     slice: SliceSpec,
@@ -4414,12 +4414,9 @@ pub fn compile_exists_with_distinct_targets(
     let mut sql = String::with_capacity(192 + resolved_joins.len() * 96);
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
-    let has_distinct_alias = distinct_on
-        .iter()
-        .any(|t| matches!(t, DistinctOnTarget::Alias(_)));
-    let sliced_plain_distinct = distinct && distinct_on.is_empty() && slice.is_sliced();
-    let mut alias_items_owned: Vec<SelectItem> = Vec::new();
-    if !distinct_on.is_empty() && dialect == Dialect::Postgres {
+    let use_distinct_on = !distinct_on.is_empty() && dialect == Dialect::Postgres;
+    let sliced_distinct = slice.is_sliced() && (distinct || use_distinct_on);
+    if use_distinct_on {
         sql.push_str("SELECT DISTINCT ON (");
         for (idx, target) in distinct_on.iter().enumerate() {
             if idx > 0 {
@@ -4432,50 +4429,23 @@ pub fn compile_exists_with_distinct_targets(
                 DistinctOnTarget::Alias(alias) => quote_identifier(&mut sql, alias),
             }
         }
-        if has_distinct_alias {
-            sql.push_str(") ");
-            alias_items_owned = select_items
-                .iter()
-                .filter(|si| match si {
-                    SelectItem::Expr { alias, .. } => distinct_on.iter().any(|t| {
-                        matches!(t, DistinctOnTarget::Alias(a) if a == alias)
-                    }),
-                    _ => false,
-                })
-                .cloned()
-                .collect();
-            if alias_items_owned.is_empty() {
-                sql.push_str("1 AS \"a\"");
-            } else {
-                for (idx, si) in alias_items_owned.iter().enumerate() {
-                    if idx > 0 {
-                        sql.push_str(", ");
-                    }
-                    if let SelectItem::Expr { alias, expr } = si {
-                        render_scalar_expr_ctx(
-                            &mut sql,
-                            &mut params,
-                            dialect,
-                            schema,
-                            &schema.table,
-                            &resolved_joins,
-                            None,
-                            &mut subq_counter,
-                            expr,
-                        );
-                        sql.push_str(" AS ");
-                        quote_identifier(&mut sql, alias);
-                    }
-                }
-            }
-        } else {
-            sql.push_str(") 1 AS \"a\"");
-        }
-    } else if sliced_plain_distinct {
+        sql.push_str(") ");
+    } else if sliced_distinct {
         sql.push_str("SELECT DISTINCT ");
-        for (idx, item) in select_items.iter().enumerate() {
-            if idx > 0 {
-                sql.push_str(", ");
+    } else {
+        sql.push_str("SELECT ");
+    }
+    if sliced_distinct || use_distinct_on {
+        for item in select_items {
+            if !sliced_distinct
+                && !matches!(
+                    item,
+                    SelectItem::Expr { alias, .. } if alias != "a" && distinct_on.iter().any(
+                        |target| matches!(target, DistinctOnTarget::Alias(name) if name == alias)
+                    )
+                )
+            {
+                continue;
             }
             match item {
                 SelectItem::Col(col_ref) => {
@@ -4512,14 +4482,10 @@ pub fn compile_exists_with_distinct_targets(
                     quote_identifier(&mut sql, &agg.alias);
                 }
             }
-        }
-        if !select_items.is_empty() {
             sql.push_str(", ");
         }
-        sql.push_str("1 AS \"a\"");
-    } else {
-        sql.push_str("SELECT 1 AS \"a\"");
     }
+    sql.push_str("1 AS \"a\"");
     push_from_and_joins(
         &mut sql,
         &mut params,
@@ -4554,17 +4520,13 @@ pub fn compile_exists_with_distinct_targets(
         &resolved_joins,
         None,
         &mut subq_counter,
-        if sliced_plain_distinct {
+        if sliced_distinct {
             Some(select_items)
         } else {
             None
         },
         group_by,
-        if slice.is_sliced() && !distinct_on.is_empty() {
-            order_by
-        } else {
-            &[]
-        },
+        &[],
     );
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
@@ -4583,26 +4545,6 @@ pub fn compile_exists_with_distinct_targets(
         );
     }
 
-    if !distinct_on.is_empty() && (slice.is_sliced() || has_distinct_alias) {
-        push_order_by_ctx(
-            &mut sql,
-            &mut params,
-            dialect,
-            schema,
-            &schema.table,
-            &resolved_joins,
-            None,
-            &mut subq_counter,
-            order_by,
-            if alias_items_owned.is_empty() {
-                None
-            } else {
-                Some(&alias_items_owned)
-            },
-            reversed,
-            false,
-        );
-    }
     push_limit_offset(&mut sql, dialect, exists_slice);
     push_for_update(&mut sql, dialect, &schema.table, &resolved_joins, for_update);
 
