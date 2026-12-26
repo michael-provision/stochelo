@@ -3521,8 +3521,7 @@ def native_model_save(
     if update_fields is not None:
         update_fields_set = frozenset(update_fields)
         if not update_fields_set:
-            record_native_execution(empty_short_circuit=True)
-            return
+            raise AssertionError
         not_updatable = update_fields_set.difference(origin._meta._non_pk_concrete_field_names)
         if not_updatable:
             raise ValueError(

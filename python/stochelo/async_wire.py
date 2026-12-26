@@ -10928,6 +10928,8 @@ async def patched_model_asave_impl(
             record_external_wire_execution()
             return
         update_fields_set = frozenset(update_fields)
+        if not update_fields_set:
+            raise AssertionError
         update_fields = update_fields_set
         not_updatable = update_fields_set.difference(origin._meta._non_pk_concrete_field_names)
         if not_updatable:
