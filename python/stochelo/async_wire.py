@@ -132,6 +132,7 @@ from stochelo.cascade import (
     supports_native_delete_pk,
 )
 from stochelo.combinators import (
+    _can_extend_combined_ordering,
     _combinator_exists_plan,
     _compile_combinator_count,
     _compile_combinator_exists,
@@ -141,6 +142,7 @@ from stochelo.combinators import (
     _raise_combinator_compile_error,
     _selected_model_ann_items,
     _union_exists_projection,
+    build_combinator_django_query,
     check_not_supported_on_combinator,
 )
 from stochelo.coverage_ext import make_initial_plan
@@ -6157,6 +6159,28 @@ class _AsyncIteratorPeers:
         )
 
 
+def _compile_async_combined_read(
+    qs: QuerySet, plan: Any, conn: Any, *, extend_ordering: bool, count: bool
+) -> tuple[bool, str, tuple[Any, ...] | None]:
+    if extend_ordering:
+        compiler = build_combinator_django_query(qs).get_compiler(connection=conn)
+        try:
+            statement, params = compiler.as_sql()
+        except EmptyResultSet:
+            return True, "", ()
+        if count:
+            statement = f"SELECT COUNT(*) FROM ({statement}) subquery"
+        return False, statement, _PgCursorParams(params)
+
+    if count:
+        error, empty, statement, params = _compile_combinator_count(qs, plan, "postgresql")
+    else:
+        error, empty, statement, params = plan.compile_select("postgresql")
+    if error is not None:
+        _raise_combinator_compile_error(error)
+    return empty, statement, () if empty else _resolve_wire_params(params, conn)
+
+
 async def _try_async_wire_combinator_select(
     qs: QuerySet,
     comb_plan: Any,
@@ -6168,7 +6192,8 @@ async def _try_async_wire_combinator_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
         return False, None
 
-    if _has_combinator_order_error(qs, "postgresql"):
+    extend_ordering = _can_extend_combined_ordering(qs)
+    if not extend_ordering and _has_combinator_order_error(qs, "postgresql"):
         if qs._fields is not None and not schema.has_unsupported_default_ordering:
             from django.db import DatabaseError
 
@@ -6207,9 +6232,9 @@ async def _try_async_wire_combinator_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
         return False, None
 
-    err_code, is_empty, sql_str, params = comb_plan.compile_select("postgresql")
-    if err_code is not None:
-        _raise_combinator_compile_error(err_code)
+    is_empty, sql_str, resolved_params = _compile_async_combined_read(
+        qs, comb_plan, conn, extend_ordering=extend_ordering, count=False
+    )
 
     if is_empty:
         record_native_execution(empty_short_circuit=True)
@@ -6217,7 +6242,6 @@ async def _try_async_wire_combinator_select(
         record_external_wire_execution()
         return True, []
 
-    resolved_params = _resolve_wire_params(params, conn)
     if resolved_params is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, None
@@ -6309,8 +6333,9 @@ async def _try_async_wire_combinator_select(
                 if custom_converters and raw_rows:
                     raw_rows = _apply_row_converters_fast(raw_rows, custom_converters, conn)
                 tuple_cls = create_namedtuple_class(*qs._native_select_keys)
+                width = len(raw_rows[0]) if raw_rows and extend_ordering else len(exec_items)
                 result = hydrate_named_values_list(
-                    tuple_cls, [False] * len(exec_items), raw_rows
+                    tuple_cls, [False] * width, raw_rows
                 )
         else:
             result = await _target_exec_values_list(
@@ -6347,9 +6372,11 @@ async def _try_async_wire_combinator_count(
         _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
         return False, 0
 
-    err_code, is_empty, sql_str, params = _compile_combinator_count(qs, comb_plan, "postgresql")
-    if err_code is not None:
-        _raise_combinator_compile_error(err_code)
+    is_empty, sql_str, resolved_params = _compile_async_combined_read(
+        qs, comb_plan, conn,
+        extend_ordering=comb_plan.is_sliced() and _can_extend_combined_ordering(qs),
+        count=True,
+    )
 
     if is_empty:
         record_native_execution(empty_short_circuit=True)
@@ -6357,7 +6384,6 @@ async def _try_async_wire_combinator_count(
         record_external_wire_execution()
         return True, 0
 
-    resolved_params = _resolve_wire_params(params, conn)
     if resolved_params is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, 0

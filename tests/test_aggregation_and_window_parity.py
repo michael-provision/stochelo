@@ -1239,6 +1239,40 @@ def test_unsupported_any_value_in_async_transaction(pg_env, monkeypatch):
         asyncio.run(verify())
 
 
+@pytest.mark.skipif(django.VERSION < (6, 1), reason="Default ordering on combined queries")
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("kind", ["models", "values", "tuples", "named", "projected"])
+def test_combined_hidden_related_column(request, env, kind, monkeypatch):
+    stock, unified, _ = request.getfixturevalue(env)
+    monkeypatch.setattr(AwpBook._meta, "ordering", ["-publisher__name", "pk"])
+
+    def combine(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        if kind == "values":
+            books = books.values()
+        elif kind in ("tuples", "named"):
+            books = books.values_list(named=kind == "named")
+        rows = books.filter(pages__lt=500).union(books.filter(pages__gte=400))
+        if kind == "projected":
+            rows = rows.values("active")
+        return rows.reverse()[1:4]
+
+    expected = list(combine(stock))
+    assert len(expected) == combine(stock).count() == 3
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = combine(unified)
+            assert await rows.acount() == len(expected)
+            assert await stochelo.alist(rows) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert combine(unified).count() == len(expected)
+        assert list(combine(unified)) == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 @pytest.mark.parametrize("shape", ["slice", "distinct", "group"])
 def test_async_raw_aggregate_column_visibility(pg_env, shape):
     from django.db import ProgrammingError

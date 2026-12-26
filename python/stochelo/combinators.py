@@ -1162,6 +1162,15 @@ def _reapply_combinator_ordering(
     return clone_combinator_queryset(projected_qs, next_plan, projected_qs._native_combinator_ops)
 
 
+def _can_extend_combined_ordering(qs: QuerySet) -> bool:
+    return bool(
+        qs._native_combinator_default_order_error
+        and not qs._native_order_explicit
+        and qs._native_schema.default_ordering_edges
+        and not any(branch._fields for branch in qs._native_combinator_branches)
+    )
+
+
 def apply_combinator_values(
     qs: QuerySet,
     fields: tuple[Any, ...],
@@ -1174,7 +1183,7 @@ def apply_combinator_values(
         expressions
         or comb_plan.is_sliced()
         or qs._fields is not None
-        or qs._native_combinator_default_order_error
+        or (qs._native_combinator_default_order_error and not _can_extend_combined_ordering(qs))
     ):
         clone = qs._chain()
         materialize_fn(clone, "has_annotations_or_expressions")
@@ -1208,7 +1217,9 @@ def apply_combinator_values(
         branches,
         qs._native_combinator_ops + (("values", fields),),
     )
-    if comb_plan.is_ordered():
+    if qs._native_combinator_default_order_error:
+        res._native_combinator_default_order_error = True
+    elif comb_plan.is_ordered():
         reordered = _reapply_combinator_ordering(res, qs._native_combinator_ops)
         if reordered is None:
             clone = qs._chain()
@@ -1230,7 +1241,7 @@ def apply_combinator_values_list(
     if (
         comb_plan.is_sliced()
         or qs._fields is not None
-        or qs._native_combinator_default_order_error
+        or (qs._native_combinator_default_order_error and not _can_extend_combined_ordering(qs))
         or any(not isinstance(field, str) for field in fields)
         or len(set(fields)) != len(fields)
     ):
@@ -1266,7 +1277,9 @@ def apply_combinator_values_list(
         branches,
         qs._native_combinator_ops + (("values", fields),),
     )
-    if comb_plan.is_ordered():
+    if qs._native_combinator_default_order_error:
+        res._native_combinator_default_order_error = True
+    elif comb_plan.is_ordered():
         reordered = _reapply_combinator_ordering(res, qs._native_combinator_ops)
         if reordered is None:
             clone = qs._chain()
@@ -1457,7 +1470,11 @@ def execute_combinator_fetch(
         return
 
     if _has_combinator_order_error(qs, conn.vendor):
-        if qs._fields is not None and not schema.has_unsupported_default_ordering:
+        if (
+            qs._fields is not None
+            and not schema.has_unsupported_default_ordering
+            and not _can_extend_combined_ordering(qs)
+        ):
             raise DatabaseError(
                 "ORDER BY term does not match any column in the result set."
             )
@@ -1634,6 +1651,9 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
         record_fallback_execution("unsupported_vendor")
         return orig_count(qs)
 
+    if comb_plan.is_sliced() and _can_extend_combined_ordering(qs):
+        record_fallback_execution("unsupported_default_ordering")
+        return orig_count(qs)
     err_code, is_empty, sql_str, params = _compile_combinator_count(qs, comb_plan, conn.vendor)
     if err_code is not None:
         _raise_combinator_compile_error(err_code)
