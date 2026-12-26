@@ -915,21 +915,30 @@ def _count_raw_sql_placeholders(sql: str) -> tuple[bool, int]:
     return True, count
 
 
-def _prep_raw_sql_param(bridge: Any, val: Any) -> tuple[bool, Any]:
+def is_negative_number(value: Any) -> bool:
+    return (
+        (isinstance(value, int) and value < 0)
+        or (type(value) is float and math.copysign(1.0, value) < 0)
+        or (type(value) is Decimal and value.is_signed())
+    )
+
+
+def _prep_raw_sql_param(bridge: Any, val: Any, *, check_sign: bool = False) -> tuple[bool, Any]:
     if isinstance(val, (BaseExpression, Combinable, QuerySet, Q)):
         return False, None
     if val is None or type(val) is bool or type(val) is str or type(val) is bytes:
         return True, val
-    if type(val) is int and bridge.I64_MIN <= val <= bridge.I64_MAX:
-        return True, bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, val, "lit")
-    if type(val) is float and math.isfinite(val):
-        return True, bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, val, "lit")
+    if (
+        (type(val) is int and bridge.I64_MIN <= val <= bridge.I64_MAX)
+        or (type(val) is float and math.isfinite(val))
+        or (isinstance(val, Decimal) and val.is_finite())
+    ):
+        if check_sign and is_negative_number(val):
+            return True, bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, val, "signed_raw_sql")
+        field = bridge._SYNTH_DECIMAL_FIELD if isinstance(val, Decimal) else _SYNTH_RAW_FIELD
+        return True, bridge.DeferredDbPrep(field, val, "lit")
     if type(val) is bytearray:
         return True, bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, val, "lit")
-    if isinstance(val, Decimal):
-        if val.is_finite():
-            return True, bridge.DeferredDbPrep(bridge._SYNTH_DECIMAL_FIELD, val, "lit")
-        return False, None
     if type(val) in (datetime.datetime, datetime.date, datetime.timedelta, uuid.UUID) or (
         type(val) is datetime.time and val.tzinfo is None
     ):
@@ -1265,8 +1274,9 @@ def build_ext_scalar_expr(
         if not ok_ph or ph_count != len(raw_params):
             return None, "has_annotations_or_expressions"
         param_exprs: list[NativeExpr] = []
+        check_sign = "::" in raw_sql or "-" in raw_sql
         for p in raw_params:
-            ok_p, prepped = _prep_raw_sql_param(bridge, p)
+            ok_p, prepped = _prep_raw_sql_param(bridge, p, check_sign=check_sign)
             if not ok_p:
                 return None, "has_annotations_or_expressions"
             param_exprs.append(NativeExpr.lit(prepped))

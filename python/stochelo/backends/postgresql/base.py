@@ -7,7 +7,6 @@ from decimal import Decimal
 from functools import lru_cache
 import getpass
 import json
-import math
 import os
 import re
 from types import SimpleNamespace
@@ -78,6 +77,7 @@ from stochelo.sync_pool import (
     parse_max_prepared_statements,
     parse_sync_pool_config,
 )
+from stochelo.coverage_ext import is_negative_number
 from stochelo.wire import (
     pg_client_numeric_params,
     record_server_side_cursor_fetch,
@@ -531,11 +531,7 @@ def _needs_client_side_params(sql_str: str, params: Any, *, many: bool = False) 
                 return True
             if value is None or type(value) is str:
                 has_untyped = True
-            elif check_sign and (
-                (isinstance(value, int) and value < 0)
-                or (type(value) is float and math.copysign(1.0, value) < 0)
-                or (type(value) is Decimal and value.is_signed())
-            ):
+            elif check_sign and is_negative_number(value):
                 return True
     return (
         _needs_pg_client_side_binding(sql_str, has_untyped)
