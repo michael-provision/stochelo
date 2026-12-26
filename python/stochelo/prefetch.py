@@ -336,7 +336,7 @@ def _is_compatible_custom_qs(
                 selected_set.add((resolve_mti_join_key(jk, t_spec.parent_join_key), t_spec.column))
         if any(ref not in selected_set for ref in plan.effective_order_refs()):
             return False
-    if getattr(qs, "_native_for_update", None) is not None:
+    if not allow_compiled and getattr(qs, "_native_for_update", None) is not None:
         return False
     return True
 

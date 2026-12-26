@@ -5330,7 +5330,10 @@ async def _prepare_async_prefetch_model_task(
     needs_rich_exec = _qs_needs_rich_exec(source_qs, base_plan)
     select_spec: dict[str, Any] | None = None
     if custom_qs is not None and (
-        base_plan.is_sliced() or base_plan.has_distinct_on() or base_plan.has_qualify()
+        base_plan.is_sliced()
+        or base_plan.has_distinct_on()
+        or base_plan.has_qualify()
+        or custom_qs._native_for_update is not None
     ):
         if not can_hydrate_model_natively(target_schema):
             return False, None, "prefetch_unsupported_queryset"
@@ -5534,6 +5537,7 @@ async def _prepare_async_prefetch_m2m_task(
         or base_plan.has_qualify()
         or base_plan.has_group_by()
         or custom_qs._native_state_mask & _MASK_HAS_WINDOW
+        or custom_qs._native_for_update is not None
         or through_join
     )
     if source_qs is not None and not compiled:
@@ -6630,12 +6634,12 @@ async def _compiled_aggregate_target(qs: QuerySet) -> _AsyncExecTarget | None:
 
 
 def _async_compiler_connection(query: sql.Query, target: _AsyncExecTarget) -> Any:
-    if not query.select_for_update or not target.in_transaction:
+    if not query.select_for_update:
         return target.conn
     from copy import copy
 
     conn = copy(target.conn)
-    conn.get_autocommit = lambda: False
+    conn.get_autocommit = lambda: not target.in_transaction
     return conn
 
 

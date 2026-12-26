@@ -3044,6 +3044,45 @@ def test_async_joined_upsert(pg_aliases, backend, method):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("many", [False, True])
+@pytest.mark.parametrize("cross_alias", [False, True])
+def test_async_prefetch_locks_only_available_related_rows(pg_aliases, many, cross_alias):
+    from django.db.models import Prefetch
+
+    alias = pg_aliases["uni"]
+    parent_alias = pg_aliases["aux"] if cross_alias else alias
+    category = AsyncTxCategory.objects.using(alias).create(slug="a", title="category")
+    accounts = AsyncTxAccount.objects.using(alias)
+    first, second = accounts.bulk_create([
+        AsyncTxAccount(code=code, category=category, created_at=_base_dt()) for code in "ab"
+    ])
+    parent = category
+    if many:
+        parent = AsyncTxTag.objects.using(alias).create(code="tag", label="tag")
+        parent.accounts.add(first, second)
+
+    with _open_psycopg_conn() as peer:
+        peer.execute("SELECT id FROM stochelo_async_tx_account WHERE code = 'a' FOR UPDATE")
+
+        def available():
+            return peer.execute(
+                "SELECT code FROM stochelo_async_tx_account ORDER BY code FOR UPDATE SKIP LOCKED"
+            ).fetchall()
+
+        async def read():
+            async with stochelo.aatomic(using=alias):
+                locked = accounts.select_for_update(skip_locked=True, of=("self",))
+                rows = type(parent).objects.using(parent_alias).prefetch_related(
+                    Prefetch("accounts", queryset=locked, to_attr="ready")
+                )
+                selected = await rows.aget(pk=parent.pk)
+                assert selected.ready == [second]
+                assert available() == [("a",)]
+
+        asyncio.run(read())
+        assert available() == [("a",), ("b",)]
+
+
 def test_aatomic_select_for_update_locks_nowait_skip_locked_of_and_outside_error(pg_aliases):
     alias = pg_aliases["uni"]
 
