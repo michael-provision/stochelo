@@ -1691,7 +1691,13 @@ def execute_combinator_fetch(
     else:
         wire_items = qs._native_select_items
     fetch_mode = getattr(qs, "_fetch_mode", None) if HAS_FETCH_MODES else None
-    if visible_cols is None or iterable_cls in (ValuesIterable, FlatValuesListIterable):
+    expanded_tuple = (
+        iterable_cls in (ValuesListIterable, NamedValuesListIterable)
+        and comb_plan.has_distinct_order_columns()
+    )
+    if not expanded_tuple and (
+        visible_cols is None or iterable_cls in (ValuesIterable, FlatValuesListIterable)
+    ):
         wire_ok, wire_rows = try_execute_wire_select(
             qs,
             conn,
@@ -1742,7 +1748,9 @@ def execute_combinator_fetch(
         bool_mask, converters, coercions = resolve_items_converters_fn(
             schema, items[:visible_cols], joins_by_key, conn
         )
-        if visible_cols is not None:
+        if expanded_tuple and rows:
+            bool_mask.extend([False] * (len(rows[0]) - len(bool_mask)))
+        elif visible_cols is not None:
             bool_mask.extend([False] * (len(items) - visible_cols))
 
     if converters:

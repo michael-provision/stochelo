@@ -506,6 +506,81 @@ fn push_from_and_joins_aliased(
     }
 }
 
+fn ordered_projection<'a>(
+    items: &'a [SelectItem],
+    groups: &[GroupByTerm],
+    ordering: &[OrderTerm],
+    distinct: bool,
+) -> std::borrow::Cow<'a, [SelectItem]> {
+    let mut selected = std::borrow::Cow::Borrowed(items);
+    if (distinct && !ordering.is_empty())
+        || (!groups.is_empty()
+            && ordering
+                .iter()
+                .any(|term| matches!(term.target, OrderTarget::Expr(_))))
+    {
+        for item in collect_distinct_extra_select(items, ordering) {
+            if distinct
+                || matches!(&item, SelectItem::Expr { expr, .. } if groupable_projection(expr))
+            {
+                selected.to_mut().push(item);
+            }
+        }
+    }
+    selected
+}
+
+fn subquery_projection(
+    subq: &SubqueryPlan,
+    exists_mode: bool,
+) -> std::borrow::Cow<'_, [SelectItem]> {
+    if exists_mode && !subq.slice.is_sliced() {
+        return std::borrow::Cow::Borrowed(&subq.select_items);
+    }
+    ordered_projection(
+        &subq.select_items,
+        &subq.group_by,
+        &subq.order_by,
+        subq.distinct,
+    )
+}
+
+fn push_visible_columns(sql: &mut String, width: usize, exists_mode: bool) {
+    sql.push_str("SELECT ");
+    if width > 0 {
+        for index in 1..=width {
+            if index > 1 {
+                sql.push_str(", ");
+            }
+            let _ = write!(sql, "\"col{index}\"");
+        }
+        if exists_mode {
+            sql.push_str(", ");
+        }
+    }
+    if exists_mode {
+        sql.push_str("1 AS \"a\"");
+    }
+    sql.push_str(" FROM (");
+}
+
+fn numbered_ordering(subq: &SubqueryPlan, exists_mode: bool) -> Vec<OrderTerm> {
+    let mut ordering = subq.order_by.clone();
+    for term in &mut ordering {
+        if let OrderTarget::Alias(alias) = &mut term.target
+            && !exists_mode
+            && let Some(idx) = subq.select_items.iter().position(|item| match item {
+                SelectItem::Expr { alias: name, .. } => name == alias,
+                SelectItem::Agg(agg) => &agg.alias == alias,
+                SelectItem::Col(_) => false,
+            })
+        {
+            *alias = format!("col{}", idx + 1);
+        }
+    }
+    ordering
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_subquery_body(
     out: &mut String,
@@ -524,11 +599,22 @@ fn render_subquery_body(
     let resolved_raw = resolve_joins(&subq.joins, &simplified_where);
     let resolved_joins = alias_subquery_joins(&resolved_raw, &sub_alias);
 
+    let items = subquery_projection(subq, exists_mode);
+    let wrapped = items.len() > subq.select_items.len();
+    if wrapped {
+        let width = if exists_mode {
+            0
+        } else {
+            subq.select_items.len()
+        };
+        push_visible_columns(out, width, exists_mode);
+    }
+    let exists_mode = exists_mode && !wrapped;
     if exists_mode {
         out.push_str("SELECT 1 AS \"a\"");
     } else {
         out.push_str(if subq.distinct { "SELECT DISTINCT " } else { "SELECT " });
-        for (index, item) in subq.select_items.iter().enumerate() {
+        for (index, item) in items.iter().enumerate() {
             if index > 0 {
                 out.push_str(", ");
             }
@@ -548,8 +634,10 @@ fn render_subquery_body(
                         subq_counter,
                         expr,
                     );
-                    out.push_str(" AS ");
-                    quote_identifier(out, alias);
+                    if !wrapped {
+                        out.push_str(" AS ");
+                        quote_identifier(out, alias);
+                    }
                 }
                 SelectItem::Agg(agg) => {
                     render_agg_expr_ctx(
@@ -563,9 +651,14 @@ fn render_subquery_body(
                         subq_counter,
                         agg,
                     );
-                    out.push_str(" AS ");
-                    quote_identifier(out, &agg.alias);
+                    if !wrapped {
+                        out.push_str(" AS ");
+                        quote_identifier(out, &agg.alias);
+                    }
                 }
+            }
+            if wrapped {
+                let _ = write!(out, " AS \"col{}\"", index + 1);
             }
         }
     }
@@ -606,11 +699,7 @@ fn render_subquery_body(
         &resolved_joins,
         Some(outer_ctx),
         subq_counter,
-        if exists_mode {
-            None
-        } else {
-            Some(&subq.select_items)
-        },
+        if exists_mode { None } else { Some(&items) },
         &subq.group_by,
         if !exists_mode || subq.slice.is_sliced() {
             &subq.order_by
@@ -664,6 +753,13 @@ fn render_subquery_body(
         };
         push_limit_offset(out, dialect, exists_slice);
     } else {
+        let remapped;
+        let ordering = if wrapped {
+            remapped = numbered_ordering(subq, false);
+            &remapped
+        } else {
+            &subq.order_by
+        };
         push_order_by_ctx(
             out,
             params,
@@ -673,12 +769,15 @@ fn render_subquery_body(
             &resolved_joins,
             Some(outer_ctx),
             subq_counter,
-            &subq.order_by,
-            Some(&subq.select_items),
+            ordering,
+            Some(&items),
             subq.reversed,
-            false,
+            subq.distinct,
         );
         push_limit_offset(out, dialect, subq.slice);
+        if wrapped {
+            out.push_str(") ordered_rows");
+        }
     }
 }
 
@@ -3599,11 +3698,23 @@ pub(crate) fn compile_combinator_leaf(
 
     let constant_only = matches!(projection, Projection::Exists { .. })
         && !(subq.distinct && subq.slice.is_sliced());
+    let items = subquery_projection(subq, exists_mode);
+    let wrapped = !subq.distinct && items.len() > subq.select_items.len();
+    if wrapped {
+        let width = if constant_only {
+            0
+        } else {
+            subq.select_items.len()
+        };
+        push_visible_columns(&mut sql, width, exists_mode);
+    }
+    let constant_only = constant_only && !wrapped;
+    let exists_mode = exists_mode && !wrapped;
     sql.push_str(if subq.distinct { "SELECT DISTINCT " } else { "SELECT " });
     if constant_only {
         sql.push_str("1 AS \"a\"");
     } else {
-        for (index, item) in subq.select_items.iter().enumerate() {
+        for (index, item) in items.iter().enumerate() {
             if index > 0 {
                 sql.push_str(", ");
             }
@@ -3684,11 +3795,7 @@ pub(crate) fn compile_combinator_leaf(
         &resolved_joins,
         None,
         &mut subq_counter,
-        if constant_only {
-            None
-        } else {
-            Some(&subq.select_items)
-        },
+        if constant_only { None } else { Some(&items) },
         &subq.group_by,
         if !exists_mode || subq.slice.is_sliced() {
             &subq.order_by
@@ -3715,32 +3822,7 @@ pub(crate) fn compile_combinator_leaf(
     }
 
     if !subq.order_by.is_empty() && (!exists_mode || subq.slice.is_sliced()) {
-        let remapped: Vec<OrderTerm> = subq
-            .order_by
-            .iter()
-            .map(|term| match &term.target {
-                OrderTarget::Alias(alias) if !exists_mode => {
-                    let mapped = subq.select_items.iter().enumerate().find_map(|(idx, item)| {
-                        let item_alias = match item {
-                            SelectItem::Expr { alias: a, .. } => Some(a.as_str()),
-                            SelectItem::Agg(agg) => Some(agg.alias.as_str()),
-                            SelectItem::Col(_) => None,
-                        };
-                        if item_alias == Some(alias.as_str()) {
-                            Some(format!("col{}", idx + 1))
-                        } else {
-                            None
-                        }
-                    });
-                    OrderTerm {
-                        target: OrderTarget::Alias(mapped.unwrap_or_else(|| alias.clone())),
-                        descending: term.descending,
-                        nulls_first: term.nulls_first,
-                    }
-                }
-                _ => term.clone(),
-            })
-            .collect();
+        let remapped = numbered_ordering(subq, exists_mode);
         push_order_by_ctx(
             &mut sql,
             &mut params,
@@ -3751,17 +3833,16 @@ pub(crate) fn compile_combinator_leaf(
             None,
             &mut subq_counter,
             &remapped,
-            if constant_only {
-                None
-            } else {
-                Some(&subq.select_items)
-            },
+            if constant_only { None } else { Some(&items) },
             subq.reversed,
-            false,
+            subq.distinct,
         );
     }
 
     push_limit_offset(&mut sql, dialect, subq.slice);
+    if wrapped {
+        sql.push_str(") ordered_rows");
+    }
 
     CompiledQuery {
         empty_result_set: false,
