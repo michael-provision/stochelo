@@ -4322,6 +4322,7 @@ def _prepare_async_queryset(
         if not for_write and lock is not None and _ACTIVE_ASYNC_TX.get() and (
             plan.has_group_by()
             or plan.is_distinct()
+            or (lock[2] and qs._fields is not None and qs._native_schema.is_mti)
             or any(name != "self" and name not in qs._native_select_related for name in lock[2])
         ):
             reason = "select_for_update"

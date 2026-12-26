@@ -997,6 +997,48 @@ def test_refresh_keeps_generator_fields_on_fallback(pg_aliases, model, use_async
     assert obj.name == "stored"
 
 
+def test_async_inherited_values_lock_only_selected_table(pg_aliases):
+    import psycopg
+
+    stock, unified = pg_aliases
+    venue = _seed_mti_graph(stock)["v_ams"]
+    params = connections[stock].get_connection_params()
+
+    def available():
+        with psycopg.connect(**params) as conn:
+            child = conn.execute(
+                "SELECT capacity FROM stochelo_w14_venue WHERE w14baseplace_ptr_id = %s "
+                "FOR UPDATE SKIP LOCKED",
+                [venue.pk],
+            ).fetchone()
+            parent = conn.execute(
+                "SELECT city FROM stochelo_w14_base_place WHERE id = %s FOR UPDATE SKIP LOCKED",
+                [venue.pk],
+            ).fetchone()
+            return child, parent
+
+    def rows(alias):
+        return (
+            W14Venue.objects.using(alias)
+            .filter(pk=venue.pk)
+            .select_for_update(of=("self",))
+            .values_list("capacity", "city")
+        )
+
+    with transaction.atomic(using=stock):
+        expected = rows(stock).get()
+        assert available() == (None, (venue.city,))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert await rows(unified).aget() == expected
+            assert await asyncio.to_thread(available) == (None, (venue.city,))
+        assert await asyncio.to_thread(available) == ((venue.capacity,), (venue.city,))
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_async_inherited_join_locks_each_fetched_row(pg_aliases):
     import psycopg
 
