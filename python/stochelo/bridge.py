@@ -84,6 +84,7 @@ from django.db.models.functions import (
     Length,
     Lower,
     NullIf,
+    Random,
     Upper,
 )
 from django.db.models.query import FlatValuesListIterable, QuerySet
@@ -10654,6 +10655,8 @@ def build_native_order_by(
                 has_non_col = True
             continue
 
+        if isinstance(item, str) and item == "?":
+            item = Random()
         if isinstance(item, (BaseExpression, Combinable)):
             expr_meta, reason = build_native_scalar_expr(
                 schema,
@@ -10687,7 +10690,7 @@ def build_native_order_by(
                 has_non_col = True
             continue
 
-        if not isinstance(item, str) or item == "?":
+        if not isinstance(item, str):
             return None, {}, "has_annotations_or_expressions", False
         descending = item.startswith("-")
         raw = item[1:] if descending else item
