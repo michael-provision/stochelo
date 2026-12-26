@@ -1216,6 +1216,38 @@ def test_pg_direct_propagates_first_query_error(pg_direct_alias, shape):
             cur.execute("DROP SEQUENCE aobs_direct_calls")
 
 
+@pytest.mark.parametrize("distinct_fields", [(), ("id",)])
+def test_pg_sliced_distinct_exists_keeps_related_join(pg_seeded, distinct_fields):
+    alias = pg_seeded["uni"]
+
+    def rows():
+        return (
+            AsyncObsLinkedView.objects.using(alias)
+            .select_related("group")
+            .order_by("id")
+            .distinct(*distinct_fields)
+        )
+
+    async def verify():
+        async with stochelo.aatomic(using=alias):
+            assert await rows().aexists()
+            assert not await rows()[:1].aexists()
+            assert not await rows().only("group__name")[:1].aexists()
+
+    with connections[alias].cursor() as cursor:
+        cursor.execute("CREATE VIEW stochelo_aobs_view AS SELECT 1 AS id, -1 AS group_id")
+        try:
+            assert rows().exists()
+            assert not rows()[:1].exists()
+            with stochelo.patch_django(), stochelo.direct_driver():
+                assert rows().exists()
+                assert not rows()[:1].exists()
+                assert not rows().only("group__name")[:1].exists()
+                asyncio.run(verify())
+        finally:
+            cursor.execute("DROP VIEW stochelo_aobs_view")
+
+
 def test_pg_unmanaged_annotated_counts(pg_seeded):
     alias = pg_seeded["uni"]
 

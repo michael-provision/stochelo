@@ -2640,23 +2640,32 @@ def prepare_distinct_model_projection(
     selected = {name: ann for name, ann in qs._native_annotations.items() if ann.selected}
     shadowed = exists and selected.pop("a", None) is not None
     deferred = qs._native_deferred
-    if not (deferred[0] or shadowed or (selected and not plan.has_group_by())):
+    related = qs._native_select_related if exists else ()
+    if not (deferred[0] or related or shadowed or (selected and not plan.has_group_by())):
         return plan
 
     schema = qs._native_schema
     refs = schema.select_refs
-    if deferred[0]:
-        ok, specs, _ = resolve_deferred_projection(
+    if deferred[0] or related:
+        joins = qs._native_joins
+        if related:
+            plan, joins = attach_select_related_joins(qs, plan, joins)
+        ok, specs, related_specs = resolve_deferred_projection(
             schema,
             deferred,
-            (),
-            qs._native_joins,
-            select_related_restricted=False,
+            related,
+            joins,
+            select_related_restricted=qs._native_select_related_restricted,
             filtered_relations=qs._native_filtered_relations,
         )
-        if not ok or specs is None:
+        if not ok or specs is None or related_specs is None:
             return None
         refs = tuple((spec.parent_join_key, spec.column) for spec in specs)
+        refs += tuple(
+            (resolve_mti_join_key(key, spec.parent_join_key), spec.column)
+            for key in related
+            for spec in related_specs[key]
+        )
     items: list[tuple[str, Any]] = [("col", ref) for ref in refs]
     for name, ann in selected.items():
         if ann.is_agg and ann.agg is not None:
@@ -2664,7 +2673,7 @@ def prepare_distinct_model_projection(
         elif ann.scalar is not None:
             items.append(("expr", (name, ann.scalar)))
     plan = plan.with_select_items(_select_items_to_rust(tuple(items)))
-    if deferred[0] and plan.has_group_by():
+    if (deferred[0] or related) and plan.has_group_by():
         base_keys = {spec.parent_join_key for spec in schema.concrete_fields}
         groups: list[tuple[str, Any]] = [("col", ref) for ref in refs]
         for kind, payload in qs._native_group_by:
@@ -2675,7 +2684,18 @@ def prepare_distinct_model_projection(
 
 
 def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
-    """Account for Query.exists() replacing the selected name 'a' with a constant."""
+    """Preserve sliced distinct projections when Query.exists() adds its constant."""
+    if qs._native_select_related and plan.has_distinct_on() and plan.is_sliced():
+        plan, joins = attach_select_related_joins(qs, plan, qs._native_joins)
+        if qs._native_deferred[0]:
+            resolve_deferred_projection(
+                qs._native_schema,
+                qs._native_deferred,
+                qs._native_select_related,
+                joins,
+                select_related_restricted=qs._native_select_related_restricted,
+                filtered_relations=qs._native_filtered_relations,
+            )
     if (
         qs._fields is not None
         and plan.is_distinct()
