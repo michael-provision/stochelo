@@ -334,6 +334,75 @@ def test_pg_named_cursor_fetches_leave_iterator_page_intact(pg_ready):
     assert read(unified) == read(stock)
 
 
+
+
+@pytest.mark.parametrize("threshold", [None, 0])
+@pytest.mark.parametrize("scrollable", [False, True])
+def test_pg_fetch_existing_refcursor_keeps_position(pg_ready, threshold, scrollable):
+    from contextlib import closing
+    from psycopg import sql
+
+    for alias in pg_ready:
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["prepare_threshold"] = threshold
+            conn.set_autocommit(False)
+            with conn.connection.cursor() as control:
+                control.execute("CREATE TEMP SEQUENCE w16_read_count")
+                control.execute(
+                    sql.SQL("""
+                        CREATE FUNCTION pg_temp.w16_open(c refcursor) RETURNS refcursor
+                        LANGUAGE plpgsql AS $$
+                        BEGIN
+                            OPEN c {} FOR
+                                SELECT nextval('w16_read_count') AS n FROM generate_series(1, 4);
+                            RETURN c;
+                        END $$
+                    """).format(sql.SQL("SCROLL" if scrollable else "NO SCROLL"))
+                )
+                control.execute("SELECT pg_temp.w16_open(%s)", ('w16_"items',))
+                name = control.fetchone()[0]
+                control.execute(sql.SQL("FETCH NEXT FROM {}").format(sql.Identifier(name)))
+                assert control.fetchone() == (1,)
+                with conn.connection.cursor(name=name, row_factory=psycopg.rows.dict_row) as cur:
+                    assert cur.description is None
+                    assert cur.fetchone() == {"n": 2}
+                    assert cur.rownumber == 1
+                    assert cur.fetchall() == [{"n": 3}, {"n": 4}]
+                assert cur.description is None
+                control.execute("SELECT count(*) FROM pg_cursors WHERE name = %s", (name,))
+                assert control.fetchone() == (0,)
+                control.execute("SELECT last_value FROM w16_read_count")
+                assert control.fetchone() == (4,)
+            conn.rollback()
+
+
+def test_pg_existing_cursor_iterator_returns_all_pages(pg_ready):
+    alias, _ = pg_ready
+    conn = connections[alias]
+    with transaction.atomic(using=alias):
+        with conn.connection.cursor() as control:
+            control.execute("DECLARE w16_pages CURSOR FOR SELECT generate_series(1, 5)")
+        with conn.connection.cursor(name="w16_pages") as cur:
+            cur.itersize = 2
+            assert list(cur) == [(1,), (2,), (3,), (4,), (5,)]
+            assert cur.rownumber == 5
+
+
+def test_pg_close_existing_cursor_without_fetch(pg_ready):
+    for alias in pg_ready:
+        conn = connections[alias]
+        conn.ensure_connection()
+        with conn.connection.cursor() as control:
+            control.execute("DECLARE w16_unread CURSOR WITH HOLD FOR SELECT 1")
+            with conn.connection.cursor(name="w16_unread", withhold=True):
+                pass
+            control.execute("SELECT count(*) FROM pg_cursors WHERE name = 'w16_unread'")
+            assert control.fetchone() == (0,)
+            with conn.connection.cursor(name="w16_unread", withhold=True) as missing:
+                with pytest.raises(psycopg.errors.InvalidCursorName):
+                    missing.fetchall()
+            control.execute("SELECT 2")
+            assert control.fetchone() == (2,)
 def test_pg_negative_client_fetch_is_not_end_of_results(pg_ready):
     unified, _ = pg_ready
     with connections[unified].cursor() as cur:

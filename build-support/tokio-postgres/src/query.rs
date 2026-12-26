@@ -102,13 +102,35 @@ where
     };
 
     let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+    let columns = read_description(client, &mut responses).await?;
+    Ok((Statement::unnamed(vec![], columns), responses))
+}
 
+pub async fn describe_portal(
+    client: &Arc<InnerClient>,
+    name: &str,
+) -> Result<Option<Vec<Column>>, Error> {
+    let buf = client.with_buf(|buf| {
+        frontend::describe(b'P', name, buf).map_err(Error::encode)?;
+        frontend::sync(buf);
+        Ok(buf.split().freeze())
+    })?;
+    let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
+    let columns = read_description(client, &mut responses).await?;
+    match responses.next().await? {
+        Message::ReadyForQuery(_) => Ok(columns),
+        _ => Err(Error::unexpected_message()),
+    }
+}
+
+async fn read_description(
+    client: &Arc<InnerClient>,
+    responses: &mut Responses,
+) -> Result<Option<Vec<Column>>, Error> {
     loop {
         match responses.next().await? {
             Message::ParseComplete | Message::BindComplete | Message::ParameterDescription(_) => {}
-            Message::NoData => {
-                return Ok((Statement::unnamed(vec![], None), responses));
-            }
+            Message::NoData => return Ok(None),
             Message::RowDescription(row_description) => {
                 let mut columns: Vec<Column> = vec![];
                 let mut it = row_description.fields();
@@ -123,7 +145,7 @@ where
                     };
                     columns.push(column);
                 }
-                return Ok((Statement::unnamed(vec![], Some(columns)), responses));
+                return Ok(Some(columns));
             }
             _ => return Err(Error::unexpected_message()),
         }

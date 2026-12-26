@@ -1691,7 +1691,9 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
     def _fetch(self, size: int | None) -> list[Any]:
         self._check_open()
         if not self._declared:
-            return []
+            _, self._col_meta = self._session.fetch_server_cursor(self.name, 0)
+            self._declared = True
+            self._pos = 0
         if not self._has_result or self._result_loaders is not self._adapters.custom_loaders:
             self._describe_rows()
         use_tz, tz = self._resolve_tz()
@@ -1751,10 +1753,11 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         self._make_row = tuple
         self._iter_buf = []
         self._iter_idx = 0
-        if self._declared:
-            self._declared = False
-            if not self.connection._closed:
-                self._session.close_server_cursor(self.name, with_hold=self.withhold)
+        self._declared = False
+        self._col_meta = None
+        self._description_cache = None
+        if not self.connection._closed:
+            self._session.close_server_cursor(self.name, with_hold=self.withhold)
 
     def __del__(self) -> None:
         if not self._closed and self._declared:
