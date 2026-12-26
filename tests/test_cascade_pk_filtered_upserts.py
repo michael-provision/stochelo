@@ -1134,6 +1134,43 @@ def test_cfu_cascade_pk_coercion_postgres_unified(pg_unified_db):
     _run_cascade_pk_coercion_suite(pg_unified_db)
 
 
+@pytest.mark.parametrize("operation", ["get", "update", "bulk", "async_bulk"])
+@pytest.mark.parametrize("value", [1, -1])
+def test_filtered_writes_keep_postgresql_literal_types(pg_unified_db, operation, value):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_unified_db
+    _clear_tables(alias)
+    rows = CfuOrg.objects.using(alias)
+    expected = rows.create(name="integer")
+    other = rows.create(name="smallint")
+
+    async def update_batch(filtered):
+        async with stochelo.aatomic(using=alias):
+            return await filtered.abulk_update([expected, other], ["name"], batch_size=1)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        field = models.CharField()
+        filtered = rows.filter(name=RawSQL("pg_typeof(%s)::text", [value], output_field=field))
+        if operation == "get":
+            obj, created = filtered.get_or_create(defaults={"name": "new"})
+            assert not created and obj.pk == expected.pk
+        elif operation == "update":
+            obj, created = filtered.update_or_create(defaults={"name": "changed"})
+            assert not created and obj.pk == expected.pk
+        else:
+            expected.name = other.name = "changed"
+            if operation == "bulk":
+                assert filtered.bulk_update([expected, other], ["name"], batch_size=1) == 1
+            else:
+                assert asyncio.run(update_batch(filtered)) == 1
+
+    assert list(rows.values_list("name", flat=True)) == [
+        "integer" if operation == "get" else "changed",
+        "smallint",
+    ]
+
+
 def test_cfu_filtered_upserts_and_bulk_update_sqlite(sqlite_db):
     _run_filtered_upserts_and_bulk_update_suite(sqlite_db)
 
