@@ -47,6 +47,7 @@ from django.utils.functional import empty as _EMPTY_SETTING
 from stochelo import _SHARED_SQLITE
 from stochelo._sqlite_runtime import connection_has_pending_rows
 from stochelo._native import (
+    FUNCTION_RAW_SQL,
     RustPgSession,
     RustSqliteSession,
     async_wire_close_pools,
@@ -3295,7 +3296,9 @@ def _get_items_wire_coercions_hybrid(
 ) -> tuple[bool, bytes, tuple[tuple[int, Any, list[Any]], ...]]:
     entry = _get_items_column_plan(schema, exec_items, joins_by_key, conn, tz_key)
     if not entry[0] and allow_cursor and conn.vendor == "postgresql" and any(
-        kind == "expr" and payload[1].is_raw_sql for kind, payload in exec_items
+        (kind == "expr" and payload[1].native_expr.function_flags() & FUNCTION_RAW_SQL)
+        or (kind == "agg" and payload.native_agg.function_flags() & FUNCTION_RAW_SQL)
+        for kind, payload in exec_items
     ):
         from stochelo.patch import _resolve_items_converters
 
@@ -3404,11 +3407,15 @@ def _get_items_column_plan(
                         any_tz = True
                     if sm.is_raw_sql:
                         key_parts.append(("raw_sql", sm.coerce_kind, sm.value_kind, sm.raw_sql_needs_cursor))
+                    elif sm.native_expr.function_flags() & FUNCTION_RAW_SQL:
+                        return False, b"", ()
                     else:
                         key_parts.append(("e", sm.coerce_kind, sm.value_kind))
                     if sm.coerce_kind == "datetime" or sm.value_kind in ("date", "datetime"):
                         any_tz = True
             elif kind == "agg":
+                if payload.native_agg.function_flags() & FUNCTION_RAW_SQL:
+                    return False, b"", ()
                 key_parts.append(("a", payload.coerce_kind, payload.value_kind))
                 if payload.coerce_kind in ("date", "datetime"):
                     any_tz = True

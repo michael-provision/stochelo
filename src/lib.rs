@@ -5940,6 +5940,7 @@ pub(crate) mod py_bindings {
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         #[cfg(feature = "sqlite-extension")]
         crate::sqlite_runtime::register(m)?;
+        m.add("FUNCTION_RAW_SQL", crate::coverage_ext::FUNCTION_RAW_SQL)?;
         m.add("FUNCTION_UUID4", crate::coverage_ext::FUNCTION_UUID4)?;
         m.add("FUNCTION_UUID7", crate::coverage_ext::FUNCTION_UUID7)?;
         m.add(
