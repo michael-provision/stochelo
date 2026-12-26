@@ -1060,12 +1060,19 @@ def _init_native_qs_shell(
     return qs
 
 
-def _build_django_query_from_native(qs: QuerySet) -> sql.Query:
+def _validated_outer_ops(qs: QuerySet, kind: str, payload: Any) -> tuple[Any, str, Any]:
+    ops = _push_op(qs._native_ops, kind, payload)
+    _build_django_query_from_native(qs, ops=ops)
+    return ops
+
+
+def _build_django_query_from_native(qs: QuerySet, *, ops: Any = None) -> sql.Query:
     if qs._native_combinator_plan is not None:
         return build_combinator_django_query(qs)
 
     django_query = sql.Query(qs.model)
-    ops = qs._native_ops
+    if ops is None:
+        ops = qs._native_ops
     saw_values = False
 
     for op_kind, payload in _iter_ops(ops):
@@ -2634,8 +2641,8 @@ def _filter_or_exclude_inplace_materialized(
         if reason is not None:
             if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
                 op_kind = "filter_sticky" if sticky_used_mv else "filter"
-                self._native_ops = _push_op(
-                    self._native_ops, op_kind, snapshot_filter_payload(negate, args, kwargs)
+                self._native_ops = _validated_outer_ops(
+                    self, op_kind, snapshot_filter_payload(negate, args, kwargs)
                 )
                 self._native_has_outer_ref = True
                 self._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
@@ -2983,7 +2990,7 @@ def _apply_native_annotate(
             )
             if fr_reason is not None or fr_meta is None:
                 if fr_reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
-                    next_ops = _push_op(self._native_ops, orig_name, snapshot_query_args(args, kwargs))
+                    next_ops = _validated_outer_ops(self, orig_name, snapshot_query_args(args, kwargs))
                     clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
                     clone._native_has_outer_ref = True
                     clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
@@ -3044,7 +3051,7 @@ def _apply_native_annotate(
             )
             if reason is not None or agg_meta is None:
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
-                    next_ops = _push_op(self._native_ops, orig_name, snapshot_query_args(args, kwargs))
+                    next_ops = _validated_outer_ops(self, orig_name, snapshot_query_args(args, kwargs))
                     clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
                     clone._native_has_outer_ref = True
                     clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
@@ -3076,7 +3083,7 @@ def _apply_native_annotate(
                 or scalar_meta.needs_output_field
             ):
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
-                    next_ops = _push_op(self._native_ops, orig_name, snapshot_query_args(args, kwargs))
+                    next_ops = _validated_outer_ops(self, orig_name, snapshot_query_args(args, kwargs))
                     clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
                     clone._native_has_outer_ref = True
                     clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
@@ -4416,7 +4423,7 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
     )
     if reason is not None or order_items is None:
         if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
-            next_ops = _push_op(self._native_ops, "order_by", field_names)
+            next_ops = _validated_outer_ops(self, "order_by", field_names)
             clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
             clone._native_has_outer_ref = True
             clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
@@ -5060,7 +5067,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         if _has_deferred_outer_annotations(target_qs) and eff_fields and all(
             isinstance(f, str) for f in eff_fields
         ):
-            next_ops = _push_op(target_qs._native_ops, "values", eff_fields)
+            next_ops = _validated_outer_ops(target_qs, "values", eff_fields)
             clone = _clone_native_queryset(target_qs, plan.clone_plan(), next_ops)
             mask_unselected_annotations(clone._native_annotations, eff_fields)
             clone._fields = eff_fields
@@ -5268,7 +5275,7 @@ def _patched_values_list(
                 )
             )
         ):
-            next_ops = _push_op(target_qs._native_ops, "values", eff_fields)
+            next_ops = _validated_outer_ops(target_qs, "values", eff_fields)
             clone = _clone_native_queryset(target_qs, plan.clone_plan(), next_ops)
             mask_unselected_annotations(clone._native_annotations, eff_fields)
             clone._fields = eff_fields
