@@ -5620,7 +5620,7 @@ pub fn find_sqlite_compile_error_in_agg(agg: &AggSpec) -> Option<SqliteCompileEr
                 order_by.iter().find_map(|t| match &t.target {
                     OrderTarget::Expr(e) => find_sqlite_compile_error_in_scalar(e),
                     OrderTarget::Agg(a) => find_sqlite_compile_error_in_agg(a),
-                    OrderTarget::Col(_) | OrderTarget::Alias(_) => None,
+                    OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => None,
                 })
             }),
         AggFunc::ArrayAgg { expr, order_by, .. } | AggFunc::JSONBAgg { expr, order_by, .. } => {
@@ -5628,7 +5628,7 @@ pub fn find_sqlite_compile_error_in_agg(agg: &AggSpec) -> Option<SqliteCompileEr
                 order_by.iter().find_map(|t| match &t.target {
                     OrderTarget::Expr(e) => find_sqlite_compile_error_in_scalar(e),
                     OrderTarget::Agg(a) => find_sqlite_compile_error_in_agg(a),
-                    OrderTarget::Col(_) | OrderTarget::Alias(_) => None,
+                    OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => None,
                 })
             })
         }
@@ -5780,7 +5780,7 @@ pub fn find_sqlite_compile_error_in_plan(
         .or_else(|| find_sqlite_compile_error_in_filter(having))
         .or_else(|| {
             order_by.iter().find_map(|o| match &o.target {
-                OrderTarget::Col(_) | OrderTarget::Alias(_) => None,
+                OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => None,
                 OrderTarget::Expr(e) => find_sqlite_compile_error_in_scalar(e),
                 OrderTarget::Agg(a) => find_sqlite_compile_error_in_agg(a),
             })
@@ -6054,7 +6054,7 @@ pub(crate) fn function_flags_in_agg(agg: &AggSpec) -> u8 {
                 match &o.target {
                     OrderTarget::Expr(e) => f |= function_flags_in_scalar(e),
                     OrderTarget::Agg(a) => f |= function_flags_in_agg(a),
-                    OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                    OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => {}
                 }
             }
             f
@@ -6065,7 +6065,7 @@ pub(crate) fn function_flags_in_agg(agg: &AggSpec) -> u8 {
                 match &o.target {
                     OrderTarget::Expr(e) => f |= function_flags_in_scalar(e),
                     OrderTarget::Agg(a) => f |= function_flags_in_agg(a),
-                    OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                    OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => {}
                 }
             }
             f
@@ -6168,7 +6168,7 @@ pub(crate) fn function_flags_in_subquery(subq: &SubqueryPlan) -> u8 {
         match &o.target {
             OrderTarget::Expr(e) => f |= function_flags_in_scalar(e),
             OrderTarget::Agg(a) => f |= function_flags_in_agg(a),
-            OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+            OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => {}
         }
     }
     f
@@ -6313,7 +6313,7 @@ pub fn rewrite_uuid4_pg_legacy_in_agg(agg: &mut AggSpec) {
                 match &mut o.target {
                     OrderTarget::Expr(e) => rewrite_uuid4_pg_legacy_in_scalar(e),
                     OrderTarget::Agg(a) => rewrite_uuid4_pg_legacy_in_agg(a),
-                    OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                    OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => {}
                 }
             }
         }
@@ -6323,7 +6323,7 @@ pub fn rewrite_uuid4_pg_legacy_in_agg(agg: &mut AggSpec) {
                 match &mut o.target {
                     OrderTarget::Expr(e) => rewrite_uuid4_pg_legacy_in_scalar(e),
                     OrderTarget::Agg(a) => rewrite_uuid4_pg_legacy_in_agg(a),
-                    OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                    OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => {}
                 }
             }
         }
@@ -6396,7 +6396,7 @@ pub fn rewrite_uuid4_pg_legacy_in_subquery(subq: &mut SubqueryPlan) {
         match &mut o.target {
             OrderTarget::Expr(e) => rewrite_uuid4_pg_legacy_in_scalar(e),
             OrderTarget::Agg(a) => rewrite_uuid4_pg_legacy_in_agg(a),
-            OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+            OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => {}
         }
     }
 }

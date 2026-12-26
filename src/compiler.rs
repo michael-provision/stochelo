@@ -2392,7 +2392,7 @@ fn push_group_by_with_order_cols(
             _ => None,
         });
     let ordered_cols = order_by.iter().filter_map(|term| match &term.target {
-        OrderTarget::Col(col) => Some(col),
+        OrderTarget::Col(col) | OrderTarget::FixedCol(col) => Some(col),
         _ => None,
     });
     let mut aggregate_cols = Vec::new();
@@ -2439,7 +2439,9 @@ fn push_order_by_ctx(
             out.push_str(", ");
         }
         match &term.target {
-            OrderTarget::Col(cref) => push_col_ref(out, base_qualifier, joins, cref),
+            OrderTarget::Col(cref) | OrderTarget::FixedCol(cref) => {
+                push_col_ref(out, base_qualifier, joins, cref)
+            }
             OrderTarget::Expr(expr) => {
                 if let Some(pos) = select_items.and_then(|items| {
                     items.iter().position(|si| match si {
@@ -2506,6 +2508,7 @@ fn push_order_by_ctx(
                 }
             }
         }
+        let reversed = reversed && !matches!(term.target, OrderTarget::FixedCol(_));
         let desc = term.descending ^ reversed;
         out.push_str(if desc { " DESC" } else { " ASC" });
         if let Some(nf) = term.nulls_first {
@@ -2639,7 +2642,7 @@ pub(crate) fn collect_distinct_extra_select(
     let mut extra: Vec<SelectItem> = Vec::new();
     for term in order_by {
         match &term.target {
-            OrderTarget::Col(cref) => {
+            OrderTarget::Col(cref) | OrderTarget::FixedCol(cref) => {
                 let in_select = select_items.iter().any(|si| match si {
                     SelectItem::Col(c) => c == cref,
                     SelectItem::Expr {
@@ -3289,10 +3292,11 @@ pub(crate) fn compile_qualify_select_with_options(
     let mut outer_order: Vec<(String, bool, Option<bool>)> = Vec::with_capacity(order_by.len());
     let mut extra_ord_idx = 0usize;
     for term in order_by {
+        let reversed = reversed && !matches!(term.target, OrderTarget::FixedCol(_));
         let eff_desc = term.descending ^ reversed;
         let eff_nulls = term.nulls_first.map(|nf| nf ^ reversed);
         let resolved_alias = match &term.target {
-            OrderTarget::Col(cref) => {
+            OrderTarget::Col(cref) | OrderTarget::FixedCol(cref) => {
                 if let Some(idx) = select_items.iter().position(|item| match item {
                     SelectItem::Col(c) => c == cref,
                     _ => false,

@@ -243,7 +243,7 @@ pub(crate) mod py_bindings {
             match &mut term.target {
                 OrderTarget::Expr(e) => map_opaque_scalar(e, map_idx),
                 OrderTarget::Agg(a) => map_opaque_agg(a, map_idx),
-                OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => {}
             }
         }
     }
@@ -314,7 +314,7 @@ pub(crate) mod py_bindings {
             match &mut term.target {
                 OrderTarget::Expr(e) => map_opaque_scalar(e, map_idx),
                 OrderTarget::Agg(a) => map_opaque_agg(a, map_idx),
-                OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => {}
             }
         }
     }
@@ -513,7 +513,7 @@ pub(crate) mod py_bindings {
     #[pymethods]
     impl NativeSchema {
         #[new]
-        #[pyo3(signature = (table, columns, default_ordering, pk_column, *, group_by_pk=false, default_nulls=None))]
+        #[pyo3(signature = (table, columns, default_ordering, pk_column, *, group_by_pk=false, default_nulls=None, fixed_ordering=None))]
         fn new(
             table: String,
             columns: Vec<(String, bool)>,
@@ -521,6 +521,7 @@ pub(crate) mod py_bindings {
             pk_column: String,
             group_by_pk: bool,
             default_nulls: Option<HashMap<usize, Option<bool>>>,
+            fixed_ordering: Option<HashSet<usize>>,
         ) -> Self {
             let mut nullable_by_col = HashMap::with_capacity(columns.len());
             let mut default_columns = Vec::with_capacity(columns.len());
@@ -532,7 +533,11 @@ pub(crate) mod py_bindings {
                 .into_iter()
                 .enumerate()
                 .map(|(i, (join_key, col, descending))| OrderTerm {
-                    target: OrderTarget::Col(ColRef { join_key, col }),
+                    target: if fixed_ordering.as_ref().is_some_and(|set| set.contains(&i)) {
+                        OrderTarget::FixedCol(ColRef { join_key, col })
+                    } else {
+                        OrderTarget::Col(ColRef { join_key, col })
+                    },
                     descending,
                     nulls_first: default_nulls
                         .as_ref()
@@ -4249,7 +4254,7 @@ pub(crate) mod py_bindings {
                     match &mut term.target {
                         OrderTarget::Expr(e) => rebase_opaque_scalar(e, offset),
                         OrderTarget::Agg(a) => rebase_opaque_agg(a, offset),
-                        OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                        OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => {}
                     }
                 }
             }
@@ -4508,7 +4513,7 @@ pub(crate) mod py_bindings {
                 let d = match &term.target {
                     OrderTarget::Expr(e) => e.subquery_depth(),
                     OrderTarget::Agg(a) => a.subquery_depth(),
-                    OrderTarget::Col(_) | OrderTarget::Alias(_) => 0,
+                    OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => 0,
                 };
                 depth = depth.max(d);
             }
@@ -4543,7 +4548,7 @@ pub(crate) mod py_bindings {
                 || self.effective_ordering().iter().any(|t| match &t.target {
                     OrderTarget::Expr(e) => e.contains_json_object(),
                     OrderTarget::Agg(a) => a.contains_json_object(),
-                    OrderTarget::Col(_) | OrderTarget::Alias(_) => false,
+                    OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => false,
                 })
         }
 
@@ -4620,7 +4625,7 @@ pub(crate) mod py_bindings {
                             }
                         }
                     }
-                    OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                    OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => {}
                 }
             }
             flags
@@ -4663,7 +4668,7 @@ pub(crate) mod py_bindings {
                     OrderTarget::Agg(a) => {
                         crate::coverage_ext::rewrite_uuid4_pg_legacy_in_agg(a);
                     }
-                    OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+                    OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => {}
                 }
             }
             next
@@ -4674,7 +4679,9 @@ pub(crate) mod py_bindings {
                 .iter()
                 .chain(self.distinct_group_ordering())
                 .filter_map(|term| match &term.target {
-                    OrderTarget::Col(cref) => Some((cref.join_key.clone(), cref.col.clone())),
+                    OrderTarget::Col(cref) | OrderTarget::FixedCol(cref) => {
+                        Some((cref.join_key.clone(), cref.col.clone()))
+                    }
                     OrderTarget::Alias(a) => Some((None, a.clone())),
                     OrderTarget::Expr(_) | OrderTarget::Agg(_) => None,
                 })
@@ -5126,7 +5133,7 @@ pub(crate) mod py_bindings {
             let ordering = self.effective_ordering();
             let mut retain_ordering = has_order_by_wrapper;
             for term in ordering {
-                if let OrderTarget::Col(col) = &term.target {
+                if let OrderTarget::Col(col) | OrderTarget::FixedCol(col) = &term.target {
                     let group = self.column_group(col.clone());
                     if !next.group_by.contains(&group) {
                         next.group_by.push(group);
@@ -5281,9 +5288,14 @@ pub(crate) mod py_bindings {
                     None
                 };
                 let target = match kind.as_str() {
-                    "col" => {
-                        let (jk, col): (Option<String>, String) = payload.extract()?;
-                        OrderTarget::Col(ColRef { join_key: jk, col })
+                    "col" | "fixed_col" => {
+                        let (join_key, col): (Option<String>, String) = payload.extract()?;
+                        let col = ColRef { join_key, col };
+                        if kind == "fixed_col" {
+                            OrderTarget::FixedCol(col)
+                        } else {
+                            OrderTarget::Col(col)
+                        }
                     }
                     "alias" => OrderTarget::Alias(payload.extract::<String>()?),
                     "literal" => {
