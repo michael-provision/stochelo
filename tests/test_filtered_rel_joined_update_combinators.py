@@ -1300,6 +1300,35 @@ def test_frj_joined_update_pg_unified(pg_unified_db):
     _run_joined_update_suite(alias, seeded, use_direct_wire=True)
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_unified_db", "pg_unified_db"])
+@pytest.mark.parametrize("operand", ["field", "relation", "subquery", "union"])
+def test_empty_related_in_preserves_outer_join(request, fixture, operand):
+    alias, seeded = request.getfixturevalue(fixture)[:2]
+    book = seeded["b1"]
+
+    def matching_books():
+        reviews = FrjReview.objects.using(alias)
+        if operand == "field":
+            empty = Q(reviews__rating__in=[])
+        elif operand == "relation":
+            empty = Q(reviews__in=[None])
+        elif operand == "subquery":
+            empty = Q(reviews__rating__in=reviews.none().values("rating"))
+        else:
+            ratings = reviews.filter(pk__in=[]).values("rating")
+            empty = Q(reviews__rating__in=ratings.union(ratings))
+        return FrjBook.objects.using(alias).filter(empty | Q(pk=book.pk))
+
+    expected = list(matching_books().values_list("pk", flat=True))
+    assert expected == [book.pk, book.pk]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        books = matching_books()
+        assert books.count() == 2
+        assert books.aggregate(total=Sum("pages")) == {"total": 2 * book.pages}
+        assert list(books.values_list("pk", flat=True)) == expected
+        assert books.distinct().count() == 1
+
+
 def test_frj_joined_combinators_sqlite(sqlite_db):
     alias, seeded = sqlite_db
     _run_joined_combinator_suite(alias, seeded, use_direct_wire=False, is_postgres=False)
