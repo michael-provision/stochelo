@@ -522,6 +522,31 @@ def test_async_queryset_operators_use_pending_rows(pg_aliases, operation):
     assert list(accounts.filter(note="matched").values_list("code", flat=True)) == ["b", "c"]
 
 
+@pytest.mark.parametrize(
+    "operation, expected", [("union", 3), ("all", 4), ("intersection", 1), ("difference", 1)]
+)
+def test_async_aggregate_combined_accounts(pg_aliases, operation, expected):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for balance in (1, 2, 3):
+                await accounts.acreate(code=str(balance), balance=balance, created_at=_base_dt())
+            left = accounts.filter(balance__gte=2).order_by()
+            right = accounts.filter(balance__lte=2).order_by()
+            if operation == "all":
+                combined = left.union(right, all=True)
+            else:
+                combined = getattr(left, operation)(right)
+            counts = await combined.aaggregate(total=Count("*"), doubled=Count("*") * 2)
+            assert counts == {"total": expected, "doubled": 2 * expected}
+            assert await combined[:1].aaggregate(total=Count("*")) == {"total": 1}
+            assert await combined.aaggregate() == {}
+
+    asyncio.run(read())
+
+
 def test_correlated_having_reads_uncommitted_outer_values(pg_aliases):
     from django.db.models import Exists, OuterRef
 
