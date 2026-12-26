@@ -1420,6 +1420,61 @@ def test_update_preserves_related_annotation_order(pg_env):
         asyncio.run(update())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_order_by_projected_related_column(request, env):
+    stock, native, _ = request.getfixturevalue(env)
+
+    def pages(alias, key):
+        rows = AwpPublisher.objects.using(alias).values("name", "books__pages")
+        rows = rows.order_by(key, "pk").filter(books__pages__in=[350, 600])
+        return [row["books__pages"] for row in rows]
+
+    expected = pages(stock, "books__pages")
+    assert expected == [200, 350, 400, 450, 600]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert pages(native, "books__pages") == expected
+        assert pages(native, F("books__pages").desc(nulls_last=True)) == expected[::-1]
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_ordered_projection_with_outer_reference(request, env):
+    stock, native, _ = request.getfixturevalue(env)
+
+    def adjusted_pages(alias):
+        publishers = AwpPublisher.objects.using(alias)
+        inner = publishers.filter(books__title="Compilers").annotate(
+            adjusted=F("books__pages") + OuterRef("base_offset")
+        )
+        first = inner.values("adjusted").order_by("books__pages").filter(books__title="Networks")
+        rows = publishers.annotate(pages=Subquery(first[:1])).order_by("base_offset")
+        return list(rows.values_list("pages", flat=True))
+
+    expected = adjusted_pages(stock)
+    assert expected == [210, 220, 230]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert adjusted_pages(native) == expected
+
+
+def test_update_from_ordered_related_projection(pg_env):
+    stock, native, _ = pg_env
+
+    def selected(alias):
+        rows = AwpPublisher.objects.using(alias).values_list("books__pages", flat=True)
+        first = rows.filter(books__pages__in=[350, 600]).order_by("books__pages", "pk")[:1]
+        return AwpBook.objects.using(alias).filter(pages__in=first)
+
+    assert selected(stock).get().title == "Compilers"
+
+    async def update():
+        async with stochelo.aatomic(using=native):
+            assert await selected(native).aupdate(pages=99) == 1
+            assert (await AwpBook.objects.using(native).aget(pages=99)).title == "Compilers"
+            raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(RuntimeError, match="roll back"):
+        asyncio.run(update())
+
+
 def test_aggregation_and_window_parity_sqlite(sqlite_env):
     stock_alias, uni_alias, _ = sqlite_env
     for native_alias in (stock_alias, uni_alias):
