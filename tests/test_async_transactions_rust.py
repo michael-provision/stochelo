@@ -565,6 +565,37 @@ def test_async_aggregate_combined_accounts(pg_aliases, operation, expected):
     asyncio.run(read())
 
 
+@pytest.mark.parametrize("shape", ["defer", "joined", "only", "grouped"])
+def test_async_bulk_reads_deferred_key(pg_aliases, shape):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            category = await AsyncTxCategory.objects.using(alias).acreate(slug="cat", title="Title")
+            row = await accounts.acreate(code="old", category=category, created_at=_base_dt())
+            await accounts.filter(pk=row.pk).aupdate(code="pending")
+            rows = accounts.defer("code", "note")
+            if shape == "joined":
+                rows = rows.select_related("category")
+            elif shape == "only":
+                rows = accounts.select_related("category").only("balance", "category__slug")
+            elif shape == "grouped":
+                rows = rows.annotate(total=Count("pk"))
+            indexed = await rows.ain_bulk(["pending"], field_name="code")
+            assert indexed == {"pending": row}
+            match = indexed["pending"]
+            assert match.code == "pending"
+            assert "note" in match.get_deferred_fields()
+            if shape in ("joined", "only"):
+                assert match.category.slug == "cat"
+                assert ("title" in match.category.get_deferred_fields()) == (shape == "only")
+            if shape == "grouped":
+                assert match.total == 1
+
+    asyncio.run(read())
+
+
 def test_correlated_having_reads_uncommitted_outer_values(pg_aliases):
     from django.db.models import Exists, OuterRef
 

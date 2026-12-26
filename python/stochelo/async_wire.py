@@ -8206,8 +8206,6 @@ async def patched_ain_bulk_impl(
     base_qs = self
     relation = None
     relation_target = None
-    undefer_names: tuple[str, ...] | None = None
-    clear_defer = False
     load_key = is_model and field_name != "pk"
     if HAS_FETCH_MODES and load_key:
         from django.db.models.fetch_modes import FETCH_RAISE
@@ -8271,20 +8269,23 @@ async def patched_ain_bulk_impl(
             _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
             return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
         if field_spec is not None and not any(s.attname == field_spec.attname for s in base_specs):
-            if (
-                not getattr(self, "_native_select_related", ())
-                and not (field_spec.is_foreign_key and field_name != field_spec.attname)
-                and (
-                    not plan.has_group_by()
-                    if retained is None
-                    else not retained.group_by and not retained.select_related and not retained.combinator
-                )
+            if (field_spec.is_foreign_key and field_name != field_spec.attname) or (
+                retained is not None and retained.combinator
             ):
-                if len(base_specs) + 1 == len(schema.concrete_fields):
-                    clear_defer = True
-                else:
-                    undefer_names = tuple(s.name for s in base_specs) + (field_spec.name,)
+                _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
+                return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
+            names, is_defer = deferred
+            if is_defer:
+                remaining = names.difference((field_spec.name, field_spec.attname))
+                base_qs = base_qs.defer(None)
+                if remaining:
+                    base_qs = base_qs.defer(*remaining)
             else:
+                base_qs = base_qs.only(*names, field_spec.name)
+            if (
+                getattr(base_qs, "_native_plan", None) is None
+                and not _is_compiled_aggregate_projection(base_qs)
+            ):
                 _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
                 return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
@@ -8292,17 +8293,6 @@ async def patched_ain_bulk_impl(
         from stochelo.patch import _prepare_in_bulk_projection
 
         base_qs, get_key, get_obj = _prepare_in_bulk_projection(self, field_name, retained)
-    if clear_defer:
-        base_qs = base_qs.defer(None)
-    elif undefer_names is not None:
-        base_qs = base_qs.only(*undefer_names)
-    if (
-        (clear_defer or undefer_names is not None)
-        and getattr(base_qs, "_native_plan", None) is None
-        and not _is_compiled_aggregate_projection(base_qs)
-    ):
-        _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
-        return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
     if id_tuple is not None:
         batch_size = connections[self.db].ops.bulk_batch_size([opts.pk], id_tuple)
