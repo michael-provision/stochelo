@@ -1185,6 +1185,15 @@ class _RustPgCursorMixin(DjangoPgCursorMixin):
             self._private_adapters = True
         return self._adapters
 
+    _result_formats = None
+
+    def _resolve_tz(self) -> tuple[bool, Any]:
+        use_tz, tz = _resolve_wrapper_tz(self._wrapper)
+        if not use_tz:
+            formats = self._result_formats or self._session
+            tz = _resolve_session_zoneinfo(formats.parameter_status("TimeZone"))
+        return use_tz, tz
+
     @staticmethod
     def _is_absolute_scroll(mode: str) -> bool:
         if mode not in ("relative", "absolute"):
@@ -1221,7 +1230,9 @@ class _RustPgCursorMixin(DjangoPgCursorMixin):
             else:
                 self._make_row = maker
         self._result_loaders = self._adapters.custom_loaders
-        self._text_loader = None if self._result_loaders else self.connection.load_text
+        self._text_loader = None if self._result_loaders else (
+            self._result_formats.load_text if self._result_formats else self.connection.load_text
+        )
         if self._result_loaders and self.description:
             tx = self.connection.text_transformer(self._adapters, self)
             tx.set_loader_types([col.type_code for col in self.description], Format.TEXT)
@@ -1374,7 +1385,6 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         self._last_params = tuple(exec_params) if type(exec_params) is list else exec_params
         self._last_query_cache = None
 
-        self._use_tz, self._tz = _resolve_wrapper_tz(self._wrapper)
         if native_sql:
             sql_str, exec_params = _server_params(sql_str, params, self._parameter_context())
             if not exec_params:
@@ -1383,8 +1393,6 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         first = self._session.dbapi_execute(
             sql_str,
             exec_params,
-            use_tz=self._use_tz,
-            tz=self._tz,
             text_loader=self.connection.load_text,
             deferred=True,
             client_binding=client_binding,
@@ -1392,15 +1400,19 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             many=many,
             native_sql=native_sql,
         )
+        formats = self.connection.result_formats() if first[1] is not None or results else None
+        if not results:
+            return [(*first, formats)]
         results.insert(0, first)
-        return results
+        return [(*result, formats) for result in results]
 
     def set_result(self, index: int) -> "_RustPgDbapiCursor":
         count = len(self._results)
         if not -count <= index < count:
             raise IndexError(f"index {index} out of range: {count} result(s) available")
         self._result_index = index % count
-        rows, col_meta, self.rowcount = self._results[self._result_index]
+        rows, col_meta, self.rowcount, self._result_formats = self._results[self._result_index]
+        self._use_tz, self._tz = self._resolve_tz()
         self._col_meta = col_meta
         self._description_cache = None
         self._rows = rows
@@ -1629,9 +1641,6 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         self._closed: bool = False
         self._iter_buf: list[Any] = []
         self._iter_idx: int = 0
-
-    def _resolve_tz(self) -> tuple[bool, zoneinfo.ZoneInfo | Any]:
-        return _resolve_wrapper_tz(self._wrapper)
 
     @property
     def description(self) -> list[Column] | None:
@@ -1887,12 +1896,16 @@ def _build_cursor_loader(loader, cursor):
 
 
 def _build_temporal_loader(loader, session, context, setting):
+    uses_timezone = issubclass(loader, TimestamptzLoader)
+
     class TemporalLoader(psycopg.adapt.Loader):
         _decoder = None
         _style = None
 
         def load(self, data):
             style = session.parameter_status(setting)
+            if uses_timezone:
+                style = (style, session.parameter_status("TimeZone"))
             if self._decoder is None or style != self._style:
                 self._decoder = loader(self.oid, context)
                 self._style = style
@@ -1937,6 +1950,22 @@ def _text_transformer(template: AdaptersMap, session, wrapper, cursor=None) -> T
     return Transformer(_PsycopgAdaptContext(adapters))
 
 
+class _PgResultFormats:
+    def __init__(self, settings, template, wrapper):
+        self.settings = settings
+        self._template = template
+        self._wrapper = wrapper
+        self._transformer = None
+
+    def parameter_status(self, name: str) -> str | None:
+        return self.settings.get(name)
+
+    def load_text(self, oid: int, value: str) -> Any:
+        if self._transformer is None:
+            self._transformer = _text_transformer(self._template, self, self._wrapper)
+        return self._transformer.get_loader(oid, Format.TEXT).load(value.encode())
+
+
 class _RustPgDbapiConnection:
     def __init__(
         self,
@@ -1972,6 +2001,7 @@ class _RustPgDbapiConnection:
             self.adapters.register_dumper(list, _DatetimeListDumper)
         self.adapt_context = _PsycopgAdaptContext(self.adapters)
         self._text_transformer: Transformer | None = None
+        self._result_formats: _PgResultFormats | None = None
 
     @property
     def cursor_factory(self):
@@ -1994,8 +2024,19 @@ class _RustPgDbapiConnection:
     def pgconn(self):
         return _PgTextParameters(self._session)
 
+    def result_formats(self) -> _PgResultFormats:
+        formats = {
+            name: self._session.parameter_status(name)
+            for name in ("DateStyle", "IntervalStyle", "TimeZone")
+        }
+        cached = self._result_formats
+        if cached is None or cached.settings != formats or cached._wrapper is not self._wrapper:
+            self._result_formats = _PgResultFormats(formats, self._initial_adapters, self._wrapper)
+        return self._result_formats
+
     def text_transformer(self, template: AdaptersMap, cursor=None) -> Transformer:
-        return _text_transformer(template, self._session, self._wrapper, cursor)
+        formats = getattr(cursor, "_result_formats", None)
+        return _text_transformer(template, formats or self._session, self._wrapper, cursor)
 
     def load_text(self, type_oid: int, value: str) -> Any:
         if self._text_transformer is None:

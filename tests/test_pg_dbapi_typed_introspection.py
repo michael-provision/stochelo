@@ -313,6 +313,9 @@ def test_column_namedtuple_and_lazy_cursor_description():
         adapters = _PgAdapters(psycopg.adapters)
         load_text = None
 
+        def result_formats(self):
+            return None
+
         def _check_open(self):
             pass
 
@@ -2650,6 +2653,56 @@ def test_pg_invalid_timestamp_strings_raise_data_error(pg_pair):
             assert exc.value.__cause__.sqlstate == sqlstate
         cursor.execute("SELECT 1")
         assert cursor.fetchone() == (1,)
+
+
+@pytest.mark.parametrize("server_cursor", [False, True])
+def test_pg_naive_results_follow_set_local(pg_pair, server_cursor):
+    from django.test.utils import override_settings
+
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        conn = connections[alias]
+        with transaction.atomic(using=alias), conn.cursor() as control:
+            results = []
+            for zone in ("UTC", "America/Toronto", "Asia/Kathmandu"):
+                control.execute("SELECT set_config('TimeZone', %s, true)", [zone])
+                with conn.chunked_cursor() if server_cursor else conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT t, ARRAY[t, NULL], tstzrange(t, NULL) "
+                        "FROM (SELECT timestamptz '2026-01-15 17:00:00+00' AS t) AS times"
+                    )
+                    if not server_cursor:
+                        control.execute("SET LOCAL TIME ZONE 'UTC'")
+                    results.append(cur.fetchone())
+            return results
+
+    with override_settings(USE_TZ=False, TIME_ZONE="UTC"):
+        for alias in (stock, unified):
+            connections[alias].close()
+        try:
+            expected = read(stock)
+            assert expected[1][0] == datetime.datetime(2026, 1, 15, 12)
+            assert read(unified) == expected
+        finally:
+            for alias in (stock, unified):
+                connections[alias].close()
+
+
+def test_pg_delayed_fetch_keeps_result_datestyle(pg_pair):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        conn = connections[alias]
+        with transaction.atomic(using=alias), conn.cursor() as cur, conn.cursor() as control:
+            control.execute("SET LOCAL DateStyle TO 'SQL, DMY'")
+            cur.execute("SELECT DATE '2026-09-03', ARRAY[DATE '2026-09-03']")
+            control.execute("SET LOCAL DateStyle TO 'SQL, MDY'")
+            return cur.fetchone()
+
+    expected = read(stock)
+    assert expected == (datetime.date(2026, 9, 3), [datetime.date(2026, 9, 3)])
+    assert read(unified) == expected
 
 
 def test_pg_naive_datetime_roundtrip_non_utc_session_timezone(pg_pair):
