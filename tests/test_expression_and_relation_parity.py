@@ -25,7 +25,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldError
-from django.db import NotSupportedError, connections, models
+from django.db import IntegrityError, NotSupportedError, connections, models
 from django.db.models import (
     BooleanField,
     Case,
@@ -1434,6 +1434,55 @@ def test_pg_nested_raw_sql_runs_once(pg_env, shape, mode, sql, expected):
             assert cur.fetchone() == (1, True)
         finally:
             cur.execute("DROP SEQUENCE erp_nested_calls")
+
+
+@pytest.mark.parametrize("batch_size", [1, None])
+def test_joined_bulk_update_in_async_transaction(pg_env, batch_size):
+    from asgiref.sync import async_to_sync
+
+    stock, unified, _ = pg_env
+
+    def snapshot(alias):
+        return ErpItem.objects.using(alias).order_by("pk").values_list("name", "score")
+
+    initial = list(snapshot(stock))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            items = ErpItem.objects.using(unified)
+            notes = ErpItemNote.objects.using(unified)
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    changes = await stochelo.alist(items.order_by("pk"))
+                    changes[0].score = F("score") + 1
+                    changes[1].score = 50
+                    changes[2].score = 99
+                    scope = items.filter(notes__body__contains="by")
+                    assert await scope.abulk_update(changes, ["score"], batch_size=batch_size) == 2
+                    assert await stochelo.alist(snapshot(unified)) == [
+                        ("Alpha", 11), ("Beta", 50), ("Gamma", 40)
+                    ]
+
+                    edits = await stochelo.alist(notes.order_by("pk"))
+                    for note in edits:
+                        note.body = "edited"
+                    scope = notes.filter(item__score=11)
+                    assert await scope.abulk_update(edits, ["body"], batch_size=batch_size) == 2
+                    assert await notes.filter(body="edited").acount() == 2
+                    raise RuntimeError("undo")
+            assert await stochelo.alist(snapshot(unified)) == initial
+            assert not await notes.filter(body="edited").aexists()
+            if batch_size == 1:
+                changes[1].score = None
+                with pytest.raises(IntegrityError):
+                    async with stochelo.aatomic(using=unified):
+                        await items.filter(notes__body__contains="by").abulk_update(
+                            changes, ["score"], batch_size=1
+                        )
+                assert await stochelo.alist(snapshot(unified)) == initial
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        async_to_sync(verify)()
 
 
 def test_sqlite_raw_sql_aggregate_does_not_retry_invalid_value(sqlite_env):

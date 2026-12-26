@@ -9041,7 +9041,7 @@ def _bulk_update_expression_statements(
             keys = [prepare_scalar(schema.pk_spec, obj.pk) for obj in batch]
         query = qs.filter(pk__in=keys)
         plan = getattr(query, "_native_plan", None)
-        if plan is None or plan.has_joins():
+        if plan is None or (schema.is_composite_pk and plan.has_joins()):
             return None
         updates = {}
         for spec in specs:
@@ -9134,7 +9134,6 @@ async def patched_abulk_update_impl(
         or has_non_shadow_query(self)
         or getattr(self, "_native_combinator_plan", None) is not None
         or getattr(self, "_deferred_filter", None) is not None
-        or plan.has_joins()
         or plan.has_group_by()
         or plan.is_sliced()
         or plan.is_distinct()
