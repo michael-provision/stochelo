@@ -1617,6 +1617,40 @@ def test_reuse_combined_projection(pg_env, operation):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_related_filter_keeps_original_aggregate_join(request, env):
+    stock, native, _ = request.getfixturevalue(env)
+
+    def publishers(alias):
+        return AwpPublisher.objects.using(alias).annotate(
+            total=Sum("books__pages"),
+            inactive=Count("books", filter=Q(books__active=False)),
+        ).filter(books__title="Compilers")
+
+    expected = list(publishers(stock).values_list("name", "total", "inactive"))
+    assert expected == [("North Press", 1200, 1)]
+
+    async def read():
+        async with stochelo.aatomic(using=native):
+            rows = publishers(native).filter(total__gte=1000)
+            assert await rows.aexists()
+            assert await rows.acount() == 1
+            assert [(p.name, p.total, p.inactive) async for p in rows] == expected
+            _, deleted = await rows.adelete()
+            assert deleted["contenttypes.AwpPublisher"] == 1
+            assert deleted["contenttypes.AwpBook"] == 3
+            raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows = publishers(native)
+        assert list(rows.values_list("name", "total", "inactive")) == expected
+        assert rows.filter(total__gte=1000).count() == 1
+        if env == "pg_env":
+            with pytest.raises(RuntimeError, match="roll back"):
+                asyncio.run(read())
+    assert list(publishers(stock).values_list("name", "total", "inactive")) == expected
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_reverse_join_predicates_in_conditional_expressions(request, env):
     stock, unified, _ = request.getfixturevalue(env)
 

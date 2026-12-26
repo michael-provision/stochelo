@@ -2372,17 +2372,7 @@ def _rename_agg_meta(
     am: AggMeta,
     remap: dict[str, str],
 ) -> AggMeta:
-    return AggMeta(
-        alias=am.alias,
-        native_agg=am.native_agg.rename_join_keys(remap),
-        coerce_kind=am.coerce_kind,
-        empty_default=am.empty_default,
-        nullable=am.nullable,
-        value_kind=am.value_kind,
-        output_type=am.output_type,
-        pg_only=am.pg_only,
-        requires_distinct_multi_arg=am.requires_distinct_multi_arg,
-    )
+    return replace(am, native_agg=am.native_agg.rename_join_keys(remap))
 
 
 def retire_overlapping_mv_joins(
@@ -2514,7 +2504,7 @@ def retire_overlapping_mv_joins(
     if annotations:
         renamed_annotations: dict[str, AnnotationMeta] = {}
         for alias, ann in annotations.items():
-            if ann.uses_joins:
+            if ann.uses_joins or ann.is_agg:
                 annotations_changed = True
                 renamed_annotations[alias] = AnnotationMeta(
                     alias=ann.alias,
