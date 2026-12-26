@@ -7228,9 +7228,10 @@ def _patched_exists_impl(self: QuerySet) -> bool:
         selected_annotations_ex = {
             k: v for k, v in self._native_annotations.items() if v.selected
         }
+        shadowed = selected_annotations_ex.pop("a", None)
         deferred_ex = self._native_deferred
         is_def_ex = bool(deferred_ex[0])
-        if is_def_ex or (selected_annotations_ex and not plan.has_group_by()):
+        if is_def_ex or shadowed is not None or (selected_annotations_ex and not plan.has_group_by()):
             schema_ex = self._native_schema
             if is_def_ex:
                 if plan.has_group_by() and any(k != "col" for k, _ in self._native_group_by):

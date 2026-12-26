@@ -2398,6 +2398,34 @@ def test_ungrouped_aggregate_projection(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_sliced_distinct_exists_replaces_annotation_a(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        scored = books.annotate(a=F("reviews__score"))
+        return (
+            scored.values("a").distinct()[1:],
+            scored.values_list("a", "publisher_id").distinct()[2:],
+            scored.distinct()[5:],
+            books.annotate(a=Count("reviews")).values("a").distinct()[1:],
+            books.annotate(score=F("reviews__score")).values("score").distinct()[1:],
+        )
+
+    expected = [qs.exists() for qs in queries(stock)]
+    assert expected == [False, False, False, False, True]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert [await qs.aexists() for qs in queries(unified)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [qs.exists() for qs in queries(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_aggregate_over_ungrouped_annotations(pg_env):
     stock, unified, _ = pg_env
 

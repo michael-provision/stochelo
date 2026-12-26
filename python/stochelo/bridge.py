@@ -2629,7 +2629,36 @@ def attach_select_related_joins(
     return plan, merged
 
 
+def _distinct_exists_items(
+    keys: tuple[str, ...],
+    items: tuple[tuple[str, Any], ...],
+    packs: tuple[tuple[str, int | tuple[int, ...]], ...] | None,
+) -> tuple[tuple[str, Any], ...]:
+    if packs is None:
+        return tuple(item for name, item in zip(keys, items, strict=True) if name != "a")
+    keep = {
+        index
+        for name, columns in packs
+        if name != "a"
+        for index in (columns if isinstance(columns, tuple) else (columns,))
+    }
+    return tuple(item for i, item in enumerate(items) if i in keep)
+
+
 def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
+    """Account for Query.exists() replacing the selected name 'a' with a constant."""
+    if (
+        qs._fields is not None
+        and plan.is_distinct()
+        and plan.is_sliced()
+        and not plan.has_distinct_on()
+        and "a" in qs._native_select_keys
+        and (qs._fields or "a" in qs._native_annotations)
+    ):
+        items = _distinct_exists_items(
+            qs._native_select_keys, qs._native_select_items, qs._native_tuple_packs
+        )
+        return plan.with_select_items(_select_items_to_rust(items))
     if (
         qs._fields is not None
         and qs._native_group_by

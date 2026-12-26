@@ -1624,6 +1624,27 @@ def test_sliced_composite_annotation_count_by_pk(request, fixture):
         assert count(native) == expected
 
 
+def test_sliced_distinct_exists_replaces_alias_with_composite_projection(pg_read_env):
+    stock, native, _ = pg_read_env
+
+    def users(alias):
+        return (
+            CpiComment.objects.using(alias).order_by()
+            .annotate(a=F("score")).values("user", "a").distinct()
+        )
+
+    expected = [users(stock)[i:].exists() for i in (3, 4)]
+    assert expected == [True, False]
+
+    async def verify():
+        async with stochelo.aatomic(using=native):
+            assert [await users(native)[i:].aexists() for i in (3, 4)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [users(native)[i:].exists() for i in (3, 4)] == expected
+        asyncio.run(verify())
+
+
 def test_combined_composite_projections_async(pg_read_env):
     stock, native, _ = pg_read_env
     expected = sorted(CpiUser.objects.using(stock).values_list("pk", "email"))

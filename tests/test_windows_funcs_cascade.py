@@ -362,6 +362,24 @@ def _seed_metrics():
     )
 
 
+def test_sliced_distinct_exists_replaces_field_a():
+    _seed_metrics()
+
+    def results():
+        metrics = S10Metric.objects.order_by()
+        return (
+            metrics.values("a").distinct()[1:].exists(),
+            metrics.values_list("a", "dept").distinct()[2:].exists(),
+            metrics.values("a").annotate(n=Count("id")).distinct()[1:].exists(),
+            metrics.values("b").distinct()[1:].exists(),
+        )
+
+    expected = results()
+    assert expected == (False, False, False, True)
+    with stochelo.patch_django():
+        assert results() == expected
+
+
 def test_window_functions_full_parity_and_frames():
     _seed_metrics()
 

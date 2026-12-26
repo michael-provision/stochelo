@@ -7109,7 +7109,8 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         selected_anns_ex = {
             k: v for k, v in getattr(qs, "_native_annotations", {}).items() if v.selected
         }
-        if selected_anns_ex and not plan.has_group_by():
+        shadowed = selected_anns_ex.pop("a", None)
+        if shadowed is not None or (selected_anns_ex and not plan.has_group_by()):
             model_items_ex: list[tuple[str, Any]] = [
                 ("col", ref) for ref in schema.select_refs
             ]
