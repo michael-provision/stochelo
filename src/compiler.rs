@@ -763,8 +763,12 @@ pub(crate) fn render_scalar_expr_ctx(
             params.push(param.clone());
         }
         ScalarExpr::BinOp { op, left, right } => match (op, dialect) {
-            (ArithOp::Pow, Dialect::Sqlite) => {
-                out.push_str("(POWER(");
+            (ArithOp::Pow | ArithOp::BitXor, Dialect::Sqlite) => {
+                out.push_str(if matches!(op, ArithOp::Pow) {
+                    "(POWER("
+                } else {
+                    "(BITXOR("
+                });
                 render_scalar_expr_ctx(
                     out,
                     params,
@@ -810,6 +814,11 @@ pub(crate) fn render_scalar_expr_ctx(
                     ArithOp::Div => " / ",
                     ArithOp::Mod => " %% ",
                     ArithOp::Pow => " ^ ",
+                    ArithOp::BitAnd => " & ",
+                    ArithOp::BitOr => " | ",
+                    ArithOp::BitXor => " # ",
+                    ArithOp::ShiftLeft => " << ",
+                    ArithOp::ShiftRight => " >> ",
                 });
                 render_scalar_expr_ctx(
                     out,

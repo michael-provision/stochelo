@@ -98,6 +98,11 @@ pub enum ArithOp {
     Div,
     Mod,
     Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

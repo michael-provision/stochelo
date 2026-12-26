@@ -1184,6 +1184,48 @@ def test_concat_untyped_null_respects_backend_validation(env, request):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_integer_bitwise_expressions(request, env):
+    from asgiref.sync import async_to_sync
+
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        items = ErpItem.objects.using(alias).order_by("pk")
+        score = F("score")
+        shifted = score.bitleftshift(2).bitand(127).bitrightshift(1)
+        yield items.annotate(
+            masked=score.bitand(7),
+            flags=score.bitor(16),
+            toggled=score.bitxor(-1),
+            shifted=shifted,
+            nullable=NullIf(score, Value(25)).bitxor(2),
+        ).values_list("score", "masked", "flags", "toggled", "shifted", "nullable")
+        yield items.alias(mask=score.bitand(8)).filter(mask=8).values_list("pk", flat=True)
+
+    expected = [list(rows) for rows in queries(stock)]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for rows, result in zip(queries(unified), expected, strict=True):
+                assert await stochelo.alist(rows) == result
+            alpha = ErpItem.objects.using(unified).filter(name="Alpha")
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    assert await alpha.aupdate(score=F("score").bitxor(8)) == 1
+                    assert (await alpha.aget()).score == 2
+                    assert await stochelo.alist(list(queries(unified))[1]) == expected[1][1:]
+                    raise RuntimeError("undo")
+            assert (await alpha.aget()).score == 10
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if env == "pg_env":
+            async_to_sync(verify)()
+        stochelo.reset_telemetry()
+        assert [list(rows) for rows in queries(unified)] == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_implicit_expression_field_types_before_update(env, request):
     stock, unified, _ = request.getfixturevalue(env)
     row = ErpItem.objects.using(stock).create(name="test", alias="original", score=2)
