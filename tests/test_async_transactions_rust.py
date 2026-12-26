@@ -1364,6 +1364,50 @@ def test_async_bulk_create_conversion_error(pg_aliases, backend, shape):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("operation", ["update", "save", "bulk"])
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        (models.SmallIntegerField, 2**15),
+        (models.IntegerField, -(2**31) - 1),
+        (models.BigIntegerField, 2**63),
+    ],
+)
+def test_async_integer_expression_binding(pg_aliases, monkeypatch, backend, operation, field, value):
+    from django.db.models.functions import Cast
+
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", True)
+    rows = AsyncTxAccount.objects.using(alias)
+    row = rows.create(code="a", note="original", created_at=_base_dt())
+    label = Cast(models.Value(value, output_field=field()), models.TextField())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(DataError):
+                await rows.annotate(label=label).values_list("label", flat=True).aget()
+            assert await rows.aupdate(note="outer") == 1
+            async with stochelo.aatomic(using=alias):
+                await rows.aupdate(note="pending")
+                with pytest.raises(DataError) as rejected:
+                    if operation == "update":
+                        await rows.aupdate(note=label)
+                    elif operation == "save":
+                        row.note = label
+                        await row.asave(using=alias, update_fields=["note"])
+                    else:
+                        row.note = label
+                        await rows.abulk_update([row], ["note"])
+                with pytest.raises(TransactionManagementError) as blocked:
+                    await rows.acount()
+                assert blocked.value.__cause__ is rejected.value
+            assert (await rows.aget()).note == "outer"
+
+    asyncio.run(write())
+    assert rows.get().note == "outer"
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
 @pytest.mark.parametrize("server_binding", [True, False])
 @pytest.mark.parametrize("lookup", ["balance__range", "balance__in"])
