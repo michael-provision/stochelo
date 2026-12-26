@@ -10697,6 +10697,9 @@ mod py_wire_v2 {
 
     impl RustPgSession {
         fn record_transaction_end(&self, core: &mut PgSessionCore, rollback: bool, chain: bool) {
+            if rollback {
+                core.stmts.clear();
+            }
             core.in_tx = chain;
             core.tx_aborted = false;
             core.known_savepoints.clear();
@@ -11342,6 +11345,9 @@ mod py_wire_v2 {
                 guard.pending_savepoint_ops.clear();
                 guard.known_savepoints.clear();
                 guard.savepoints_tracked = true;
+                if needs_rollback {
+                    guard.stmts.clear();
+                }
                 if needs_rollback || has_open_cursors {
                     let cleanup_sql = match (needs_rollback, has_open_cursors) {
                         (true, true) => "ROLLBACK; CLOSE ALL",
@@ -11516,31 +11522,7 @@ mod py_wire_v2 {
                     } else {
                         Ok(())
                     };
-                    guard.in_tx = false;
-                    guard.tx_aborted = false;
-                    guard.open_cursors.retain(|_, entry| entry.with_hold);
-                    if let Err(e) = res {
-                        if is_pg_fatal_or_transport_err(&e) {
-                            guard.io_errored = true;
-                        }
-                        return Err(PgExecErr::Pg(e));
-                    }
-                    if guard.ddl_changed_in_tx {
-                        guard.ddl_changed_in_tx = false;
-                        self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if guard.tz_changed_in_tx {
-                        guard.tz_changed_in_tx = false;
-                        let PgSessionCore {
-                            runtime,
-                            client,
-                            timezone_name,
-                            ..
-                        } = &mut *guard;
-                        if let Some(client) = client.as_ref() {
-                            refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
-                        }
-                    }
+                    self.finish_transaction(&mut guard, true, false, res)?;
                 }
                 guard.tx_aborted = false;
                 Ok(())
@@ -11643,6 +11625,7 @@ mod py_wire_v2 {
                     }
                     return Ok(());
                 }
+                guard.stmts.clear();
                 let tx_was_aborted = guard.tx_aborted;
                 let needs_begin = !tx_was_aborted && !guard.autocommit && !guard.in_tx;
                 let ctrl = if tx_was_aborted {
@@ -11798,6 +11781,9 @@ mod py_wire_v2 {
             let touches_sp = contains_ascii_ignore_case(sql, "savepoint");
             py.detach(|| {
                 let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                if is_rb_sp {
+                    guard.stmts.clear();
+                }
                 if touches_sp {
                     guard.savepoints_tracked = false;
                     guard.known_savepoints.clear();
@@ -11963,6 +11949,7 @@ mod py_wire_v2 {
             let no_params = params.is_none() || params.is_some_and(|p| p.is_none());
             let is_batch = super::is_pg_batch(sql);
             let is_multi_stmt = no_params && is_batch;
+            let client_literal = client_binding && sql.contains(['\'', '$']);
 
             let command = if is_batch {
                 None
@@ -12186,6 +12173,7 @@ mod py_wire_v2 {
                                     guard.tx_aborted = false;
                                 }
                                 PgTransactionCommand::RollbackTo => {
+                                    guard.stmts.clear();
                                     guard.tx_aborted = false;
                                     for cursor in guard.open_cursors.values_mut() {
                                         cursor.needs_existence_check = true;
@@ -12345,7 +12333,8 @@ mod py_wire_v2 {
                                     record_pg_query_err(e, in_tx, tx_aborted, io_errored)
                                 });
                         }
-                        let skip_prepare = kw.eq_ignore_ascii_case("EXPLAIN")
+                        let skip_prepare = client_literal
+                            || kw.eq_ignore_ascii_case("EXPLAIN")
                             || kw.eq_ignore_ascii_case("EXECUTE")
                             || (client_binding && kw.eq_ignore_ascii_case("UPDATE"));
                         if skip_prepare || !guard.should_prepare(sql, PgSqlMode::RawNoParam, &[]) {
@@ -12682,7 +12671,9 @@ mod py_wire_v2 {
             let param_oids = infer_pg_seq_oids_py(seq, client_binding)?;
             let oids_slice = param_oids.as_slice();
 
-            let (use_prepared, cached_stmt) = {
+            let (use_prepared, cached_stmt) = if client_literal {
+                (false, None)
+            } else {
                 let mut guard = self
                     .inner
                     .lock()

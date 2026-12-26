@@ -314,6 +314,7 @@ def test_column_namedtuple_and_lazy_cursor_description():
             pass
 
     class _FakeWrapper:
+        settings_dict = {}
         timezone = datetime.timezone.utc
 
     cur = _RustPgDbapiCursor(_FakeConn(), _FakeWrapper())
@@ -384,6 +385,51 @@ def test_pg_substring_int_overload_dbapi_and_orm(pg_pair):
             assert got_agg == stock_agg, alias
             assert got_vals == stock_vals, alias
             assert wsnap.direct_wire_fallbacks == 0, (alias, wsnap)
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("finish", ["rollback", "savepoint", "api", "commit"])
+def test_pg_prepared_literals_respect_transaction_scope(pg_pair, server_binding, finish):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                prepare_threshold=0, server_side_binding=server_binding
+            )
+            with conn.cursor() as cur:
+                cur.execute("SET DateStyle TO 'ISO, MDY'")
+                cur.execute("BEGIN")
+                cur.execute("SAVEPOINT before_date")
+                cur.execute("SET LOCAL DateStyle TO 'ISO, DMY'")
+
+                def dates():
+                    cur.execute("SELECT date '03/09/2025'")
+                    first = cur.fetchone()
+                    cur.execute("SELECT date $$03/09/2025$$ + %s::int", [1])
+                    return first[0], cur.fetchone()[0]
+
+                before = dates()
+                if finish == "api":
+                    conn.rollback()
+                elif finish == "savepoint":
+                    cur.execute("ROLLBACK TO SAVEPOINT before_date")
+                elif finish == "commit":
+                    cur.execute("COMMIT")
+                else:
+                    cur.execute("ROLLBACK")
+                after = dates()
+                if finish == "savepoint":
+                    cur.execute("ROLLBACK")
+                return before, after
+
+    expected = read(stock)
+    assert expected[0] == (datetime.date(2025, 9, 3), datetime.date(2025, 9, 4))
+    if server_binding and finish == "commit":
+        assert expected[1] == expected[0]
+    else:
+        assert expected[1] == (datetime.date(2025, 3, 9), datetime.date(2025, 3, 10))
+    assert read(unified) == expected
 
 
 def test_pg_parameter_status_follows_transaction_scope(pg_pair):

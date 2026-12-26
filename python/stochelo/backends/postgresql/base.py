@@ -1148,7 +1148,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         self._reset_result()
         sql_str = self._to_query_text(query)
         exec_params = params
-        client_binding = (bool(params) or ";" in sql_str) and self._bind_on_client()
+        client_binding = self._bind_on_client()
         if params and client_binding and _needs_client_side_params(sql_str, params):
             sql_str = self.connection.compose_client_sql(sql_str, params)
             exec_params = None
