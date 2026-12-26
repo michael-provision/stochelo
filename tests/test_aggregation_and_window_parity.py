@@ -1488,6 +1488,46 @@ def test_async_aggregate_alias_expressions(pg_env, shape):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_combined_joined_ordering(pg_env, operation):
+    stock, unified, seed = pg_env
+
+    def queries(alias):
+        reviews = AwpReview.objects.using(alias).order_by()
+        left = reviews.filter(score__gte=4)
+        right = reviews.filter(score__lt=5)
+        combined = getattr(left, operation)(right)
+        keys = reviews.values("book__publisher_id", "pk")
+        return (
+            combined.values("score", "pk").order_by("-book__publisher__name", "pk"),
+            combined.order_by(F("book__pages").desc(), "pk").values_list("score"),
+            getattr(keys, operation)(keys.all()).order_by("book__publisher__pk", "pk"),
+        )
+
+    expected = [list(rows) for rows in queries(stock)]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for rows, result in zip(queries(unified), expected, strict=True):
+                assert await stochelo.alist(rows) == result
+            reviews = AwpReview.objects.using(unified).order_by()
+            with pytest.raises(FieldError):
+                reviews.union(reviews.all()).order_by("missing")
+            invalid = reviews.union(reviews.all()).order_by(F("missing").desc())
+            assert await invalid.acount() == await reviews.acount()
+            with pytest.raises(FieldError):
+                await stochelo.alist(invalid)
+            with pytest.raises(RuntimeError, match="roll back"):
+                async with stochelo.aatomic(using=unified):
+                    pending = await reviews.acreate(book_id=seed["books"][0].pk, score=6)
+                    rows = reviews.union(reviews.all()).values_list("pk", flat=True)
+                    assert await rows.order_by("book__publisher__name", "-score").afirst() == pending.pk
+                    raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_async_aggregate_alias_errors(pg_env):
     stock, unified, _ = pg_env
     failures = (
