@@ -2075,6 +2075,54 @@ def test_ranked_update_inside_transaction(pg_env, bulk):
     assert list(result(stock)) == before
 
 
+@pytest.mark.parametrize("shape", ["first", "second", "distinct", "window"])
+def test_ranked_related_prefetch_inside_transaction(pg_env, shape):
+    stock, unified, seed = pg_env
+    changed = seed["books"][0].pk
+
+    def rows(alias):
+        books = AwpBook.objects.using(alias).order_by("-pages", "pk")
+        if shape == "first":
+            books = books[:1]
+        elif shape == "second":
+            books = books.only("title")[1:2]
+        elif shape == "distinct":
+            books = books.order_by("publisher_id", "-pages", "pk").distinct("publisher_id")
+        else:
+            books = books.annotate(
+                pos=Window(RowNumber(), partition_by=F("publisher_id"), order_by=F("pages").desc())
+            ).filter(pos=1)
+        return AwpPublisher.objects.using(alias).order_by("pk").prefetch_related(
+            models.Prefetch("books", queryset=books, to_attr="chosen")
+        )
+
+    def snapshot(publishers):
+        return [
+            (p.pk, [(b.publisher_id, b.title, b.get_deferred_fields()) for b in p.chosen])
+            for p in publishers
+        ]
+
+    before = snapshot(rows(stock))
+    with transaction.atomic(using=stock):
+        AwpBook.objects.using(stock).filter(pk=changed).update(pages=999)
+        expected = snapshot(rows(stock))
+        transaction.set_rollback(True, using=stock)
+    assert before != expected
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                await AwpBook.objects.using(unified).filter(pk=changed).aupdate(pages=999)
+                qs = rows(unified)
+                assert snapshot(await stochelo.alist(qs)) == expected
+                assert snapshot([obj async for obj in qs.aiterator(chunk_size=2)]) == expected
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert snapshot(rows(stock)) == before
+
+
 def test_ranked_update_preserves_postgres_lock_error(pg_env):
     _, unified, _ = pg_env
 

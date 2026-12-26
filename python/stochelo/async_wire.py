@@ -4711,6 +4711,11 @@ async def _exec_async_model_select_spec(
     if spec["is_empty"]:
         return []
     mode = spec["mode"]
+    if mode == "compiled_prefetch":
+        ok, rows = await _execute_compiled_projection(
+            spec["qs"], target, spec["query"], record_execution=False
+        )
+        return rows if ok else None
     if mode == "models_with_relations":
         result = await _target_exec_models_with_relations(
             target,
@@ -4890,11 +4895,9 @@ def _preflight_async_prefetch_lookups(
                     ):
                         return False, "prefetch_unsupported_queryset"
                     c_plan = getattr(custom_qs, "_native_plan", None)
-                    if (
-                        c_plan is None
-                        or c_plan.is_sliced()
-                        or c_plan.has_distinct_on()
-                        or c_plan.has_qualify()
+                    if c_plan is None or (
+                        not _ACTIVE_ASYNC_TX.get()
+                        and (c_plan.is_sliced() or c_plan.has_distinct_on() or c_plan.has_qualify())
                     ):
                         return False, "prefetch_unsupported_queryset"
                 if cur_to_attr is not None:
@@ -4917,6 +4920,34 @@ class _AsyncPrefetchCursor:
     done_prefix: str
     followed_auto: frozenset[tuple[type[Model], str]]
     followed_explicit_qs: tuple[Any, ...] = ()
+
+
+def _compiled_prefetch_query(
+    qs: QuerySet,
+    db_alias: str,
+    schema: ModelNativeSchema,
+    rev: ReverseRelSpec | None,
+    required_attname: str,
+    instances: list[Model],
+    keys: Any,
+    clear_ordering: bool,
+) -> sql.Query:
+    from django.db.models.fields.related_descriptors import _filter_prefetch_queryset
+    from stochelo.patch import _build_django_query_from_native
+
+    query = _build_django_query_from_native(qs).chain()
+    query.deferred_loading = _augment_deferred_for_required_attname(
+        schema, query.deferred_loading, required_attname
+    )
+    if clear_ordering:
+        if query.is_sliced:
+            raise TypeError("Cannot filter a query once a slice has been taken.")
+        query.add_q(models.Q(**{f"{required_attname}__in": keys}))
+        query.clear_ordering()
+        return query
+    assert rev is not None
+    source = QuerySet(model=qs.model, using=db_alias, query=query)
+    return _filter_prefetch_queryset(source, rev.target_fk_name, instances).query
 
 
 def _resolve_async_prefetch_source_qs(
@@ -4943,6 +4974,7 @@ def _resolve_async_prefetch_source_qs(
             required_attname=required_attname,
             hints_instance=instances[0],
             for_m2m=for_m2m,
+            allow_compiled=not for_m2m and _get_active_async_tx(db_alias) is not None,
         ):
             return False, None, QuerySet, None, _OPS_EMPTY, {}, (), False
         return (
@@ -5212,7 +5244,24 @@ async def _prepare_async_prefetch_model_task(
 
     needs_rich_exec = _qs_needs_rich_exec(source_qs, base_plan)
     select_spec: dict[str, Any] | None = None
-    if unique_keys:
+    if custom_qs is not None and (
+        base_plan.is_sliced() or base_plan.has_distinct_on() or base_plan.has_qualify()
+    ):
+        if not target.in_transaction or not can_hydrate_model_natively(target_schema):
+            return False, None, "prefetch_unsupported_queryset"
+        if base_plan.is_sliced() and to_attr is None:
+            raise TypeError("Cannot filter a query once a slice has been taken.")
+        query = _compiled_prefetch_query(
+            custom_qs, db_alias, target_schema, rev, required_attname,
+            uncached, unique_keys, clear_ordering,
+        )
+        select_spec = {
+            "is_empty": False,
+            "mode": "compiled_prefetch",
+            "qs": custom_qs.using(db_alias),
+            "query": query,
+        }
+    elif unique_keys:
         in_filter = NativeFilter.atom(
             target_key_col, "in", prepped_keys, target_key_spec.parent_join_key
         )
@@ -6382,6 +6431,8 @@ async def _execute_compiled_projection(
     target: _AsyncExecTarget,
     query: sql.Query,
     iterator_cursor: "_AsyncLockingCursor | None" = None,
+    *,
+    record_execution: bool = True,
 ) -> tuple[bool, list[Any] | None]:
     compiler = query.get_compiler(connection=_async_compiler_connection(query, target))
     try:
@@ -6402,7 +6453,8 @@ async def _execute_compiled_projection(
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return False, None
-    _record_target_wire_execution(target)
+    if record_execution:
+        _record_target_wire_execution(target)
     names = qs._native_select_keys
     if not query.combinator or qs._native_combinator_plan is None:
         if compiler.has_extra_select:

@@ -202,6 +202,7 @@ def _is_compatible_custom_qs(
     required_attname: str | None = None,
     hints_instance: Model | None = None,
     for_m2m: bool = False,
+    allow_compiled: bool = False,
 ) -> bool:
     target_model = target_schema.model
     if not isinstance(qs, QuerySet) or qs.model is not target_model:
@@ -236,7 +237,7 @@ def _is_compatible_custom_qs(
         return False
     if getattr(qs, "_native_has_outer_ref", False):
         return False
-    if plan.is_sliced() or plan.has_distinct_on() or plan.has_qualify():
+    if not allow_compiled and (plan.is_sliced() or plan.has_distinct_on() or plan.has_qualify()):
         return False
     if plan.has_joins() and not allow_joins:
         return False
