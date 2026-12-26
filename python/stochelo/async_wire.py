@@ -8452,18 +8452,20 @@ async def patched_adelete_impl(
     if self._fields is not None:
         raise TypeError("Cannot call delete() after .values() or .values_list()")
 
-    if (
-        schema.is_mti
-        or plan.has_group_by()
-        or getattr(self, "_native_annotations", None)
-        or getattr(self, "_native_has_outer_ref", False)
-    ):
+    annotated = plan.has_group_by() or bool(getattr(self, "_native_annotations", None))
+    if schema.is_mti or getattr(self, "_native_has_outer_ref", False):
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_delete_plan")
         return await orig_adelete(self)
 
     del_qs = self._chain()
     del_qs._for_write = True
     db_alias = del_qs.db
+    if annotated and (
+        getattr(_get_active_async_tx(db_alias), "tx", None) is None
+        or not _has_standard_qs_methods(self, ("_raw_delete",))
+    ):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_delete_plan")
+        return await orig_adelete(self)
     ok_del, del_reason = can_native_delete(schema)
     delete_edges = None
     if not ok_del:
@@ -8487,13 +8489,13 @@ async def patched_adelete_impl(
     if delete_edges:
         if self._native_deferred[0]:
             del_qs.query.get_select_mask()
-        if self._prefetch_related_lookups:
+        if annotated or self._prefetch_related_lookups:
             lookup = del_qs.order_by().select_related(None).prefetch_related(None)
             lookup._native_for_update = None
             ok, selected = await try_async_wire_select(lookup)
             if not ok or selected is None:
                 return await orig_adelete(self)
-            if selected:
+            if selected and self._prefetch_related_lookups:
                 lookups = self._prefetch_related_lookups
                 ok, reason = _preflight_async_prefetch_lookups(self.model, schema, lookups)
                 if ok:
@@ -8550,7 +8552,22 @@ async def patched_adelete_impl(
         _record_target_wire_execution(target)
         return result
 
-    if plan.has_joins():
+    if annotated:
+        from stochelo.patch import _build_django_query_from_native
+
+        query = _build_django_query_from_native(del_qs).chain(sql.DeleteQuery)
+        query.select_for_update = False
+        query.select_related = False
+        query.clear_ordering(force=True)
+        try:
+            sql_str, params = query.get_compiler(connection=conn).as_sql()
+            is_empty = False
+        except EmptyResultSet:
+            is_empty = True
+        except Exception as exc:
+            target.mark_for_rollback(exc)
+            raise
+    elif plan.has_joins():
         is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
         is_empty, sql_str, params = plan.compile_delete("postgresql")
@@ -8561,7 +8578,7 @@ async def patched_adelete_impl(
         record_external_wire_execution()
         return 0, {}
 
-    resolved_params = _resolve_wire_params(params, conn)
+    resolved_params = _PgCursorParams(params) if annotated else _resolve_wire_params(params, conn)
     if resolved_params is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return await orig_adelete(self)
