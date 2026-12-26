@@ -4,6 +4,7 @@ import json
 import os
 import select
 import sqlite3
+import sys
 import time
 
 from asgiref.sync import async_to_sync, sync_to_async
@@ -37,6 +38,7 @@ from stochelo._native import (
     wire_exec_values_list,
 )
 from stochelo.apps import apply_stochelo_settings, parse_stochelo_settings
+from stochelo.async_wire import _await_tx_op, _tx_begin
 from stochelo.wire import direct_driver, resolve_pg_dsn
 
 
@@ -707,6 +709,40 @@ def test_unnamed_write_lost_commit_response_is_not_replayed(pg_setup, returning)
         assert rows.count() == 1
     finally:
         rows.delete()
+
+
+@pytest.mark.parametrize("cleanup", ["open", "closed", "close_in_callback"])
+def test_postgres_sync_session_finalized_by_async_worker(pg_setup, monkeypatch, cleanup):
+    dsn, reason = resolve_pg_dsn(connections[pg_setup[0]].settings_dict)
+    assert reason is None
+    sessions = [RustPgSession(dsn)]
+    if cleanup == "closed":
+        sessions[0].close()
+    errors = []
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        schedule = loop.call_soon_threadsafe
+
+        def release_session(*args, **kwargs):
+            try:
+                if cleanup == "close_in_callback":
+                    sessions[0].close()
+            except BaseException as exc:
+                errors.append(str(exc))
+            finally:
+                sessions.clear()
+                schedule(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "unraisablehook", lambda exc: errors.append(str(exc.exc_value)))
+            patch.setattr(loop, "call_soon_threadsafe", release_session)
+            tx = await _tx_begin(dsn, None, None)
+        await _await_tx_op(tx, "rollback_async")
+
+    asyncio.run(exercise())
+    assert not sessions
+    assert not errors
 
 
 def test_async_pool_lifecycle_idle_lifetime_evictions_and_acquire_timeout(pg_setup):

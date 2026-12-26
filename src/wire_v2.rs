@@ -2755,8 +2755,9 @@ impl Drop for PgSessionCore {
             self.stmts.clear();
             self.client = None;
             self.conn_handle = None;
-            unsafe {
-                std::mem::ManuallyDrop::drop(&mut self.runtime);
+            let runtime = unsafe { std::mem::ManuallyDrop::take(&mut self.runtime) };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                runtime.shutdown_background();
             }
         }
     }
@@ -11142,12 +11143,12 @@ mod py_wire_v2 {
                 guard.tz_changed_in_tx = false;
                 guard.ddl_changed_in_tx = false;
                 if let Some(handle) = guard.conn_handle.take() {
-                    let _ = guard.runtime.block_on(async move {
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(500),
-                            handle,
-                        )
-                        .await;
+                    tokio::task::block_in_place(|| {
+                        guard.runtime.block_on(async move {
+                            let _ =
+                                tokio::time::timeout(std::time::Duration::from_millis(500), handle)
+                                    .await;
+                        });
                     });
                 }
                 Ok(())
