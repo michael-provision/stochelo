@@ -4161,7 +4161,7 @@ def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.
 
     if not all(can_compile(expr) for expr in expressions.values()):
         return None
-    if qs._native_plan is None:
+    if qs._native_plan is None and qs._native_combinator_plan is None:
         return _aggregate_query(qs._query.clone(), expressions)
     return _django_aggregate_query(qs, expressions)
 
@@ -4266,6 +4266,12 @@ def prepare_aggregate_for_async(
     | sql.Query
     | None
 ):
+    if qs._native_combinator_plan is not None:
+        expressions = _async_aggregate_expressions(qs, args, kwargs)
+        if not expressions:
+            return ("empty", qs._native_combinator_plan, [], (), (), (), True, 0, None)
+        return _compiled_async_aggregate(qs, expressions)
+
     ok, _reason, _conn = _can_execute_plan(qs, db_alias=db_alias, is_async=True)
     if not ok:
         recovered = _try_recover_clean_clone(qs)
