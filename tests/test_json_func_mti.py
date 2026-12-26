@@ -482,6 +482,30 @@ def test_json_contains_and_text_lookups_sqlite(sqlite_aliases):
             _compare_pair(stock_alias, test_alias, q, expect_native=True)
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_aliases", "pg_aliases"])
+def test_excluding_json_none_keeps_sql_null_out_of_updates(request, fixture):
+    stock, unified = request.getfixturevalue(fixture)
+    _clear_tables(stock)
+    docs = W13Doc.objects.using(stock)
+    sql_null = docs.create(data=None)
+    null = models.JSONNull() if hasattr(models, "JSONNull") else Value(None, JSONField())
+    json_null = docs.create(data=null)
+    other = docs.create(data="null")
+
+    def excluded(alias, value):
+        return W13Doc.objects.using(alias).exclude(data=value).values_list("pk", flat=True)
+
+    assert list(excluded(stock, None)) == [other.pk]
+    expected = list(excluded(stock, null))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert list(excluded(unified, null)) == expected
+        assert W13Doc.objects.using(unified).exclude(data=None).update(label="changed") == 1
+    assert list(docs.filter(label__isnull=True).values_list("pk", flat=True)) == [
+        sql_null.pk,
+        json_null.pk,
+    ]
+
+
 def test_json_contains_contained_by_and_text_lookups_postgres(pg_aliases):
     stock_alias, uni_alias = pg_aliases
     u1, _u2 = _seed_json_docs(stock_alias)
