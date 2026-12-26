@@ -553,6 +553,7 @@ def _resolve_pg_isolation_level_sql(settings_dict: dict[str, Any]) -> str | None
 @dataclass(slots=True)
 class _AsyncObsContext:
     obs_conn: Any
+    pg_adapters: Any
     log_conns: tuple[Any, ...]
     wrappers: tuple[Any, ...]
     queries_logged: bool
@@ -600,8 +601,11 @@ def _build_async_obs_context(
     if not ordered:
         return None, "missing_connection"
 
+    pg_adapters = None
     log_conns_list: list[Any] = []
     for c in ordered:
+        if pg_adapters is None and c.connection is not None:
+            pg_adapters = getattr(c.connection, "adapters", None)
         if "cursor" in getattr(c, "__dict__", {}):
             return None, "cursor_method_overridden"
         if is_debug_or_logged(c):
@@ -641,6 +645,7 @@ def _build_async_obs_context(
     return (
         _AsyncObsContext(
             obs_conn=obs_conn,
+            pg_adapters=pg_adapters,
             log_conns=tuple(log_conns_list),
             wrappers=tuple(wrappers_list),
             queries_logged=queries_logged,
@@ -880,6 +885,7 @@ class _AsyncTxState:
         default_factory=lambda: contextvars.ContextVar("stochelo_savepoint", default=None)
     )
     sync_obs_conn: Any = None
+    pg_adapters: Any = None
     has_parent_exec: bool = False
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     related_writer: asyncio.Task[Any] | None = None
@@ -1962,6 +1968,35 @@ def _record_target_wire_execution(target: _AsyncExecTarget) -> None:
         record_external_wire_execution()
 
 
+def _has_hstore_value(value: Any) -> bool:
+    return isinstance(value, dict) or (
+        isinstance(value, (list, tuple)) and any(_has_hstore_value(v) for v in value)
+    )
+
+
+def _pg_extension_adapters(template: Any, execute: Any) -> Any:
+    from django.apps import apps
+
+    if not apps.is_installed("django.contrib.postgres"):
+        return template
+
+    from psycopg.adapt import AdaptersMap
+    from psycopg.types import TypeInfo
+    from psycopg.types.hstore import register_hstore
+
+    data, _, _, _ = execute(
+        "SELECT typname, oid, typarray FROM pg_catalog.pg_type WHERE typname IN ('hstore', 'citext')",
+        (),
+    )
+    adapters = AdaptersMap(template)
+    for name, oid, array_oid in data.rows(0, len(data), False, None, None):
+        if name == b"hstore":
+            register_hstore(TypeInfo("hstore", int(oid), int(array_oid)), adapters)
+        else:
+            TypeInfo("citext", 0, int(array_oid)).register(adapters)
+    return adapters
+
+
 def _execute_wrapper_cursor(
     target: _AsyncExecTarget,
     obs_conn: Any,
@@ -2000,7 +2035,9 @@ def _execute_wrapper_cursor(
             shim.statusmessage = getattr(cur, "statusmessage", None)
             rows = cur.fetchall() if fetch_mode != "write_rowcount" and cur.description is not None else []
     else:
-        template = get_adapters_template(settings.USE_TZ, obs_conn.timezone)
+        state = target.tx_state
+        adapters = target.obs.pg_adapters or (state.pg_adapters if state else None)
+        template = adapters or get_adapters_template(settings.USE_TZ, obs_conn.timezone)
         if isinstance(sql, psycopg.sql.Composable):
             sql = _render_pg_composable(sql, template)
         elif isinstance(sql, bytes):
@@ -2009,7 +2046,22 @@ def _execute_wrapper_cursor(
         server_binding = _uses_server_side_binding(obs_conn)
         simple = not many and (not server_binding or target.prepare_threshold != 0)
 
-        def execute(row):
+        def execute(statement, values):
+            if target.kind == "aatomic":
+                return _run_aatomic_sync(
+                    target.tx_state.query_tx, "exec_cursor_async", (statement, values, simple), cancel_state, cancel_lock
+                )
+            return async_wire_exec_cursor(target.dsn, statement, values, simple, target.prepare_threshold)
+
+        def load_extensions():
+            nonlocal template, adapters
+            template = adapters = _pg_extension_adapters(template, execute)
+            if state is not None:
+                state.pg_adapters = template
+
+        def execute_row(row):
+            if adapters is None and _has_hstore_value(row):
+                load_extensions()
             if row is None:
                 statement, values = sql, ()
             elif server_binding:
@@ -2019,17 +2071,15 @@ def _execute_wrapper_cursor(
                 query = PostgresClientQuery(Transformer(template))
                 query.convert(sql, row)
                 statement, values = query.query.decode(), ()
-            if target.kind == "aatomic":
-                return _run_aatomic_sync(
-                    target.tx_state.query_tx, "exec_cursor_async", (statement, values, simple), cancel_state, cancel_lock
-                )
-            return async_wire_exec_cursor(target.dsn, statement, values, simple, target.prepare_threshold)
+            return execute(statement, values)
 
         if many:
-            shim.rowcount = sum(max(execute(row)[2], 0) for row in params)
+            shim.rowcount = sum(max(execute_row(row)[2], 0) for row in params)
             rows = []
         else:
-            data, meta, shim.rowcount, formats = execute(params)
+            data, meta, shim.rowcount, formats = execute_row(params)
+            if adapters is None and meta and any(template.types.get(col[1]) is None for col in meta):
+                load_extensions()
             shim.description = None if meta is None else [
                 Column(*col, None, _resolve_pg_type_display(template, col[1])) for col in meta
             ]

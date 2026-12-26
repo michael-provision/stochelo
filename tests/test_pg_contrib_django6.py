@@ -1373,6 +1373,39 @@ def test_datetime_range_contains_naive_bounds(pg_env, mode):
 
 
 @pytest.mark.skipif(not PG_AVAILABLE, reason="PostgreSQL 18 is not reachable")
+@pytest.mark.parametrize("warm", [False, True])
+def test_async_compiled_hstore_queries_use_database_type_handlers(pg_env, warm):
+    if not pg_env["has_hstore"]:
+        pytest.skip("hstore is unavailable")
+    alias = pg_env["uni"]
+    rows = W16HStoreRow.objects.using(pg_env["stock"])
+    rows.all().delete()
+    data = {"env": "prod", "note": None}
+    row = rows.create(label="one", data=data)
+    rows.create(label="two", data={})
+    if warm:
+        connections[alias].ensure_connection()
+    else:
+        connections[alias].close()
+
+    async def update():
+        async with stochelo.aatomic(using=alias):
+            selected = (
+                W16HStoreRow.objects.using(alias)
+                .alias(env=F("data__env"))
+                .filter(env__isnull=False)
+            )
+            assert [v async for v in selected.values_list("data", flat=True)] == [data]
+            assert await selected.filter(data__contains={"env": "prod"}).aupdate(
+                data={"env": "test"}
+            ) == 1
+            assert (await selected.aget()).data == {"env": "test"}
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(update())
+    assert rows.get(pk=row.pk).data == {"env": "test"}
+
+
 @pytest.mark.parametrize("mode", ["patch", "direct_driver", "unified_wire"])
 def test_pg_hstore_field(pg_env, mode):
     if not pg_env["has_hstore"]:
