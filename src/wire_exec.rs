@@ -1705,7 +1705,23 @@ fn format_pg_array_text_literal_wire(items: &[WireParam]) -> Result<String, Wire
             WireParam::Duration { days, micros } => {
                 let _ = write!(out, "\"{days} days {micros:+} microseconds\"");
             }
-            WireParam::Bytes(_) | WireParam::Range { .. } | WireParam::HStore(_) => {
+            WireParam::Range {
+                empty,
+                lower_inc,
+                upper_inc,
+                lower,
+                upper,
+            } => {
+                let range = format_pg_range_text_wire(
+                    *empty,
+                    *lower_inc,
+                    *upper_inc,
+                    lower.as_deref(),
+                    upper.as_deref(),
+                )?;
+                push_pg_array_text_str(&mut out, &range);
+            }
+            WireParam::Bytes(_) | WireParam::HStore(_) => {
                 return Err(WireError::UnsupportedParam);
             }
         }
@@ -2556,13 +2572,19 @@ impl WireParam {
             match value {
                 WireParam::Str(_) => true,
                 WireParam::DateTime { aware: false, .. } => *elem_ty == Type::TIMESTAMPTZ,
+                WireParam::Range { lower, upper, .. } if *elem_ty == Type::TSTZ_RANGE => {
+                    [lower, upper]
+                        .into_iter()
+                        .flatten()
+                        .any(|bound| needs_text(bound, &Type::TIMESTAMPTZ))
+                }
                 WireParam::Array(items) => items.iter().any(|v| needs_text(v, elem_ty)),
                 _ => false,
             }
         }
 
         if let Self::Array(items) = self
-            && pg_requires_text_input(elem_ty)
+            && (*elem_ty == Type::TSTZ_RANGE || pg_requires_text_input(elem_ty))
             && needs_text(self, elem_ty)
         {
             return format_pg_array_text_literal_wire(items).map(Some);
@@ -7294,6 +7316,13 @@ mod tests {
             PgBoundParam::TextFmt(r#"(,"2000-01-01 00:00:00.123456"]"#.into())
         );
         assert!(matches!(bound[1], PgBoundParam::Range { .. }));
+
+        let arrays = [WireParam::Array(vec![range(false), WireParam::Null])];
+        let text = r#"{"(,\"2000-01-01 00:00:00.123456\"]",NULL}"#;
+        let bound = bind_pg_params(&arrays, &[Type::TSTZ_RANGE_ARRAY]).unwrap();
+        assert_eq!(bound[0], PgBoundParam::TextFmt(text.into()));
+        let unnamed = encode_wire_params_unnamed(&arrays).unwrap();
+        assert!(matches!(&unnamed[0].0, PgUnnamedParam::UntypedText(s) if s == text));
     }
 
     #[test]

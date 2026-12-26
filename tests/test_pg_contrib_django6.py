@@ -1349,6 +1349,44 @@ def test_excluded_hstore_key_keeps_missing_keys_out_of_updates(pg_env, lookup):
     assert list(rows.filter(label="changed").values_list("pk", flat=True)) == expected
 
 
+@pytest.mark.parametrize("threshold", [None, 0])
+@override_settings(USE_TZ=False, TIME_ZONE="UTC")
+def test_async_range_batch_uses_transaction_zone(pg_env, monkeypatch, threshold):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_env["uni"]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "prepare_threshold", threshold)
+    start = datetime.datetime(2026, 1, 15, 12)
+    end = datetime.datetime(2026, 7, 15, 12)
+
+    async def insert():
+        async with stochelo.aatomic(using=alias):
+            rows = W16RangeRow.objects.using(alias)
+            anchor = await rows.acreate(label="anchor")
+            zone = RawSQL("set_config('TimeZone', %s, true)", ["America/Toronto"], output_field=models.TextField())
+            selected = rows.filter(pk=anchor.pk).annotate(zone=zone)
+            assert await selected.values_list("zone", flat=True).aget() == "America/Toronto"
+            return await rows.abulk_create([
+                W16RangeRow(label="both", dt_range=(start, end)),
+                W16RangeRow(label="open", dt_range=(None, end)),
+                W16RangeRow(label="null"),
+            ])
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        saved = asyncio.run(insert())
+    with connections[pg_env["stock"]].cursor() as cursor:
+        cursor.execute(
+            "SELECT lower(dt_range) AT TIME ZONE 'UTC', upper(dt_range) AT TIME ZONE 'UTC' "
+            "FROM stochelo_w16_range_row WHERE id IN (%s, %s, %s) ORDER BY id",
+            [row.pk for row in saved],
+        )
+        assert cursor.fetchall() == [
+            (start.replace(hour=17), end.replace(hour=16)),
+            (None, end.replace(hour=16)),
+            (None, None),
+        ]
+
+
 @pytest.mark.skipif(not PG_AVAILABLE, reason="PostgreSQL 18 is not reachable")
 @pytest.mark.parametrize("mode", ["patch", "direct_driver", "unified_wire"])
 @override_settings(USE_TZ=False)
