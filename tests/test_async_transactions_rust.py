@@ -3514,6 +3514,37 @@ def test_sync_atomic_on_rust_backend_executes_async_orm_natively(pg_aliases):
     assert not AsyncTxAccount.objects.using(uni).filter(code="manual-no-ac").exists()
 
 
+@pytest.mark.parametrize("lookup", ["plain", "locked", "annotated"])
+@pytest.mark.parametrize("method", ["aget_or_create", "aupdate_or_create"])
+def test_async_upserts_reuse_sync_transaction(pg_aliases, method, lookup):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+
+    async def upsert():
+        await sync_to_async(lambda: None)()
+        query = AsyncTxCategory.objects.using(alias)
+        if lookup == "locked":
+            query = query.select_for_update(nowait=True, of=("self",))
+        elif lookup == "annotated":
+            query = query.annotate(label=F("title"))
+        write = getattr(query, method)
+        existing, created = await write(slug="pending", defaults={"title": lambda: "updated"})
+        assert not created
+        if lookup == "annotated":
+            assert existing.label == "uncommitted"
+        extra, created = await write(slug="new", defaults={"title": lambda: "inserted"})
+        assert created and extra.title == "inserted"
+
+    with transaction.atomic(using=alias):
+        rows.create(slug="pending", title="uncommitted")
+        asyncio.run(upsert())
+        expected = "updated" if method == "aupdate_or_create" else "uncommitted"
+        assert list(rows.order_by("id").values_list("title", flat=True)) == [expected, "inserted"]
+        transaction.set_rollback(True, using=alias)
+    assert not rows.exists()
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_sync_atomic_select_for_update_holds_live_lock_on_rust_session(pg_aliases):
     uni = pg_aliases["uni"]
     a1 = AsyncTxAccount.objects.using(uni).create(
