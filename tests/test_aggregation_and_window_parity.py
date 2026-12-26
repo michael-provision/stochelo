@@ -2309,6 +2309,47 @@ def test_aggregate_over_ungrouped_annotations(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_order_before_hiding_group_key(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        return (
+            books.annotate(rank=F("pages") - F("id"))
+            .values("publisher_id", "rank")
+            .annotate(n=Count("reviews"))
+            .order_by("-rank", "n")
+            .values("publisher_id", "n"),
+            books.annotate(rank=F("reviews__score") * F("rating"), n=Count("reviews"))
+            .order_by(F("rank").asc(), "id", "n")
+            .values_list("id", "n")[1:4],
+        )
+
+    def reviewed(alias):
+        reviews = AwpReview.objects.using(alias).filter(book_id=OuterRef("pk"))
+        return (
+            AwpBook.objects.using(alias).annotate(reviewed=Exists(reviews))
+            .values("reviewed").annotate(n=Count("reviews"))
+            .order_by("-reviewed", "n").values_list("n", flat=True)
+        )
+
+    expected = [(qs.count(), list(qs)) for qs in queries(stock)]
+    expected_counts = list(reviewed(stock))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [(qs.count(), list(qs)) for qs in queries(unified)] == expected
+        assert list(reviewed(unified)) == expected_counts
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_async_aggregate_alias_errors(pg_env):
     stock, unified, _ = pg_env
     failures = (
