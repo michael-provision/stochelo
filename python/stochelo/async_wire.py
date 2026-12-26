@@ -108,6 +108,7 @@ from stochelo.bridge import (
     attach_default_ordering_joins,
     attach_select_related_joins,
     prepare_count_plan,
+    prepare_distinct_model_projection,
     prepare_exists_plan,
     coerce_output_value,
     kwargs_has_uncommitted_file,
@@ -6975,19 +6976,11 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
                 _to_rust_select_items(tuple(ann_select_items_cnt))
             )
     elif plan.is_distinct() and not plan.has_distinct_on() and qs._fields is None:
-        selected_anns_cnt = {
-            k: v for k, v in getattr(qs, "_native_annotations", {}).items() if v.selected
-        }
-        if selected_anns_cnt and not plan.has_group_by():
-            model_items_cnt: list[tuple[str, Any]] = [
-                ("col", ref) for ref in schema.select_refs
-            ]
-            for alias, ann in selected_anns_cnt.items():
-                if ann.is_agg and ann.agg is not None:
-                    model_items_cnt.append(("agg", ann.agg))
-                elif ann.scalar is not None:
-                    model_items_cnt.append(("expr", (alias, ann.scalar)))
-            exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(model_items_cnt)))
+        projected = prepare_distinct_model_projection(qs, exec_plan, exists=False)
+        if projected is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("has_unsupported_lookup")
+            return False, 0
+        exec_plan = projected
     exec_plan = prepare_count_plan(qs, exec_plan)
 
     function_flags = exec_plan.function_flags()
@@ -7111,20 +7104,11 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         and plan.is_sliced()
         and qs._fields is None
     ):
-        selected_anns_ex = {
-            k: v for k, v in getattr(qs, "_native_annotations", {}).items() if v.selected
-        }
-        shadowed = selected_anns_ex.pop("a", None)
-        if shadowed is not None or (selected_anns_ex and not plan.has_group_by()):
-            model_items_ex: list[tuple[str, Any]] = [
-                ("col", ref) for ref in schema.select_refs
-            ]
-            for alias, ann in selected_anns_ex.items():
-                if ann.is_agg and ann.agg is not None:
-                    model_items_ex.append(("agg", ann.agg))
-                elif ann.scalar is not None:
-                    model_items_ex.append(("expr", (alias, ann.scalar)))
-            exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(model_items_ex)))
+        projected = prepare_distinct_model_projection(qs, exec_plan, exists=True)
+        if projected is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback("has_unsupported_lookup")
+            return False, False
+        exec_plan = projected
     if plan.has_distinct_on():
         exec_plan, _ = attach_default_ordering_joins(
             exec_plan,

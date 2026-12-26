@@ -138,6 +138,7 @@ from stochelo.coverage_ext import (
     prep_pg_hstore_value,
     prep_pg_range_value,
 )
+from stochelo.related_defer import resolve_deferred_projection
 from stochelo.schema import (
     BitAndCls as _BitAnd,
     BitOrCls as _BitOr,
@@ -2631,6 +2632,46 @@ def _distinct_exists_items(
         for index in (columns if isinstance(columns, tuple) else (columns,))
     }
     return tuple(item for i, item in enumerate(items) if i in keep)
+
+
+def prepare_distinct_model_projection(
+    qs: QuerySet, plan: NativeQueryPlan, *, exists: bool
+) -> NativeQueryPlan | None:
+    selected = {name: ann for name, ann in qs._native_annotations.items() if ann.selected}
+    shadowed = exists and selected.pop("a", None) is not None
+    deferred = qs._native_deferred
+    if not (deferred[0] or shadowed or (selected and not plan.has_group_by())):
+        return plan
+
+    schema = qs._native_schema
+    refs = schema.select_refs
+    if deferred[0]:
+        ok, specs, _ = resolve_deferred_projection(
+            schema,
+            deferred,
+            (),
+            qs._native_joins,
+            select_related_restricted=False,
+            filtered_relations=qs._native_filtered_relations,
+        )
+        if not ok or specs is None:
+            return None
+        refs = tuple((spec.parent_join_key, spec.column) for spec in specs)
+    items: list[tuple[str, Any]] = [("col", ref) for ref in refs]
+    for name, ann in selected.items():
+        if ann.is_agg and ann.agg is not None:
+            items.append(("agg", ann.agg))
+        elif ann.scalar is not None:
+            items.append(("expr", (name, ann.scalar)))
+    plan = plan.with_select_items(_select_items_to_rust(tuple(items)))
+    if deferred[0] and plan.has_group_by():
+        base_keys = {spec.parent_join_key for spec in schema.concrete_fields}
+        groups: list[tuple[str, Any]] = [("col", ref) for ref in refs]
+        for kind, payload in qs._native_group_by:
+            if kind == "expr" or (kind == "col" and payload[0] not in base_keys):
+                groups.append((kind, payload))
+        plan = plan.with_group_by_items(_group_by_items_to_rust(groups))
+    return plan
 
 
 def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
