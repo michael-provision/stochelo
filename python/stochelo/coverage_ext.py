@@ -4675,6 +4675,7 @@ def build_pg_trigram_lookup(
     expected_cls = expected_map.get(lookup_name)
     if expected_cls is None or spec.field.get_lookup(lookup_name) is not expected_cls:
         return None, "has_unsupported_lookup"
+    guard_rhs_null = False
     if isinstance(value, str):
         rhs_expr = NativeExpr.lit(str(value))
     elif isinstance(value, (BaseExpression, Combinable)):
@@ -4691,11 +4692,12 @@ def build_pg_trigram_lookup(
         if rhs_r is not None or rhs_meta is None or rhs_meta.value_kind != "str":
             return None, rhs_r or "has_annotations_or_expressions"
         rhs_expr = rhs_meta.native_expr
+        guard_rhs_null = bridge._rhs_needs_null_guard(rhs_meta)
     else:
         return None, "has_unsupported_lookup"
     return (
         NativeFilter.pg_binary_op(
-            NativeExpr.col(spec.column, join_key), lookup_name, rhs_expr, None, True
+            NativeExpr.col(spec.column, join_key), lookup_name, rhs_expr, guard_rhs_null=guard_rhs_null
         ),
         None,
     )
@@ -4793,13 +4795,17 @@ def build_pg_range_filter(
                     return None, rhs_r or "has_annotations_or_expressions"
                 if rhs_meta.value_kind == "pg_range":
                     return (
-                        NativeFilter.pg_binary_op(col_expr, "contains", rhs_meta.native_expr, None, True),
+                        NativeFilter.pg_binary_op(
+                            col_expr, "contains", rhs_meta.native_expr,
+                            guard_rhs_null=bridge._rhs_needs_null_guard(rhs_meta),
+                        ),
                         None,
                     )
                 if bridge._kinds_comparable(base_kind, rhs_meta.value_kind):
                     return (
                         NativeFilter.pg_binary_op(
-                            col_expr, "contains", rhs_meta.native_expr, base_cast_type, True
+                            col_expr, "contains", rhs_meta.native_expr, base_cast_type,
+                            guard_rhs_null=bridge._rhs_needs_null_guard(rhs_meta),
                         ),
                         None,
                     )
@@ -4849,7 +4855,10 @@ def build_pg_range_filter(
                 if rhs_r is not None or rhs_meta is None or rhs_meta.value_kind != "pg_range":
                     return None, rhs_r or "has_annotations_or_expressions"
                 return (
-                    NativeFilter.pg_binary_op(col_expr, first, rhs_meta.native_expr, None, True),
+                    NativeFilter.pg_binary_op(
+                        col_expr, first, rhs_meta.native_expr,
+                        guard_rhs_null=bridge._rhs_needs_null_guard(rhs_meta),
+                    ),
                     None,
                 )
             ok_r, prepped_r = prep_pg_range_value(field, value)
@@ -5207,7 +5216,10 @@ def build_pg_hstore_filter(
                 if rhs_r is not None or rhs_meta is None or rhs_meta.value_kind != "pg_hstore":
                     return None, rhs_r or "has_annotations_or_expressions"
                 return (
-                    NativeFilter.pg_binary_op(col_expr, first, rhs_meta.native_expr, None, True),
+                    NativeFilter.pg_binary_op(
+                        col_expr, first, rhs_meta.native_expr,
+                        guard_rhs_null=bridge._rhs_needs_null_guard(rhs_meta),
+                    ),
                     None,
                 )
             ok_h, prepped_h = prep_pg_hstore_value(value)
