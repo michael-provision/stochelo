@@ -1254,6 +1254,56 @@ def test_nested_cascade_rolls_back_partial_delete(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("cross_alias", [False, True])
+@pytest.mark.parametrize("mode", ["sqlite", "postgres", "async"])
+@pytest.mark.parametrize("method", ["create", "get_or_create", "update_or_create"])
+def test_create_respects_relation_routing(request, monkeypatch, mode, method, cross_alias):
+    from django.db import router
+
+    stock, unified, data = request.getfixturevalue("sqlite_env" if mode == "sqlite" else "pg_env")
+    source = stock if cross_alias else unified
+    book = AwpBook.objects.using(source).get(pk=data["books"][0].pk)
+    rows = AwpReview.objects.using(unified)
+    saved = AwpReview.objects.using(stock).filter(pk=91)
+    calls = []
+
+    class Policy:
+        allowed = False
+
+        def allow_relation(self, related, instance, **hints):
+            calls.append((related, instance._state.db))
+            return self.allowed
+
+    policy = Policy()
+    monkeypatch.setattr(router, "routers", [policy])
+    values = {"book": book, "score": 6.25}
+    kwargs = values if method == "create" else {"defaults": values}
+
+    async def insert():
+        async with stochelo.aatomic(using=unified):
+            return await getattr(rows, "a" + method)(pk=91, **kwargs)
+
+    def create():
+        if mode == "async":
+            return asyncio.run(insert())
+        return getattr(rows, method)(pk=91, **kwargs)
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            with pytest.raises(ValueError, match="router prevents"):
+                create()
+            assert not saved.exists()
+            policy.allowed = True
+            result = create()
+            row = result if method == "create" else result[0]
+            assert row.book is book
+            assert row._state.db == unified
+        assert calls == [(book, source), (book, source)]
+        assert saved.get().book_id == book.pk
+    finally:
+        saved.delete()
+
+
 def test_nested_cascade_respects_descendant_delete_signals(pg_env):
     _, unified, _ = pg_env
 
