@@ -4894,6 +4894,7 @@ mod tests {
                 op: ExprCmpOp::Lt,
                 matches_all: true,
                 sqlite_value: Some(32768),
+                nullable: true,
             }),
         }));
         for dialect in [Dialect::Sqlite, Dialect::Postgres] {

@@ -945,6 +945,40 @@ def test_empty_aggregate_filter_skips_its_argument(request, env):
             assert metrics(unified) == expected
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("bound", [2**40, 2**80])
+def test_negated_out_of_range_aggregate(request, env, bound):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        for condition in (~Q(pages__lt=bound), ~Q(pages__gte=-bound), ~Q(bonus__lt=bound)):
+            yield books.filter(condition), {"n": Count("pk", output_field=FloatField())}
+            yield books.order_by("pk")[:3], {
+                "n": Count("pk", filter=condition, output_field=FloatField()),
+                "total": Sum("pages"),
+            }
+
+    def results(alias):
+        return [qs.aggregate(**exprs) for qs, exprs in queries(alias)]
+
+    expected = results(stock)
+    assert expected[-2]["n"] == 1
+
+    def compare(actual):
+        assert actual == expected
+        assert [type(r["n"]) for r in actual] == [type(r["n"]) for r in expected]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            compare([await qs.aaggregate(**exprs) for qs, exprs in queries(unified)])
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        compare(results(unified))
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_aggregation_and_window_parity_sqlite(sqlite_env):
     stock_alias, uni_alias, _ = sqlite_env
     for native_alias in (stock_alias, uni_alias):

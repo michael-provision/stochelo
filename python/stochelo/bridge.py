@@ -6663,7 +6663,7 @@ def _integer_overflow_filter(
     sqlite_low = 0 if low == 0 else I64_MIN
     sqlite_value = number if sqlite_low <= number <= I64_MAX else None
     return NativeFilter.integer_overflow(
-        spec.column, lookup_name, matches_all, sqlite_value, join_key
+        spec.column, lookup_name, matches_all, sqlite_value, join_key, nullable=spec.nullable
     ), None
 
 
