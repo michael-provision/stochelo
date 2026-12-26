@@ -6432,6 +6432,12 @@ async def _try_async_wire_combinator_select(
         )
         if visible_cols is not None:
             coercions_b += bytes(len(exec_items) - visible_cols)
+        expanded_tuple = (
+            iterable_cls in (ValuesListIterable, NamedValuesListIterable)
+            and comb_plan.has_distinct_order_columns()
+        )
+        if expanded_tuple:
+            coercions_b += bytes([_PG_CURSOR_COLUMN])
         if not v_eligible:
             _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
             return False, None
@@ -6471,7 +6477,7 @@ async def _try_async_wire_combinator_select(
                 if custom_converters and raw_rows:
                     raw_rows = _apply_row_converters_fast(raw_rows, custom_converters, conn)
                 tuple_cls = create_namedtuple_class(*qs._native_select_keys)
-                width = len(raw_rows[0]) if raw_rows and extend_ordering else len(exec_items)
+                width = len(raw_rows[0]) if raw_rows and (extend_ordering or expanded_tuple) else len(exec_items)
                 result = hydrate_named_values_list(
                     tuple_cls, [False] * width, raw_rows
                 )

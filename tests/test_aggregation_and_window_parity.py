@@ -1940,6 +1940,44 @@ def test_grouped_joined_projection(request, env):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_grouped_subquery_hidden_ordering(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        ranked = (
+            books.alias(rank=F("reviews__score") * F("rating"))
+            .annotate(n=Count("reviews"))
+            .values_list("id")
+            .order_by("rank", "id", "n")
+        )
+        yield books.filter(pk__in=ranked[:3]).order_by("pk").values_list("id", flat=True)
+        yield books.annotate(first_id=Subquery(ranked[:1])).order_by("pk").values("first_id")
+        if env == "pg_env":
+            yield ranked[:3].union(ranked[:3], all=True).order_by("id")
+            distinct = ranked.distinct()[1:4]
+            yield distinct.union(distinct, all=True).order_by("id")
+
+    expected = [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+    assert expected[0][2]
+    if env == "pg_env":
+        assert len(expected[2][2][0]) == 1
+        assert len(expected[3][2][0]) == 3
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, exists, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await qs.aexists() == exists
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [(qs.count(), qs.exists(), list(qs)) for qs in queries(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_async_joined_aggregate_validation(pg_env):
     stock, unified, _ = pg_env
 
