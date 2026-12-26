@@ -1524,6 +1524,69 @@ def test_update_from_ordered_related_projection(pg_env):
         asyncio.run(update())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_order_by_repeated_related_expression(request, env):
+    stock, native, _ = request.getfixturevalue(env)
+
+    def names(alias, *, selected):
+        publishers = AwpPublisher.objects.using(alias)
+        adjusted = F("books__pages") + 10
+        project = publishers.annotate if selected else publishers.alias
+        rows = project(adjusted=adjusted)
+        rows = rows.order_by(F("books__pages") + 10, "pk").filter(books__pages__in=[350, 600])
+        return [row.name for row in rows]
+
+    north, south = "North Press", "South House"
+    expected = names(stock, selected=True)
+    assert expected == [north, south, north, south, north]
+    hidden = names(stock, selected=False)
+    assert hidden == [south, south, north, north, north]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert names(native, selected=True) == expected
+        assert names(native, selected=False) == hidden
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_order_by_promoted_related_expression(request, env):
+    stock, native, _ = request.getfixturevalue(env)
+
+    def rows(alias):
+        publishers = AwpPublisher.objects.using(alias).alias(n=Coalesce("books__pages", 0))
+        publishers = publishers.annotate(n=F("n")).filter(books__pages__in=[200, 450])
+        return publishers.order_by(Coalesce("books__pages", 0).desc(), "pk")
+
+    expected = rows(stock).first()
+    assert expected.name == "North Press" and expected.n == 600
+    assert rows(stock).annotate(latest=Coalesce("books__pages", 0)).first().name == "South House"
+    with stochelo.patch_django(), stochelo.direct_driver():
+        first = rows(native).first()
+        assert (first.name, first.n) == (expected.name, expected.n)
+        assert rows(native).annotate(latest=Coalesce("books__pages", 0)).first().name == "South House"
+
+
+def test_duplicate_related_expressions_follow_projection_order(pg_env):
+    stock, native, _ = pg_env
+
+    def pairs(alias, keys, distinct_first):
+        publishers = AwpPublisher.objects.using(alias)
+        rows = publishers.annotate(original=F("books__pages") + 1).filter(books__active=True)
+        rows = rows.annotate(current=F("books__pages") + 1).values("pk", *keys)
+        if distinct_first:
+            rows = rows.distinct("pk")
+        rows = rows.order_by("pk", F("books__pages") + 1, "-original", "-current")
+        if not distinct_first:
+            rows = rows.distinct("pk")
+        return [(row["original"], row["current"]) for row in rows]
+
+    keys = ("original", "current")
+    expected = pairs(stock, keys, True)
+    swapped = pairs(stock, keys[::-1], False)
+    assert expected != swapped
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert pairs(native, keys, True) == expected
+        assert pairs(native, keys[::-1], False) == swapped
+
+
 def test_aggregation_and_window_parity_sqlite(sqlite_env):
     stock_alias, uni_alias, _ = sqlite_env
     for native_alias in (stock_alias, uni_alias):

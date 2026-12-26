@@ -3,6 +3,7 @@ from collections.abc import Callable
 from contextlib import aclosing, contextmanager, nullcontext
 import copy
 import datetime
+from dataclasses import replace
 from decimal import Decimal
 from functools import wraps
 from itertools import chain
@@ -127,6 +128,7 @@ from stochelo.bridge import (
     build_native_filter,
     build_native_filtered_relation,
     build_native_order_by,
+    joined_order_source,
     build_native_scalar_expr,
     build_native_select_fields,
     build_native_select_fields_with_packs,
@@ -3055,6 +3057,7 @@ def _apply_native_annotate(
 
     refresh_order = self._native_order_explicit and (
         not incoming.keys().isdisjoint(self._native_annotations)
+        or (self._native_has_expr_order and select and bool(self._native_multi_valued_joins))
         or (self._native_has_expr_order and any(type(expr) is Value for expr in incoming.values()))
     )
     merged_annotations: dict[str, AnnotationMeta] = dict(self._native_annotations)
@@ -3107,14 +3110,7 @@ def _apply_native_annotate(
                 )
             ):
                 return _fallback("has_annotations_or_expressions")
-            merged_annotations[alias] = AnnotationMeta(
-                alias=alias,
-                is_agg=existing_ann.is_agg,
-                scalar=existing_ann.scalar,
-                agg=existing_ann.agg,
-                selected=True,
-                uses_joins=existing_ann.uses_joins,
-            )
+            merged_annotations[alias] = replace(existing_ann, selected=True)
             if existing_ann.is_agg:
                 added_has_agg = True
             if existing_ann.scalar is not None and existing_ann.scalar.contains_window:
@@ -3188,6 +3184,7 @@ def _apply_native_annotate(
                     join_key is not None for join_key, _ in scalar_meta.ungrouped_col_refs
                 ),
                 literal=expr if type(expr) is Value else None,
+                order_source=joined_order_source(expr, merged_annotations, expr_joins),
             )
             if is_expr_agg:
                 added_has_agg = True
@@ -4649,6 +4646,7 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
         grouped_columns=grp_col_set,
         selected_fields=self._native_select_keys if self._fields is not None else (),
         selected_columns=_projected_order_columns(self),
+        distinct_on=bool(self._native_distinct_fields),
         filtered_relations=self._native_filtered_relations,
     )
     if reason is not None or order_items is None:
@@ -5085,12 +5083,17 @@ def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
             clone._native_state_mask |= _MASK_JOINS
         clone._native_multi_valued_joins = merged_mv
         clone._native_distinct_fields = tuple(field_names)
-        return clone
-
-    next_plan = plan.with_distinct()
-    next_ops = _push_op(self._native_ops, "distinct", ())
-    clone = _clone_native_queryset(self, next_plan, next_ops)
-    clone._native_distinct_fields = ()
+    else:
+        next_plan = plan.with_distinct()
+        next_ops = _push_op(self._native_ops, "distinct", ())
+        clone = _clone_native_queryset(self, next_plan, next_ops)
+        clone._native_distinct_fields = ()
+    if (
+        _DJANGO_61 and clone._native_has_expr_order and clone._native_multi_valued_joins
+        and bool(field_names) != bool(self._native_distinct_fields)
+        and len(clone._native_annotations) > 1
+    ):
+        return _project_ordering(clone)
     return clone
 
 
@@ -5168,6 +5171,7 @@ def _project_ordering(
         selected_agg_aliases=selected_aliases,
         selected_fields=qs._native_select_keys if qs._fields is not None else (),
         selected_columns=_projected_order_columns(qs),
+        distinct_on=bool(qs._native_distinct_fields),
         filtered_relations=qs._native_filtered_relations,
     )
     if reason is not None or items is None:
