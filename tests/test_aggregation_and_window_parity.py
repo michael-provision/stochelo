@@ -3192,6 +3192,60 @@ def test_project_fields_after_ungrouped_aggregate(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("combined", [False, True])
+def test_async_bulk_lookup_inside_transaction(pg_env, combined):
+    stock, unified, seed = pg_env
+    changed = seed["books"][0].pk
+
+    def rows(alias):
+        qs = AwpBook.objects.using(alias).order_by()
+        if combined:
+            return qs.filter(pk=changed).union(qs.exclude(pk=changed)).order_by("pk")
+        return (
+            qs.annotate(n=Count("reviews"))
+            .annotate(pos=Window(RowNumber(), order_by=F("pages").desc()))
+            .filter(pos__lte=2)
+            .order_by("pk")
+        )
+
+    def snapshot(data):
+        return [(key, obj.title, obj.pages, getattr(obj, "pos", None)) for key, obj in data.items()]
+
+    before = snapshot(rows(stock).in_bulk())
+    with transaction.atomic(using=stock):
+        AwpBook.objects.using(stock).filter(pk=changed).update(pages=999)
+        qs = rows(stock)
+        expected = snapshot(qs.in_bulk())
+        if django.VERSION >= (6, 1):
+            expected_values = qs.values("title", "pages").in_bulk()
+        transaction.set_rollback(True, using=stock)
+    assert before != expected
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                await AwpBook.objects.using(unified).filter(pk=changed).aupdate(pages=999)
+                qs = rows(unified)
+                assert snapshot(await qs.ain_bulk()) == expected
+                assert await qs.ain_bulk([]) == {}
+                if combined:
+                    with pytest.raises(NotSupportedError):
+                        await qs.ain_bulk([changed])
+                else:
+                    assert list(await qs.ain_bulk(iter([changed]))) == [changed]
+                projected = qs.values("title", "pages")
+                if django.VERSION >= (6, 1):
+                    assert await projected.ain_bulk() == expected_values
+                else:
+                    with pytest.raises(TypeError):
+                        await projected.ain_bulk()
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert snapshot(rows(stock).in_bulk()) == before
+
+
 def test_ungrouped_aggregate_row_methods(pg_env):
     stock, unified, _ = pg_env
 

@@ -7592,10 +7592,20 @@ async def patched_ain_bulk_impl(
     self = _prepare_async_queryset(self, "in_bulk")
     plan = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
+    retained = None
     if plan is None or schema is None:
-        return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
+        if _get_active_async_tx(self.db) is None or not (
+            getattr(self, "_native_combinator_plan", None) is not None
+            or _is_compiled_aggregate_projection(self)
+        ):
+            return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
+        retained = self.query
+        schema = get_native_schema(self.model)
+        if schema is None:
+            return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
 
-    if plan.is_sliced():
+    is_sliced = retained.is_sliced if retained is not None else plan.is_sliced()
+    if is_sliced:
         raise TypeError("Cannot use 'limit' or 'offset' with in_bulk().")
     if HAS_FETCH_MODES and id_list is not None and not id_list:
         return {}
@@ -7614,7 +7624,9 @@ async def patched_ain_bulk_impl(
             for constraint in opts.total_unique_constraints
             if len(constraint.fields) == 1
         ]
-        distinct_fields = getattr(self, "_native_distinct_fields", ())
+        distinct_fields = (
+            retained.distinct_fields if retained is not None else getattr(self, "_native_distinct_fields", ())
+        )
         if (
             not opts.get_field(field_name).unique
             and field_name not in unique_fields
@@ -7632,13 +7644,17 @@ async def patched_ain_bulk_impl(
             id_tuple = id_list if type(id_list) is tuple else tuple(id_list)
         else:
             id_tuple = tuple(id_list)
-            if not id_tuple:
+            if not id_tuple and retained is None:
                 return {}
     else:
         id_tuple = None
 
     field_spec = schema.fields_by_lookup_name.get(field_name)
-    deferred = getattr(self, "_native_deferred", (frozenset(), True))
+    deferred = (
+        retained.deferred_loading
+        if retained is not None
+        else getattr(self, "_native_deferred", (frozenset(), True))
+    )
     extra_select_related: str | None = None
     undefer_names: tuple[str, ...] | None = None
     clear_defer = False
@@ -7663,6 +7679,7 @@ async def patched_ain_bulk_impl(
             and is_standard_base_manager(rel_model)
             and can_hydrate_model_natively(rel_schema)
             and not (deferred and deferred[0])
+            and retained is None
             and not plan.has_group_by()
             and (not plan.is_distinct() or plan.has_distinct_on())
         ):
@@ -7689,6 +7706,7 @@ async def patched_ain_bulk_impl(
             if (
                 not getattr(self, "_native_select_related", ())
                 and not (field_spec.is_foreign_key and field_name != field_spec.attname)
+                and retained is None
                 and not plan.has_group_by()
             ):
                 if len(base_specs) + 1 == len(schema.concrete_fields):
@@ -7703,7 +7721,7 @@ async def patched_ain_bulk_impl(
     if not is_model:
         from stochelo.patch import _prepare_in_bulk_projection
 
-        base_qs, get_key, get_obj = _prepare_in_bulk_projection(self, field_name)
+        base_qs, get_key, get_obj = _prepare_in_bulk_projection(self, field_name, retained)
     if extra_select_related is not None:
         base_qs = base_qs.select_related(extra_select_related)
         if getattr(base_qs, "_native_plan", None) is None:

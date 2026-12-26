@@ -8406,10 +8406,12 @@ def _patched_in_bulk(
 
 
 def _prepare_in_bulk_projection(
-    qs: QuerySet, field_name: str,
+    qs: QuerySet, field_name: str, query: sql.Query | None = None,
 ) -> tuple[QuerySet, Callable, Callable]:
     iter_cls = qs._iterable_class
-    selected_fields = qs._native_select_keys
+    selected_fields = qs._native_select_keys if query is None else tuple(
+        query.selected or (*query.extra_select, *query.values_select, *query.annotation_select)
+    )
     qs_vals: QuerySet = qs
 
     def _identity_obj(obj: Any) -> Any:
@@ -8417,10 +8419,8 @@ def _prepare_in_bulk_projection(
 
     get_obj: Any = _identity_obj
     if issubclass(iter_cls, ValuesIterable):
-        values_select = (
-            qs._fields
-            if qs._fields
-            else tuple(k for k in selected_fields if k not in qs._native_annotations)
+        values_select = query.values_select if query is not None else (
+            qs._fields or tuple(k for k in selected_fields if k not in qs._native_annotations)
         )
         if field_name not in values_select:
             qs_vals = qs_vals.values(field_name, *selected_fields)
@@ -8443,7 +8443,7 @@ def _prepare_in_bulk_projection(
                 get_obj = operator.itemgetter(slice(1, None))
         get_key = operator.itemgetter(field_index)
     else:
-        values_select = qs._fields if qs._fields else selected_fields
+        values_select = query.values_select if query is not None else qs._fields or selected_fields
         if values_select == (field_name,):
             get_key = _identity_obj
         else:
