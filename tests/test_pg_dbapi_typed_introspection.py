@@ -535,6 +535,73 @@ def test_pg_executemany_rejects_mixed_missing_parameters(pg_pair, streamed):
             assert cur.fetchone() == (0,)
 
 
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_pg_executemany_returns_each_result(pg_pair, streamed, server_binding):
+    stock, unified, _ = pg_pair
+
+    def write(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["server_side_binding"] = server_binding
+            conn.ensure_connection()
+            with conn.connection.cursor(row_factory=psycopg.rows.dict_row) as cur:
+                cur.execute("CREATE TEMP TABLE batch_returning (v int primary key)")
+                rows = [{"v": 2}, {"v": 2}, {"v": 5}]
+                sql = (
+                    "INSERT INTO batch_returning VALUES (%(v)s) "
+                    "ON CONFLICT DO NOTHING RETURNING v"
+                )
+                assert cur.executemany(sql, iter(rows) if streamed else rows, returning=True) is None
+                result = [(c.rowcount, c.rownumber, c.fetchall()) for c in cur.results()]
+                assert cur.executemany(sql, [{"v": 6}]) is None
+                assert cur.nextset() is None
+                assert cur.description is None
+                assert cur.rowcount == 1
+                cur.execute("SELECT * FROM batch_returning ORDER BY v")
+                return result, cur.fetchall()
+
+    expected = write(stock)
+    assert expected[0] == [(1, 0, [{"v": 2}]), (0, 0, []), (1, 0, [{"v": 5}])]
+    assert write(unified) == expected
+
+
+def test_pg_executemany_preserves_completed_results_after_rollback(pg_pair):
+    for alias in pg_pair[:2]:
+        with closing(connections[alias].copy()) as conn:
+            conn.ensure_connection()
+            with conn.connection.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE batch_unique (v int primary key)")
+                with pytest.raises(psycopg.errors.UniqueViolation):
+                    cur.executemany(
+                        "INSERT INTO batch_unique VALUES (%s) RETURNING v",
+                        [(1,), (2,), (1,)],
+                        returning=True,
+                    )
+                assert [c.fetchall() for c in cur.results()] == [[(1,)], [(2,)]]
+                cur.execute("SELECT * FROM batch_unique")
+                assert cur.fetchall() == []
+
+
+def test_pg_executemany_rolls_back_returning_on_iterator_error(pg_pair):
+    def rows():
+        yield (1,)
+        raise ValueError("iterator failed")
+
+    with closing(connections[pg_pair[1]].copy()) as conn:
+        conn.ensure_connection()
+        with conn.connection.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE batch_iterator (v int)")
+            with pytest.raises(ValueError, match="iterator failed"):
+                cur.executemany(
+                    "INSERT INTO batch_iterator VALUES (%s) RETURNING v",
+                    rows(),
+                    returning=True,
+                )
+            assert cur.fetchall() == [(1,)]
+            cur.execute("SELECT * FROM batch_iterator")
+            assert cur.fetchall() == []
+
+
 def test_pg_parameter_status_follows_transaction_scope(pg_pair):
     stock, unified, _ = pg_pair
 
