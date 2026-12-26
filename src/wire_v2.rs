@@ -17575,6 +17575,11 @@ mod py_wire_v2 {
     impl AsyncPgTxState {
         #[inline]
         fn apply_pg_err(&mut self, e: &postgres::Error) {
+            if is_pg_stale_plan_err(e)
+                && let Some(lease) = self.lease.as_mut()
+            {
+                lease.entry.stmts.clear();
+            }
             apply_pg_error_state(e, &mut self.in_tx, &mut self.tx_aborted, &mut self.broken);
         }
     }

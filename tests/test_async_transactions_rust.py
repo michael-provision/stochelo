@@ -3013,6 +3013,49 @@ def test_aiterator_locks_only_fetched_batches(pg_aliases, sync_parent, buffered,
         assert available() == list("abcd")
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@isolate_apps()
+def test_aatomic_evicts_stale_plan_after_rollback(pg_aliases, nested):
+    alias = pg_aliases["uni"]
+
+    class Result(models.Model):
+        code = models.CharField(max_length=12)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_async_tx_result"
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            row = await Result.objects.using(alias).aget()
+            return row.pk, row.code
+
+    async def recover():
+        async with stochelo.aatomic(using=alias) if nested else nullcontext():
+            with pytest.raises(NotSupportedError) as caught:
+                await read()
+            assert caught.value.__cause__.sqlstate == "0A000"
+            return await read()
+
+    close_async_wire_pools()
+    with _open_psycopg_conn() as conn:
+        conn.autocommit = True
+        conn.execute(
+            "CREATE VIEW stochelo_async_tx_result AS SELECT pg_backend_pid() AS id, 'a'::text AS code"
+        )
+        try:
+            pid, code = asyncio.run(read())
+            assert code == "a"
+            conn.execute("DROP VIEW stochelo_async_tx_result")
+            conn.execute(
+                "CREATE VIEW stochelo_async_tx_result AS SELECT pg_backend_pid() AS id, 'b'::varchar(12) AS code"
+            )
+            assert asyncio.run(recover()) == (pid, "b")
+        finally:
+            conn.execute("DROP VIEW IF EXISTS stochelo_async_tx_result")
+            close_async_wire_pools()
+
+
 def test_aiterator_nowait_fails_on_the_conflicting_batch(pg_aliases):
     alias = pg_aliases["uni"]
     accounts = AsyncTxAccount.objects.using(alias)
