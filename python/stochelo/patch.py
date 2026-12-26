@@ -4164,7 +4164,7 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query
     inner.select_related = False
 
     if not (
-        inner.is_sliced or inner.distinct or isinstance(inner.group_by, tuple)
+        inner.is_sliced or inner.distinct or inner.combinator or isinstance(inner.group_by, tuple)
         or grouped or qualify or referenced_subquery
     ):
         inner.select = ()
@@ -4186,7 +4186,7 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query
         if inner.default_cols and grouped:
             inner.group_by = (inner.model._meta.pk.get_col(inner.get_initial_alias()),)
         inner.default_cols = False
-        if not qualify:
+        if not qualify and not inner.combinator:
             selected = {
                 name for name, expr in inner.annotation_select.items()
                 if expr.get_group_by_cols() or getattr(expr, "set_returning", False)

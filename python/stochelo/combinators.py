@@ -1336,7 +1336,7 @@ def apply_combinator_values(
         or (qs._native_combinator_default_order_error and not _can_extend_combined_ordering(qs))
     ):
         clone = qs._chain()
-        materialize_fn(clone, "has_annotations_or_expressions")
+        materialize_fn(clone, "combined_projection")
         return orig_values(clone, *fields, **expressions)
 
     branches: tuple[QuerySet, ...] = qs._native_combinator_branches
@@ -1344,7 +1344,7 @@ def apply_combinator_values(
     for br in branches:
         if br._fields is not None:
             clone = qs._chain()
-            materialize_fn(clone, "has_annotations_or_expressions")
+            materialize_fn(clone, "combined_projection")
             return orig_values(clone, *fields, **expressions)
         p_br = br.values(*fields)
         if not _supports_combinator_projection(p_br):
@@ -1402,7 +1402,7 @@ def apply_combinator_values_list(
         or len(set(fields)) != len(fields)
     ):
         clone = qs._chain()
-        materialize_fn(clone, "has_annotations_or_expressions")
+        materialize_fn(clone, "combined_projection")
         return orig_values_list(clone, *fields, flat=flat, named=named)
 
     branches: tuple[QuerySet, ...] = qs._native_combinator_branches
@@ -1410,7 +1410,7 @@ def apply_combinator_values_list(
     for br in branches:
         if br._fields is not None:
             clone = qs._chain()
-            materialize_fn(clone, "has_annotations_or_expressions")
+            materialize_fn(clone, "combined_projection")
             return orig_values_list(clone, *fields, flat=flat, named=named)
         p_br = br.values_list(*fields, flat=flat, named=named)
         if not _supports_combinator_projection(p_br):

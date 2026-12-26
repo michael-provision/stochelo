@@ -6244,7 +6244,6 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         bool(_ACTIVE_ASYNC_TX.get())
         and type(qs) is QuerySet
         and type(query) is sql.Query
-        and not query.combinator
         and not query.extra
         and not query.select_for_update
         and not query.distinct_fields
@@ -6253,6 +6252,8 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         )
     ):
         return False
+    if query.combinator:
+        return getattr(query, "_stochelo_fallback_reason", None) == "combined_projection"
     reason = getattr(query, "_stochelo_fallback_reason", None)
     if reason == "masked_subquery_ordering":
         return isinstance(query.group_by, tuple) and bool(query.group_by)
@@ -6290,7 +6291,7 @@ async def _execute_compiled_projection(
         return False, None
     _record_target_wire_execution(target)
     names = qs._native_select_keys
-    if not query.combinator:
+    if not query.combinator or qs._native_combinator_plan is None:
         if compiler.has_extra_select:
             result = [row[:compiler.col_count] for row in result]
         names = tuple(query.selected or (*query.values_select, *query.annotation_select))
