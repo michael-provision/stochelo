@@ -2245,6 +2245,42 @@ def test_pg_result_conversion_never_repeats_writes(pg_pair, threshold):
         _unregister_alias(alias)
 
 
+@pytest.mark.parametrize(
+    "server_binding, threshold, params",
+    [
+        (False, None, (1,)),
+        (False, 0, ()),
+        (True, None, ()),
+        (True, 0, None),
+        (True, 2, {}),
+        (True, 2, None),
+    ],
+)
+def test_pg_cursor_view_includes_only_active_portals(pg_pair, server_binding, threshold, params):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                server_side_binding=server_binding,
+                prepare_threshold=threshold,
+            )
+            conn.ensure_connection()
+            with conn.connection.cursor(name="visible", withhold=True) as held:
+                held.execute("SELECT 1")
+                with conn.connection.cursor() as cur:
+                    condition = "%s" if params else "1"
+                    query = (
+                        "SELECT name FROM pg_catalog.PG_CURSORS "
+                        f"WHERE {condition}::int = 1 ORDER BY name"
+                    )
+                    return [cur.execute(query, params).fetchall() for _ in range(4)]
+
+    expected = read(stock)
+    assert all(("visible",) in names for names in expected)
+    assert read(unified) == expected
+
+
 def test_pg_cursor_binds_and_loads_values_like_stock(pg_pair):
     stock_alias, unified_alias, _ = pg_pair
     queries = [
