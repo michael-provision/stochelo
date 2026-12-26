@@ -2408,7 +2408,15 @@ fn push_group_by_with_order_cols(
         OrderTarget::Col(col) => Some(col),
         _ => None,
     });
-    for cref in projected_cols.chain(ordered_cols) {
+    let mut aggregate_cols = Vec::new();
+    for term in order_by {
+        if let OrderTarget::Expr(expr) = &term.target
+            && expr.contains_agg()
+        {
+            expr.collect_ungrouped_col_refs(&mut aggregate_cols);
+        }
+    }
+    for cref in projected_cols.chain(ordered_cols).chain(&aggregate_cols) {
         if !emitted_cols.contains(&cref) {
             if emitted_count > 0 {
                 out.push_str(", ");
@@ -2785,22 +2793,13 @@ fn compile_select_internal(
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
 
-    let extra_distinct_items = if distinct && distinct_on.is_empty() && !order_by.is_empty() {
-        collect_distinct_extra_select(select_items, order_by)
-    } else {
-        Vec::new()
-    };
-    let combined_owned: Vec<SelectItem>;
-    let effective_select_items: &[SelectItem] = if extra_distinct_items.is_empty() {
-        select_items
-    } else {
-        combined_owned = select_items
-            .iter()
-            .cloned()
-            .chain(extra_distinct_items)
-            .collect();
-        &combined_owned
-    };
+    let projection = ordered_projection(
+        select_items,
+        group_by,
+        order_by,
+        distinct && distinct_on.is_empty(),
+    );
+    let effective_select_items = projection.as_ref();
 
     if !distinct_on.is_empty() && dialect == Dialect::Postgres {
         sql.push_str("SELECT DISTINCT ON (");
@@ -7152,16 +7151,18 @@ mod tests {
             assert!(sel.sql.contains(
                 "LEFT OUTER JOIN \"books\" AS \"j1\" ON (\"items\".\"id\" = \"j1\".\"author_id\" AND (\"j1\".\"year\" >= %s))"
             ));
-            // SELECT (10) -> JOIN ON (2024) -> WHERE ("featured") -> GROUP BY (99) -> HAVING (2) -> ORDER BY (77)
+            assert!(sel.sql.contains(", 1, 3 HAVING "));
+            assert!(sel.sql.ends_with("ORDER BY 3 DESC"));
+            assert_eq!(sel.sql.matches("%s").count(), sel.params.len());
             assert_eq!(
                 sel.params,
                 vec![
                     SqlParam::Int(10),
+                    SqlParam::Int(77),
                     SqlParam::Int(2024),
                     SqlParam::Str("featured".to_string()),
                     SqlParam::Int(99),
                     SqlParam::Int(2),
-                    SqlParam::Int(77),
                 ]
             );
         }
