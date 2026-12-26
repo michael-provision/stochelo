@@ -1034,9 +1034,9 @@ class _BulkCreatePlan(NamedTuple):
 
 
 def prepare_bulk_create_groups(
-    objs: list[Any], schema: ModelNativeSchema, db_alias: str
+    objs: list[Any], schema: ModelNativeSchema
 ) -> tuple[list[Any], list[Any]]:
-    prepare_related_fields_for_bulk(objs, schema, "bulk_create", db_alias)
+    prepare_related_fields_for_bulk(objs, schema, "bulk_create")
     if schema.auto_now_or_add_fields:
         apply_bulk_auto_now_fields(objs, schema.auto_now_or_add_fields)
     with_pk: list[Any] = []
@@ -1897,7 +1897,6 @@ def native_bulk_update(
         objs_list,
         schema,
         "bulk_update",
-        db_alias,
         field_specs=field_specs,
         field_objs=field_objs,
     )
@@ -2055,7 +2054,7 @@ def native_bulk_create_with_conflicts(
         if type(obj) is not model_cls:
             return _fallback("unsupported_filter_or_value")
 
-    objs_with_pk, objs_without_pk = prepare_bulk_create_groups(objs_list, schema, db_alias)
+    objs_with_pk, objs_without_pk = prepare_bulk_create_groups(objs_list, schema)
 
     if objs_without_pk and not schema.insert_columns_without_pk and not schema.generated_fields:
         return _fallback("unsupported_write_option")

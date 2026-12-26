@@ -2735,6 +2735,41 @@ def test_projected_get_or_create_inside_transaction(pg_env):
     assert not publishers(stock).filter(name="Pending").exists()
 
 
+@pytest.mark.parametrize("mode", ["sqlite", "postgres", "async"])
+def test_bulk_write_preserves_assigned_relations(request, monkeypatch, mode):
+    from django.db import router
+
+    stock, unified, data = request.getfixturevalue("sqlite_env" if mode == "sqlite" else "pg_env")
+    first, second = data["books"][:2]
+    monkeypatch.setattr(router, "routers", [])
+    rows = AwpReview.objects.using(unified)
+    saved = AwpReview.objects.using(stock).filter(pk=92)
+    original = AwpReview(pk=92, book=first, score=6.25)
+    replacement = AwpReview(pk=92, book=second, score=8.5)
+    assert original._state.db == replacement._state.db == stock
+
+    async def write():
+        async with stochelo.aatomic(using=unified):
+            await rows.abulk_create([original])
+            assert (await rows.aget(pk=92)).book_id == first.pk
+            assert await rows.abulk_update([replacement], ["book"]) == 1
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            if mode == "async":
+                asyncio.run(write())
+            else:
+                rows.bulk_create([original])
+                assert saved.get().book_id == first.pk
+                assert rows.bulk_update([replacement], ["book"]) == 1
+        assert original._state.db == unified
+        assert replacement._state.db == stock
+        assert replacement.book is second
+        assert saved.values_list("book_id", "score").get() == (second.pk, 6.25)
+    finally:
+        saved.delete()
+
+
 def test_projected_update_or_create_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
