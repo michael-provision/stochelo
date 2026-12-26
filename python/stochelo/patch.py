@@ -2845,6 +2845,8 @@ def _filter_or_exclude_inplace_materialized(
             self._native_state_mask |= _MASK_STICKY_MV
         if having_filter is not None:
             _with_correlated_groups(self, plan)
+        if did_split_mv and ann_changed and self._native_distinct_fields:
+            _refresh_distinct_annotations(self)
         if did_split_mv and self._native_order_explicit and (ann_changed or self._fields is not None):
             _project_ordering(self)
         return
@@ -3410,6 +3412,10 @@ def _apply_native_annotate(
     new_ann_raw_sqls = get_raw_sqls_since(raw_sql_seq_before)
     if new_ann_raw_sqls:
         clone._native_raw_sqls = self._native_raw_sqls + new_ann_raw_sqls
+    if clone._native_distinct_fields and not incoming.keys().isdisjoint(clone._native_distinct_fields):
+        _refresh_distinct_annotations(clone)
+        if clone._native_plan is None:
+            return clone
     if refresh_order:
         clone = _project_ordering(clone)
         if clone._native_plan is None:
@@ -5030,6 +5036,19 @@ def _patched_select_for_update(
     clone._for_write = True
     clone._native_for_update = (nowait, skip_locked, of_tuple, no_key)
     return clone
+
+
+def _refresh_distinct_annotations(qs: QuerySet) -> None:
+    targets, _, reason = build_native_distinct_fields(
+        qs._native_schema,
+        qs._native_distinct_fields,
+        filtered_relations=qs._native_filtered_relations,
+        annotations=qs._native_annotations,
+    )
+    if reason is not None or targets is None:
+        _materialize_django_query(qs, "distinct_on_fields")
+    else:
+        qs._native_plan = qs._native_plan.with_distinct_on_targets(targets)
 
 
 def _patched_distinct(self: QuerySet, *field_names) -> QuerySet:
