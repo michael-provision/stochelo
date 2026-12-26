@@ -304,7 +304,12 @@ def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | N
 def _supports_combinator_projection(qs: QuerySet) -> bool:
     plan = getattr(qs, "_native_plan", None)
     if plan is None:
-        return False
+        return (
+            getattr(qs, "_native_combinator_plan", None) is not None
+            and qs._native_combinator_visible_cols is None
+            and not qs._native_combinator_default_order_error
+            and not qs._native_tuple_packs
+        )
     packs = qs._native_tuple_packs
     if not packs:
         return True
@@ -1211,6 +1216,9 @@ def _reapply_combinator_ordering(
             break
         terms.append((idx, desc))
     if needs_extra:
+        if _projects_nested_combination(projected_qs):
+            projected_qs._native_combinator_default_order_error = True
+            return projected_qs
         primary = projected_qs._native_combinator_branches[0]
         if projected_qs._native_order_explicit and any(
             raw in primary._native_annotations for raw, _ in parsed
@@ -1226,9 +1234,18 @@ def _reapply_combinator_ordering(
     return clone_combinator_queryset(projected_qs, next_plan, projected_qs._native_combinator_ops)
 
 
+def _projects_nested_combination(qs: QuerySet) -> bool:
+    return qs._fields is not None and any(
+        branch._native_combinator_plan is not None and branch._fields is None
+        for branch in qs._native_combinator_branches
+    )
+
+
 def _can_extend_combined_ordering(qs: QuerySet) -> bool:
     if not qs._native_combinator_default_order_error:
         return False
+    if _projects_nested_combination(qs):
+        return True
     primary = qs._native_combinator_branches[0]
     if primary._fields is None and primary._native_deferred[0]:
         return True
@@ -1260,7 +1277,7 @@ def apply_combinator_values(
     branches: tuple[QuerySet, ...] = qs._native_combinator_branches
     projected: list[QuerySet] = []
     for br in branches:
-        if getattr(br, "_native_combinator_plan", None) is not None or br._fields is not None:
+        if br._fields is not None:
             clone = qs._chain()
             materialize_fn(clone, "has_annotations_or_expressions")
             return orig_values(clone, *fields, **expressions)
@@ -1319,7 +1336,7 @@ def apply_combinator_values_list(
     branches: tuple[QuerySet, ...] = qs._native_combinator_branches
     projected: list[QuerySet] = []
     for br in branches:
-        if getattr(br, "_native_combinator_plan", None) is not None or br._fields is not None:
+        if br._fields is not None:
             clone = qs._chain()
             materialize_fn(clone, "has_annotations_or_expressions")
             return orig_values_list(clone, *fields, flat=flat, named=named)
@@ -1701,6 +1718,13 @@ def _clear_count_branch_ordering(qs: QuerySet, plan: NativeCombinatorPlan) -> bo
 
 
 def _needs_django_combined_count(qs: QuerySet, plan: NativeCombinatorPlan) -> bool:
+    if (
+        _DJANGO_61
+        and _projects_nested_combination(qs)
+        and _can_extend_combined_ordering(qs)
+        and not _clear_count_branch_ordering(qs, plan)
+    ):
+        return True
     return plan.is_sliced() and (
         _can_extend_combined_ordering(qs)
         or (not _DJANGO_61 and qs._fields is None and plan.is_ordered())
@@ -1782,6 +1806,8 @@ def _union_exists_projection(
 def _combinator_exists_plan(
     qs: QuerySet, plan: NativeCombinatorPlan
 ) -> NativeCombinatorPlan | None:
+    if _projects_nested_combination(qs):
+        return None
     if qs._native_combinator_op == "union" or qs._fields is None:
         return plan
     branches = qs._native_combinator_branches

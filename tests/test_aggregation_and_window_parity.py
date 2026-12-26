@@ -1125,6 +1125,36 @@ def test_aggregation_and_window_parity_sqlite(sqlite_env):
             assert snap.fallback_executions == 0
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_project_nested_set_operations(pg_env, operation):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        first = books.filter(pages__lt=400).union(books.filter(pages__gt=400))
+        last = books.filter(pages__gte=350)
+        nested = getattr(first, operation)(last)
+        return (
+            nested.order_by("pk").values("title", "pk"),
+            nested.values_list("pk", flat=True).order_by("-pk"),
+            nested.order_by("publisher__name", "pk").values_list("publisher__name", "pk"),
+            getattr(last, operation)(first).order_by("pk")[:2].values_list("pk", named=True),
+        )
+
+    expected = [(q.count(), q.exists(), list(q)) for q in queries(stock)]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for rows, (count, exists, result) in zip(queries(unified), expected, strict=True):
+                assert await rows.acount() == count
+                assert await rows.aexists() == exists
+                assert await stochelo.alist(rows) == result
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [(q.count(), q.exists(), list(q)) for q in queries(unified)] == expected
+        asyncio.run(verify())
+
+
 @pytest.mark.skipif(AnyValue is None, reason="AnyValue requires Django 6.0+")
 def test_unsupported_any_value_respects_postgres_query_shape(pg_env, monkeypatch):
     stock, unified, _ = pg_env
