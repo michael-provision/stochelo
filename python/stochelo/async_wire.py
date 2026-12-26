@@ -10026,14 +10026,24 @@ async def _execute_upsert(
 
 
 @asynccontextmanager
-async def _upsert_savepoint(target: _AsyncExecTarget) -> AsyncIterator[None]:
+async def _upsert_savepoint(
+    target: _AsyncExecTarget, *, wrap_pool: bool
+) -> AsyncIterator[_AsyncExecTarget]:
+    if wrap_pool and target.kind == "pool":
+        alias = target.conn.alias
+        async with aatomic(using=alias):
+            active, reason = await _resolve_async_pg_target_for_db(alias)
+            if active is None:
+                raise _UpsertFallback(reason or "guard_rejected")
+            yield active
+        return
     if not target.in_transaction:
-        yield
+        yield target
         return
     sid = f"stochelo_upsert_sp_{next(_UPSERT_SP_COUNTER)}"
     await _target_savepoint(target, sid)
     try:
-        yield
+        yield target
         await _target_release_savepoint(target, sid)
     except BaseException:
         state = target.tx_state if target.tx_state is not None else target.conn
@@ -10054,21 +10064,15 @@ async def _insert_for_upsert(
     resolved: dict[str, Any],
     qs: QuerySet,
 ) -> tuple[Any, bool]:
-    wrapped_pool = target.kind == "pool" and target.obs.has_wrappers
-    scope = aatomic(using=db_alias) if wrapped_pool else _upsert_savepoint(target)
-    async with scope:
-        if wrapped_pool:
-            target, reason = await _resolve_async_pg_target_for_db(db_alias)
-            if target is None:
-                raise _UpsertFallback(reason or "guard_rejected")
+    async with _upsert_savepoint(target, wrap_pool=target.obs.has_wrappers) as active:
         ok, instance, reason = await _async_create_on_target(
-            target, db_alias, schema, resolved, upsert=True
+            active, db_alias, schema, resolved, upsert=True
         )
         if not ok:
             raise _UpsertFallback(reason or "async_wire_exec_fallback")
     if HAS_FETCH_MODES and instance is not None:
         instance._state.fetch_mode = getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE)
-    _record_target_wire_execution(target)
+    _record_target_wire_execution(active)
     return instance, True
 
 
@@ -10598,7 +10602,11 @@ async def patched_aupdate_or_create_impl(
         _apply_known_related_objects(self, rows)
         return rows[0]
 
-    async def _save_locked_object(obj: models.Model, updates: Iterable[tuple[str, Any]]) -> models.Model:
+    has_auto_now = any(spec.auto_now for spec in write_meta.extra_uoc_specs)
+
+    async def _save_locked_object(
+        target: _AsyncExecTarget, obj: models.Model, updates: Iterable[tuple[str, Any]]
+    ) -> models.Model:
         for name, value in updates:
             setattr(obj, name, value)
         fields = None
@@ -10611,21 +10619,21 @@ async def patched_aupdate_or_create_impl(
         )
         return obj
 
-    async def _run_locked_update() -> Any | None:
+    async def _run_locked_update(target: _AsyncExecTarget) -> Any | None:
         if query is not None:
             rows = await _fetch_compiled_upsert_rows(self, target, query)
             if len(rows) > 1:
                 _raise_multiple_objects(cls, len(rows))
             if not rows:
                 return None
-            return await _save_locked_object(rows[0], resolve_callables(update_defaults))
+            return await _save_locked_object(target, rows[0], resolve_callables(update_defaults))
 
         probe_rows = None
         prepared = None
-        if not full_save and not has_update_callables and blocked_field is None:
+        if not has_auto_now and not full_save and not has_update_callables and blocked_field is None:
             prepared = _prepare_async_uoc_update(schema, write_meta, update_defaults, target, preserved)
         if prepared is None or not prepared[0]:
-            if _can_delegate_upsert(target):
+            if not has_auto_now and _can_delegate_upsert(target):
                 raise _UpsertFallback("async_wire_exec_fallback")
             probe_rows = await _target_exec_models(
                 target, sql_sel_fu, sel_params, cls, db_alias, attnames, coercions_b, use_inline
@@ -10638,7 +10646,7 @@ async def patched_aupdate_or_create_impl(
                 return None
             if full_save or not schema.forward_fks_by_name.keys().isdisjoint(update_defaults):
                 return await _save_locked_object(
-                    _locked_object(probe_rows), resolve_callables(update_defaults)
+                    target, _locked_object(probe_rows), resolve_callables(update_defaults)
                 )
             resolved_upd = (
                 dict(resolve_callables(update_defaults)) if has_update_callables else update_defaults
@@ -10647,7 +10655,7 @@ async def patched_aupdate_or_create_impl(
                 apply_fetch_mode_to_models(probe_rows, self._fetch_mode)
                 getattr(probe_rows[0], blocked_field)
             if any(_is_save_expression(value) for value in resolved_upd.values()):
-                return await _save_locked_object(_locked_object(probe_rows), resolved_upd.items())
+                return await _save_locked_object(target, _locked_object(probe_rows), resolved_upd.items())
             prepared = _prepare_async_uoc_update(
                 schema, write_meta, resolved_upd, target, preserved, prepare_value=target.prepare_field_value
             )
@@ -10698,8 +10706,8 @@ async def patched_aupdate_or_create_impl(
 
     async def _update_or_create() -> tuple[Any, bool]:
         if not lookup_is_empty:
-            async with _upsert_savepoint(target):
-                updated_obj = await _run_locked_update()
+            async with _upsert_savepoint(target, wrap_pool=has_auto_now) as active:
+                updated_obj = await _run_locked_update(active)
             if updated_obj is not None:
                 return updated_obj, False
 
@@ -10713,8 +10721,8 @@ async def patched_aupdate_or_create_impl(
             if lookup_is_empty:
                 raise
             try:
-                async with _upsert_savepoint(target):
-                    updated_obj = await _run_locked_update()
+                async with _upsert_savepoint(target, wrap_pool=has_auto_now) as active:
+                    updated_obj = await _run_locked_update(active)
             except _UpsertFallback:
                 updated_obj = None
             if updated_obj is not None:

@@ -830,6 +830,48 @@ def test_pg_upsert_returns_correct_keys_for_mixed_objects(pg_unified_alias, use_
     assert all(obj._state.db == alias and not obj._state.adding for obj in objects)
 
 
+@pytest.mark.parametrize("mode", ["pool", "transaction", "session"])
+def test_async_upsert_reads_auto_now_under_row_lock(pg_unified_alias, pg_standard_alias, monkeypatch, mode):
+    from datetime import timedelta
+    from django.utils import timezone
+
+    alias, _ = pg_unified_alias
+    rows = W15StandaloneItem.objects.using(alias)
+    item = rows.create(code=f"locked-clock-{mode}", name="original")
+    before = item.updated_at - timedelta(seconds=1)
+    after = item.updated_at + timedelta(seconds=1)
+    peer = connections[pg_standard_alias]
+    peer.ensure_connection()
+
+    def clock():
+        with peer.connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id FROM stochelo_w15_standalone WHERE id = %s FOR UPDATE SKIP LOCKED",
+                [item.pk],
+            )
+            return after if cursor.fetchone() is None else before
+
+    async def update():
+        return await W15StandaloneItem.objects.using(alias).aupdate_or_create(
+            pk=item.pk, defaults={"score": 8}
+        )
+
+    async def in_transaction():
+        async with stochelo.aatomic(using=alias):
+            return await update()
+
+    monkeypatch.setattr(timezone, "now", clock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if mode == "session":
+            with transaction.atomic(using=alias):
+                updated, created = async_to_sync(update)()
+        else:
+            updated, created = asyncio.run(in_transaction() if mode == "transaction" else update())
+    assert not created
+    assert updated.updated_at == after
+    assert rows.values_list("score", "updated_at").get(pk=item.pk) == (8, after)
+
+
 def test_empty_async_bulk_update_validates_pending_values(pg_unified_alias):
     alias, _ = pg_unified_alias
     item = W15StandaloneItem(pk=1, score="invalid")
