@@ -1257,6 +1257,38 @@ def test_async_delete_set_null(pg_aliases, backend, instance):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("instance", [False, True])
+def test_async_delete_reuses_sync_transaction(pg_aliases, instance):
+    alias = pg_aliases["uni"]
+    categories = AsyncTxCategory.objects.using(alias)
+    accounts = AsyncTxAccount.objects.using(alias)
+    parent = categories.create(slug="parent", title="before")
+    keep = categories.create(slug="other", title="before")
+    accounts.create(code="child", category=parent, created_at=_base_dt())
+    accounts.create(code="kept", category=keep, created_at=_base_dt())
+
+    async def remove():
+        selected = categories.alias(label=F("title")).filter(label="pending")
+        if instance:
+            obj = await selected.aget()
+            result = await obj.adelete(using=alias)
+            assert obj.pk is None
+        else:
+            result = await selected.adelete()
+        assert result == (1, {AsyncTxCategory._meta.label: 1})
+        assert (await accounts.aget(code="child")).category_id is None
+        assert (await accounts.aget(code="kept")).category_id == keep.pk
+
+    with transaction.atomic(using=alias):
+        categories.filter(pk=parent.pk).update(title="pending")
+        asyncio.run(remove())
+        assert not categories.filter(pk=parent.pk).exists()
+        transaction.set_rollback(True, using=alias)
+    assert categories.get(pk=parent.pk).title == "before"
+    assert accounts.get(code="child").category_id == parent.pk
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 def test_async_delete_set_null_rollback(pg_aliases):
     alias = pg_aliases["uni"]
     categories = AsyncTxCategory.objects.using(alias)
