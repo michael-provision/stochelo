@@ -997,6 +997,24 @@ def test_refresh_keeps_generator_fields_on_fallback(pg_aliases, model, use_async
     assert obj.name == "stored"
 
 
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_inherited_save_preserves_update_fields_iterator(request, aliases, use_async):
+    stock, unified = request.getfixturevalue(aliases)
+    venue = W14Venue.objects.using(stock).create(name="Cafe", city="Paris", capacity=100)
+    venue.name = "Hall"
+    venue.city = "unselected"
+    venue.capacity = F("capacity") + 15
+    fields = iter(["name", "capacity"])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if use_async:
+            asyncio.run(venue.asave(using=unified, update_fields=fields))
+        else:
+            venue.save(using=unified, update_fields=fields)
+    saved = W14Venue.objects.using(stock).get(pk=venue.pk)
+    assert (saved.name, saved.city, saved.capacity) == ("Hall", "Paris", 115)
+
+
 def test_async_inherited_values_lock_only_selected_table(pg_aliases):
     import psycopg
 
