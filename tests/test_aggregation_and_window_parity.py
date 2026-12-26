@@ -1140,6 +1140,84 @@ def test_project_sliced_set_operation(pg_env, operation):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("instance", [False, True])
+def test_nested_cascade_inside_transaction(pg_env, instance):
+    stock, unified, seed = pg_env
+    pk = seed["publishers"][0].pk
+
+    def remaining(alias):
+        return [
+            model.objects.using(alias).order_by("pk").values_list("pk", flat=True)
+            for model in (AwpPublisher, AwpBook, AwpReview)
+        ]
+
+    before = [list(qs) for qs in remaining(stock)]
+    with transaction.atomic(using=stock):
+        expected = AwpPublisher.objects.using(stock).filter(pk=pk).delete()
+        after = [list(qs) for qs in remaining(stock)]
+        transaction.set_rollback(True, using=stock)
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                rows = AwpPublisher.objects.using(unified).filter(pk=pk)
+                if instance:
+                    publisher = await rows.aget()
+                    assert await publisher.adelete(using=unified) == expected
+                    assert publisher.pk is None
+                else:
+                    assert await rows.filter(books__isnull=False).adelete() == expected
+                assert [await stochelo.alist(qs) for qs in remaining(unified)] == after
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert [list(qs) for qs in remaining(stock)] == before
+
+
+def test_nested_cascade_rolls_back_partial_delete(pg_env):
+    stock, unified, _ = pg_env
+    before = list(AwpReview.objects.using(stock).order_by("pk").values_list("pk", flat=True))
+
+    def block_parent(execute, sql, params, many, context):
+        if sql.startswith('DELETE FROM "stochelo_awp_book"'):
+            raise ValueError("blocked book delete")
+        return execute(sql, params, many, context)
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            async with stochelo.aatomic(using=unified):
+                with connections[unified].execute_wrapper(block_parent):
+                    with pytest.raises(ValueError, match="blocked book delete"):
+                        await AwpPublisher.objects.using(unified).adelete()
+                with pytest.raises(transaction.TransactionManagementError):
+                    await AwpReview.objects.using(unified).acount()
+            reviews = AwpReview.objects.using(unified).order_by("pk").values_list("pk", flat=True)
+            assert await stochelo.alist(reviews) == before
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+def test_nested_cascade_respects_descendant_delete_signals(pg_env):
+    _, unified, _ = pg_env
+
+    def listener(**kwargs):
+        pytest.fail("unexpected delete")
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            with pytest.raises(NotSupportedError):
+                await AwpPublisher.objects.using(unified).adelete()
+
+    models.signals.pre_delete.connect(listener, sender=AwpReview)
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            asyncio.run(verify())
+    finally:
+        models.signals.pre_delete.disconnect(listener, sender=AwpReview)
+
+
 def test_aggregation_and_window_parity_sqlite(sqlite_env):
     stock_alias, uni_alias, _ = sqlite_env
     for native_alias in (stock_alias, uni_alias):

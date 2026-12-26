@@ -124,10 +124,11 @@ from stochelo.bridge import (
     validate_update_fields,
 )
 from stochelo.cascade import (
-    CascadeEdge,
+    CascadeGraphPlan,
     _field_is_supported_scalar,
     _model_has_delete_signals,
     _prep_pk_param,
+    _topological_delete_order,
     build_cascade_graph,
     compile_instance_delete,
     compile_joined_delete,
@@ -8352,69 +8353,105 @@ async def _exec_atomic_write_batch(
     return results
 
 
-def _resolve_async_delete_edges(
+def _resolve_async_delete_graph(
     schema: ModelNativeSchema, alias: str
-) -> tuple[CascadeEdge, ...] | None:
+) -> CascadeGraphPlan | None:
     active = _get_active_async_tx(alias)
     if active is None and not schema.model._meta.many_to_many:
         return None
-    if _model_has_delete_signals(schema.model) or not can_hydrate_model_natively(schema):
-        return None
     graph, _ = build_cascade_graph(schema)
-    if graph is None:
+    if graph is None or graph.cycle_models or not graph.edges_by_parent[schema.model]:
         return None
-    edges = graph.edges_by_parent[schema.model]
-    for edge in edges:
-        if (
-            edge.parent_target_spec is not schema.pk_spec
-            or type(edge.field) not in (models.ForeignKey, models.OneToOneField)
-        ):
+    for model, edges in graph.edges_by_parent.items():
+        parent = graph.schemas_by_model[model]
+        if _model_has_delete_signals(model) or (edges and not can_hydrate_model_natively(parent)):
             return None
-        if active is not None and edge.action == "set_null":
-            continue
-        if (
-            edge.action != "cascade"
-            or (active is None and not edge.child_model._meta.auto_created)
-            or edge.child_model not in graph.fast_deletable_leaves
-            or _model_has_delete_signals(edge.child_model)
-        ):
-            return None
-    return tuple(sorted(edges, key=lambda edge: edge.action == "set_null")) or None
+        for edge in edges:
+            if (
+                edge.parent_target_spec is not parent.pk_spec
+                or type(edge.field) not in (models.ForeignKey, models.OneToOneField)
+            ):
+                return None
+            if active is not None and edge.action == "set_null":
+                continue
+            if edge.action != "cascade":
+                return None
+            if active is None and (
+                not edge.child_model._meta.auto_created
+                or edge.child_model not in graph.fast_deletable_leaves
+            ):
+                return None
+    return graph
 
 
 async def _execute_async_related_delete(
     target: _AsyncExecTarget,
     schema: ModelNativeSchema,
-    edges: tuple[CascadeEdge, ...],
+    graph: CascadeGraphPlan,
     params: tuple[Any, ...],
     *,
     instance_sql: str | None = None,
 ) -> tuple[int, dict[str, int]] | None:
-    qn = target.conn.ops.quote_name
+    conn = target.conn
+    qn = conn.ops.quote_name
+    dependencies = {
+        model: {
+            edge.child_model for edge in edges
+            if edge.action == "cascade" and edge.child_model not in graph.fast_deletable_leaves
+        }
+        for model, edges in graph.edges_by_parent.items() if edges
+    }
+    order = _topological_delete_order(list(dependencies), dependencies)
+    keys: dict[type[models.Model], list[Any]] = {model: [] for model in order}
+    chunks_by_model: dict[type[models.Model], list[tuple[Any, ...]]] = {}
     chunk_size = 5000
-    chunks = [params[i : i + chunk_size] for i in range(0, len(params), chunk_size)]
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
     labels: list[str | None] = []
-    for edge in edges:
-        table = qn(edge.child_schema.table)
-        column = qn(edge.fk_col)
-        if edge.action == "set_null":
-            command = f"UPDATE {table} SET {column} = NULL"
-            label = None
+    updates = []
+    for model in reversed(order):
+        if model is schema.model:
+            values = params
         else:
-            command = f"DELETE FROM {table}"
-            label = edge.child_model._meta.label
-        for chunk in chunks:
+            pk = graph.schemas_by_model[model].pk_spec
+            values = _resolve_wire_params(
+                tuple(_prep_pk_param(pk, key, conn) for key in dict.fromkeys(keys[model])), conn
+            )
+            if values is None:
+                return None
+        chunks = [values[i : i + chunk_size] for i in range(0, len(values), chunk_size)]
+        chunks_by_model[model] = chunks
+        for edge in graph.edges_by_parent[model]:
+            table = qn(edge.child_schema.table)
+            column = qn(edge.fk_col)
+            for chunk in chunks:
+                placeholders = ", ".join(["%s"] * len(chunk))
+                where = f"WHERE {column} IN ({placeholders})"
+                if edge.action == "set_null":
+                    updates.append((f"UPDATE {table} SET {column} = NULL {where}", chunk, None))
+                elif edge.child_model in graph.fast_deletable_leaves:
+                    statements.append((f"DELETE FROM {table} {where}", chunk, None))
+                    labels.append(edge.child_model._meta.label)
+                else:
+                    sql = f"SELECT {qn(edge.child_schema.pk_column)} FROM {table} {where}"
+                    rows = await _target_exec_values_list(
+                        target, sql, chunk, bytes([_PG_CURSOR_COLUMN]), flat=True
+                    )
+                    if rows is None:
+                        return None
+                    keys[edge.child_model].extend(rows)
+
+    statements.extend(updates)
+    labels.extend([None] * len(updates))
+    for model in order:
+        parent = graph.schemas_by_model[model]
+        for chunk in chunks_by_model[model]:
             placeholders = ", ".join(["%s"] * len(chunk))
-            statements.append((f"{command} WHERE {column} IN ({placeholders})", chunk, None))
-            labels.append(label)
-    for chunk in chunks:
-        placeholders = ", ".join(["%s"] * len(chunk))
-        sql = instance_sql or (
-            f"DELETE FROM {qn(schema.table)} WHERE {qn(schema.pk_column)} IN ({placeholders})"
-        )
-        statements.append((sql, chunk, None))
-        labels.append(schema.model._meta.label)
+            if instance_sql and model is schema.model:
+                sql = instance_sql
+            else:
+                sql = f"DELETE FROM {qn(parent.table)} WHERE {qn(parent.pk_column)} IN ({placeholders})"
+            statements.append((sql, chunk, None))
+            labels.append(model._meta.label)
     results = await _exec_atomic_write_batch(target, statements)
     if results is None:
         return None
@@ -8467,10 +8504,10 @@ async def patched_adelete_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_delete_plan")
         return await orig_adelete(self)
     ok_del, del_reason = can_native_delete(schema)
-    delete_edges = None
+    delete_graph = None
     if not ok_del:
-        delete_edges = _resolve_async_delete_edges(schema, db_alias)
-        if not delete_edges:
+        delete_graph = _resolve_async_delete_graph(schema, db_alias)
+        if not delete_graph:
             _ASYNC_WIRE_TELEMETRY.record_fallback(del_reason or "has_cascade_or_private_relations")
             return await orig_adelete(self)
 
@@ -8486,7 +8523,7 @@ async def patched_adelete_impl(
     if function_flags and await _validate_async_function_features(function_flags, target):
         plan = plan.with_pg_legacy_uuid4()
 
-    if delete_edges:
+    if delete_graph:
         if self._native_deferred[0]:
             del_qs.query.get_select_mask()
         if annotated or self._prefetch_related_lookups:
@@ -8544,7 +8581,7 @@ async def patched_adelete_impl(
         if resolved_del_pks is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
             return await orig_adelete(self)
-        result = await _execute_async_related_delete(target, schema, delete_edges, resolved_del_pks)
+        result = await _execute_async_related_delete(target, schema, delete_graph, resolved_del_pks)
         if result is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
             return await orig_adelete(self)
@@ -10744,10 +10781,10 @@ async def patched_model_adelete_impl(
 
     db_alias = using or router.db_for_write(model, instance=self)
     ok_del, del_reason = can_native_delete(schema)
-    delete_edges = None
+    delete_graph = None
     if not ok_del:
-        delete_edges = _resolve_async_delete_edges(schema, db_alias)
-        if not delete_edges:
+        delete_graph = _resolve_async_delete_graph(schema, db_alias)
+        if not delete_graph:
             return await _fb(del_reason or "has_cascade_or_private_relations")
 
     target, reason = await _resolve_async_pg_target_for_db(db_alias)
@@ -10765,9 +10802,9 @@ async def patched_model_adelete_impl(
     if resolved_params is None:
         return await _fb("non_primitive_or_converter")
 
-    if delete_edges:
+    if delete_graph:
         result = await _execute_async_related_delete(
-            target, schema, delete_edges, resolved_params, instance_sql=sql_str
+            target, schema, delete_graph, resolved_params, instance_sql=sql_str
         )
         if result is None:
             return await _fb("async_wire_exec_fallback")
