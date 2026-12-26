@@ -136,8 +136,19 @@ def _field_is_supported_scalar(spec: FieldSpec) -> bool:
     )
 
 
+def _is_supported_delete_key(spec: FieldSpec) -> bool:
+    return (
+        _field_is_supported_scalar(spec)
+        or (spec.is_boolean and spec.fast_type_tag == 3)
+        or spec.is_fast_float
+        or spec.is_binary
+        or spec.is_duration
+        or spec.is_ip
+    )
+
+
 def _pk_is_supported_scalar(schema: ModelNativeSchema) -> bool:
-    return not schema.is_composite_pk and _field_is_supported_scalar(schema.pk_spec)
+    return not schema.is_composite_pk and _is_supported_delete_key(schema.pk_spec)
 
 
 def _convert_field_values(
@@ -495,7 +506,7 @@ def _build_static_cascade_graph(
             if parent_target_col is None:
                 return None, "has_cascade_or_private_relations"
             parent_target_spec = parent_schema.local_fields_by_column.get(parent_target_col)
-            if parent_target_spec is None or not _field_is_supported_scalar(parent_target_spec):
+            if parent_target_spec is None or not _is_supported_delete_key(parent_target_spec):
                 return None, "has_cascade_or_private_relations"
 
             child_model = rel.related_model
@@ -1736,7 +1747,7 @@ def try_native_model_delete(
     schema = get_native_schema(model)
     if schema is None or schema.is_mti or model._meta.proxy:
         return False, None, "model_inheritance_or_proxy"
-    if not all(_field_is_supported_scalar(s) for s in schema.pk_specs):
+    if not all(_is_supported_delete_key(s) for s in schema.pk_specs):
         return False, None, "has_cascade_or_private_relations"
 
     db_alias = using or router.db_for_write(model, instance=instance)

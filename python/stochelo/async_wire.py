@@ -128,6 +128,7 @@ from stochelo.bridge import (
 from stochelo.cascade import (
     CascadeGraphPlan,
     _field_is_supported_scalar,
+    _is_supported_delete_key,
     _model_has_delete_signals,
     _prep_pk_param,
     _topological_delete_order,
@@ -11544,7 +11545,7 @@ async def patched_model_adelete_impl(
     schema = get_native_schema(model)
     if schema is None or schema.is_mti or model._meta.proxy:
         return await _fb("model_inheritance_or_proxy")
-    if not all(_field_is_supported_scalar(s) for s in schema.pk_specs):
+    if not all(_is_supported_delete_key(s) for s in schema.pk_specs):
         return await _fb("has_cascade_or_private_relations")
 
     db_alias = using or router.db_for_write(model, instance=self)
