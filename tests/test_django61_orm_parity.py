@@ -478,6 +478,73 @@ def test_django60_and_61_compat_baseline(sqlite_aliases):
                 vl_qs.in_bulk([b.pk for b in books])
 
 
+@pytest.mark.parametrize("shape", ["dict", "tuple", "named", "flat", "selected", "expression"])
+def test_async_projected_in_bulk(pg_aliases, shape, monkeypatch):
+    stock, unified = pg_aliases
+    _seed_library(stock)
+    ids = list(W23Book.objects.using(stock).order_by("pk").values_list("pk", flat=True))
+
+    def project(alias):
+        books = W23Book.objects.using(alias).order_by("pk")
+        if shape == "dict":
+            return books.values("title", "pages")
+        if shape == "tuple":
+            return books.values_list("pages", "title")
+        if shape == "named":
+            return books.values_list("title", "pages", named=True)
+        if shape == "flat":
+            return books.values_list("pages", flat=True)
+        if shape == "selected":
+            return books.values("title", "pk")
+        return books.annotate(extra=F("pages") + 1).values_list("extra", flat=True)
+
+    if IS_DJANGO_61:
+        expected = project(stock).in_bulk()
+        monkeypatch.setattr(type(connections[unified].ops), "bulk_batch_size", lambda *args: 2)
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            qs = project(unified)
+            if not IS_DJANGO_61:
+                with pytest.raises(TypeError, match="in_bulk"):
+                    await qs.ain_bulk(ids)
+                return
+            assert await qs.ain_bulk() == expected
+            result = await qs.ain_bulk(iter(ids))
+            assert result == expected
+            if shape == "named":
+                assert result[ids[0]]._fields == expected[ids[0]]._fields
+            assert await qs.ain_bulk([], field_name="missing") == {}
+            with pytest.raises(ValueError, match="unique"):
+                await qs.ain_bulk(ids, field_name="pages")
+            with pytest.raises(TypeError, match="limit"):
+                await qs[:1].ain_bulk([])
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1+ only")
+def test_async_projected_in_bulk_savepoint(pg_aliases):
+    stock, unified = pg_aliases
+    _seed_library(stock)
+    expected = W23Book.objects.using(stock).values_list("pages", flat=True).in_bulk()
+
+    async def verify():
+        books = W23Book.objects.using(unified)
+        values = books.values_list("pages", flat=True)
+        async with stochelo.aatomic(using=unified):
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    await books.aupdate(pages=0)
+                    assert await values.ain_bulk() == dict.fromkeys(expected, 0)
+                    raise RuntimeError("undo")
+            assert await values.ain_bulk() == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 @pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1+ only")
 @pytest.mark.parametrize("patched", [False, True])
 def test_in_place_queryset_builders(sqlite_aliases, patched):

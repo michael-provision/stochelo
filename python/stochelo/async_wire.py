@@ -7250,10 +7250,13 @@ async def patched_ain_bulk_impl(
         raise TypeError("Cannot use 'limit' or 'offset' with in_bulk().")
     if HAS_FETCH_MODES and id_list is not None and not id_list:
         return {}
-    if not issubclass(self._iterable_class, ModelIterable):
-        if HAS_FETCH_MODES:
+    iter_cls = self._iterable_class
+    is_model = issubclass(iter_cls, ModelIterable)
+    if not is_model:
+        if not HAS_FETCH_MODES:
+            raise TypeError("in_bulk() cannot be used with values() or values_list().")
+        if iter_cls not in (ValuesIterable, ValuesListIterable, NamedValuesListIterable, FlatValuesListIterable):
             return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
-        raise TypeError("in_bulk() cannot be used with values() or values_list().")
 
     opts = self.model._meta
     if field_name != "pk":
@@ -7290,7 +7293,7 @@ async def patched_ain_bulk_impl(
     extra_select_related: str | None = None
     undefer_names: tuple[str, ...] | None = None
     clear_defer = False
-    load_key = field_name != "pk"
+    load_key = is_model and field_name != "pk"
     if HAS_FETCH_MODES and load_key:
         from django.db.models.fetch_modes import FETCH_RAISE
 
@@ -7348,6 +7351,10 @@ async def patched_ain_bulk_impl(
                 return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
     base_qs = self
+    if not is_model:
+        from stochelo.patch import _prepare_in_bulk_projection
+
+        base_qs, get_key, get_obj = _prepare_in_bulk_projection(self, field_name)
     if extra_select_related is not None:
         base_qs = base_qs.select_related(extra_select_related)
         if getattr(base_qs, "_native_plan", None) is None:
@@ -7375,6 +7382,8 @@ async def patched_ain_bulk_impl(
                 if not ok or rows is None:
                     return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
                 objs_acc.extend(rows)
+            if not is_model:
+                return {get_key(obj): get_obj(obj) for obj in objs_acc}
             return {getattr(obj, field_name): obj for obj in objs_acc}
         target_qs = base_qs.filter(**{f"{field_name}__in": id_tuple})
     else:
@@ -7382,6 +7391,8 @@ async def patched_ain_bulk_impl(
 
     ok, rows = await try_async_wire_select(target_qs)
     if ok and rows is not None:
+        if not is_model:
+            return {get_key(obj): get_obj(obj) for obj in rows}
         return {getattr(obj, field_name): obj for obj in rows}
     return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
