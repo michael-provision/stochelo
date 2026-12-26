@@ -5327,15 +5327,16 @@ def _patched_values_list(
         raise TypeError("'flat' and 'named' can't be used together.")
     if flat and len(fields) > 1:
         raise TypeError("'flat' is not valid when values_list is called with more than one field.")
-    if flat and not fields and django.VERSION >= (6, 1):
-        from django.utils.deprecation import RemovedInDjango2028Warning
+    if flat and not fields:
+        if django.VERSION >= (6, 1):
+            from django.utils.deprecation import RemovedInDjango2028Warning
 
-        warnings.warn(
-            "Calling values_list() with no field name and flat=True "
-            "is deprecated. Pass an explicit field name instead, like 'pk'.",
-            RemovedInDjango2028Warning,
-            stacklevel=2,
-        )
+            warnings.warn(
+                "Calling values_list() with no field name and flat=True "
+                "is deprecated. Pass an explicit field name instead, like 'pk'.",
+                RemovedInDjango2028Warning,
+                stacklevel=2,
+            )
         fields = (self.model._meta.concrete_fields[0].attname,)
 
     if _ensure_native_combinator_plan(self) is not None:
@@ -5418,20 +5419,12 @@ def _patched_values_list(
 
     plan = target_qs._native_plan
     annotations: dict[str, AnnotationMeta] = target_qs._native_annotations
-    if flat and not eff_fields:
-        schema = target_qs._native_schema
-        keys = (schema.concrete_fields[0].attname,)
-        select_items: tuple[tuple[str, Any], ...] = (("col", schema.select_refs[0]),)
-        required_joins: dict[str, JoinEdge] = {}
-        tuple_packs = None
-        reason = None
-    else:
-        keys, select_items, required_joins, tuple_packs, reason = build_native_select_fields_with_packs(
-            target_qs._native_schema,
-            eff_fields,
-            annotations,
-            filtered_relations=target_qs._native_filtered_relations,
-        )
+    keys, select_items, required_joins, tuple_packs, reason = build_native_select_fields_with_packs(
+        target_qs._native_schema,
+        eff_fields,
+        annotations,
+        filtered_relations=target_qs._native_filtered_relations,
+    )
 
     if named and (reason is None and keys is not None):
         if len(set(keys)) != len(keys) or any(
@@ -5503,7 +5496,7 @@ def _patched_values_list(
     previous_keys = target_qs._native_select_keys
     clone = _clone_native_queryset(target_qs, next_plan, next_ops)
     mask_unselected_annotations(clone._native_annotations, eff_fields)
-    clone._fields = keys if (flat and not eff_fields) else eff_fields
+    clone._fields = eff_fields
     clone._iterable_class = iter_cls
     clone._native_select_keys = keys
     clone._native_select_refs = col_refs
