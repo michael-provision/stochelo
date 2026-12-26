@@ -394,6 +394,10 @@ pub fn pg_needs_client_side_binding(sql: &str) -> bool {
     pg_needs_client_binding_for_params(sql, false)
 }
 
+fn sql_mentions_pg_cursors(sql: &str) -> bool {
+    sql.as_bytes().contains(&b'_') && contains_ascii_ignore_case(sql, "pg_cursors")
+}
+
 fn pg_untyped_argument_start(sql: &str, name: &str, end: usize) -> Option<usize> {
     let next = skip_pg_ws_and_comments(sql.as_bytes(), end);
     if sql.as_bytes().get(next) != Some(&b'(') {
@@ -451,6 +455,9 @@ pub(crate) fn pg_needs_client_binding_for_params(sql: &str, has_untyped: bool) -
         i += 1;
     }
     if i > kw_start && is_pg_client_bind_keyword(&sql[kw_start..i]) {
+        return true;
+    }
+    if sql_mentions_pg_cursors(sql) {
         return true;
     }
     let mut update_assignment = sql[kw_start..i].eq_ignore_ascii_case("UPDATE");
@@ -1830,7 +1837,6 @@ fn extract_pg_col_desc(cols: &[tokio_postgres::Column]) -> Vec<PgColDesc> {
         .collect()
 }
 
-#[cfg(any(feature = "python", test))]
 pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
     let hb = haystack.as_bytes();
     let nb = needle.as_bytes();
@@ -11653,6 +11659,7 @@ mod py_wire_v2 {
             let is_batch = super::is_pg_batch(sql)
                 || (kw.is_empty() && super::pg_batch_statements(sql).next().is_none());
             let is_multi_stmt = no_params && is_batch;
+            let introspect_cursors = super::sql_mentions_pg_cursors(sql);
             let client_literal = client_binding && sql.contains(['\'', '$']);
 
             let command = if is_batch {
@@ -11662,7 +11669,7 @@ mod py_wire_v2 {
             };
             if !native_sql
                 && !no_params
-                && (command.is_some() || is_batch)
+                && (command.is_some() || is_batch || introspect_cursors)
                 && let Some(values) = params
                 && values.is_empty()?
             {
@@ -11840,19 +11847,19 @@ mod py_wire_v2 {
                             .map_err(|_| PgExecErr::LockPoisoned)
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
-            let unbound = no_params && native_sql;
+            let unbound = no_params && (native_sql || introspect_cursors);
             let simple_unbound = unbound
                 && !many
-                && py
-                    .detach(|| {
-                        self.inner
-                            .lock()
-                            .map(|core| !core.should_prepare(sql, PgSqlMode::RawNoParam, &[]))
-                            .map_err(|_| PgExecErr::LockPoisoned)
-                    })
-                    .map_err(|e| pg_exec_err_to_py(py, e))?;
-            let introspect_cursors = no_params && contains_ascii_ignore_case(sql, "pg_cursors");
-            if (is_multi_stmt || introspect_cursors || simple_unbound) && !prepare_batch && !many {
+                && (client_binding
+                    || py
+                        .detach(|| {
+                            self.inner
+                                .lock()
+                                .map(|core| !core.should_prepare(sql, PgSqlMode::RawNoParam, &[]))
+                                .map_err(|_| PgExecErr::LockPoisoned)
+                        })
+                        .map_err(|e| pg_exec_err_to_py(py, e))?);
+            if (is_multi_stmt || simple_unbound) && !prepare_batch && !many {
                 let clear_stmts = multi_stmt_invalidates_prepared(sql);
                 let ddl_changed = multi_stmt_may_change_ddl(sql);
                 let msgs = py
@@ -11964,7 +11971,7 @@ mod py_wire_v2 {
                                 *ddl_changed_in_tx = true;
                             }
                         }
-                        if simple_unbound && !is_multi_stmt {
+                        if simple_unbound && !is_multi_stmt && !client_binding {
                             guard.record_unnamed_hit(sql, PgSqlMode::RawNoParam, &[]);
                         }
                         Ok(msgs)
@@ -12017,7 +12024,7 @@ mod py_wire_v2 {
                             guard.known_savepoints.clear();
                         }
                         let skip_prepare = client_literal
-                            || unbound
+                            || native_sql
                             || kw.eq_ignore_ascii_case("FETCH")
                             || kw.eq_ignore_ascii_case("EXPLAIN")
                             || kw.eq_ignore_ascii_case("EXECUTE")
@@ -21407,6 +21414,9 @@ mod tests {
             "-- line\nDO $$ BEGIN PERFORM %s; END; $$"
         ));
         assert!(pg_needs_client_side_binding("SELECT 1; SELECT %s"));
+        assert!(pg_needs_client_side_binding(
+            "SELECT name FROM pg_catalog.PG_CURSORS WHERE name = %s"
+        ));
         assert!(pg_needs_client_side_binding("SELECT $tag$hello$tag$"));
         assert!(!pg_needs_client_side_binding(
             "SELECT \"id\" FROM \"tbl\" WHERE \"x\" = %s"
