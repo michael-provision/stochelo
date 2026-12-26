@@ -301,13 +301,16 @@ def test_column_namedtuple_and_lazy_cursor_description():
     assert tuple(col) == ("unit", 1043, 42, None, None, None, None)
 
     class _FakeSession:
-        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None, client_binding=False, nextsets=None, many=False, native_sql=False):
+        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None, client_binding=False, nextsets=None, many=False, native_sql=False, deferred=False):
             if sql.startswith("SELECT"):
                 return [("ok",)], [("label", 1043, 42, None, None, None)], 1
             return [], None, 1
 
+    from stochelo.backends.postgresql.base import _PgAdapters
+
     class _FakeConn:
         _session = _FakeSession()
+        adapters = _PgAdapters(psycopg.adapters)
         load_text = None
 
         def _check_open(self):
@@ -1147,6 +1150,177 @@ def test_pg_values_cte_uuid_and_all_param_types(pg_pair):
                     assert bytes(u_row[1]) == bytes(s_row[1]), label
                 else:
                     assert u_row[1] == s_row[1], (label, u_row[1], s_row[1])
+
+
+@pytest.mark.parametrize("threshold", [0, None])
+@pytest.mark.parametrize("named", [False, True])
+def test_pg_cursors_keep_independent_text_loaders(pg_pair, threshold, named):
+    stock, unified, _ = pg_pair
+
+    class Tagged(psycopg.adapt.Loader):
+        def load(self, data):
+            return self.oid, bytes(data).decode()
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["prepare_threshold"] = threshold
+            conn.ensure_connection()
+            db = conn.connection
+            kwargs = {"name": "read_types", "withhold": True} if named else {}
+            query = (
+                "SELECT %s::int AS n, ARRAY[3, NULL] AS a, '2'::json AS j, "
+                "date '2025-05-01' AS d, timestamptz '2025-01-02 00:00+00' AS t, "
+                "interval '2 days' AS i, NULL::int AS missing"
+            )
+
+            def values(cur):
+                cur.execute(query, (5,))
+                return cur.fetchone()
+
+            with db.cursor(**kwargs) as old:
+                for name in ("int4", "json", "date", "timestamptz", "interval"):
+                    db.adapters.register_loader(name, Tagged)
+                before = values(old)
+            with db.cursor(**kwargs) as inherited:
+                after = values(inherited)
+            with db.cursor(row_factory=psycopg.rows.dict_row, **kwargs) as local:
+                local.adapters.register_loader(db.adapters.types["int4"].array_oid, Tagged)
+                overridden = values(local)
+            with db.cursor(**kwargs) as sibling:
+                return before, after, overridden, values(sibling)
+
+    expected = read(stock)
+    assert expected[0][0] == 5
+    assert expected[1][0] == (23, "5")
+    assert expected[2]["a"] == (1007, "{3,NULL}")
+    assert expected[3] == expected[1]
+    assert read(unified) == expected
+
+
+@pytest.mark.parametrize("threshold", [0, None])
+@pytest.mark.parametrize("named", [False, True])
+def test_pg_cursor_can_change_a_loader_between_fetches(pg_pair, threshold, named):
+    stock, unified, _ = pg_pair
+
+    class Tag(psycopg.adapt.Loader):
+        def load(self, data):
+            return "value-" + bytes(data).decode()
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["prepare_threshold"] = threshold
+            conn.ensure_connection()
+            db = conn.connection
+            kwargs = {"name": "read_late", "withhold": True} if named else {}
+            with db.cursor() as control:
+                control.execute("CREATE TEMP SEQUENCE fetch_counter")
+                with db.cursor(**kwargs) as cur:
+                    cur.execute(
+                        "SELECT i, nextval('fetch_counter') "
+                        "FROM generate_series(1, %s) s(i)",
+                        (3,),
+                    )
+                    first = cur.fetchone()
+                    cur.adapters.register_loader("int4", Tag)
+                    rest = cur.fetchall()
+                control.execute("SELECT last_value FROM fetch_counter")
+                return first, rest, control.fetchone()
+
+    assert read(unified) == read(stock) == ((1, 1), [("value-2", 2), ("value-3", 3)], (3,))
+
+
+@pytest.mark.parametrize("custom", [True, False])
+@pytest.mark.parametrize(
+    ("zone", "value"),
+    [("America/Chicago", datetime.datetime.max), ("Europe/Berlin", datetime.datetime.min)],
+)
+def test_pg_timestamptz_at_local_datetime_limits(pg_pair, custom, zone, value):
+    from django.test.utils import override_settings
+
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn, conn.cursor() as cur:
+            if custom:
+                cur.adapters.register_loader("int4", psycopg.types.string.TextLoader)
+            cur.execute("SELECT %s::timestamptz, ARRAY[%s::timestamptz]", (value, value))
+            return cur.fetchone()
+
+    with override_settings(USE_TZ=False, TIME_ZONE=zone):
+        assert read(unified) == read(stock) == (value, [value])
+
+
+def test_pg_result_loaders_release_closed_connection(pg_pair):
+    import gc
+    import weakref
+
+    _, unified, _ = pg_pair
+
+    def read():
+        with closing(connections[unified].copy()) as conn, conn.cursor() as cur:
+            cur.adapters.register_loader("int4", psycopg.types.string.TextLoader)
+            cur.execute("SELECT 1, CURRENT_DATE")
+            assert cur.fetchone()[0] == "1"
+            return weakref.ref(conn)
+
+    ref = read()
+    gc.collect()
+    assert ref() is None
+
+
+def test_pg_caller_can_load_an_out_of_range_date_as_text(pg_pair):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with connections[alias].cursor() as cur:
+            cur.execute("SELECT 'infinity'::date")
+            cur.adapters.register_loader("date", psycopg.types.string.TextLoader)
+            return cur.fetchone()
+
+    assert read(unified) == read(stock) == ("infinity",)
+
+
+def test_pg_cursor_loaders_run_at_fetch_for_each_result(pg_pair):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        calls = []
+
+        class Record(psycopg.adapt.Loader):
+            def load(self, data):
+                assert self.connection is conn.connection
+                calls.append(int(data))
+                return -int(data)
+
+        with closing(connections[alias].copy()) as conn:
+            conn.ensure_connection()
+            with conn.connection.cursor() as cur:
+                cur.adapters.register_loader("int4", Record)
+                cur.executemany("SELECT %s::int, NULL::int", [(4,), (9,)], returning=True)
+                assert not calls
+                rows = [result.fetchall() for result in cur.results()]
+                return rows, calls
+
+    assert read(unified) == read(stock) == ([[(-4, None)], [(-9, None)]], [4, 9])
+
+
+def test_pg_connection_loaders_apply_to_direct_orm_reads(pg_pair):
+    _, alias, uids = pg_pair
+
+    class Upper(psycopg.adapt.Loader):
+        def load(self, data):
+            return bytes(data).decode().upper()
+
+    conn = connections[alias]
+    conn.ensure_connection()
+    try:
+        conn.connection.adapters.register_loader("varchar", Upper)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            q = PtiRecord.objects.using(alias).filter(uid=uids[2]).values_list("unit", flat=True)
+            assert list(q) == ["BOX"]
+            assert list(q.iterator(chunk_size=1)) == ["BOX"]
+    finally:
+        conn.close()
 
 
 @pytest.mark.parametrize("threshold", [0, None])

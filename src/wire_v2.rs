@@ -9565,39 +9565,10 @@ mod py_wire_v2 {
                             dt.second,
                             dt.microsecond,
                             off_us,
-                        ) && let Some((y, m, d, h, min, sec, micro)) = pg_micros_to_ymdhmsu(us)
-                        {
-                            let utc = get_cached_utc_tz(py)
-                                .map_err(|_| PyRuntimeError::new_err("failed to get UTC tz"))?;
-                            if use_tz {
-                                let py_dt = PyDateTime::new(
-                                    py, y, m, d, h, min, sec, micro, Some(utc),
-                                )?;
-                                if let Some(target_tz) = tz
-                                    && !target_tz.is_none()
-                                    && !target_tz.is(utc)
-                                {
-                                    return py_dt.call_method1("astimezone", (target_tz,));
-                                }
-                                return Ok(py_dt.into_any());
-                            }
-                            if let Some(target_tz) = tz
-                                && !target_tz.is_none()
-                                && !target_tz.is(utc)
-                            {
-                                let py_dt = PyDateTime::new(
-                                    py, y, m, d, h, min, sec, micro, Some(utc),
-                                )?;
-                                let local = py_dt.call_method1("astimezone", (target_tz,))?;
-                                let kwargs = PyDict::new(py);
-                                kwargs.set_item("tzinfo", py.None())?;
-                                return local.call_method("replace", (), Some(&kwargs));
-                            }
-                            return Ok(
-                                PyDateTime::new(py, y, m, d, h, min, sec, micro, None)?.into_any(),
-                            );
+                        ) {
+                            return decode_pg_timestamptz(py, us, use_tz, tz);
                         }
-                        Ok(s.into_pyobject(py)?.into_any())
+                        load_temporal()
                     } else {
                         Ok(PyDateTime::new(
                             py,
@@ -9664,6 +9635,100 @@ mod py_wire_v2 {
         }
     }
 
+    #[pyclass(frozen)]
+    struct PgTextRows {
+        rows: Vec<tokio_postgres::SimpleQueryRow>,
+        types: Arc<Vec<PgType>>,
+    }
+
+    impl PgTextRows {
+        fn decode<'py>(
+            &self,
+            py: Python<'py>,
+            row: &tokio_postgres::SimpleQueryRow,
+            use_tz: bool,
+            tz: Option<&Bound<'py, PyAny>>,
+            text_loader: Option<&Bound<'py, PyAny>>,
+            raw: bool,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let tup_ptr = unsafe { ffi::PyTuple_New(self.types.len() as isize) };
+            if tup_ptr.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
+            for (idx, ty) in self.types.iter().enumerate() {
+                let value = match (raw, row.get(idx)) {
+                    (true, Some(s)) => PyBytes::new(py, s.as_bytes()).into_any(),
+                    (true, None) => py.None().into_bound(py),
+                    (false, value) => decode_pg_text_cell(py, value, ty, use_tz, tz, text_loader)?,
+                };
+                unsafe {
+                    ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, value.into_ptr());
+                }
+            }
+            Ok(unsafe { Bound::from_owned_ptr(py, tup.into_raw()) })
+        }
+
+        fn decode_rows<'py>(
+            &self,
+            py: Python<'py>,
+            rows: &[tokio_postgres::SimpleQueryRow],
+            use_tz: bool,
+            tz: Option<&Bound<'py, PyAny>>,
+            text_loader: Option<&Bound<'py, PyAny>>,
+            raw: bool,
+        ) -> PyResult<Bound<'py, PyList>> {
+            let out =
+                unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyList_New(rows.len() as isize))? };
+            for (i, row) in rows.iter().enumerate() {
+                let values = self.decode(py, row, use_tz, tz, text_loader, raw)?;
+                unsafe {
+                    ffi::PyList_SET_ITEM(out.as_ptr(), i as isize, values.into_ptr());
+                }
+            }
+            Ok(out.cast_into::<PyList>()?)
+        }
+    }
+
+    #[pymethods]
+    impl PgTextRows {
+        fn __len__(&self) -> usize {
+            self.rows.len()
+        }
+
+        fn row<'py>(
+            &self,
+            py: Python<'py>,
+            index: usize,
+            use_tz: bool,
+            tz: Option<&Bound<'py, PyAny>>,
+            text_loader: Option<&Bound<'py, PyAny>>,
+        ) -> PyResult<Bound<'py, PyAny>> {
+            let row = self
+                .rows
+                .get(index)
+                .ok_or_else(|| PyValueError::new_err("index out of range"))?;
+            self.decode(py, row, use_tz, tz, text_loader, text_loader.is_none())
+        }
+
+        fn rows<'py>(
+            &self,
+            py: Python<'py>,
+            start: usize,
+            end: usize,
+            use_tz: bool,
+            tz: Option<&Bound<'py, PyAny>>,
+            text_loader: Option<&Bound<'py, PyAny>>,
+        ) -> PyResult<Bound<'py, PyList>> {
+            let slice = self
+                .rows
+                .get(start..end)
+                .ok_or_else(|| PyValueError::new_err("slice out of range"))?;
+            self.decode_rows(py, slice, use_tz, tz, text_loader, text_loader.is_none())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn decode_pg_text_rows<'py>(
         py: Python<'py>,
         msgs: Vec<SimpleQueryMessage>,
@@ -9672,31 +9737,26 @@ mod py_wire_v2 {
         use_tz: bool,
         tz: Option<&Bound<'py, PyAny>>,
         text_loader: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
-        let out_rows = PyList::empty(py);
-        for msg in msgs {
-            let SimpleQueryMessage::Row(srow) = msg else {
-                continue;
-            };
-            let tup_ptr = unsafe { ffi::PyTuple_New(col_types.len() as isize) };
-            if tup_ptr.is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
-            for (idx, ty) in col_types.iter().enumerate() {
-                let value = decode_pg_text_cell(py, srow.get(idx), ty, use_tz, tz, text_loader)?;
-                unsafe {
-                    ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, value.into_ptr());
-                }
-            }
-            unsafe {
-                if ffi::PyList_Append(out_rows.as_ptr(), tup.as_ptr()) != 0 {
-                    return Err(PyErr::fetch(py));
-                }
-            }
-        }
-        let rowcount = out_rows.len() as i64;
-        Ok((out_rows, Some(Arc::unwrap_or_clone(col_meta)), rowcount))
+        deferred: bool,
+    ) -> PyResult<(Bound<'py, PyAny>, Option<Vec<PgColDesc>>, i64)> {
+        let rows = PgTextRows {
+            rows: msgs
+                .into_iter()
+                .filter_map(|msg| match msg {
+                    SimpleQueryMessage::Row(row) => Some(row),
+                    _ => None,
+                })
+                .collect(),
+            types: col_types,
+        };
+        let rowcount = rows.rows.len() as i64;
+        let out = if deferred {
+            Bound::new(py, rows)?.into_any()
+        } else {
+            rows.decode_rows(py, &rows.rows, use_tz, tz, text_loader, false)?
+                .into_any()
+        };
+        Ok((out, Some(Arc::unwrap_or_clone(col_meta)), rowcount))
     }
 
     enum PgExecErr {
@@ -9744,7 +9804,7 @@ mod py_wire_v2 {
         use_tz: bool,
         tz: Option<&Bound<'py, PyAny>>,
         text_loader: Option<&Bound<'py, PyAny>>,
-    ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
+    ) -> PyResult<(Bound<'py, PyAny>, Option<Vec<PgColDesc>>, i64)> {
         let text_cols: Vec<_> = pg_rows
             .first()
             .into_iter()
@@ -9826,7 +9886,7 @@ mod py_wire_v2 {
             Ok(v) => v,
             Err(arc) => (*arc).clone(),
         };
-        Ok((bound.cast_into::<PyList>()?, Some(out_meta), rowcount))
+        Ok((bound, Some(out_meta), rowcount))
     }
 
     fn pg_operational_err_to_py(py: Python<'_>, msg: String) -> PyErr {
@@ -9854,11 +9914,12 @@ mod py_wire_v2 {
         client: &super::AsyncPgClient,
         entry: &super::PgStmtEntry,
         params: &[&(dyn ToSql + Sync)],
+        deferred: bool,
     ) -> Result<DbapiOutcome, postgres::Error> {
         if entry.stmt.row_description().is_none() {
             let affected = client.execute(&entry.stmt, params).await?;
             Ok(DbapiOutcome::NonQuery(affected))
-        } else if entry.has_text_fallback_cols {
+        } else if deferred || entry.has_text_fallback_cols {
             let rows = client.query_text(&entry.stmt, params).await?;
             Ok(DbapiOutcome::TextRows(
                 Arc::clone(&entry.col_meta),
@@ -11661,7 +11722,7 @@ mod py_wire_v2 {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (sql, params=None, use_tz=false, tz=None, text_loader=None, client_binding=false, nextsets=None, many=false, native_sql=false))]
+        #[pyo3(signature = (sql, params=None, use_tz=false, tz=None, text_loader=None, client_binding=false, nextsets=None, many=false, native_sql=false, deferred=false))]
         fn dbapi_execute<'py>(
             &self,
             py: Python<'py>,
@@ -11674,7 +11735,8 @@ mod py_wire_v2 {
             nextsets: Option<&Bound<'py, PyList>>,
             many: bool,
             native_sql: bool,
-        ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
+            deferred: bool,
+        ) -> PyResult<(Bound<'py, PyAny>, Option<Vec<PgColDesc>>, i64)> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
             let kw = first_sql_keyword(sql);
@@ -11709,6 +11771,7 @@ mod py_wire_v2 {
                         nextsets,
                         many,
                         false,
+                        deferred,
                     );
                 }
             }
@@ -11771,7 +11834,7 @@ mod py_wire_v2 {
                     Ok(())
                 })
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
-                return Ok((PyList::empty(py), None, -1));
+                return Ok((PyList::empty(py).into_any(), None, -1));
             }
 
             if no_params
@@ -11781,7 +11844,7 @@ mod py_wire_v2 {
                     || command == Some(PgTransactionCommand::RollbackTo))
             {
                 self.execute_control(py, sql)?;
-                return Ok((PyList::empty(py), None, -1));
+                return Ok((PyList::empty(py).into_any(), None, -1));
             }
 
             let is_set_tz = super::sql_may_change_timezone(kw, sql, is_multi_stmt);
@@ -11856,7 +11919,7 @@ mod py_wire_v2 {
                     Ok(())
                 })
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
-                return Ok((PyList::empty(py), None, -1));
+                return Ok((PyList::empty(py).into_any(), None, -1));
             }
 
             let prepare_batch = is_multi_stmt
@@ -12025,9 +12088,14 @@ mod py_wire_v2 {
                                 use_tz,
                                 tz,
                                 text_loader,
+                                deferred,
                             )?
                         } else {
-                            (PyList::empty(py), None, affected.map_or(-1, |n| n as i64))
+                            (
+                                PyList::empty(py).into_any(),
+                                None,
+                                affected.map_or(-1, |n| n as i64),
+                            )
                         };
                     if first.is_none() {
                         first = Some(result);
@@ -12035,7 +12103,7 @@ mod py_wire_v2 {
                         nextsets.append(result)?;
                     }
                 }
-                return Ok(first.unwrap_or_else(|| (PyList::empty(py), None, -1)));
+                return Ok(first.unwrap_or_else(|| (PyList::empty(py).into_any(), None, -1)));
             }
 
             if no_params {
@@ -12182,7 +12250,7 @@ mod py_wire_v2 {
                             );
                             pending_savepoint_ops.clear();
                             let result = {
-                                let query = run_dbapi_prepared(client, entry, &[]);
+                                let query = run_dbapi_prepared(client, entry, &[], deferred);
                                 if let Some(ctrl_sql) = exec_ctrl {
                                     let (begin, result) = runtime.block_on(pipeline_ordered(
                                         client.batch_execute(&ctrl_sql),
@@ -12228,13 +12296,22 @@ mod py_wire_v2 {
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
                 return match outcome {
-                    DbapiOutcome::NonQuery(affected) => Ok((PyList::empty(py), None, affected as i64)),
+                    DbapiOutcome::NonQuery(affected) => {
+                        Ok((PyList::empty(py).into_any(), None, affected as i64))
+                    }
                     DbapiOutcome::Rows(col_meta, pg_rows) => {
                         decode_pg_dbapi_rows(py, self, &pg_rows, col_meta, use_tz, tz, text_loader)
                     }
-                    DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
-                        decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
-                    }
+                    DbapiOutcome::TextRows(col_meta, col_types, msgs) => decode_pg_text_rows(
+                        py,
+                        msgs,
+                        col_meta,
+                        col_types,
+                        use_tz,
+                        tz,
+                        text_loader,
+                        deferred,
+                    ),
                 };
             }
 
@@ -12349,14 +12426,21 @@ mod py_wire_v2 {
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
                 return match outcome {
                     DbapiOutcome::NonQuery(affected) => {
-                        Ok((PyList::empty(py), None, affected as i64))
+                        Ok((PyList::empty(py).into_any(), None, affected as i64))
                     }
                     DbapiOutcome::Rows(col_meta, pg_rows) => {
                         decode_pg_dbapi_rows(py, self, &pg_rows, col_meta, use_tz, tz, text_loader)
                     }
-                    DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
-                        decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
-                    }
+                    DbapiOutcome::TextRows(col_meta, col_types, msgs) => decode_pg_text_rows(
+                        py,
+                        msgs,
+                        col_meta,
+                        col_types,
+                        use_tz,
+                        tz,
+                        text_loader,
+                        deferred,
+                    ),
                 };
             }
 
@@ -12493,7 +12577,7 @@ mod py_wire_v2 {
                             build_pg_control_batch(needs_begin, begin_sql, pending_savepoint_ops);
                         pending_savepoint_ops.clear();
                         let result = {
-                            let query = run_dbapi_prepared(client, &entry, param_slice);
+                            let query = run_dbapi_prepared(client, &entry, param_slice, deferred);
                             if let Some(ctrl_sql) = ctrl {
                                 let (begin, result) = runtime.block_on(pipeline_ordered(
                                     client.batch_execute(&ctrl_sql),
@@ -12554,13 +12638,22 @@ mod py_wire_v2 {
             }
 
             match outcome {
-                DbapiOutcome::NonQuery(affected) => Ok((PyList::empty(py), None, affected as i64)),
+                DbapiOutcome::NonQuery(affected) => {
+                    Ok((PyList::empty(py).into_any(), None, affected as i64))
+                }
                 DbapiOutcome::Rows(col_meta, pg_rows) => {
                     decode_pg_dbapi_rows(py, self, &pg_rows, col_meta, use_tz, tz, text_loader)
                 }
-                DbapiOutcome::TextRows(col_meta, col_types, msgs) => {
-                    decode_pg_text_rows(py, msgs, col_meta, col_types, use_tz, tz, text_loader)
-                }
+                DbapiOutcome::TextRows(col_meta, col_types, msgs) => decode_pg_text_rows(
+                    py,
+                    msgs,
+                    col_meta,
+                    col_types,
+                    use_tz,
+                    tz,
+                    text_loader,
+                    deferred,
+                ),
             }
         }
 
@@ -12603,6 +12696,7 @@ mod py_wire_v2 {
                         client_binding,
                         None,
                         true,
+                        false,
                         false,
                     )?;
                 }
@@ -15901,7 +15995,8 @@ mod py_wire_v2 {
             .map_err(|e| pg_exec_err_to_py(py, e))
         }
 
-        #[pyo3(signature = (name, count, use_tz=false, tz=None, text_loader=None))]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (name, count, use_tz=false, tz=None, text_loader=None, deferred=false))]
         fn fetch_server_cursor<'py>(
             &self,
             py: Python<'py>,
@@ -15910,7 +16005,8 @@ mod py_wire_v2 {
             use_tz: bool,
             tz: Option<&Bound<'py, PyAny>>,
             text_loader: Option<&Bound<'py, PyAny>>,
-        ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>)> {
+            deferred: bool,
+        ) -> PyResult<(Bound<'py, PyAny>, Option<Vec<PgColDesc>>)> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
             let fetch_sql = build_fetch_cursor_sql(name, count).map_err(PyValueError::new_err)?;
@@ -15963,7 +16059,7 @@ mod py_wire_v2 {
                         }
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
-                return Ok((PyList::empty(py), col_meta));
+                return Ok((PyList::empty(py).into_any(), col_meta));
             }
 
             let (rows, meta, _) = self.dbapi_execute(
@@ -15977,6 +16073,7 @@ mod py_wire_v2 {
                 None,
                 false,
                 false,
+                deferred,
             )?;
             Ok((rows, meta))
         }
