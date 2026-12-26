@@ -611,6 +611,34 @@ def test_async_right_operand_keeps_expression_filter(pg_aliases, operation, expe
     assert list(accounts.filter(amount=10).values_list("code", flat=True)) == expected
 
 
+@pytest.mark.parametrize("distinct", [False, True])
+def test_async_filtered_window_reads_pending_rows(pg_aliases, distinct):
+    from django.db.models import Window
+    from django.db.models.functions import RowNumber
+
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for code, balance in [("a", 1), ("b", 2), ("c", 1)]:
+                await accounts.acreate(code=code, balance=balance, created_at=_base_dt())
+            ranked = accounts.annotate(position=Window(RowNumber(), order_by=F("pk").desc()))
+            if distinct:
+                rows = ranked.filter(position__lte=3).order_by("balance", "-pk").distinct("balance")
+            else:
+                rows = ranked.filter(position=F("balance")).order_by("balance")
+            assert await rows.acount() == 2
+            assert [(row.code, row.position) async for row in rows] == [("c", 1), ("b", 2)]
+            codes = rows.values_list("code", flat=True)
+            assert [code async for code in codes.aiterator(chunk_size=1)] == ["c", "b"]
+            if distinct:
+                indexed = await rows.ain_bulk(field_name="balance")
+                assert {key: row.code for key, row in indexed.items()} == {1: "c", 2: "b"}
+
+    asyncio.run(read())
+
+
 def test_async_live_lookup_change_keeps_the_transaction(pg_aliases):
     from django.db.models.functions import Length
     from django.test.utils import register_lookup
