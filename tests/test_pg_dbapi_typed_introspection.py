@@ -301,7 +301,7 @@ def test_column_namedtuple_and_lazy_cursor_description():
     assert tuple(col) == ("unit", 1043, 42, None, None, None, None)
 
     class _FakeSession:
-        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None, client_binding=False, nextsets=None):
+        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None, client_binding=False, nextsets=None, many=False):
             if sql.startswith("SELECT"):
                 return [("ok",)], [("label", 1043, 42, None, None, None)], 1
             return [], None, 1
@@ -462,6 +462,77 @@ def test_pg_text_results_execute_the_prepared_statement_once(pg_pair, bound):
     assert expected[1] == (2 if bound else 1, "integer", expected[0][2])
     assert expected[2] == [(1,), (2 if bound else 1,)]
     assert write(unified) == expected
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("use_transaction", [False, True])
+def test_pg_executemany_rejects_statement_batches_before_writing(
+    pg_pair, server_binding, streamed, use_transaction
+):
+    stock, unified, _ = pg_pair
+
+    def run(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                prepare_threshold=None, server_side_binding=server_binding
+            )
+            conn.ensure_connection()
+            raw = conn.connection
+            with raw.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE batch_writes (id int, tag text)")
+                cur.executemany("INSERT INTO batch_writes VALUES (%s, 'a;b');", [(1,)])
+                rejected = []
+                for sql, rows in (
+                    ("INSERT INTO batch_writes VALUES (2, 'b'); SELECT 1", [()]),
+                    ("INSERT INTO batch_writes VALUES (%s, 'c'); SELECT 1", [(3,), (4,)]),
+                    ("INSERT INTO batch_writes VALUES (%(v)s, 'd'); SELECT 1", [{"v": 5}]),
+                ):
+                    if use_transaction:
+                        cur.execute("BEGIN")
+                    with pytest.raises(psycopg.ProgrammingError) as error:
+                        cur.executemany(sql, iter(rows) if streamed else rows)
+                    rejected.append((error.value.sqlstate, raw.info.transaction_status))
+                    if use_transaction:
+                        cur.execute("COMMIT")
+                cur.execute("SELECT * FROM batch_writes ORDER BY id")
+                return rejected, cur.fetchall()
+
+    expected = run(stock)
+    assert [code for code, _ in expected[0]] == ["42601"] * 3
+    assert expected[1] == [(1, "a;b")]
+    assert run(unified) == expected
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_pg_executemany_accepts_empty_parameter_sets(pg_pair, streamed):
+    for alias in pg_pair[:2]:
+        with closing(connections[alias].copy()) as conn:
+            conn.ensure_connection()
+            with conn.connection.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE empty_params (v int)")
+                rows = [(), {}, []]
+                cur.executemany(
+                    "INSERT INTO empty_params VALUES (1)", iter(rows) if streamed else rows
+                )
+                assert cur.rowcount == 3
+                cur.execute("SELECT count(*) FROM empty_params")
+                assert cur.fetchone() == (3,)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_pg_executemany_rejects_mixed_missing_parameters(pg_pair, streamed):
+    with closing(connections[pg_pair[1]].copy()) as conn:
+        conn.ensure_connection()
+        with conn.connection.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE missing_params (v int)")
+            rows = [None, ()]
+            with pytest.raises(TypeError):
+                cur.executemany(
+                    "INSERT INTO missing_params VALUES (1)", iter(rows) if streamed else rows
+                )
+            cur.execute("SELECT count(*) FROM missing_params")
+            assert cur.fetchone() == (0,)
 
 
 def test_pg_parameter_status_follows_transaction_scope(pg_pair):
