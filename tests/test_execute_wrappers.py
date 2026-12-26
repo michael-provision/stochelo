@@ -687,6 +687,121 @@ def test_sqlcommenter_sql_mutation_stays_on_direct_wire_and_reaches_db(backend_p
         assert wsnap_pg.direct_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize(
+    ("expression", "params", "expected"),
+    [("X'6801'", None, b"h\x01"), ("'%s'", (), "?"), ("'100%%'", None, "100%%")],
+)
+def test_sqlite_rewritten_returning_executes_once(sqlite_aliases, expression, params, expected):
+    _, unified, _ = sqlite_aliases
+    conn = connections[unified]
+
+    def rewrite(execute, sql, args, many, context):
+        sql = f"INSERT INTO wrapped_data VALUES ({expression}) RETURNING v"
+        return execute(sql, params, many, context)
+
+    with transaction.atomic(using=unified), conn.cursor() as cur:
+        cur.execute("CREATE TEMP TABLE wrapped_data(v)")
+        with stochelo.patch_django(), stochelo.direct_driver(), conn.execute_wrapper(rewrite):
+            rows = list(W17Article.objects.using(unified).values_list("code", flat=True))
+        cur.execute("SELECT v FROM wrapped_data")
+        assert cur.fetchall() == [(expected,)]
+        cur.execute("DROP TABLE wrapped_data")
+    assert rows == [expected]
+
+
+@pytest.fixture
+def pg_unprepared_alias(pg_aliases):
+    alias = "w17_unprepared"
+    config = _pg_base_cfg("stochelo.backends.postgresql")
+    config["OPTIONS"] = {"prepare_threshold": None}
+    _register_db_alias(alias, config)
+    try:
+        yield alias
+    finally:
+        _unregister_db_alias(alias)
+
+
+@pytest.mark.parametrize("instrumented", [False, True])
+@pytest.mark.parametrize("expression", ["point(1, 2)", "ROW(v, 1)", "'0/0'::pg_lsn"])
+def test_pg_rewritten_returning_executes_once(
+    pg_aliases, pg_unprepared_alias, monkeypatch, instrumented, expression
+):
+    from django.db.backends.utils import CursorWrapper
+
+    stock, _, _ = pg_aliases
+    unified = pg_unprepared_alias
+    calls = []
+    spans = []
+    with connections[stock].cursor() as cur:
+        cur.execute(f"SELECT {expression} FROM (VALUES ('test')) AS input(v)")
+        expected = cur.fetchone()[0]
+
+    def rewrite(execute, sql, params, many, context):
+        calls.append(sql)
+        return execute(
+            f"INSERT INTO wrapped_data VALUES (%s) RETURNING {expression}",
+            ("test",),
+            many,
+            context,
+        )
+
+    original = CursorWrapper.execute
+
+    def observe(self, sql, params=None):
+        spans.append(sql)
+        return original(self, sql, params)
+
+    conn = connections[unified]
+    with transaction.atomic(using=unified), conn.cursor() as cur:
+        cur.execute("CREATE TEMP TABLE wrapped_data(v text) ON COMMIT DROP")
+        with stochelo.patch_django(), stochelo.direct_driver(), monkeypatch.context() as patch:
+            if instrumented:
+                patch.setattr(CursorWrapper, "execute", observe)
+            with conn.execute_wrapper(rewrite):
+                rows = list(W17Article.objects.using(unified).values_list("code", flat=True))
+        cur.execute("SELECT v FROM wrapped_data")
+        assert cur.fetchall() == [("test",)]
+    assert rows == [expected]
+    assert len(calls) == 1
+    assert len(spans) == int(instrumented)
+
+
+@pytest.mark.parametrize("params", [None, ()])
+def test_pg_rewritten_percent_preserves_parameter_presence(pg_unprepared_alias, params):
+    unified = pg_unprepared_alias
+    conn = connections[unified]
+
+    def rewrite(execute, sql, args, many, context):
+        return execute("INSERT INTO wrapped_percent VALUES ('100%') RETURNING v", params, many, context)
+
+    with transaction.atomic(using=unified), conn.cursor() as cur:
+        cur.execute("CREATE TEMP TABLE wrapped_percent(v text) ON COMMIT DROP")
+        with stochelo.patch_django(), stochelo.direct_driver(), conn.execute_wrapper(rewrite):
+            query = W17Article.objects.using(unified).values_list("code", flat=True)
+            if params is None:
+                assert list(query) == ["100%"]
+            else:
+                with pytest.raises(DatabaseError):
+                    list(query)
+        cur.execute("SELECT v FROM wrapped_percent")
+        assert cur.fetchall() == ([("100%",)] if params is None else [])
+
+
+def test_pg_wrapper_flag_cannot_turn_execute_into_a_batch(pg_unprepared_alias):
+    conn = connections[pg_unprepared_alias]
+
+    def rewrite(execute, sql, params, many, context):
+        return execute("INSERT INTO wrapped_flags VALUES (%s)", [("a",), ("b",)], True, context)
+
+    with transaction.atomic(using=pg_unprepared_alias), conn.cursor() as cur:
+        cur.execute("CREATE TEMP TABLE wrapped_flags(v text) ON COMMIT DROP")
+        with stochelo.patch_django(), stochelo.direct_driver(), conn.execute_wrapper(rewrite):
+            with pytest.raises(DatabaseError):
+                list(W17Article.objects.using(pg_unprepared_alias).values_list("code", flat=True))
+        cur.execute("SELECT v FROM wrapped_flags")
+        assert cur.fetchall() == []
+
+
 def test_wrapper_param_mutation_takes_effect_on_direct_wire(backend_pair):
     vendor, _std_alias, uni_alias, _seeded = backend_pair
     conn = connections[uni_alias]

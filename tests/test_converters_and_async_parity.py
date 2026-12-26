@@ -262,6 +262,22 @@ class W23Profile(models.Model):
         ordering = ["id"]
 
 
+class W23Choice(models.Model):
+    code = W23YesNoBoolField(primary_key=True)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w23_choice"
+
+
+class W23ChoiceLink(models.Model):
+    choice = models.ForeignKey(W23Choice, null=True, on_delete=models.CASCADE)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w23_choice_link"
+
+
 _ALL_MODELS = (
     W23Org,
     W23Folder,
@@ -270,9 +286,13 @@ _ALL_MODELS = (
     W23CustomInitDoc,
     W23LockItem,
     W23Profile,
+    W23Choice,
+    W23ChoiceLink,
 )
 
 _ALL_TABLES = (
+    "stochelo_w23_choice_link",
+    "stochelo_w23_choice",
     "stochelo_w23_document_badges",
     "stochelo_w23_profile",
     "stochelo_w23_document",
@@ -631,6 +651,44 @@ def _run_sync_converter_matrix(alias: str) -> dict:
         "ci": [(c.slug, c.secret, c.init_seen_secret, c.envelope) for c in ci_docs],
         "refreshed": _doc_snapshot(ref_doc),
     }
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_setup", "pg_setup"])
+def test_foreign_key_converters_on_cursor_reads(request, fixture):
+    unified, stock, *_ = request.getfixturevalue(fixture)
+
+    def read(alias):
+        rows = W23Document.objects.using(alias).order_by("id")
+        return (
+            [row.org_id for row in rows],
+            list(rows.values_list("org_id", flat=True)),
+            [row.folder.org_id if row.folder else None for row in rows.select_related("folder")],
+            [row.org_id for row in rows.only("id")],
+        )
+
+    expected = read(stock)
+    assert expected[0][0] == "PK:ORG1"
+    with stochelo.patch_django():
+        for alias in (stock, unified):
+            assert read(alias) == expected
+
+
+def test_foreign_key_to_custom_boolean_uses_target_converter(sqlite_setup):
+    unified, stock, _ = sqlite_setup
+    for value in (True, False):
+        W23Choice.objects.using(stock).create(code=value)
+        W23ChoiceLink.objects.using(stock).create(choice_id=value)
+    W23ChoiceLink.objects.using(stock).create(choice_id=None)
+
+    def read(alias):
+        links = W23ChoiceLink.objects.using(alias).order_by("id")
+        return [link.choice_id for link in links], list(links.values_list("choice", flat=True))
+
+    expected = read(stock)
+    assert expected == ([True, False, None], [True, False, None])
+    with stochelo.patch_django():
+        for alias in (stock, unified):
+            assert read(alias) == expected
 
 
 def test_sync_custom_converters_sqlite_and_pg18_parity(sqlite_setup, pg_setup):

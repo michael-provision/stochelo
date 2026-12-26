@@ -7,6 +7,7 @@ from decimal import Decimal
 from functools import lru_cache
 import getpass
 import json
+import math
 import os
 import re
 from types import SimpleNamespace
@@ -504,6 +505,7 @@ class _PsycopgAdaptContext:
 
 def _needs_client_side_params(sql_str: str, params: Any, *, many: bool = False) -> bool:
     has_untyped = False
+    check_sign = "::" in sql_str or "-" in sql_str
     for row in params if many else (params,):
         values = row.values() if isinstance(row, Mapping) else row
         for value in values:
@@ -511,6 +513,12 @@ def _needs_client_side_params(sql_str: str, params: Any, *, many: bool = False) 
                 return True
             if value is None or type(value) is str:
                 has_untyped = True
+            elif check_sign and (
+                (isinstance(value, int) and value < 0)
+                or (type(value) is float and math.copysign(1.0, value) < 0)
+                or (type(value) is Decimal and value.is_signed())
+            ):
+                return True
     return (
         _needs_pg_client_side_binding(sql_str, has_untyped)
         or _MATCHES_PARAMS_BY_EXPRESSION_RE.search(sql_str) is not None
@@ -1827,6 +1835,33 @@ def _build_timestamptz_loader(wrapper: "DatabaseWrapper") -> type[TimestamptzLoa
     return WrapperTimestamptzLoader
 
 
+def _text_transformer(template: AdaptersMap, session, wrapper, cursor=None) -> Transformer:
+    adapters = _PgResultAdapters(template)
+    if cursor is not None:
+        for oid in template.custom_loaders:
+            loader = template.get_loader(oid, Format.TEXT)
+            if issubclass(loader, psycopg.adapt.Loader) and not loader.__module__.startswith("psycopg."):
+                adapters.text_loaders[oid] = _build_cursor_loader(loader, cursor)
+    context = _PsycopgAdaptContext(template, session)
+    for name, loader in (
+        ("date", DateLoader),
+        ("timestamp", TimestampLoader),
+        ("timestamptz", _build_timestamptz_loader(wrapper)),
+        ("interval", IntervalLoader),
+    ):
+        oid = adapters.types[name].oid
+        if oid in getattr(template, "custom_loaders", ()) or (
+            name != "timestamptz"
+            and adapters.get_loader(oid, Format.TEXT) is not psycopg.adapters.get_loader(oid, Format.TEXT)
+        ):
+            continue
+        setting = "IntervalStyle" if name == "interval" else "DateStyle"
+        adapters.text_loaders[oid] = _build_temporal_loader(
+            loader, session, context, setting
+        )
+    return Transformer(_PsycopgAdaptContext(adapters))
+
+
 class _RustPgDbapiConnection:
     def __init__(
         self,
@@ -1885,30 +1920,7 @@ class _RustPgDbapiConnection:
         return _PgTextParameters(self._session)
 
     def text_transformer(self, template: AdaptersMap, cursor=None) -> Transformer:
-        adapters = _PgResultAdapters(template)
-        if cursor is not None:
-            for oid in template.custom_loaders:
-                loader = template.get_loader(oid, Format.TEXT)
-                if issubclass(loader, psycopg.adapt.Loader) and not loader.__module__.startswith("psycopg."):
-                    adapters.text_loaders[oid] = _build_cursor_loader(loader, cursor)
-        context = _PsycopgAdaptContext(template, self._session)
-        for name, loader in (
-            ("date", DateLoader),
-            ("timestamp", TimestampLoader),
-            ("timestamptz", _build_timestamptz_loader(self._wrapper)),
-            ("interval", IntervalLoader),
-        ):
-            oid = adapters.types[name].oid
-            if oid in getattr(template, "custom_loaders", ()) or (
-                name != "timestamptz"
-                and adapters.get_loader(oid, Format.TEXT) is not psycopg.adapters.get_loader(oid, Format.TEXT)
-            ):
-                continue
-            setting = "IntervalStyle" if name == "interval" else "DateStyle"
-            adapters.text_loaders[oid] = _build_temporal_loader(
-                loader, self._session, context, setting
-            )
-        return Transformer(_PsycopgAdaptContext(adapters))
+        return _text_transformer(template, self._session, self._wrapper, cursor)
 
     def load_text(self, type_oid: int, value: str) -> Any:
         if self._text_transformer is None:
