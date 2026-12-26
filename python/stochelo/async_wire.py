@@ -37,6 +37,7 @@ from django.db.models.fields.related_descriptors import (
     ReverseOneToOneDescriptor,
 )
 from django.db.models.functions import Cast
+from django.db.models.lookups import Exact, In
 from django.db.models.manager import BaseManager
 from django.db.models.query import (
     MAX_GET_RESULTS,
@@ -185,6 +186,7 @@ from stochelo.schema import (
     ModelNativeSchema,
     ReverseRelSpec,
     _has_standard_model_methods,
+    _is_standard_field_class,
     apply_fetch_mode_to_models,
     can_fast_direct_create,
     can_hydrate_model_natively,
@@ -6614,6 +6616,15 @@ async def _prefetch_first_async_batch(
     return True
 
 
+def _is_custom_key_lookup(lookup: Any) -> bool:
+    if not isinstance(lookup, (Exact, In)) or not isinstance(lookup.lhs, Col):
+        return False
+    field = lookup.lhs.target
+    if isinstance(field, models.ForeignKey):
+        field = field.target_field
+    return field.unique and not _is_standard_field_class(field) and lookup.rhs_is_direct_value()
+
+
 def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
     query = qs._query
     if type(qs) is not QuerySet or type(query) is not sql.Query or query.extra:
@@ -6643,7 +6654,12 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
             )
         )
     )
-    if (query.distinct_fields or query.select_for_update) and not (joined or locked):
+    key_lookup = (
+        reason == "has_unsupported_lookup"
+        and not query.combinator
+        and any(_is_custom_key_lookup(lookup) for lookup in query.where.leaves())
+    )
+    if (query.distinct_fields or query.select_for_update) and not (joined or locked or key_lookup):
         return False
     grouped = (
         reason == "has_annotations_or_expressions"
@@ -6668,7 +6684,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
                 and not models.signals.pre_init.has_listeners(qs.model)
                 and not models.signals.post_init.has_listeners(qs.model)
             )
-        if not (grouped or joined or locked):
+        if not (grouped or joined or locked or key_lookup):
             return False
         schema = get_native_schema(qs.model)
         return schema is not None and can_hydrate_model_natively(schema)
@@ -6678,7 +6694,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         return False
     if query.combinator:
         return reason == "combined_projection"
-    if grouped or joined or locked:
+    if grouped or joined or locked or key_lookup:
         return True
     if (
         reason == "has_annotations_or_expressions"
@@ -8109,8 +8125,11 @@ async def patched_ain_bulk_impl(
             if (
                 not getattr(self, "_native_select_related", ())
                 and not (field_spec.is_foreign_key and field_name != field_spec.attname)
-                and retained is None
-                and not plan.has_group_by()
+                and (
+                    not plan.has_group_by()
+                    if retained is None
+                    else not retained.group_by and not retained.select_related and not retained.combinator
+                )
             ):
                 if len(base_specs) + 1 == len(schema.concrete_fields):
                     clear_defer = True
@@ -8126,14 +8145,15 @@ async def patched_ain_bulk_impl(
         base_qs, get_key, get_obj = _prepare_in_bulk_projection(self, field_name, retained)
     if clear_defer:
         base_qs = base_qs.defer(None)
-        if getattr(base_qs, "_native_plan", None) is None:
-            _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
-            return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
     elif undefer_names is not None:
         base_qs = base_qs.only(*undefer_names)
-        if getattr(base_qs, "_native_plan", None) is None:
-            _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
-            return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
+    if (
+        (clear_defer or undefer_names is not None)
+        and getattr(base_qs, "_native_plan", None) is None
+        and not _is_compiled_aggregate_projection(base_qs)
+    ):
+        _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
+        return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
     if id_tuple is not None:
         batch_size = connections[self.db].ops.bulk_batch_size([opts.pk], id_tuple)
