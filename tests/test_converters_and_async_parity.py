@@ -1304,6 +1304,43 @@ def test_async_custom_key_lookups_see_pending_rows(pg_setup, entry):
     assert not documents.filter(slug="new").exists()
 
 
+@pytest.mark.parametrize("entry", ["native", "direct"])
+def test_async_upserts_by_custom_keys_use_pending_rows(pg_setup, entry):
+    alias, _, _, _ = pg_setup
+    orgs = W23Org.objects.using(alias)
+    documents = W23Document.objects.using(alias)
+
+    class Rollback(Exception):
+        pass
+
+    async def write():
+        org = await orgs.acreate(code="PK:pending", name="before")
+        doc = await documents.acreate(slug="pending", group="before", org=org)
+        existing, created = await orgs.aget_or_create(pk=org.pk)
+        assert not created and existing == org
+        updated, created = await documents.aupdate_or_create(
+            org_id=org.pk, defaults={"group": "after"}
+        )
+        assert not created and updated == doc
+        assert (await documents.aget(pk=doc.pk)).group == "after"
+        other, created = await orgs.aupdate_or_create(pk="PK:other", defaults={"name": "new"})
+        assert created and other.pk == "PK:other"
+        raise Rollback
+
+    async def native():
+        async with stochelo.aatomic(using=alias):
+            await write()
+
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(Rollback):
+        if entry == "native":
+            asyncio.run(native())
+        else:
+            with transaction.atomic(using=alias):
+                asyncio.run(write())
+    assert not orgs.filter(pk__in=["PK:pending", "PK:other"]).exists()
+    assert not documents.filter(slug="pending").exists()
+
+
 def test_async_ain_bulk_fk_object_and_deferred_keys_pg18(pg_setup):
     pg_uni, pg_std, _, seeded = pg_setup
     orgs = seeded["orgs"]
