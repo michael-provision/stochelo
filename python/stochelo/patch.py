@@ -4049,6 +4049,51 @@ def _aggregate_subquery_plan(
     return plan if plan.is_sliced() else plan.with_order_by([])
 
 
+def _raw_aggregate_query(qs: QuerySet, expressions: dict[str, Any]) -> sql.Query:
+    from django.db.models.expressions import Ref
+    from django.db.models.sql.subqueries import AggregateQuery
+
+    inner = _build_django_query_from_native(qs)
+    aggregates = {
+        name: expr.resolve_expression(inner, summarize=True)
+        for name, expr in expressions.items()
+    }
+    inner.subquery = True
+    inner.select_for_update = False
+    inner.select_related = False
+    if django.VERSION < (6, 1) or inner.orderby_issubset_groupby:
+        inner.clear_ordering(force=False)
+    if not inner.distinct:
+        _, having, qualify = inner.where.split_having_qualify()
+        if inner.default_cols and (having or any(e.contains_aggregate for e in inner.annotations.values())):
+            inner.group_by = (inner.model._meta.pk.get_col(inner.get_initial_alias()),)
+        inner.default_cols = False
+        if not qualify:
+            selected = {
+                name for name, expr in inner.annotation_select.items()
+                if expr.get_group_by_cols() or getattr(expr, "set_returning", False)
+            }
+            for expr in aggregates.values():
+                selected.update(expr.get_refs())
+            if isinstance(inner.group_by, tuple):
+                for expr in inner.group_by:
+                    selected.update(expr.get_refs())
+            inner.set_annotation_mask(selected)
+
+    outer = AggregateQuery(qs.model, inner)
+    refs = {}
+    for name, expr in aggregates.items():
+        for column in inner._gen_cols([expr], resolve_refs=False):
+            if column not in refs:
+                alias = f"__col{len(refs) + 1}"
+                inner.add_annotation(column, alias)
+                refs[column] = Ref(alias, column)
+        outer.annotations[name] = expr.replace_expressions(refs)
+    if not inner.select and not inner.default_cols and not inner.annotation_select:
+        inner.select = (inner.model._meta.pk.get_col(inner.get_initial_alias()),)
+    return outer
+
+
 def prepare_aggregate_for_async(
     qs: QuerySet,
     args: tuple[Any, ...],
@@ -4064,6 +4109,7 @@ def prepare_aggregate_for_async(
         tuple[Any, ...],
         bool,
         int,
+        sql.Query | None,
     ]
     | None
 ):
@@ -4087,7 +4133,7 @@ def prepare_aggregate_for_async(
     )
 
     if not args and not kwargs:
-        return ("empty", plan, [], (), (), (), True, 0)
+        return ("empty", plan, [], (), (), (), True, 0, None)
 
     filtered_relations = qs._native_filtered_relations
     if not over_select and not all_annotations and not filtered_relations:
@@ -4123,6 +4169,7 @@ def prepare_aggregate_for_async(
                 empty_defaults,
                 elide_empty,
                 exec_plan.function_flags(),
+                None,
             )
 
     args, kwargs = materialize_annotate_args_kwargs(args, kwargs)
@@ -4327,6 +4374,7 @@ def prepare_aggregate_for_async(
         empty_defaults,
         elide_empty,
         function_flags,
+        _raw_aggregate_query(qs, agg_kwargs) if over_select and function_flags & FUNCTION_RAW_SQL else None,
     )
 
 

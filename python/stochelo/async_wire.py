@@ -7704,6 +7704,7 @@ async def patched_aaggregate_impl(
         empty_defaults,
         elide_empty,
         function_flags,
+        raw_query,
     ) = spec
     if kind == "empty":
         record_native_execution(empty_short_circuit=True)
@@ -7726,7 +7727,14 @@ async def patched_aaggregate_impl(
         record_external_wire_execution()
         return dict(zip(aliases, empty_defaults))
 
-    if kind == "subquery":
+    if raw_query is not None:
+        try:
+            sql_str, params = raw_query.get_compiler(using=conn.alias, elide_empty=elide_empty).as_sql()
+        except EmptyResultSet:
+            is_empty = True
+        else:
+            is_empty = False
+    elif kind == "subquery":
         is_empty, sql_str, params = exec_plan.compile_pg_aggregate_subquery(rust_items, elide_empty)
     else:
         is_empty, sql_str, params = exec_plan.compile_aggregate_items(
