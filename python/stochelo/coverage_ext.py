@@ -3792,7 +3792,7 @@ def build_transform_chain_filter(
                 terminal_lookup,
                 rhs_meta.native_expr,
                 guard_lhs_null=guard_lhs_null,
-                guard_rhs_null=(bridge._rhs_needs_null_guard(rhs_meta) if guard_lhs_null else False),
+                guard_rhs_null=spec is not None and bridge._rhs_needs_null_guard(rhs_meta),
             ),
             None,
         )
@@ -4710,7 +4710,7 @@ def build_pg_range_filter(
     join_key: str | None,
     annotations: dict[str, Any],
     required_joins: dict[str, Any],
-    under_negation: bool,
+    current_negated: bool,
     outer_ctx: Any,
     subquery_dbs: set[str] | None,
 ) -> tuple[NativeFilter | None, str | None]:
@@ -4903,42 +4903,10 @@ def build_pg_range_filter(
         return None, "has_unsupported_lookup"
 
     if first in ("startswith", "endswith"):
-        fn_expr = NativeExpr.pg_range_func(first, col_expr)
-        tail = segments[1:]
-        if not tail:
-            tail = ["exact"]
-        if len(tail) == 1 and tail[0] in _TERMINAL_LOOKUPS:
-            return _build_expr_terminal_filter(
-                bridge,
-                schema,
-                fn_expr,
-                base_kind,
-                tail[0],
-                value,
-                annotations,
-                required_joins,
-                under_negation,
-                outer_ctx,
-                subquery_dbs,
-                guard_lhs_null=True,
-            )
-        return build_transform_chain_filter(
-            bridge,
-            schema,
-            None,
-            fn_expr,
-            base_kind,
-            field.base_field,
-            True,
-            tail,
-            value,
-            join_key,
-            annotations,
-            required_joins,
-            under_negation,
-            outer_ctx,
-            guard_lhs_null=True,
-            subquery_dbs=subquery_dbs,
+        return _build_pg_transform_filter(
+            bridge, schema, spec, NativeExpr.pg_range_func(first, col_expr),
+            base_kind, field.base_field, segments[1:], value, join_key, annotations,
+            required_joins, current_negated, outer_ctx, subquery_dbs,
         )
 
     return None, "has_unsupported_lookup"
@@ -4989,6 +4957,51 @@ def build_pg_scalar_range_contained_by(
     )
 
 
+def _build_pg_transform_filter(
+    bridge: Any,
+    schema: Any,
+    spec: Any,
+    expr: NativeExpr,
+    kind: str,
+    field: models.Field,
+    tail: list[str],
+    value: Any,
+    join_key: str | None,
+    annotations: dict[str, Any],
+    required_joins: dict[str, Any],
+    current_negated: bool,
+    outer_ctx: Any,
+    subquery_dbs: set[str] | None,
+) -> tuple[NativeFilter | None, str | None]:
+    lookup = tail[-1] if tail and tail[-1] in _TERMINAL_LOOKUPS else "exact"
+    if not tail or (len(tail) == 1 and tail[0] in _TERMINAL_LOOKUPS):
+        node, reason = _build_expr_terminal_filter(
+            bridge, schema, expr, kind, lookup, value, annotations, required_joins,
+            outer_ctx, subquery_dbs,
+        )
+    else:
+        node, reason = build_transform_chain_filter(
+            bridge, schema, spec, expr, kind, field, True, tail, value, join_key,
+            annotations, required_joins, current_negated, outer_ctx,
+            guard_lhs_null=False, subquery_dbs=subquery_dbs,
+        )
+    if (
+        node is None
+        or not current_negated
+        or lookup == "isnull"
+        or value is None
+        or not (spec.nullable or join_key is not None)
+    ):
+        return node, reason
+    if lookup == "in" and bridge._DJANGO_61 and any(item is None for item in value):
+        return NativeFilter.combine_or(
+            node, NativeFilter.atom(spec.column, "isnull", True, join_key)
+        ), None
+    return NativeFilter.combine_and(
+        node, NativeFilter.atom(spec.column, "isnull", False, join_key)
+    ), None
+
+
 def _build_expr_terminal_filter(
     bridge: Any,
     schema: Any,
@@ -4998,11 +5011,8 @@ def _build_expr_terminal_filter(
     value: Any,
     annotations: dict[str, Any],
     required_joins: dict[str, Any],
-    under_negation: bool,
     outer_ctx: Any,
     subquery_dbs: set[str] | None,
-    *,
-    guard_lhs_null: bool = True,
 ) -> tuple[NativeFilter | None, str | None]:
     if terminal_lookup == "isnull":
         if type(value) is not bool:
@@ -5049,8 +5059,8 @@ def _build_expr_terminal_filter(
                 lhs_expr,
                 terminal_lookup,
                 rhs_meta.native_expr,
-                guard_lhs_null=guard_lhs_null,
-                guard_rhs_null=(bridge._rhs_needs_null_guard(rhs_meta) if guard_lhs_null else False),
+                guard_lhs_null=False,
+                guard_rhs_null=bridge._rhs_needs_null_guard(rhs_meta),
             ),
             None,
         )
@@ -5068,7 +5078,7 @@ def _build_expr_terminal_filter(
                 lhs_expr,
                 terminal_lookup,
                 rhs_lit,
-                guard_lhs_null=guard_lhs_null,
+                guard_lhs_null=False,
                 guard_rhs_null=False,
             ),
             None,
@@ -5085,7 +5095,7 @@ def _build_expr_terminal_filter(
             if not ok:
                 return None, "has_unsupported_lookup"
             items.append(prepped)
-        return NativeFilter.expr_in_list(lhs_expr, items, guard_lhs_null=guard_lhs_null), None
+        return NativeFilter.expr_in_list(lhs_expr, items, guard_lhs_null=False), None
     if terminal_lookup == "range":
         if cur_kind == "decimal" or not isinstance(value, (list, tuple)) or len(value) != 2:
             return None, "has_unsupported_lookup"
@@ -5096,7 +5106,7 @@ def _build_expr_terminal_filter(
         ok_hi, hi = bridge._prep_kind_value(cur_kind, hi_raw)
         if not (ok_lo and ok_hi):
             return None, "has_unsupported_lookup"
-        return NativeFilter.expr_range(lhs_expr, lo, hi, guard_lhs_null=guard_lhs_null), None
+        return NativeFilter.expr_range(lhs_expr, lo, hi, guard_lhs_null=False), None
     if terminal_lookup in bridge.TEXT_LOOKUPS:
         if cur_kind != "str":
             return None, "has_unsupported_lookup"
@@ -5107,14 +5117,14 @@ def _build_expr_terminal_filter(
         elif isinstance(value, uuid.UUID) or type(value) is int:
             if terminal_lookup == "iexact":
                 return bridge._build_typed_iexact(
-                    lhs_expr, value, guard_lhs_null=guard_lhs_null
+                    lhs_expr, value, guard_lhs_null=False
                 ), None
             val_str = str(value)
         else:
             return None, "has_unsupported_lookup"
         return (
             NativeFilter.expr_text_lookup(
-                lhs_expr, terminal_lookup, val_str, guard_lhs_null=guard_lhs_null
+                lhs_expr, terminal_lookup, val_str, guard_lhs_null=False
             ),
             None,
         )
@@ -5130,7 +5140,7 @@ def build_pg_hstore_filter(
     join_key: str | None,
     annotations: dict[str, Any],
     required_joins: dict[str, Any],
-    under_negation: bool,
+    current_negated: bool,
     outer_ctx: Any,
     subquery_dbs: set[str] | None,
 ) -> tuple[NativeFilter | None, str | None]:
@@ -5301,23 +5311,10 @@ def build_pg_hstore_filter(
                     None,
                 )
         if _ArrayField is not None:
-            return build_transform_chain_filter(
-                bridge,
-                schema,
-                None,
-                arr_expr,
-                "pg_array",
-                _ArrayField(models.TextField()),
-                True,
-                tail,
-                value,
-                join_key,
-                annotations,
-                required_joins,
-                under_negation,
-                outer_ctx,
-                guard_lhs_null=True,
-                subquery_dbs=subquery_dbs,
+            return _build_pg_transform_filter(
+                bridge, schema, spec, arr_expr, "pg_array", _ArrayField(models.TextField()),
+                tail, value, join_key, annotations, required_joins, current_negated,
+                outer_ctx, subquery_dbs,
             )
         return None, "has_unsupported_lookup"
 
@@ -5326,54 +5323,10 @@ def build_pg_hstore_filter(
     if _HStoreKeyTransformFactory is None or not isinstance(tf, _HStoreKeyTransformFactory):
         return None, "has_unsupported_lookup"
     key_expr = NativeExpr.pg_hstore_key(col_expr, first)
-    tail = segments[1:]
-    if not tail:
-        return _build_expr_terminal_filter(
-            bridge,
-            schema,
-            key_expr,
-            "str",
-            "exact",
-            value,
-            annotations,
-            required_joins,
-            under_negation,
-            outer_ctx,
-            subquery_dbs,
-            guard_lhs_null=True,
-        )
-    if len(tail) == 1 and tail[0] in _TERMINAL_LOOKUPS:
-        return _build_expr_terminal_filter(
-            bridge,
-            schema,
-            key_expr,
-            "str",
-            tail[0],
-            value,
-            annotations,
-            required_joins,
-            under_negation,
-            outer_ctx,
-            subquery_dbs,
-            guard_lhs_null=True,
-        )
-    return build_transform_chain_filter(
-        bridge,
-        schema,
-        None,
-        key_expr,
-        "str",
-        _SYNTH_CHAR_FIELD,
-        True,
-        tail,
-        value,
-        join_key,
-        annotations,
-        required_joins,
-        under_negation,
-        outer_ctx,
-        guard_lhs_null=True,
-        subquery_dbs=subquery_dbs,
+    return _build_pg_transform_filter(
+        bridge, schema, spec, key_expr, "str", _HStoreKeyTransform.output_field,
+        segments[1:], value, join_key, annotations, required_joins, current_negated, outer_ctx,
+        subquery_dbs,
     )
 
 

@@ -8629,7 +8629,7 @@ def _build_atom_filter(
                 jk,
                 annotations,
                 required_joins,
-                under_negation,
+                eff_cur_neg if in_cur_neg is None else in_cur_neg,
                 outer_ctx,
                 subquery_dbs,
             )
@@ -8643,7 +8643,7 @@ def _build_atom_filter(
                 jk,
                 annotations,
                 required_joins,
-                under_negation,
+                eff_cur_neg if in_cur_neg is None else in_cur_neg,
                 outer_ctx,
                 subquery_dbs,
             )
@@ -9165,7 +9165,7 @@ def _build_atom_filter(
                     base_spec.parent_join_key,
                     annotations,
                     required_joins,
-                    under_negation,
+                    eff_cur_neg,
                     outer_ctx,
                     subquery_dbs,
                 )
@@ -9180,7 +9180,7 @@ def _build_atom_filter(
                     base_spec.parent_join_key,
                     annotations,
                     required_joins,
-                    under_negation,
+                    eff_cur_neg,
                     outer_ctx,
                     subquery_dbs,
                 )
@@ -9495,7 +9495,7 @@ def _build_atom_filter(
                         resolve_mti_join_key(jk, sp.parent_join_key),
                         annotations,
                         required_joins,
-                        under_negation,
+                        eff_cur_neg and not has_mv_j,
                         outer_ctx,
                         subquery_dbs,
                     ),
@@ -9515,7 +9515,7 @@ def _build_atom_filter(
                         resolve_mti_join_key(jk, sp.parent_join_key),
                         annotations,
                         required_joins,
-                        under_negation,
+                        eff_cur_neg and not has_mv_j,
                         outer_ctx,
                         subquery_dbs,
                     ),
