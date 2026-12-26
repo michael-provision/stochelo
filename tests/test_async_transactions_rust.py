@@ -483,6 +483,34 @@ def test_correlated_having_reads_uncommitted_outer_values(pg_aliases):
     asyncio.run(read())
 
 
+@pytest.mark.parametrize(
+    "operation, expected", [("and", ["b"]), ("or", ["a", "b", "c"]), ("xor", ["a", "c"])]
+)
+def test_async_right_operand_keeps_expression_filter(pg_aliases, operation, expected):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for code, note, balance in [("a", "a", 0), ("b", "b", 1), ("c", "", 2)]:
+                await accounts.acreate(
+                    code=code, note=note, balance=balance, created_at=_base_dt()
+                )
+            left = accounts.filter(balance__gt=0)
+            right = accounts.filter(code__in=[F("note"), "other"])
+            if operation == "and":
+                rows = left & right
+            elif operation == "or":
+                rows = left | right
+            else:
+                rows = left ^ right
+            assert [row.code async for row in rows.order_by("code")] == expected
+            assert await rows.aupdate(amount=10) == len(expected)
+
+    asyncio.run(read())
+    assert list(accounts.filter(amount=10).values_list("code", flat=True)) == expected
+
+
 def test_async_live_lookup_change_keeps_the_transaction(pg_aliases):
     from django.db.models.functions import Length
     from django.test.utils import register_lookup
