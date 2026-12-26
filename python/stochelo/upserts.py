@@ -1644,6 +1644,7 @@ def _build_upsert_lookup_plan(
     *,
     force_for_update: bool,
     select_refs: tuple[tuple[str | None, str], ...] | None = None,
+    in_async_transaction: bool = False,
 ) -> tuple[bool, bool, Any, str | None]:
     if PROHIBITED_FILTER_KWARGS.intersection(kwargs):
         return False, False, None, "unsupported_filter_or_value"
@@ -1675,6 +1676,9 @@ def _build_upsert_lookup_plan(
         .with_slice(0, MAX_GET_RESULTS)
     )
 
+    if lookup_plan.is_known_empty():
+        return True, True, None, None
+
     for_update_spec = (
         (False, False, (), False)
         if force_for_update
@@ -1688,16 +1692,11 @@ def _build_upsert_lookup_plan(
                 of_join_keys.append(None)
             else:
                 return False, False, None, "has_joins_or_relations"
-        if lookup_plan.is_known_empty():
-            return True, True, None, None
-        if not force_for_update and conn.get_autocommit():
+        if not force_for_update and not in_async_transaction and conn.get_autocommit():
             raise TransactionManagementError(
                 "select_for_update cannot be used outside of a transaction."
             )
         lookup_plan = lookup_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, of_join_keys)
-
-    if lookup_plan.is_known_empty():
-        return True, True, None, None
 
     return True, False, lookup_plan, None
 

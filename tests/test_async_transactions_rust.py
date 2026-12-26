@@ -24,6 +24,7 @@ if not settings.configured:
     )
     django.setup()
 
+from django.core.exceptions import FieldError
 from django.db import (
     DataError,
     IntegrityError,
@@ -689,6 +690,43 @@ def test_text_case_preserves_numeric_branches(pg_aliases, backend):
 
     asyncio.run(write())
     assert list(rows.order_by("pk").values_list("note", flat=True)) == ["12", "2"]
+
+
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+def test_explicit_upsert_locks_inside_async_transaction(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+    existing = rows.create(slug="existing", title="before")
+
+    def unlocked():
+        with _open_psycopg_conn() as conn:
+            return conn.execute(
+                "SELECT slug FROM stochelo_async_tx_category FOR UPDATE SKIP LOCKED"
+            ).fetchall()
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=alias):
+                locked = rows.select_for_update(nowait=True, of=("self",))
+                obj, created = await locked.aget_or_create(slug="existing")
+                assert not created and obj.pk == existing.pk
+                assert await asyncio.to_thread(unlocked) == []
+                with pytest.raises(FieldError, match="missing"):
+                    await rows.select_for_update(of=("missing",)).aget_or_create(slug="existing")
+                updated, created = await rows.select_for_update(skip_locked=True).aupdate_or_create(
+                    slug="existing", defaults={"title": "changed"}
+                )
+                assert not created and updated.title == "changed"
+                new, created = await locked.aget_or_create(slug="new", defaults={"title": "new"})
+                assert created and new.title == "new"
+                empty = rows.none().select_for_update(of=("missing",))
+                extra, created = await empty.aget_or_create(slug="extra", defaults={"title": "extra"})
+                assert created and extra.title == "extra"
+                raise RuntimeError("roll back")
+
+    asyncio.run(verify())
+    assert unlocked() == [("existing",)]
+    assert rows.get().title == "before"
 
 
 @pytest.mark.parametrize("backend", ["uni", "stock"])
