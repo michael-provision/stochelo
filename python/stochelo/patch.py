@@ -4560,7 +4560,7 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
         if not all(ref in grp_col_set for ref in self._native_schema.select_refs):
             allowed_grp_exprs = frozenset(
                 p[0]
-                for k, p in self._native_select_items
+                for k, p in (*self._native_select_items, *cur_gb)
                 if k == "expr" and not p[1].contains_agg and not p[1].contains_window
             )
     raw_sql_seq_before = get_raw_sql_seq()
