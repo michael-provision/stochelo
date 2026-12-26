@@ -4834,6 +4834,42 @@ def test_distinct_on_exists_projection(pg_env, shape):
         asyncio.run(verify_async())
 
 
+def test_distinct_annotation_keeps_its_original_join(pg_env):
+    stock, native, _ = pg_env
+
+    def pages(alias):
+        rows = AwpPublisher.objects.using(alias).annotate(original=F("books__pages"))
+        return rows.distinct("original").filter(books__title="Compilers").order_by()
+
+    expected = [row.original for row in pages(stock).order_by("original")]
+    assert expected == [200, 400, 600]
+    assert pages(stock).count() == 3
+
+    async def read():
+        async with stochelo.aatomic(using=native):
+            assert await pages(native).acount() == 3
+            assert [row.original async for row in pages(native).order_by("original")] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert pages(native).count() == 3
+        assert [row.original for row in pages(native).order_by("original")] == expected
+        asyncio.run(read())
+
+
+def test_distinct_uses_replaced_annotation(pg_env):
+    stock, native, _ = pg_env
+
+    def titles(alias):
+        books = AwpBook.objects.using(alias).annotate(key=F("pages"))
+        grouped = books.distinct("key").annotate(key=F("publisher_id"))
+        return [book.title for book in grouped.order_by("key", "pages")]
+
+    expected = titles(stock)
+    assert expected == ["Compilers", "Algorithms"]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert titles(native) == expected
+
+
 def test_distinct_on_column_alias_ordering(pg_env):
     stock, unified, _ = pg_env
 
