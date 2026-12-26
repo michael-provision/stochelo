@@ -3585,7 +3585,8 @@ def build_native_subquery_plan(
             if for_in and type(inner_qs) is QuerySet:
                 reason = getattr(inner_qs._query, "_stochelo_fallback_reason", None)
                 if reason in (
-                    "has_joins_or_relations", "has_annotations_or_expressions", "has_unsupported_lookup"
+                    "has_joins_or_relations", "has_annotations_or_expressions",
+                    "has_unsupported_lookup", "distinct_on_fields",
                 ):
                     return None, None, reason
             return None, None, "direct_query_access"
