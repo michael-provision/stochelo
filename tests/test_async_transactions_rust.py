@@ -1219,6 +1219,66 @@ def test_aatomic_upsert_release_respects_nested_savepoints(pg_aliases, debug, mo
     assert list(rows.order_by("slug").values_list("title", flat=True)) == ["committed", "other"]
 
 
+@pytest.mark.parametrize("instance", [False, True])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        (models.BooleanField(primary_key=True), False),
+        (models.FloatField(primary_key=True), 0.0),
+        (models.DurationField(primary_key=True), datetime.timedelta(microseconds=-1)),
+        (models.GenericIPAddressField(primary_key=True), "2001:db8::1"),
+        (models.BinaryField(primary_key=True), b"key\x00"),
+    ],
+)
+@isolate_apps("django.contrib.contenttypes")
+def test_async_delete_scalar_keys(pg_aliases, field, value, instance):
+    alias = pg_aliases["uni"]
+    suffix = field.get_internal_type().lower()
+
+    class Parent(models.Model):
+        key = field.clone()
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = f"stochelo_async_delete_parent_{suffix}"
+
+    class Child(models.Model):
+        owner = models.ForeignKey(Parent, null=True, related_name="owned", on_delete=models.CASCADE)
+        link = models.ForeignKey(Parent, null=True, related_name="links", on_delete=models.SET_NULL)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = f"stochelo_async_delete_child_{suffix}"
+
+    async def write():
+        parents = Parent.objects.using(alias)
+        children = Child.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            parent = await parents.acreate(pk=value)
+            await children.acreate(owner=parent)
+            kept = await children.acreate(link=parent)
+            if instance:
+                result = await parent.adelete(using=alias)
+                assert parent.pk is None
+            else:
+                result = await parents.filter(pk=value).adelete()
+            assert result == (2, {Parent._meta.label: 1, Child._meta.label: 1})
+            assert not await parents.aexists()
+            child = await children.aget()
+            assert child == kept and child.link_id is None
+
+    conn = connections[alias]
+    with conn.schema_editor() as editor:
+        editor.create_model(Parent)
+        editor.create_model(Child)
+    try:
+        asyncio.run(write())
+    finally:
+        with conn.schema_editor() as editor:
+            editor.delete_model(Child)
+            editor.delete_model(Parent)
+
+
 def test_aatomic_delete_checks_many_to_many_keys_before_writing(pg_aliases):
     alias = pg_aliases["uni"]
 
