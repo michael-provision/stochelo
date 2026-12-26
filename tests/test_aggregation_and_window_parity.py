@@ -2226,6 +2226,41 @@ def test_ungrouped_aggregate_row_methods(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_uncorrelated_subquery_grouping(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        reviews = AwpReview.objects.using(alias).order_by("pk")
+        books = AwpBook.objects.using(alias).order_by()
+        for key in (Exists(reviews), Subquery(reviews.values("score")[:1]), Value(1)):
+            for qs in (books, books.filter(pk__lt=0)):
+                totals = qs.annotate(k=key).values("k").annotate(n=Count("reviews"))
+                yield totals.values("k", "n")
+                yield totals.values_list("n", flat=True)
+
+    def results(alias):
+        return [
+            (qs.count() if env == "pg_env" else None, qs.exists(), list(qs))
+            for qs in queries(alias)
+        ]
+
+    expected = results(stock)
+    assert expected[3][2] == [0]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, exists, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await qs.aexists() == exists
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert results(unified) == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_ungrouped_aggregate_projection(pg_env):
     stock, unified, _ = pg_env
 
