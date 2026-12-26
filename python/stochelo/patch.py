@@ -4549,6 +4549,7 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
         subquery_dbs=order_subquery_dbs,
         allowed_grouped_expr_aliases=allowed_grp_exprs,
         grouped_columns=grp_col_set,
+        selected_fields=self._native_select_keys if self._fields is not None else (),
         filtered_relations=self._native_filtered_relations,
     )
     if reason is not None or order_items is None:
@@ -5015,6 +5016,48 @@ def _patched_none(self: QuerySet) -> QuerySet:
     return _clone_native_queryset(self, next_plan, next_ops)
 
 
+def _project_related_ordering(qs: QuerySet, previous_keys: tuple[str, ...]) -> QuerySet:
+    if qs._native_plan is None:
+        return qs
+    schema = qs._native_schema
+    explicit = qs._native_order_explicit
+    if not explicit and not schema.default_ordering_edges:
+        return qs
+    if not any(
+        (name in previous_keys) != (name in qs._native_select_keys)
+        for name in schema.forward_fks_by_name
+    ):
+        return qs
+    if explicit:
+        ops = _iter_ops(qs._native_ops, stop_at="order_by")
+        if not ops or ops[0][0] != "order_by":
+            return qs
+        fields = ops[0][1]
+    else:
+        fields = schema.model._meta.ordering
+    if not any(
+        isinstance(f, str) and f.removeprefix("-") in schema.forward_fks_by_name
+        for f in fields
+    ):
+        return qs
+    items, joins, reason, _ = build_native_order_by(
+        schema, fields, qs._native_annotations,
+        selected_agg_aliases=frozenset(
+            k for k, ann in qs._native_annotations.items() if ann.is_agg and ann.selected
+        ),
+        selected_fields=qs._native_select_keys,
+        filtered_relations=qs._native_filtered_relations,
+    )
+    if reason is not None or items is None:
+        _materialize_django_query(qs, reason or "has_joins_or_relations")
+        return qs
+    qs._native_plan = qs._native_plan.with_order_by_items(items, explicit=explicit)
+    qs._native_order_joins = joins
+    if joins:
+        qs._native_state_mask |= _MASK_JOINS
+    return qs
+
+
 def _try_fast_local_values_clone(
     qs: QuerySet,
     plan: NativeQueryPlan,
@@ -5123,6 +5166,7 @@ def _try_fast_local_values_clone(
         out_fields = fields
         next_plan = plan.with_select_columns(col_refs_list_m)
 
+    previous_keys = qs._native_select_keys
     clone = _clone_native_queryset(qs, next_plan, (qs._native_ops, "values", fields))
     cd = clone.__dict__
     cd["_fields"] = out_fields
@@ -5131,7 +5175,7 @@ def _try_fast_local_values_clone(
     cd["_native_select_refs"] = col_refs
     cd["_native_select_items"] = select_items
     cd["_native_select_related"] = ()
-    return clone
+    return _project_related_ordering(clone, previous_keys)
 
 
 def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
@@ -5240,6 +5284,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         col_refs = tuple(payload for kind, payload in select_items if kind == "col")
         next_plan = plan_with_joins.with_select_items(_to_rust_select_items(select_items))
     next_ops = _push_op(target_qs._native_ops, "values", eff_fields)
+    previous_keys = target_qs._native_select_keys
     clone = _clone_native_queryset(target_qs, next_plan, next_ops)
     mask_unselected_annotations(clone._native_annotations, eff_fields)
     clone._fields = eff_fields
@@ -5253,7 +5298,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         clone._native_state_mask |= _MASK_JOINS
     clone._native_multi_valued_joins = merged_mv
     clone._native_select_related = ()
-    return _with_correlated_groups(clone, plan)
+    return _project_related_ordering(_with_correlated_groups(clone, plan), previous_keys)
 
 
 def _patched_values_list(
@@ -5448,6 +5493,7 @@ def _patched_values_list(
         col_refs = tuple(payload for kind, payload in select_items if kind == "col")
         next_plan = plan_with_joins.with_select_items(_to_rust_select_items(select_items))
     next_ops = _push_op(target_qs._native_ops, "values", eff_fields)
+    previous_keys = target_qs._native_select_keys
     clone = _clone_native_queryset(target_qs, next_plan, next_ops)
     mask_unselected_annotations(clone._native_annotations, eff_fields)
     clone._fields = keys if (flat and not eff_fields) else eff_fields
@@ -5461,7 +5507,7 @@ def _patched_values_list(
         clone._native_state_mask |= _MASK_JOINS
     clone._native_multi_valued_joins = merged_mv
     clone._native_select_related = ()
-    return _with_correlated_groups(clone, plan)
+    return _project_related_ordering(_with_correlated_groups(clone, plan), previous_keys)
 
 
 def _patched_getitem(self: QuerySet, k: int | slice) -> Any:

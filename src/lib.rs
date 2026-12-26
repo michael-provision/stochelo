@@ -3284,13 +3284,19 @@ pub(crate) mod py_bindings {
             }
         }
 
-        fn effective_ordering(&self) -> &[OrderTerm] {
-            if self.order_by_explicit {
+        fn selected_ordering(&self) -> &[OrderTerm] {
+            if self.order_by_explicit || !self.order_by.is_empty() {
                 &self.order_by
-            } else if !self.group_by.is_empty() {
-                &[]
             } else {
                 &self.schema.default_ordering
+            }
+        }
+
+        fn effective_ordering(&self) -> &[OrderTerm] {
+            if !self.order_by_explicit && !self.group_by.is_empty() {
+                &[]
+            } else {
+                self.selected_ordering()
             }
         }
 
@@ -3300,7 +3306,7 @@ pub(crate) mod py_bindings {
                 && !self.order_by_explicit
                 && !self.group_by.is_empty()
             {
-                &self.schema.default_ordering
+                self.selected_ordering()
             } else {
                 &[]
             }
@@ -5119,10 +5125,16 @@ pub(crate) mod py_bindings {
             next
         }
 
+        fn has_projected_default_ordering(&self) -> bool {
+            !self.order_by_explicit && !self.order_by.is_empty()
+        }
+
+        #[pyo3(signature = (items, *, explicit=true))]
         fn with_order_by_items(
             &self,
             py: Python<'_>,
             items: Vec<Bound<'_, PyTuple>>,
+            explicit: bool,
         ) -> PyResult<Self> {
             let mut next = self.clone_with_py(py);
             let mut terms = Vec::with_capacity(items.len());
@@ -5174,7 +5186,7 @@ pub(crate) mod py_bindings {
                 });
             }
             next.order_by = terms;
-            next.order_by_explicit = true;
+            next.order_by_explicit = explicit;
             Ok(next)
         }
 

@@ -2674,15 +2674,14 @@ def attach_default_ordering_joins(
     order_explicit: bool,
     order_joins: dict[str, JoinEdge] | None = None,
 ) -> tuple[NativeQueryPlan, dict[str, JoinEdge]]:
-    if order_explicit:
-        if not order_joins:
+    if not order_explicit:
+        if not schema.default_ordering_edges or (plan.has_group_by() and not plan.is_distinct()):
             return plan, existing_joins
-        next_plan, merged_joins, _ = _attach_joins_local(plan, existing_joins, order_joins)
-        return next_plan, merged_joins
-    if not schema.default_ordering_edges or (plan.has_group_by() and not plan.is_distinct()):
+        if not plan.has_projected_default_ordering():
+            order_joins = {edge.join_key: edge for edge in schema.default_ordering_edges}
+    if not order_joins:
         return plan, existing_joins
-    ord_joins = {edge.join_key: edge for edge in schema.default_ordering_edges}
-    next_plan, merged_joins, _ = _attach_joins_local(plan, existing_joins, ord_joins)
+    next_plan, merged_joins, _ = _attach_joins_local(plan, existing_joins, order_joins)
     return next_plan, merged_joins
 
 
@@ -2988,6 +2987,7 @@ def _replay_inner_ops_with_outer(
                 subquery_dbs=subquery_dbs,
                 allowed_grouped_expr_aliases=allowed_grp_exprs,
                 grouped_columns=grp_col_set,
+                selected_fields=inner_qs._fields or (),
                 filtered_relations=filtered_relations,
             )
             if reason is not None or order_items is None:
@@ -10214,6 +10214,7 @@ def build_native_order_by(
     allowed_grouped_expr_aliases: frozenset[str] | None = None,
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
     grouped_columns: set[tuple[str | None, str]] | None = None,
+    selected_fields: tuple[str, ...] = (),
 ) -> tuple[
     list[tuple[str, Any, bool]] | None,
     dict[str, JoinEdge],
@@ -10235,6 +10236,7 @@ def build_native_order_by(
                 subquery_dbs=subquery_dbs,
                 allowed_grouped_expr_aliases=allowed_grouped_expr_aliases,
                 grouped_columns=grouped_columns,
+                selected_fields=selected_fields,
             )
         finally:
             _FR_TLS.current = prev_fr
@@ -10523,6 +10525,9 @@ def build_native_order_by(
 
         fk_spec = schema.forward_fks_by_name.get(raw)
         if fk_spec is not None:
+            if raw in selected_fields:
+                items.append(("col", (fk_spec.parent_join_key, fk_spec.fk_col), descending))
+                continue
             target_schema = get_native_schema(fk_spec.target_model)
             if (
                 target_schema is None
@@ -10532,18 +10537,6 @@ def build_native_order_by(
                 return None, {}, "has_joins_or_relations", False
             if not target_schema.default_ordering:
                 items.append(("col", (fk_spec.parent_join_key, fk_spec.fk_col), descending))
-            elif (
-                len(target_schema.default_ordering) == 1
-                and target_schema.default_ordering[0][0] is None
-                and target_schema.default_ordering[0][1] == fk_spec.target_join_col
-            ):
-                items.append(
-                    (
-                        "col",
-                        (fk_spec.parent_join_key, fk_spec.fk_col),
-                        target_schema.default_ordering[0][2] ^ descending,
-                    )
-                )
             else:
                 edge = JoinEdge(
                     join_key=fk_spec.fk_name,
