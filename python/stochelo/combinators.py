@@ -303,7 +303,9 @@ def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | N
                     edge.parent_join_key,
                     getattr(edge, "extra_on", None),
                 )
-    elif schema.default_ordering_edges and not order_explicit and not plan.has_group_by():
+    elif schema.default_ordering_edges and not order_explicit and (
+        not plan.has_group_by() or plan.is_distinct()
+    ):
         for edge in schema.default_ordering_edges:
             if edge.join_key not in existing_joins:
                 next_plan = next_plan.with_join(
@@ -412,13 +414,6 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
             ok_item, _ = _combinator_item_kind(item, schema, joins)
             if not ok_item:
                 return False
-    if plan.is_distinct():
-        if qs._iterable_class is ModelIterable:
-            selected_set = set(schema.select_refs)
-        else:
-            selected_set = set(getattr(qs, "_native_select_refs", ()) or ())
-        if any(ref not in selected_set for ref in plan.effective_order_refs()):
-            return False
     if (
         schema.has_unsupported_default_ordering
         and not getattr(qs, "_native_order_explicit", False)
@@ -826,10 +821,6 @@ def _cleared_branch(qs: QuerySet) -> QuerySet | None:
         use_default = False
     if use_default and schema.has_unsupported_default_ordering:
         return None
-    if use_default and plan.is_distinct():
-        _, hidden = _combinator_default_order_terms(qs)
-        if hidden:
-            return None
     cleared = qs._clone()
     cleared._native_plan = plan.with_default_ordering() if use_default else plan.with_order_by([])
     cleared._native_order_explicit = not use_default

@@ -1604,6 +1604,42 @@ def test_combined_foreign_key_ordering(request, env, kind, monkeypatch):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_combined_distinct_hidden_ordering(pg_env, operation):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        ids = books.values_list("publisher_id", flat=True).order_by("pages", "id").distinct()
+        totals = (
+            books.annotate(n=Count("reviews")).values("publisher_id")
+            .order_by("-n", "id").distinct()
+        )
+        other = ids.filter(active=True)
+        return (
+            getattr(ids[1:4], operation)(other[:3]).order_by("publisher_id"),
+            getattr(totals[:4], operation)(totals[1:]).order_by("publisher_id")[1:],
+            ids.union(other, all=True).order_by("publisher_id"),
+        )
+
+    def results(alias):
+        return [(qs.count(), qs.exists(), list(qs)) for qs in queries(alias)]
+
+    expected = results(stock)
+    assert expected[-1][0] > 2
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, exists, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await qs.aexists() == exists
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert results(unified) == expected
+        asyncio.run(verify())
+
+
 def test_combined_foreign_key_hidden_ordering(pg_env, monkeypatch):
     stock, unified, _ = pg_env
     monkeypatch.setattr(AwpPublisher._meta, "ordering", ["-name"])
