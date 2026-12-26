@@ -1630,15 +1630,14 @@ def try_native_cascade_delete(
                 qs._result_cache = None
                 record_native_execution(empty_short_circuit=True)
                 return True, (0, {}), None
-            resolved_root_params = resolve_db_params(root_params, conn)
             wire_ok, wire_objs = try_execute_wire_model_select(
-                conn, schema, db_alias, root_sql, resolved_root_params
+                conn, schema, db_alias, root_sql, root_params
             )
             if wire_ok and wire_objs is not None:
                 hydrated_roots = wire_objs
             else:
                 with conn.cursor() as cursor:
-                    cursor.execute(root_sql, resolved_root_params)
+                    cursor.execute(root_sql, resolve_db_params(root_params, conn))
                     root_rows = cursor.fetchall()
                 if not root_rows:
                     qs._result_cache = None
@@ -1673,9 +1672,8 @@ def try_native_cascade_delete(
                 qs._result_cache = None
                 record_native_execution(empty_short_circuit=True)
                 return True, (0, {}), None
-            resolved_root_params = resolve_db_params(root_params, conn)
             wire_ok, wire_pks = try_execute_wire_values_list(
-                conn, schema, schema.pk_spec, root_sql, resolved_root_params, flat=True
+                conn, schema, schema.pk_spec, root_sql, root_params, flat=True
             )
             if wire_ok and wire_pks is not None:
                 if not wire_pks:
@@ -1685,7 +1683,7 @@ def try_native_cascade_delete(
                 root_pks = list(dict.fromkeys(wire_pks))
             else:
                 with conn.cursor() as cursor:
-                    cursor.execute(root_sql, resolved_root_params)
+                    cursor.execute(root_sql, resolve_db_params(root_params, conn))
                     root_rows = cursor.fetchall()
                 if not root_rows:
                     qs._result_cache = None

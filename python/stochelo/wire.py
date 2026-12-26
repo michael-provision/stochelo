@@ -1958,18 +1958,24 @@ def _wire_datetime_coercion(
     return COERCE_DATETIME_UTC
 
 
+class _PgClientParams(tuple):
+    """Parameters that must stay together for psycopg to render the SQL literals."""
+
+
 def pg_client_numeric_params(
     params: tuple[Any, ...] | list[Any], sources: tuple[Any, ...] | None = None
 ) -> tuple[Any, ...] | list[Any]:
     adjusted = None
     for index, value in enumerate(params):
         if sources is not None:
+            source = sources[index]
+            if type(source) is DeferredDbPrep and source.lookup_name == "signed_raw_sql":
+                return _PgClientParams(params)
             if type(value) is float and math.isfinite(value):
                 if adjusted is None:
                     adjusted = list(params)
                 adjusted[index] = Decimal(str(value))
                 continue
-            source = sources[index]
             if type(source) is not DeferredDbPrep or source.lookup_name != "lit":
                 continue
         if type(value) is Decimal:
@@ -1989,7 +1995,9 @@ def pg_client_numeric_params(
     return params if adjusted is None else tuple(adjusted)
 
 
-def _resolve_wire_params(params: tuple[Any, ...] | list[Any], conn: Any) -> tuple[Any, ...] | None:
+def _resolve_wire_params(
+    params: tuple[Any, ...] | list[Any], conn: Any, *, allow_client_binding: bool = False
+) -> tuple[Any, ...] | None:
     if not params:
         return ()
     params_t = params if type(params) is tuple else tuple(params)
@@ -2030,6 +2038,8 @@ def _resolve_wire_params(params: tuple[Any, ...] | list[Any], conn: Any) -> tupl
         if conn.settings_dict.get("OPTIONS", {}).get("server_side_binding") is not True:
             try:
                 resolved = pg_client_numeric_params(resolved, params_t)
+                if type(resolved) is _PgClientParams and not allow_client_binding:
+                    return None
             except ImportError:
                 return None
         wrapped = _OBJ_GETATTR(settings, "_wrapped")
