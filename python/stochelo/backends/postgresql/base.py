@@ -1142,6 +1142,12 @@ class _RustPgCursorMixin(DjangoPgCursorMixin):
             self._private_adapters = True
         return self._adapters
 
+    @staticmethod
+    def _is_absolute_scroll(mode: str) -> bool:
+        if mode not in ("relative", "absolute"):
+            raise ValueError(f"bad mode: {mode}. It should be 'relative' or 'absolute'")
+        return mode == "absolute"
+
     def _parameter_context(self):
         return self._dump_transformer or self._adapters
 
@@ -1285,6 +1291,13 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             raise psycopg.ProgrammingError("no result available")
         if self._result_loaders is not self._adapters.custom_loaders:
             self._set_row_maker()
+
+    def scroll(self, value: int, mode: str = "relative") -> None:
+        self._check_result()
+        position = value if self._is_absolute_scroll(mode) else self._idx + value
+        if not 0 <= position < len(self._rows):
+            raise IndexError("position out of bound")
+        self._idx = position
 
     def _bind_on_client(self) -> bool:
         return not _uses_server_side_binding(self._wrapper)
@@ -1672,6 +1685,18 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
     @property
     def rownumber(self) -> int | None:
         return self._pos if self._declared else None
+
+    def scroll(self, value: int, mode: str = "relative") -> None:
+        absolute = self._is_absolute_scroll(mode)
+        self.connection._check_open()
+        query = psycopg_sql.SQL("MOVE{} {} FROM {}").format(
+            psycopg_sql.SQL(" ABSOLUTE" if absolute else ""),
+            psycopg_sql.Literal(value),
+            psycopg_sql.Identifier(self.name),
+        )
+        context = self.connection.adapters.for_parameters(self.connection)
+        self._session.dbapi_execute(_render_pg_composable(query, context))
+        self._pos = value if absolute else self._pos + value
 
     def _fetch(self, size: int | None) -> list[Any]:
         self._check_open()
