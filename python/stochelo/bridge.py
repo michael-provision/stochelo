@@ -2723,11 +2723,19 @@ def _validate_group_ordering(qs: QuerySet, method: str) -> None:
     qs._check_ordering_first_last_queryset_aggregation(method=method)
 
 
-def _group_by_items_to_rust(items: list[tuple[str, Any]] | tuple[tuple[str, Any], ...]) -> list[tuple[str, Any]]:
+def _group_by_items_to_rust(
+    items: list[tuple[str, Any]] | tuple[tuple[str, Any], ...],
+    joins: dict[str, JoinEdge] | None = None,
+) -> list[tuple[str, Any]]:
     rust_items: list[tuple[str, Any]] = []
     for kind, payload in items:
         if kind == "col":
-            rust_items.append(("col", payload))
+            key, column = payload
+            if joins and key is not None and key in joins:
+                target = joins[key].target_schema
+                if column == target.pk_column and target.can_group_by_pk:
+                    kind = "pk"
+            rust_items.append((kind, payload))
         elif kind == "expr":
             _, scalar_meta = payload
             rust_items.append(("expr", scalar_meta.native_expr))

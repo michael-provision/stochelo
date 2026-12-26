@@ -4447,7 +4447,7 @@ async def _prepare_async_model_select_spec(
             else:
                 mti_keys = frozenset()
                 rel_key_set = frozenset()
-            if has_expr_gb:
+            if extra_group_cols or has_expr_gb:
                 if is_deferred_active:
                     full_group_items: list[tuple[str, Any]] = [
                         ("col", ref) for ref in selected_base
@@ -4472,7 +4472,7 @@ async def _prepare_async_model_select_spec(
                         seen_g_cols.add(g_col)
                         full_group_items.append(("col", g_col))
                 exec_plan = exec_plan.with_group_by_items(
-                    _group_by_items_to_rust(full_group_items)
+                    _group_by_items_to_rust(full_group_items, joins_by_key)
                 )
             else:
                 if is_deferred_active:

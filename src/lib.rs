@@ -3399,7 +3399,7 @@ pub(crate) mod py_bindings {
                 && !groups.is_empty()
                 && !groups
                     .iter()
-                    .any(|g| matches!(g, GroupByTerm::PrimaryKey(_)))
+                    .any(|g| matches!(g, GroupByTerm::PrimaryKey(c) if c.join_key.is_none()))
             {
                 let pk = |col: &ColRef| col.join_key.is_none() && col.col == self.schema.pk_column;
                 let selected = items.iter().any(|item| {
@@ -5163,9 +5163,14 @@ pub(crate) mod py_bindings {
             let mut parsed = Vec::with_capacity(items.len());
             for (kind, payload) in items {
                 match kind.as_str() {
-                    "col" => {
-                        let (jk, col): (Option<String>, String) = payload.extract()?;
-                        parsed.push(self.column_group(ColRef { join_key: jk, col }));
+                    "col" | "pk" => {
+                        let (join_key, col): (Option<String>, String) = payload.extract()?;
+                        let col = ColRef { join_key, col };
+                        parsed.push(if kind == "pk" {
+                            GroupByTerm::PrimaryKey(col)
+                        } else {
+                            self.column_group(col)
+                        });
                     }
                     "expr" => {
                         let expr_ref: PyRef<'_, NativeExpr> = payload.extract()?;

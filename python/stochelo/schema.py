@@ -756,6 +756,10 @@ class ModelNativeSchema:
         Any, tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]]
     ] = field(default_factory=dict)
 
+    @property
+    def can_group_by_pk(self) -> bool:
+        return self.model._meta.concrete_model._meta.managed and not self.is_composite_pk
+
 
 _BUILDING_TLS = threading.local()
 
@@ -2471,7 +2475,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         local_col_pairs,
         default_ordering,
         pk_spec.column,
-        group_by_pk=meta.concrete_model._meta.managed and not schema.is_composite_pk,
+        group_by_pk=schema.can_group_by_pk,
     )
     concrete_model = meta.concrete_model if meta.proxy else model
     concrete_opts = concrete_model._meta
