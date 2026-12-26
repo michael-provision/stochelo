@@ -18,7 +18,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import connections, models
+from django.db import connections, models, transaction
 from django.db.models import Avg, Count, Max, Min, Sum, Value
 from django.db.models.functions import Coalesce
 from django.db.models.query import ModelIterable
@@ -747,6 +747,32 @@ def test_use_tz_naive_utc_non_utc_fallback_and_cache_invalidation(tmp_path):
     finally:
         stochelo.close_direct_connections()
         _unregister_alias(sq_alias)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["SET LOCAL TIME\nZONE 'America/Toronto'", "SELECT pg_temp.choose_zone()"],
+)
+@override_settings(USE_TZ=False, TIME_ZONE="UTC")
+def test_bulk_create_uses_server_timezone(pg_unified_db, sql):
+    alias, _ = pg_unified_db
+    conn = connections[alias]
+    value = datetime.datetime(2026, 1, 15, 12)
+    rows = WrtLedgerEntry.objects.using(alias)
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=alias):
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "CREATE FUNCTION pg_temp.choose_zone() RETURNS text LANGUAGE SQL AS "
+                "$$ SELECT set_config('TimeZone', 'America/Toronto', true) $$"
+            )
+            cursor.execute(sql)
+        rows.bulk_create(
+            [WrtLedgerEntry(label=f"local-{i}", recorded_at=value) for i in range(10)]
+        )
+        assert rows.filter(label__startswith="local-", recorded_at=value).count() == 10
+        assert conn._stochelo_rust_session.tz_is_utc is False
+        transaction.set_rollback(True, using=alias)
+    assert conn._stochelo_rust_session.tz_is_utc is True
 
 
 def test_pg_use_tz_utc_and_non_utc_direct_reads():
