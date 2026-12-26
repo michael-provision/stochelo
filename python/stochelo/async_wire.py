@@ -2781,10 +2781,7 @@ async def _target_exec_values_list(
             return []
         if status == "cursor":
             _convert_cursor_json(res, coercions_b)
-            if flat:
-                return [r[0] for r in res]
-            width = len(coercions_b)
-            return [row[:width] for row in res]
+            return [r[0] for r in res] if flat else list(res)
         return None
 
     async def _raw() -> list[Any] | None:
@@ -6839,6 +6836,8 @@ async def try_async_wire_select(
             coercions_b,
             False,
         )
+        if result and plan.is_distinct() and len(result[0]) > len(exec_items):
+            result = [row[:len(exec_items)] for row in result]
         if result is not None and custom_converters:
             result = _apply_row_converters_fast(result, custom_converters, conn)
 
