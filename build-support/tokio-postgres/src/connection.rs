@@ -13,6 +13,7 @@ use postgres_protocol::message::frontend;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
@@ -48,7 +49,7 @@ enum State {
 #[must_use = "futures do nothing unless polled"]
 pub struct Connection<S, T> {
     stream: Framed<MaybeTlsStream<S, T>, PostgresCodec>,
-    parameters: HashMap<String, String>,
+    parameters: Arc<HashMap<String, String>>,
     receiver: mpsc::UnboundedReceiver<Request>,
     pending_request: Option<RequestMessages>,
     pending_responses: VecDeque<BackendMessage>,
@@ -69,7 +70,7 @@ where
     ) -> Connection<S, T> {
         Connection {
             stream,
-            parameters,
+            parameters: Arc::new(parameters),
             receiver,
             pending_request: None,
             pending_responses,
@@ -122,7 +123,7 @@ where
                     return Ok(Some(AsyncMessage::Notification(notification)));
                 }
                 BackendMessage::Async(Message::ParameterStatus(body)) => {
-                    self.parameters.insert(
+                    Arc::make_mut(&mut self.parameters).insert(
                         body.name().map_err(Error::parse)?.to_string(),
                         body.value().map_err(Error::parse)?.to_string(),
                     );
@@ -296,6 +297,11 @@ where
     /// Returns the value of a runtime parameter for this connection.
     pub fn parameter(&self, name: &str) -> Option<&str> {
         self.parameters.get(name).map(|s| &**s)
+    }
+
+    /// Returns the server-reported parameters as of the last processed message.
+    pub fn parameter_snapshot(&self) -> Arc<HashMap<String, String>> {
+        Arc::clone(&self.parameters)
     }
 
     fn poll_message_inner(

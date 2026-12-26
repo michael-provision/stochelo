@@ -659,7 +659,8 @@ pub async fn connect_tokio_postgres(
     connect_with_parameters(dsn, None).await
 }
 
-pub(crate) type PgParameterReader = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub(crate) type PgParameters = Arc<std::collections::HashMap<String, String>>;
+pub(crate) type PgParameterReader = Box<dyn Fn() -> Option<PgParameters> + Send + Sync>;
 
 fn spawn_connection<T>(
     connection: tokio_postgres::Connection<tokio_postgres::Socket, T>,
@@ -675,9 +676,9 @@ where
     };
     let connection = Arc::new(std::sync::Mutex::new(connection));
     let reader = Arc::downgrade(&connection);
-    *parameters = Box::new(move |key| {
+    *parameters = Box::new(move || {
         let connection = reader.upgrade()?;
-        connection.lock().ok()?.parameter(key).map(str::to_owned)
+        Some(connection.lock().ok()?.parameter_snapshot())
     });
     tokio::spawn(std::future::poll_fn(move |cx| {
         let mut connection = connection.lock().expect("PostgreSQL connection lock");
