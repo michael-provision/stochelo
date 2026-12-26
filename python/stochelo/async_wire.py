@@ -7704,7 +7704,7 @@ async def patched_aaggregate_impl(
         empty_defaults,
         elide_empty,
         function_flags,
-        raw_query,
+        compiler_query,
     ) = spec
     if kind == "empty":
         record_native_execution(empty_short_circuit=True)
@@ -7727,9 +7727,9 @@ async def patched_aaggregate_impl(
         record_external_wire_execution()
         return dict(zip(aliases, empty_defaults))
 
-    if raw_query is not None:
+    if compiler_query is not None:
         try:
-            sql_str, params = raw_query.get_compiler(using=conn.alias, elide_empty=elide_empty).as_sql()
+            sql_str, params = compiler_query.get_compiler(using=conn.alias, elide_empty=elide_empty).as_sql()
         except EmptyResultSet:
             is_empty = True
         else:
