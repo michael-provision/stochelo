@@ -5487,7 +5487,7 @@ def build_native_scalar_expr(
             fr_edge_keys = (
                 {e.join_key for m in active_fr.values() for e in m.edges} if active_fr else ()
             )
-            if any(
+            if not allow_multi_valued and any(
                 edge.is_multi_valued and jk not in fr_edge_keys
                 for jk, edge in cond_joins.items()
             ):
@@ -5503,7 +5503,7 @@ def build_native_scalar_expr(
                 annotations,
                 required_joins,
                 allow_other_col=False,
-                allow_multi_valued=False,
+                allow_multi_valued=allow_multi_valued,
                 outer_ctx=outer_ctx,
                 subquery_dbs=subquery_dbs,
                 allow_aggregates=allow_aggregates,
@@ -5521,7 +5521,7 @@ def build_native_scalar_expr(
             annotations,
             required_joins,
             allow_other_col=False,
-            allow_multi_valued=False,
+            allow_multi_valued=allow_multi_valued,
             outer_ctx=outer_ctx,
             subquery_dbs=subquery_dbs,
             allow_aggregates=allow_aggregates,
