@@ -1998,6 +1998,34 @@ def test_prefetch_deferred_key_inside_transaction(pg_env):
     assert snapshot(rows(stock)) == before
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_prefetch_alias_order(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def rows(alias, reverse):
+        alias_lookup = models.Prefetch("book", to_attr="chosen")
+        lookups = (alias_lookup, "chosen__publisher")
+        qs = AwpReview.objects.using(alias).order_by("pk")
+        return qs.prefetch_related(*(lookups[::-1] if reverse else lookups))
+
+    def snapshot(qs):
+        return [(obj.chosen.title, obj.chosen.publisher.name) for obj in qs]
+
+    expected = snapshot(rows(stock, False))
+    with pytest.raises(AttributeError) as error:
+        list(rows(stock, True))
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert snapshot(rows(unified, False)) == expected
+        assert list(rows(unified, True).filter(score=-1)) == []
+        with pytest.raises(AttributeError) as actual:
+            list(rows(unified, True))
+        assert str(actual.value) == str(error.value)
+        if hasattr(models, "FETCH_RAISE"):
+            with pytest.raises(AttributeError):
+                list(rows(unified, True).only("score").fetch_mode(models.FETCH_RAISE))
+
+
 def test_grouped_projection_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 

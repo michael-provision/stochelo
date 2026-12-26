@@ -3263,6 +3263,8 @@ def _try_run_pipelined_top_level_prefetch(
                         )
 
         if spec is None:
+            if not hasattr(cur_model, attr_name) and attr_name not in instances[0].__dict__:
+                break
             skipped_prefixes.add(cur_rel_to)
             continue
 
@@ -4214,7 +4216,6 @@ def run_native_prefetch_related(
 
     done_queries: dict[str, list[Model]] = {} if _done_queries is None else _done_queries
     fallback_lookups: list[Any] = []
-    failed_prefixes: set[str] = set()
 
     pipelined_leaf_indices, pipelined_extra_by_lookup = _try_run_pipelined_top_level_prefetch(
         instances,
@@ -4269,16 +4270,8 @@ def run_native_prefetch_related(
             is_gp_invalid_non_gfk,
             leaf_to_attr,
         ) = _unpack_prefetch_lookup(lookup)
-        if not ok_lkp:
+        if not ok_lkp or fallback_lookups:
             fallback_lookups.append(lookup)
-            continue
-
-        if failed_prefixes and (
-            _matches_failed_prefix(through, failed_prefixes)
-            or _matches_failed_prefix(prefetch_to, failed_prefixes)
-        ):
-            fallback_lookups.append(lookup)
-            failed_prefixes.add(prefetch_to)
             continue
 
         full_prefetch_to = f"{_done_prefix}__{prefetch_to}" if _done_prefix else prefetch_to
@@ -4573,7 +4566,6 @@ def run_native_prefetch_related(
                     )
         else:
             fallback_lookups.append(lookup)
-            failed_prefixes.add(prefetch_to)
 
     if fallback_lookups:
         record_fallback_execution("has_joins_or_relations")
