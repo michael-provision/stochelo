@@ -8929,11 +8929,14 @@ async def _execute_async_related_delete(
 def _materialized_write_query(qs: QuerySet) -> sql.Query | None:
     query = qs._query
     if (
-        _ACTIVE_ASYNC_TX.get()
-        and type(qs) is QuerySet
+        type(qs) is QuerySet
         and type(query) is sql.Query
         and not query.extra
         and not query.combinator
+        and (
+            _ACTIVE_ASYNC_TX.get()
+            or _has_sync_pg_session(qs._db or router.db_for_write(qs.model, **qs._hints))
+        )
     ):
         reason = getattr(query, "_stochelo_fallback_reason", None)
         if reason == "has_joins_or_relations":

@@ -2792,6 +2792,54 @@ def test_ranked_update_preserves_postgres_lock_error(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("method", ["update", "bulk_update", "delete"])
+def test_ranked_writes_on_sync_session(pg_env, method):
+    stock, unified, _ = pg_env
+
+    def ranked(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .annotate(n=Count("reviews"))
+            .annotate(pos=Window(RowNumber(), order_by=[F("n").desc(), F("pk").asc()]))
+            .filter(pos__lte=2)
+        )
+
+    def snapshot(alias):
+        return AwpBook.objects.using(alias).order_by("pk").values_list("pk", "bonus")
+
+    books = list(AwpBook.objects.using(stock).order_by("pk"))
+    for book in books:
+        book.bonus = book.pages + 1
+    before = list(snapshot(stock))
+    with transaction.atomic(using=stock):
+        rows = ranked(stock)
+        if method == "delete":
+            expected = rows.delete()
+        elif method == "bulk_update":
+            expected = rows.bulk_update(books, ["bonus"], batch_size=3)
+        else:
+            expected = rows.update(bonus=F("pages") + 1)
+        pending = list(snapshot(stock))
+        transaction.set_rollback(True, using=stock)
+    assert pending != before
+
+    async def write():
+        rows = ranked(unified)
+        if method == "delete":
+            actual = await rows.adelete()
+        elif method == "bulk_update":
+            actual = await rows.abulk_update(books, ["bonus"], batch_size=3)
+        else:
+            actual = await rows.aupdate(bonus=F("pages") + 1)
+        assert actual == expected
+        assert await stochelo.alist(snapshot(unified)) == pending
+
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=unified):
+        asyncio.run(write())
+        transaction.set_rollback(True, using=unified)
+    assert list(snapshot(stock)) == before
+
+
 def test_window_delete_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
