@@ -411,6 +411,36 @@ def test_abulk_update_deferred_missing_row(pg_aliases):
     asyncio.run(update())
 
 
+@pytest.mark.parametrize(
+    "operation, expected",
+    [("union", ["a", "b", "c"]), ("intersection", ["b"]), ("difference", ["a"])],
+)
+def test_combined_query_reads_pending_expression_matches(pg_aliases, operation, expected):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for code, note, balance in [("a", "a", 0), ("b", "b", 1), ("c", "", 2)]:
+                await accounts.acreate(
+                    code=code, note=note, balance=balance, created_at=_base_dt()
+                )
+            matches = accounts.filter(code__in=[F("note"), "other"]).order_by()
+            positive = accounts.filter(balance__gt=0).order_by()
+            combined = getattr(matches, operation)(positive)
+            assert await combined.acount() == len(expected)
+            codes = combined.order_by("code").values_list("code", flat=True)
+            assert [code async for code in codes] == expected
+            if len(expected) == 1:
+                assert (await combined.aget()).code == expected[0]
+            else:
+                with pytest.raises(AsyncTxAccount.MultipleObjectsReturned):
+                    await combined.aget()
+                assert await combined.intersection(positive).acount() == 2
+
+    asyncio.run(read())
+
+
 @pytest.mark.parametrize("method", ["alias", "annotate"])
 def test_correlated_aggregate_order_survives_projection(pg_aliases, method):
     from django.db.models import OuterRef, Q, Subquery

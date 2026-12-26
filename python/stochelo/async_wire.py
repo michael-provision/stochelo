@@ -179,7 +179,7 @@ from stochelo.prefetch import (
     _qs_needs_rich_exec,
     _set_m2m_cache_filter,
 )
-from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
+from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query, is_tracked_query
 from stochelo.related_defer import resolve_deferred_projection, validate_deferred_fields
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
@@ -6764,6 +6764,17 @@ def _has_compilable_filter(query: sql.Query) -> bool:
     )
 
 
+def _is_compilable_set_branch(query: sql.Query) -> bool:
+    if type(query) is not sql.Query and not is_tracked_query(query):
+        return False
+    if query.extra or query.select_for_update:
+        return False
+    if query.combinator:
+        return all(_is_compilable_set_branch(branch) for branch in query.combined_queries)
+    reason = getattr(query, "_stochelo_fallback_reason", None)
+    return reason in (None, "has_joins_or_relations") or _has_compilable_filter(query)
+
+
 def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
     query = qs._query
     if type(qs) is not QuerySet or type(query) is not sql.Query or query.extra:
@@ -6794,6 +6805,11 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         )
     )
     compiled_filter = _has_compilable_filter(query)
+    combined = (
+        query.combinator
+        and reason in ("has_joins_or_relations", "has_unsupported_lookup", "has_annotations_or_expressions")
+        and _is_compilable_set_branch(query)
+    )
     if (query.distinct_fields or query.select_for_update) and not (joined or locked or compiled_filter):
         return False
     grouped = (
@@ -6819,7 +6835,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
                 and not models.signals.pre_init.has_listeners(qs.model)
                 and not models.signals.post_init.has_listeners(qs.model)
             )
-        if not (grouped or joined or locked or compiled_filter):
+        if not (grouped or joined or locked or compiled_filter or combined):
             return False
         schema = get_native_schema(qs.model)
         return schema is not None and can_hydrate_model_natively(schema)
@@ -6828,7 +6844,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
     ):
         return False
     if query.combinator:
-        return reason == "combined_projection"
+        return reason == "combined_projection" or combined
     if grouped or joined or locked or compiled_filter:
         return True
     if (
@@ -7771,14 +7787,19 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
     self = _prepare_async_queryset(self, "get")
     if _is_async_wire_active():
         comb_plan = getattr(self, "_native_combinator_plan", None)
-        if comb_plan is not None:
+        if comb_plan is not None or (
+            type(self._query) is sql.Query
+            and self._query.combinator
+            and _is_compiled_aggregate_projection(self)
+        ):
             if args or kwargs:
+                operation = self._native_combinator_op if comb_plan is not None else self._query.combinator
                 raise NotSupportedError(
-                    "Calling QuerySet.get(...) with filters after %s() is not supported."
-                    % self._native_combinator_op
+                    "Calling QuerySet.get(...) with filters after %s() is not supported." % operation
                 )
             clone = self._chain()
-            if not comb_plan.is_sliced():
+            sliced = comb_plan.is_sliced() if comb_plan is not None else self._query.is_sliced
+            if not sliced:
                 clone = clone.order_by()
                 clone = clone[:MAX_GET_RESULTS]
                 limit: int | None = MAX_GET_RESULTS
