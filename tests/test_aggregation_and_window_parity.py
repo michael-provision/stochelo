@@ -1913,6 +1913,44 @@ def test_grouped_projection_inside_transaction(pg_env):
         asyncio.run(verify())
 
 
+def test_window_delete_inside_transaction(pg_env):
+    stock, unified, _ = pg_env
+
+    def ranked(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .annotate(n=Count("reviews"))
+            .annotate(pos=Window(RowNumber(), order_by=[F("n").desc(), F("pk").asc()]))
+            .filter(pos__lte=2)
+            .select_for_update()
+        )
+
+    def ids(alias):
+        return AwpBook.objects.using(alias).order_by("pk").values_list("pk", flat=True)
+
+    before = list(ids(stock))
+    with transaction.atomic(using=stock):
+        expected = ranked(stock).delete()
+        after = list(ids(stock))
+        transaction.set_rollback(True, using=stock)
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                rows = ranked(unified)
+                with pytest.raises(TypeError, match="distinct"):
+                    await rows.distinct("pk").adelete()
+                with pytest.raises(TypeError, match="limit"):
+                    await rows[:1].adelete()
+                assert await rows.adelete() == expected
+                assert await stochelo.alist(ids(unified)) == after
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert list(ids(stock)) == before
+
+
 def test_annotated_delete_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
