@@ -1665,6 +1665,12 @@ def _build_upsert_lookup_plan(
         ):
             return False, False, None, "unsupported_filter_or_value"
 
+    if lookup._native_raw_sqls:
+        from stochelo.patch import _references_joined_table
+
+        if _references_joined_table(lookup):
+            return False, False, None, "has_joins_or_relations"
+
     sub_dbs = getattr(lookup, "_native_subquery_dbs", ())
 
     if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):

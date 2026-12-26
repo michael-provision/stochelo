@@ -10161,11 +10161,7 @@ async def patched_aget_or_create_impl(
     conn = target.conn
 
     query = None
-    if compiled:
-        if not target.in_transaction:
-            return await _fb("unsupported_upsert_plan")
-        query = _upsert_lookup_query(self, kwargs)
-    else:
+    if not compiled:
         ok_def, is_deferred_active, selected_specs = _resolve_upsert_deferred_specs(
             schema, getattr(self, "_native_deferred", None)
         )
@@ -10193,7 +10189,13 @@ async def patched_aget_or_create_impl(
             for_update=False,
         )
         if not ok_sel:
-            return await _fb(sel_reason or "unsupported_filter_or_value")
+            if sel_reason != "has_joins_or_relations" or type(self) is not QuerySet:
+                return await _fb(sel_reason or "unsupported_filter_or_value")
+            compiled = True
+    if compiled:
+        if not target.in_transaction:
+            return await _fb("unsupported_upsert_plan")
+        query = _upsert_lookup_query(self, kwargs)
 
     async def _lookup() -> list[Any]:
         if query is not None:
@@ -10470,17 +10472,7 @@ async def patched_aupdate_or_create_impl(
         if has_update_callables:
             return await _fb("callable_defaults")
     query = None
-    if compiled:
-        if not target.in_transaction:
-            return await _fb("unsupported_upsert_plan")
-        query = _upsert_lookup_query(self, kwargs)
-        query.select_for_update = True
-        query.select_for_update_nowait = False
-        query.select_for_update_skip_locked = False
-        query.select_for_update_of = ()
-        query.select_for_no_key_update = False
-        lookup_is_empty = False
-    else:
+    if not compiled:
         ok_def, is_deferred_active, selected_specs = _resolve_upsert_deferred_specs(
             schema, getattr(self, "_native_deferred", None)
         )
@@ -10525,8 +10517,20 @@ async def patched_aupdate_or_create_impl(
             for_update=True,
         )
         if not ok_sel:
-            return await _fb(sel_reason or "unsupported_filter_or_value")
-
+            if sel_reason != "has_joins_or_relations" or type(self) is not QuerySet:
+                return await _fb(sel_reason or "unsupported_filter_or_value")
+            compiled = True
+    if compiled:
+        if not target.in_transaction:
+            return await _fb("unsupported_upsert_plan")
+        query = _upsert_lookup_query(self, kwargs)
+        query.select_for_update = True
+        query.select_for_update_nowait = False
+        query.select_for_update_skip_locked = False
+        query.select_for_update_of = ()
+        query.select_for_no_key_update = False
+        lookup_is_empty = False
+    else:
         pk_col_idx = (
             tuple(attnames.index(s.attname) for s in schema.pk_specs)
             if schema.is_composite_pk
