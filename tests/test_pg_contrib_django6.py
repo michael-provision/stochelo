@@ -1409,6 +1409,23 @@ def test_pg_generated_field_and_composite_pk(pg_env, mode):
         assert wire_snap.direct_wire_fallbacks == 0, wire_snap.fallback_reasons
 
 
+def test_async_save_only_generated_fields(pg_env):
+    alias = pg_env["uni"]
+
+    async def save():
+        async with stochelo.aatomic(using=alias):
+            rows = W16GenStored.objects.using(alias)
+            item = await rows.acreate(a=5, b=3)
+            item.a = 99
+            await item.asave(update_fields=["total"])
+            saved = await rows.aget(pk=item.pk)
+            assert (saved.a, saved.total) == (5, 8)
+            await item.adelete()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(save())
+
+
 @pytest.mark.parametrize("operation", ["asave", "aupdate_or_create"])
 @pytest.mark.parametrize("mode", ["pool", "atomic", "wrapped"])
 def test_pg_async_refreshes_generated_fields_after_update(pg_env, operation, mode):
