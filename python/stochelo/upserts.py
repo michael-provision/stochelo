@@ -63,6 +63,7 @@ from stochelo.bridge import (
     resolve_db_params,
     validate_pg_integer_bindings,
 )
+from stochelo.cascade import compile_joined_delete
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
     HAS_FETCH_MODES,
@@ -1576,10 +1577,12 @@ def _compile_bulk_update_where(
     if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
         return False, False, "", (), "cross_db_subquery"
 
-    if not _has_ops(getattr(qs, "_native_ops", _OPS_EMPTY)) and not plan.is_force_empty():
+    if plan.has_joins():
+        is_empty, del_sql, del_params = compile_joined_delete(plan, schema, conn)
+    elif not _has_ops(getattr(qs, "_native_ops", _OPS_EMPTY)) and not plan.is_force_empty():
         return True, False, "", (), None
-
-    is_empty, del_sql, del_params = plan.compile_delete(conn.vendor)
+    else:
+        is_empty, del_sql, del_params = plan.compile_delete(conn.vendor)
     if is_empty:
         return True, True, "", (), None
 

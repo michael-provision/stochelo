@@ -2530,6 +2530,25 @@ def test_composite_bulk_update_transaction(pg_read_env, batch_size):
             asyncio.run(write(alias))
 
 
+def test_joined_composite_bulk_update(pg_read_env):
+    stock, native, _ = pg_read_env
+    changes = [CpiUser(pk=(1, 1), email="changed"), CpiUser(pk=(2, 1), email="ignored")]
+    original = list(CpiUser.objects.using(stock).order_by("pk").values_list("email", flat=True))
+
+    async def write():
+        users = CpiUser.objects.using(native)
+        with pytest.raises(RuntimeError, match="undo"):
+            async with stochelo.aatomic(using=native):
+                selected = users.filter(tenant__name="tenant-alpha")
+                assert await selected.abulk_update(changes, ["email"]) == 1
+                assert [user.email async for user in users.order_by("pk")] == ["changed", *original[1:]]
+                raise RuntimeError("undo")
+        assert [user.email async for user in users.order_by("pk")] == original
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(write())
+
+
 @pytest.mark.parametrize("shape", ["model", "pk", "tenant", "member"])
 def test_composite_aggregate_transaction(pg_read_env, shape):
     stock, native, _ = pg_read_env
