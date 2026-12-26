@@ -1062,6 +1062,18 @@ def prepare_bulk_create_groups(
     return with_pk, without_pk
 
 
+def bulk_create_returning_specs(
+    schema: ModelNativeSchema, is_with_pk: bool, on_conflict: Any
+) -> tuple[FieldSpec, ...]:
+    if on_conflict is not None and on_conflict != OnConflict.UPDATE:
+        return ()
+    return_pk = not is_with_pk or django.VERSION >= (6, 1)
+    return tuple(
+        spec for spec in schema.concrete_fields
+        if spec.field.db_returning and (return_pk or spec is not schema.pk_spec)
+    )
+
+
 def prepare_bulk_create_returning_group(
     schema: ModelNativeSchema,
     objs: list[Any],
@@ -1075,7 +1087,6 @@ def prepare_bulk_create_returning_group(
 ) -> _BulkCreatePlan | None:
     if not objs:
         return None
-    can_return_fields = can_return and (on_conflict is None or on_conflict == OnConflict.UPDATE)
     active_specs_list: list[FieldSpec] = []
     mixed_col_indices: set[int] = set()
 
@@ -1118,13 +1129,7 @@ def prepare_bulk_create_returning_group(
             rvals.append(prepped)
         row_values.append(rvals)
 
-    ret_specs = ()
-    if can_return_fields:
-        return_pk = not is_with_pk or django.VERSION >= (6, 1)
-        ret_specs = tuple(
-            spec for spec in schema.concrete_fields
-            if spec.field.db_returning and (return_pk or spec is not schema.pk_spec)
-        )
+    ret_specs = bulk_create_returning_specs(schema, is_with_pk, on_conflict) if can_return else ()
     return _BulkCreatePlan(active_specs, frozenset(mixed_col_indices), ret_specs, row_values)
 
 

@@ -217,6 +217,7 @@ from stochelo.upserts import (
     _upsert_returns_supplied_pk,
     apply_bulk_create_results,
     build_insert_returning_sql,
+    bulk_create_returning_specs,
     clear_refresh_caches,
     iter_bulk_create_statements,
     needs_bulk_returning_plan,
@@ -8452,8 +8453,33 @@ async def patched_abulk_create_impl(
                         can_return=True,
                         prepare_value=target.prepare_field_value if can_roll_back else None,
                     )
-                    if plan is not None and plan.mixed_col_indices and span > step:
+                    has_expressions = plan is None and can_roll_back and any(
+                        _is_save_expression(obj.__dict__.get(spec.attname))
+                        for obj in batch for spec in specs
+                    )
+                    if span > step and (has_expressions or (plan is not None and plan.mixed_col_indices)):
                         span = step
+                        continue
+                    if not start and (plan is not None or has_expressions):
+                        ret_specs = plan.ret_specs if plan else bulk_create_returning_specs(
+                            schema, with_pk, on_conflict
+                        )
+                        meta = _get_returning_wire_coercions(schema, ret_specs, conn) if ret_specs else None
+                        if ret_specs and meta is None:
+                            return await _fb("non_primitive_or_converter")
+                    if has_expressions:
+                        query = InsertQuery(
+                            schema.model,
+                            on_conflict=on_conflict,
+                            update_fields=resolved_update_fields,
+                            unique_fields=resolved_unique_fields,
+                        )
+                        query.insert_values(fields, batch, raw=True)
+                        compiler = query.get_compiler(connection=conn)
+                        compiler.returning_fields = [spec.field for spec in ret_specs] or None
+                        (sql, params), = compiler.as_sql()
+                        statements.append((sql, _PgCursorParams(params), meta[0] if meta else None))
+                        start += span
                         continue
                     if plan is not None and can_roll_back and _prepare_duration_bindings(conn, plan, step):
                         client_binding = True
@@ -8470,8 +8496,10 @@ async def patched_abulk_create_impl(
                             target.validate_write_bindings(
                                 plan.active_specs, plan.row_values[-1], mark_rollback=False
                             )
-                except (TypeError, ValueError, OverflowError, ValidationError, DataError, ProgrammingError):
-                    if can_roll_back and span > step:
+                except Exception as exc:
+                    if can_roll_back and span > step and isinstance(
+                        exc, (TypeError, ValueError, OverflowError, ValidationError, DataError, ProgrammingError)
+                    ):
                         span = step
                         continue
                     if can_roll_back and atomic:
@@ -8486,11 +8514,6 @@ async def patched_abulk_create_impl(
                     raise
                 if plan is None:
                     return await _fb("unsupported_filter_or_value")
-                if not start:
-                    ret_specs = plan.ret_specs
-                    meta = _get_returning_wire_coercions(schema, ret_specs, conn) if ret_specs else None
-                    if ret_specs and meta is None:
-                        return await _fb("non_primitive_or_converter")
                 inserts = iter_bulk_create_statements(
                     schema, plan, conn, step, on_conflict, unique_cols, update_cols
                 )
