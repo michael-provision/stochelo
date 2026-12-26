@@ -4068,7 +4068,9 @@ pub mod py_wire {
                         coerce_str_to_py(py, s, coercion, cache)
                     }
                     SqliteValueRef::Blob(bytes) => match coercion {
-                        COERCE_BYTES => Ok(OwnedPyPtr::from_bound(PyBytes::new(py, bytes))),
+                        COERCE_NONE | COERCE_BYTES => {
+                            Ok(OwnedPyPtr::from_bound(PyBytes::new(py, bytes)))
+                        }
                         _ => Err(WireError::UnsupportedColumnType),
                     },
                 }

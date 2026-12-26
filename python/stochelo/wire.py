@@ -2970,6 +2970,10 @@ def _make_trunc_datetime_converter(tzinfo: Any) -> Any:
     return _conv
 
 
+def _coerce_raw_sql_number(value: Any, kind: str, conn: Any) -> Any:
+    return coerce_output_value(value, kind, conn.vendor == "sqlite", conn)
+
+
 def _resolve_wire_items_coercions_hybrid(
     schema: ModelNativeSchema,
     items: tuple[tuple[str, Any], ...],
@@ -3020,6 +3024,12 @@ def _resolve_wire_items_coercions_hybrid(
                 if conv_entry is not None:
                     col_expr, combined = conv_entry
                     converters.append((idx, col_expr, combined))
+            elif scalar_meta.is_raw_sql and scalar_meta.coerce_kind in ("int", "float"):
+                if conn.vendor == "postgresql" and scalar_meta.raw_sql_needs_cursor:
+                    coercions.append(_PG_CURSOR_COLUMN)
+                else:
+                    coercions.append(COERCE_NONE)
+                converters.append((idx, scalar_meta.coerce_kind, [_coerce_raw_sql_number]))
             else:
                 if (
                     isinstance(scalar_meta.coerce_kind, tuple)
@@ -3274,8 +3284,11 @@ def _get_items_wire_coercions_hybrid(
     allow_cursor: bool = False,
 ) -> tuple[bool, bytes, tuple[tuple[int, Any, list[Any]], ...]]:
     entry = _get_items_column_plan(schema, exec_items, joins_by_key, conn, tz_key)
-    if not allow_cursor and _PG_CURSOR_COLUMN in entry[1] and not _can_describe_pg_columns(conn):
-        return False, b"", ()
+    if not allow_cursor and _PG_CURSOR_COLUMN in entry[1]:
+        if not _can_describe_pg_columns(conn) or any(
+            kind == "expr" and payload[1].raw_sql_needs_cursor for kind, payload in exec_items
+        ):
+            return False, b"", ()
     return entry
 
 
@@ -3370,7 +3383,10 @@ def _get_items_column_plan(
                         except TypeError:
                             return False, b"", ()
                         any_tz = True
-                    key_parts.append(("e", sm.coerce_kind, sm.value_kind))
+                    if sm.is_raw_sql:
+                        key_parts.append(("raw_sql", sm.coerce_kind, sm.value_kind, sm.raw_sql_needs_cursor))
+                    else:
+                        key_parts.append(("e", sm.coerce_kind, sm.value_kind))
                     if sm.coerce_kind == "datetime" or sm.value_kind in ("date", "datetime"):
                         any_tz = True
             elif kind == "agg":
