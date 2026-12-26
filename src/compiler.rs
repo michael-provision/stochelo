@@ -7151,16 +7151,18 @@ mod tests {
             assert!(sel.sql.contains(
                 "LEFT OUTER JOIN \"books\" AS \"j1\" ON (\"items\".\"id\" = \"j1\".\"author_id\" AND (\"j1\".\"year\" >= %s))"
             ));
-            // SELECT (10) -> JOIN ON (2024) -> WHERE ("featured") -> GROUP BY (99) -> HAVING (2) -> ORDER BY (77)
+            assert!(sel.sql.contains(", 1, 3 HAVING "));
+            assert!(sel.sql.ends_with("ORDER BY 3 DESC"));
+            assert_eq!(sel.sql.matches("%s").count(), sel.params.len());
             assert_eq!(
                 sel.params,
                 vec![
                     SqlParam::Int(10),
+                    SqlParam::Int(77),
                     SqlParam::Int(2024),
                     SqlParam::Str("featured".to_string()),
                     SqlParam::Int(99),
                     SqlParam::Int(2),
-                    SqlParam::Int(77),
                 ]
             );
         }
