@@ -3769,6 +3769,29 @@ def test_distinct_on_exists_projection(pg_env, shape):
         asyncio.run(verify_async())
 
 
+def test_distinct_on_column_alias_ordering(pg_env):
+    stock, unified, _ = pg_env
+
+    def rows(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .annotate(PageAlias=F("pages"))
+            .distinct("PageAlias")
+            .order_by("PageAlias")
+        )
+
+    expected = [book.PageAlias for book in rows(stock)]
+    assert len(expected) == len(set(expected)) > 1
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert [book.PageAlias for book in await stochelo.alist(rows(unified))] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [book.PageAlias for book in rows(unified)] == expected
+        asyncio.run(verify())
+
+
 def test_async_aggregate_alias_errors(pg_env):
     stock, unified, _ = pg_env
     failures = (

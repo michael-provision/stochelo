@@ -2701,6 +2701,17 @@ def validate_distinct_projection(qs: QuerySet, *, exists: bool) -> None:
 
 def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan | None:
     """Preserve sliced distinct projections when Query.exists() adds its constant."""
+    if "a" in qs._native_distinct_fields and "a" in qs._native_annotations:
+        targets, _, _ = build_native_distinct_fields(
+            qs._native_schema,
+            qs._native_distinct_fields,
+            filtered_relations=qs._native_filtered_relations,
+            annotations=qs._native_annotations,
+            exists=True,
+        )
+        if targets is None:
+            return None
+        plan = plan.with_distinct_on_targets(targets)
     if qs._fields is None and plan.is_distinct() and plan.is_sliced():
         return prepare_distinct_model_projection(qs, plan, exists=True)
     if (
@@ -10828,6 +10839,8 @@ def build_native_distinct_fields(
     field_names: tuple[Any, ...],
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
     annotations: dict[str, AnnotationMeta] | None = None,
+    *,
+    exists: bool = False,
 ) -> tuple[list[tuple[str, Any]] | None, dict[str, JoinEdge], str | None]:
     active_fr = _get_active_filtered_relations(filtered_relations)
     ann_map = annotations or {}
@@ -10837,14 +10850,17 @@ def build_native_distinct_fields(
         if not isinstance(item, str) or not item:
             return None, {}, "distinct_on_fields"
         if item in ann_map:
+            if exists and item == "a":
+                targets.append(("alias", item))
+                continue
             ann = ann_map[item]
             if ann.is_agg or ann.scalar is None or ann.scalar.contains_window:
                 return None, {}, "distinct_on_fields"
-            if ann.selected:
-                targets.append(("alias", item))
-                continue
             if ann.scalar.col_ref is not None:
                 targets.append(("col", ann.scalar.col_ref))
+                continue
+            if ann.selected:
+                targets.append(("alias", item))
                 continue
             return None, {}, "distinct_on_fields"
         if "__" in item:
