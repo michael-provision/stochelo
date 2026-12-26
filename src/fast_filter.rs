@@ -1609,10 +1609,10 @@ pub mod py_fast_filter {
                 }
                 2 => {
                     if vt_addr == self.types.str_type_addr {
-                        return Ok(Some(SqlParam::Str(val.extract::<String>()?)));
+                        return Ok(val.extract::<String>().ok().map(SqlParam::Str));
                     }
                     if val.is_instance_of::<PyString>() || vt_addr == self.types.uuid_type_addr {
-                        return Ok(Some(SqlParam::Str(val.str()?.extract::<String>()?)));
+                        return Ok(val.str()?.extract::<String>().ok().map(SqlParam::Str));
                     }
                     return Ok(None);
                 }
@@ -1710,7 +1710,7 @@ pub mod py_fast_filter {
 
             if field.is_file {
                 if vt_addr == self.types.str_type_addr {
-                    return Ok(Some(SqlParam::Str(val.extract::<String>()?)));
+                    return Ok(val.extract::<String>().ok().map(SqlParam::Str));
                 }
                 return Ok(None);
             }
@@ -1757,14 +1757,14 @@ pub mod py_fast_filter {
             }
             let vt_addr = val.get_type_ptr() as usize;
             if vt_addr == self.types.str_type_addr {
-                return Ok(Some(val.extract::<String>()?));
+                return Ok(val.extract::<String>().ok());
             }
             if val.is_instance_of::<PyString>()
                 || vt_addr == self.types.int_type_addr
                 || (val.is_instance_of::<PyInt>() && !val.is_instance_of::<PyBool>())
                 || vt_addr == self.types.uuid_type_addr
             {
-                return Ok(Some(val.str()?.extract::<String>()?));
+                return Ok(val.str()?.extract::<String>().ok());
             }
             Ok(None)
         }

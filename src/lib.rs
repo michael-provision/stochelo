@@ -2186,6 +2186,20 @@ pub(crate) mod py_bindings {
             value: &Bound<'_, PyAny>,
             join_key: Option<String>,
         ) -> PyResult<Self> {
+            if let Ok(pattern) = value.cast::<PyString>()
+                && pattern.to_str().is_err()
+                && TextLookupKind::from_name(op).is_some()
+            {
+                return Self::expr_text_lookup_expr(
+                    value.py(),
+                    &NativeExpr::col(col, join_key),
+                    op,
+                    &NativeExpr::lit(value)?,
+                    true,
+                    false,
+                    false,
+                );
+            }
             let mut opaque_values = Vec::new();
             let lookup = match op {
                 "exact" => Lookup::Exact(py_to_sql_param(value, &mut opaque_values)?),
@@ -2896,10 +2910,21 @@ pub(crate) mod py_bindings {
             py: Python<'_>,
             lhs: &NativeExpr,
             op: &str,
-            pattern: String,
+            pattern: &Bound<'_, PyString>,
             guard_lhs_null: bool,
             strip_hyphens_sqlite: bool,
         ) -> PyResult<Self> {
+            let Ok(pattern) = pattern.extract::<String>() else {
+                return Self::expr_text_lookup_expr(
+                    py,
+                    lhs,
+                    op,
+                    &NativeExpr::lit(pattern.as_any())?,
+                    guard_lhs_null,
+                    false,
+                    strip_hyphens_sqlite,
+                );
+            };
             let kind = TextLookupKind::from_name(op).ok_or_else(|| {
                 PyValueError::new_err(format!("unsupported text lookup op: {op}"))
             })?;

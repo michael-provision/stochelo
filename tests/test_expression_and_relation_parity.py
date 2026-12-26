@@ -1088,6 +1088,28 @@ def test_sqlite_iexact_coerces_integer_and_uuid_values(sqlite_env, rhs):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("lookup", ["name", "name__in", "name__contains", "lower__iregex"])
+def test_unencodable_filters_stay_lazy(env, lookup, request):
+    stock, unified, _ = request.getfixturevalue(env)
+    value = "path\udc80"
+    rhs = [value] if lookup == "name__in" else value
+
+    def check(alias):
+        items = ErpItem.objects.using(alias)
+        if lookup == "lower__iregex":
+            items = items.annotate(lower=models.functions.Lower("name"))
+        query = items.filter(**{lookup: rhs})
+        assert not list(query.none())
+        assert not list(query[:0])
+        with pytest.raises(UnicodeEncodeError):
+            query.count()
+
+    check(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        check(unified)
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 @pytest.mark.parametrize(
     "condition",
     [
