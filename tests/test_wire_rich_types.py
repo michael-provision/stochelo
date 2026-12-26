@@ -600,6 +600,29 @@ def test_rich_types_direct_wire_pg_unified(pg_unified_db):
     _assert_rich_wire_suite(alias, seeded)
 
 
+@override_settings(USE_TZ=False, TIME_ZONE="UTC")
+def test_naive_wire_results_follow_session_timezone(pg_unified_db):
+    alias, _ = pg_unified_db
+    rows = WrtLedgerEntry.objects.using(alias)
+    utc = datetime.datetime(2026, 1, 15, 17)
+    with transaction.atomic(using=alias):
+        entry = rows.create(label="session-timezone", recorded_at=utc)
+        selected = rows.filter(pk=entry.pk)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            for zone, expected in (
+                ("UTC", utc),
+                ("America/Toronto", utc.replace(hour=12)),
+                ("Asia/Kathmandu", utc.replace(hour=22, minute=45)),
+                ("UTC", utc),
+            ):
+                with connections[alias].cursor() as cursor:
+                    cursor.execute("SELECT set_config('TimeZone', %s, true)", [zone])
+                assert selected.get().recorded_at == expected
+                assert selected.values_list("recorded_at", flat=True).get() == expected
+                assert selected.annotate(latest=Max("recorded_at")).get().latest == expected
+        transaction.set_rollback(True, using=alias)
+
+
 def _assert_deferred_fields_on_wire(alias: str) -> None:
     def run_deferred():
         only_objs = list(

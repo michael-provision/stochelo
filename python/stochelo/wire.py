@@ -22,6 +22,7 @@ import types
 from typing import Any, Callable, Iterator
 import uuid
 import weakref
+import zoneinfo
 
 import asgiref.local as _asgiref_local
 from django.apps import apps
@@ -2496,12 +2497,26 @@ def _field_wire_coercion(
     return None
 
 
-def _convert_pg_datetime(value: Any, _expr: Any, conn: Any) -> Any:
+def _pg_datetime_converter(tz_key: tuple[Any, ...] | None) -> Callable:
+    if tz_key is not None and not tz_key[1] and isinstance(tz_key[2], tuple):
+        _, session_zone = tz_key[2]
+        try:
+            zone = zoneinfo.ZoneInfo(session_zone) if session_zone else _UTC
+        except (ValueError, zoneinfo.ZoneInfoNotFoundError):
+            zone = _UTC
+
+        return functools.partial(_convert_pg_datetime, naive_zone=zone)
+    return _convert_pg_datetime
+
+
+def _convert_pg_datetime(
+    value: Any, _expr: Any, conn: Any, *, naive_zone: datetime.tzinfo | None = None
+) -> Any:
     if not isinstance(value, datetime.datetime) or value.tzinfo is None:
         return value
     if settings.USE_TZ:
         return value.astimezone(conn.timezone)
-    return value.astimezone(timezone.get_default_timezone()).replace(tzinfo=None)
+    return value.astimezone(naive_zone or timezone.get_default_timezone()).replace(tzinfo=None)
 
 
 def _field_hybrid_wire_coercion(
@@ -2535,7 +2550,7 @@ def _field_hybrid_wire_coercion(
 
     if _is_standard_field(field) and _is_standard_field(target):
         if conn.vendor == "postgresql" and spec.is_datetime and not col_convs and not ops_convs:
-            return COERCE_DATETIME_UTC, (col_expr, [_convert_pg_datetime])
+            return COERCE_DATETIME_UTC, (col_expr, [_pg_datetime_converter(tz_key)])
         if is_sqlite and isinstance(target, models.DecimalField):
             dp = getattr(target, "decimal_places", None)
             md = getattr(target, "max_digits", None)
@@ -3078,7 +3093,7 @@ def _resolve_wire_items_coercions_hybrid(
                         if conn.vendor != "postgresql" or scalar_meta.coerce_kind != "datetime":
                             return None
                         tag = COERCE_DATETIME_UTC
-                        converters.append((idx, None, [_convert_pg_datetime]))
+                        converters.append((idx, None, [_pg_datetime_converter(eff_tz)]))
                     coercions.append(tag)
         elif kind == "agg":
             agg_meta = payload
@@ -3089,7 +3104,7 @@ def _resolve_wire_items_coercions_hybrid(
                 if conn.vendor != "postgresql" or agg_meta.coerce_kind != "datetime":
                     return None
                 tag = COERCE_DATETIME_UTC
-                converters.append((idx, None, [_convert_pg_datetime]))
+                converters.append((idx, None, [_pg_datetime_converter(eff_tz)]))
             coercions.append(tag)
         else:
             return None
