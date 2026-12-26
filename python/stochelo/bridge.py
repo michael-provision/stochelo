@@ -748,6 +748,7 @@ class ScalarExprMeta:
     pg_search_config: Any = None
     is_raw_sql: bool = False
     trimmed_join: str | None = None
+    is_empty_subquery: bool = False
 
     def requires_lookup_fallback(self, lookup_name: str) -> bool:
         return self.contains_window or (
@@ -3880,6 +3881,7 @@ def build_native_scalar_expr(
     allow_mixed_concat: bool = False,
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
     allow_composite_pk_rel: bool = False,
+    allow_empty_subquery: bool = False,
 ) -> tuple[ScalarExprMeta | None, str | None]:
     if filtered_relations or (
         filtered_relations is not None and getattr(_FR_TLS, "current", None) is not None
@@ -3900,6 +3902,7 @@ def build_native_scalar_expr(
                 filter_annotations=filter_annotations,
                 allow_mixed_concat=allow_mixed_concat,
                 allow_composite_pk_rel=allow_composite_pk_rel,
+                allow_empty_subquery=allow_empty_subquery,
             )
         finally:
             _FR_TLS.current = prev_fr
@@ -4100,7 +4103,7 @@ def build_native_scalar_expr(
                 if ann.scalar is not None:
                     return ann.scalar, None
                 return None, "has_annotations_or_expressions"
-            if ann.scalar is None:
+            if ann.scalar is None or ann.scalar.is_empty_subquery:
                 return None, "has_annotations_or_expressions"
             if ann.scalar.value_kind == "other" and not allow_other_col:
                 return None, "has_annotations_or_expressions"
@@ -5573,6 +5576,9 @@ def build_native_scalar_expr(
             return None, reason or "has_annotations_or_expressions"
         sub_kind = column.value_kind
         explicit_out = _get_explicit_output_field(expr) if expr_type is Subquery else None
+        is_empty = sub_plan.is_known_empty()
+        if is_empty and (not allow_empty_subquery or explicit_out is not None):
+            return None, "has_annotations_or_expressions"
         coerce_kind = (
             _output_field_value_kind(explicit_out)
             if explicit_out is not None
@@ -5589,6 +5595,7 @@ def build_native_scalar_expr(
         return (
             ScalarExprMeta(
                 native_expr=NativeExpr.subquery(sub_plan),
+                is_empty_subquery=is_empty,
                 output_type=column.output_type,
                 value_kind=sub_kind,
                 is_col=False,
@@ -8213,6 +8220,8 @@ def _build_atom_filter(
 
     if annotations and parts[0] in annotations:
         ann = annotations[parts[0]]
+        if ann.scalar is not None and ann.scalar.is_empty_subquery:
+            return None, None, None, "has_annotations_or_expressions"
         if len(parts) in (1, 2):
             lookup_name = "exact" if len(parts) == 1 else parts[1]
             wf_a, hf_a, qf_a, r_a = _build_annotation_filter(
@@ -10336,6 +10345,8 @@ def build_native_order_by(
 
         if raw in ann_map:
             ann = ann_map[raw]
+            if ann.scalar is not None and ann.scalar.is_empty_subquery:
+                return None, {}, "has_annotations_or_expressions", False
             if ann.is_agg:
                 if raw in selected_agg_aliases:
                     items.append(("alias", raw, descending))

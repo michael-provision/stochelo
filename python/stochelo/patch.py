@@ -3062,6 +3062,7 @@ def _apply_native_annotate(
                 merged_annotations,
                 expr_joins,
                 allow_other_col=(type(expr) is F),
+                allow_empty_subquery=select,
                 allow_multi_valued=True,
                 subquery_dbs=subquery_dbs,
                 allow_aggregates=True,
@@ -3105,6 +3106,11 @@ def _apply_native_annotate(
 
     was_agg = bool(self._native_has_agg_annotations)
     next_has_agg = was_agg or added_has_agg
+    if next_has_agg and any(
+        ann.scalar is not None and ann.scalar.is_empty_subquery
+        for ann in merged_annotations.values()
+    ):
+        return _fallback("has_annotations_or_expressions")
     existing_mv: frozenset[str] = self._native_multi_valued_joins
     plan_with_joins, merged_joins, merged_mv = _attach_joins_to_plan(
         plan, self._native_joins, required_joins, existing_mv

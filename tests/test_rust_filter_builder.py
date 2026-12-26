@@ -928,6 +928,67 @@ def test_exact_subquery_allows_offset_and_wrapped_results():
         assert W11Book.objects.filter(pk__in=Subquery(ids)).count() == 4
 
 
+@pytest.mark.parametrize("source", ["none", "slice", "empty_in", "correlated"])
+def test_excluding_a_statically_empty_scalar_subquery_keeps_rows(source):
+    data = _seed_dataset()
+    first = data["books"][0]
+    with stochelo.patch_django():
+        books = W11Book.objects.all()
+        if source == "none":
+            inner = books.none()
+        elif source == "slice":
+            inner = books[:0]
+        elif source == "empty_in":
+            inner = books.filter(pk__in=[])
+        else:
+            inner = books.filter(pk=OuterRef("pk"), pk__in=[])
+        scalar = Subquery(inner.values("pk")[:1])
+        assert books.exclude(pk__gt=scalar).count() == 4
+        assert books.annotate(ref=scalar).filter(ref__isnull=True).count() == 0
+        assert books.filter(pk=first.pk).exclude(pk=scalar + 0).update(title="changed") == 1
+        missing = Subquery(books.filter(pk=-1).values("pk")[:1])
+        assert books.exclude(pk__gt=missing).count() == 0
+    assert W11Book.objects.get(pk=first.pk).title == "changed"
+
+
+@pytest.mark.parametrize("kind", ["group", "sort", "combine", "wrap"])
+def test_empty_scalar_subquery_uses_django_expression_semantics(kind):
+    from django.db.models.functions import Coalesce
+
+    _seed_dataset()
+
+    def read():
+        books = W11Book.objects.all()
+        scalar = Subquery(books.none().values("pk")[:1])
+        if kind == "group":
+            return list(
+                books.annotate(ref=scalar, total=models.Count("tags"))
+                .exclude(total__gt=F("ref"))
+                .values_list("pk", flat=True)
+            )
+        if kind == "sort":
+            return list(books.annotate(ref=scalar).order_by("ref", "pk").values_list("pk", flat=True))
+        expr = (
+            Coalesce(scalar + 0, Value(1))
+            if kind == "combine"
+            else models.ExpressionWrapper(scalar, output_field=models.IntegerField())
+        )
+        return list(books.annotate(ref=expr).values_list("pk", "ref"))
+
+    expected = read()
+    with stochelo.patch_django():
+        assert read() == expected
+
+
+def test_empty_scalar_subquery_still_projects_null_natively():
+    data = _seed_dataset()
+    with stochelo.patch_django():
+        scalar = Subquery(W11Book.objects.none().values("pk")[:1])
+        projected = W11Book.objects.annotate(ref=scalar).values_list("pk", "ref")
+        assert projected._query is None
+        assert list(projected) == [(book.pk, None) for book in data["books"]]
+
+
 def test_rust_filter_parity_sqlite():
     data = _seed_dataset("default")
     for fn in _build_all_native_parity_cases(data):
