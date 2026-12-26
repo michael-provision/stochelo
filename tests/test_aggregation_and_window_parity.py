@@ -2231,6 +2231,30 @@ def test_combined_distinct_hidden_ordering(pg_env, operation):
         asyncio.run(verify())
 
 
+def test_repeated_prefetch_on_sync_session(pg_env):
+    stock, unified, _ = pg_env
+
+    def reviews(alias):
+        books = AwpBook.objects.using(alias).only("title")
+        return AwpReview.objects.using(alias).prefetch_related(
+            "book", models.Prefetch("book", queryset=books)
+        )
+
+    cached = reviews(stock).select_related("book").get(score=5)
+
+    async def verify():
+        rows = reviews(unified)
+        assert await stochelo.alist(rows.filter(score=-1)) == []
+        hit = await rows.select_related("book").aget(score=5)
+        assert hit.book.pages == cached.book.pages
+        assert hit.book.get_deferred_fields() == cached.book.get_deferred_fields()
+        with pytest.raises(ValueError, match="already seen"):
+            await stochelo.alist(rows)
+
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=unified):
+        asyncio.run(verify())
+
+
 def test_repeated_prefetch_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 

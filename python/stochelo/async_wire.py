@@ -4914,10 +4914,11 @@ def _preflight_async_prefetch_lookups(
     root_model: type[models.Model],
     root_schema: ModelNativeSchema | None,
     lookups: tuple[Any, ...],
+    target: _AsyncExecTarget,
 ) -> tuple[bool, str | None]:
     if sql.Query.add_q is not _ORIG_QUERY_ADD_Q:
         return False, "prefetch_monkeypatched_query"
-    if not _ACTIVE_ASYNC_TX.get() and _has_conflicting_or_duplicate_lookups(lookups):
+    if not target.in_transaction and _has_conflicting_or_duplicate_lookups(lookups):
         return False, "prefetch_conflicting_lookups"
 
     declared_to_attrs: dict[tuple[type[models.Model], str], type[models.Model]] = {}
@@ -4948,7 +4949,7 @@ def _preflight_async_prefetch_lookups(
                     return False, "prefetch_unsupported_model"
             is_leaf = idx == len(parts) - 1
             cur_to_attr = leaf_to_attr if is_leaf else None
-            if cur_to_attr is not None and not _ACTIVE_ASYNC_TX.get():
+            if cur_to_attr is not None and not target.in_transaction:
                 try:
                     cur_model._meta.get_field(cur_to_attr)
                     return False, "prefetch_to_attr_conflict"
@@ -4996,7 +4997,7 @@ def _preflight_async_prefetch_lookups(
                         next_model = m2m.target_model
                     elif not is_leaf and (cur_model, attr_name) in declared_to_attrs:
                         next_model = declared_to_attrs[(cur_model, attr_name)]
-                    elif _ACTIVE_ASYNC_TX.get():
+                    elif target.in_transaction:
                         break
                     else:
                         return False, "prefetch_unsupported_relation"
@@ -6799,14 +6800,6 @@ async def _try_async_wire_combinator_select(
         return False, None
 
     iterable_cls = ValuesListIterable if qs._native_tuple_packs else qs._iterable_class
-    if iterable_cls is ModelIterable and qs._prefetch_related_lookups:
-        ok, reason = _preflight_async_prefetch_lookups(
-            qs.model, schema, qs._prefetch_related_lookups
-        )
-        if not ok:
-            _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "prefetch_related")
-            return False, None
-
     if iterable_cls not in (
         ModelIterable,
         ValuesIterable,
@@ -6826,6 +6819,14 @@ async def _try_async_wire_combinator_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, None
     conn = target.conn
+
+    if iterable_cls is ModelIterable and qs._prefetch_related_lookups:
+        ok, reason = _preflight_async_prefetch_lookups(
+            qs.model, schema, qs._prefetch_related_lookups, target
+        )
+        if not ok:
+            _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "prefetch_related")
+            return False, None
 
     if not await _supports_async_combinator(comb_plan, target):
         _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
@@ -7132,7 +7133,7 @@ async def try_async_wire_select(
             prefetch = qs._iterable_class is ModelIterable and qs._prefetch_related_lookups
             if prefetch:
                 supported, reason = _preflight_async_prefetch_lookups(
-                    qs.model, get_native_schema(qs.model), qs._prefetch_related_lookups
+                    qs.model, get_native_schema(qs.model), qs._prefetch_related_lookups, target
                 )
                 if not supported:
                     _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "prefetch_related")
@@ -7178,18 +7179,18 @@ async def try_async_wire_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_iterable")
         return False, None
 
-    prefetch_lookups = tuple(qs._prefetch_related_lookups) if iterable_cls is ModelIterable else ()
-    if prefetch_lookups:
-        ok_pre, pre_reason = _preflight_async_prefetch_lookups(qs.model, schema, prefetch_lookups)
-        if not ok_pre:
-            _ASYNC_WIRE_TELEMETRY.record_fallback(pre_reason or "prefetch_related")
-            return False, None
-
     target, reason = await _resolve_async_pg_target(qs)
     if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, None
     conn = target.conn
+
+    prefetch_lookups = tuple(qs._prefetch_related_lookups) if iterable_cls is ModelIterable else ()
+    if prefetch_lookups:
+        ok_pre, pre_reason = _preflight_async_prefetch_lookups(qs.model, schema, prefetch_lookups, target)
+        if not ok_pre:
+            _ASYNC_WIRE_TELEMETRY.record_fallback(pre_reason or "prefetch_related")
+            return False, None
 
     joins_by_key: dict[str, JoinEdge] = getattr(qs, "_native_joins", {})
     select_related_keys: tuple[str, ...] = getattr(qs, "_native_select_related", ())
@@ -9099,7 +9100,7 @@ async def patched_adelete_impl(
                 return await orig_adelete(self)
             if selected and self._prefetch_related_lookups:
                 lookups = self._prefetch_related_lookups
-                ok, reason = _preflight_async_prefetch_lookups(self.model, schema, lookups)
+                ok, reason = _preflight_async_prefetch_lookups(self.model, schema, lookups, target)
                 if ok:
                     ok, reason = await _run_async_prefetch_related(selected, lookups, db_alias, target)
                 if not ok:
@@ -10353,7 +10354,9 @@ async def _fetch_compiled_upsert_rows(
     if not ok or rows is None:
         raise _UpsertFallback("async_wire_exec_fallback")
     if rows and lookups:
-        supported, reason = _preflight_async_prefetch_lookups(qs.model, get_native_schema(qs.model), lookups)
+        supported, reason = _preflight_async_prefetch_lookups(
+            qs.model, get_native_schema(qs.model), lookups, target
+        )
         if not supported:
             raise _UpsertFallback(reason or "prefetch_related")
         ok, reason = await _run_async_prefetch_related(rows, lookups, qs.db, target)
