@@ -2,8 +2,8 @@ use crate::compiler::{
     render_agg_expr_ctx, render_scalar_expr_ctx, scalar_expr_can_be_null, OuterCtx,
 };
 use crate::ir::{
-    AggFunc, AggSpec, ColRef, Dialect, FilterNode, JoinKind, JoinSpec, OrderTarget, ScalarExpr,
-    SelectItem, SqlParam, SubqueryPlan, TableSchema,
+    AggFunc, AggSpec, Dialect, FilterNode, JoinKind, JoinSpec, OrderTarget, ScalarExpr, SelectItem,
+    SqlParam, SubqueryPlan, TableSchema,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,7 +210,7 @@ impl ExtFuncExpr {
         }
     }
 
-    pub fn collect_ungrouped_col_refs(&self, out: &mut Vec<ColRef>) {
+    pub fn collect_ungrouped_col_refs(&self, out: &mut impl crate::ir::GroupingColumns) {
         match self {
             Self::Cast { expr, .. }
             | Self::Abs(expr)

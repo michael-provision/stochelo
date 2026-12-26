@@ -1276,7 +1276,7 @@ impl CoverageExtExpr {
         }
     }
 
-    pub fn collect_ungrouped_col_refs(&self, out: &mut Vec<ColRef>) {
+    pub fn collect_ungrouped_col_refs(&self, out: &mut impl crate::ir::GroupingColumns) {
         match self {
             Self::DateExtract { expr, .. }
             | Self::TruncDate { expr, .. }
@@ -1490,7 +1490,7 @@ impl CoverageExtFilter {
         }
     }
 
-    pub fn collect_ungrouped_col_refs(&self, out: &mut Vec<ColRef>) {
+    pub fn collect_ungrouped_col_refs(&self, out: &mut impl crate::ir::GroupingColumns) {
         match self {
             Self::ExprInList { lhs, .. }
             | Self::ExprRange { lhs, .. }
@@ -1511,9 +1511,7 @@ impl CoverageExtFilter {
                 query.collect_ungrouped_col_refs(out);
             }
             Self::JsonLookup { col_ref, op, .. } => {
-                if !out.contains(col_ref) {
-                    out.push(col_ref.clone());
-                }
+                out.add_local(col_ref);
                 if let JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } =
                     op
                 {
@@ -1522,15 +1520,11 @@ impl CoverageExtFilter {
             }
             Self::DecimalAggCmp { .. } => {}
             Self::PgArrayLookup { col_ref, .. } => {
-                if !out.contains(col_ref) {
-                    out.push(col_ref.clone());
-                }
+                out.add_local(col_ref);
             }
             Self::TupleCmp { lhs_cols, .. } | Self::TupleIn { lhs_cols, .. } => {
                 for col_ref in lhs_cols {
-                    if !out.contains(col_ref) {
-                        out.push(col_ref.clone());
-                    }
+                    out.add_local(col_ref);
                 }
             }
         }

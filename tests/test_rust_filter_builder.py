@@ -1017,6 +1017,38 @@ def test_filtered_relation_can_use_a_local_condition_in_a_correlated_query():
         assert list(authors.order_by("pk")) == data["authors"][::2]
 
 
+@pytest.mark.parametrize("kind", ["plain", "arithmetic", "aggregate", "alias"])
+def test_correlated_having_groups_outer_refs(kind):
+    from django.db import OperationalError
+    from django.test.utils import CaptureQueriesContext
+
+    _seed_dataset()
+
+    def read():
+        books = W11Book.objects.annotate(
+            tally=models.Count("tags", filter=Q(author_id=OuterRef("pk")))
+        )
+        limit = OuterRef("gt")
+        if kind == "arithmetic":
+            limit = limit + 1
+        elif kind == "aggregate":
+            limit = limit + models.Count("id")
+        elif kind == "alias":
+            books = books.alias(ceiling=limit)
+            limit = F("ceiling")
+        inner = books.filter(tally__lt=limit)
+        try:
+            return list(W11Author.objects.filter(Exists(inner)).order_by("pk"))
+        except OperationalError as exc:
+            return str(exc)
+
+    expected = read()
+    with stochelo.patch_django(), CaptureQueriesContext(connection) as queries:
+        assert read() == expected
+    group_by = queries[-1]["sql"].split(" GROUP BY ", 1)[1].split(" HAVING ", 1)[0]
+    assert '"stochelo_w11_author"."gt"' in group_by
+
+
 def test_valid_deferred_outer_reference_stays_native():
     data = _seed_dataset()
     with stochelo.patch_django():
