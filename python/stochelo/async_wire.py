@@ -8203,7 +8203,7 @@ def _compile_update_statement(
         for value in values.values()
     ):
         return None
-    source = _materialized_window_query(qs)
+    source = _materialized_write_query(qs)
     query = (source if source is not None else _build_django_query_from_native(qs)).chain(UpdateQuery)
     if django.VERSION >= (6, 1) and query.distinct_fields:
         raise TypeError("Cannot call update() after .distinct(*fields).")
@@ -8260,15 +8260,15 @@ async def patched_aupdate_impl(
     self = _prepare_async_queryset(self, "update", for_write=True)
     plan = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
-    window_query = None
+    retained_query = None
     if plan is None or schema is None or has_non_shadow_query(self):
-        window_query = _materialized_window_query(self)
-        schema = get_native_schema(self.model) if window_query is not None else None
-        if window_query is None or schema is None or schema.is_composite_pk:
+        retained_query = _materialized_write_query(self)
+        schema = get_native_schema(self.model) if retained_query is not None else None
+        if retained_query is None or schema is None or schema.is_composite_pk:
             _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
             return await orig_aupdate(self, **kwargs)
 
-    sliced = window_query.is_sliced if window_query is not None else plan.is_sliced()
+    sliced = retained_query.is_sliced if retained_query is not None else plan.is_sliced()
     if sliced:
         raise TypeError("Cannot update a query once a slice has been taken.")
 
@@ -8276,7 +8276,7 @@ async def patched_aupdate_impl(
         raise TypeError("Cannot call update() after .distinct(*fields).")
     validate_update_fields(schema, kwargs)
     update_annotations = getattr(self, "_native_annotations", {})
-    has_blocking_annotations = window_query is not None or bool(
+    has_blocking_annotations = retained_query is not None or bool(
         update_annotations
         and any(
             ann.is_agg
@@ -8504,7 +8504,7 @@ async def _execute_async_related_delete(
     return sum(counts.values()), counts
 
 
-def _materialized_window_query(qs: QuerySet) -> sql.Query | None:
+def _materialized_write_query(qs: QuerySet) -> sql.Query | None:
     query = qs._query
     if (
         _ACTIVE_ASYNC_TX.get()
@@ -8512,10 +8512,14 @@ def _materialized_window_query(qs: QuerySet) -> sql.Query | None:
         and type(query) is sql.Query
         and not query.extra
         and not query.combinator
-        and getattr(query, "_stochelo_fallback_reason", None) == "has_annotations_or_expressions"
-        and any(expr.contains_over_clause for expr in query.annotations.values())
     ):
-        return query
+        reason = getattr(query, "_stochelo_fallback_reason", None)
+        if reason == "has_joins_or_relations":
+            return query
+        if reason == "has_annotations_or_expressions" and any(
+            expr.contains_over_clause for expr in query.annotations.values()
+        ):
+            return query
     return None
 
 
@@ -8535,15 +8539,15 @@ async def patched_adelete_impl(
     self = _prepare_async_queryset(self, "delete", for_write=True)
     plan = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
-    window_query = None
+    retained_query = None
     if plan is None or schema is None or has_non_shadow_query(self):
-        window_query = _materialized_window_query(self)
-        schema = get_native_schema(self.model) if window_query is not None else None
-        if window_query is None or schema is None:
+        retained_query = _materialized_write_query(self)
+        schema = get_native_schema(self.model) if retained_query is not None else None
+        if retained_query is None or schema is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
             return await orig_adelete(self)
-        sliced = window_query.is_sliced
-        distinct_fields = window_query.distinct_fields
+        sliced = retained_query.is_sliced
+        distinct_fields = retained_query.distinct_fields
     else:
         sliced = plan.is_sliced()
         distinct_fields = getattr(self, "_native_distinct_fields", ())
@@ -8556,7 +8560,7 @@ async def patched_adelete_impl(
         raise TypeError("Cannot call delete() after .values() or .values_list()")
 
     annotated = (
-        window_query is not None
+        retained_query is not None
         or plan.has_group_by()
         or bool(getattr(self, "_native_annotations", None))
     )
@@ -8589,7 +8593,7 @@ async def patched_adelete_impl(
         return await orig_adelete(self)
     conn = target.conn
 
-    function_flags = plan.function_flags() if window_query is None else None
+    function_flags = plan.function_flags() if retained_query is None else None
     if function_flags and await _validate_async_function_features(function_flags, target):
         plan = plan.with_pg_legacy_uuid4()
 
@@ -8599,7 +8603,7 @@ async def patched_adelete_impl(
         if annotated or self._prefetch_related_lookups:
             lookup = del_qs.order_by().select_related(None).prefetch_related(None)
             lookup._native_for_update = None
-            if window_query is not None:
+            if retained_query is not None:
                 lookup._query.select_for_update = False
                 ok, selected = await _execute_compiled_projection(lookup, target, lookup._query)
             else:
@@ -8666,7 +8670,7 @@ async def patched_adelete_impl(
     if annotated:
         from stochelo.patch import _build_django_query_from_native
 
-        query = window_query if window_query is not None else _build_django_query_from_native(del_qs)
+        query = retained_query if retained_query is not None else _build_django_query_from_native(del_qs)
         query = query.chain(sql.DeleteQuery)
         query.select_for_update = False
         query.select_related = False
@@ -9342,7 +9346,7 @@ def _bulk_update_expression_statements(
             keys = [prepare_scalar(schema.pk_spec, obj.pk) for obj in batch]
         query = qs.filter(pk__in=keys)
         plan = getattr(query, "_native_plan", None)
-        if plan is None and not (use_compiler and _materialized_window_query(query) is not None):
+        if plan is None and not (use_compiler and _materialized_write_query(query) is not None):
             return None
         updates = {}
         for spec in specs:
@@ -9438,16 +9442,16 @@ async def patched_abulk_update_impl(
     if schema is None or schema.is_mti:
         return await _fb("model_inheritance_or_proxy")
 
-    window_query = _materialized_window_query(self)
+    retained_query = _materialized_write_query(self)
     if (
-        ((plan is None or has_non_shadow_query(self)) and window_query is None)
+        ((plan is None or has_non_shadow_query(self)) and retained_query is None)
         or getattr(self, "_native_combinator_plan", None) is not None
         or getattr(self, "_deferred_filter", None) is not None
         or getattr(self, "_native_has_outer_ref", False)
     ):
         return await _fb("direct_query_access")
     use_compiler = bool(
-        window_query is not None
+        retained_query is not None
         or self._native_filtered_relations
         or plan.has_group_by()
         or plan.is_sliced()

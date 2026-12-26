@@ -33,7 +33,7 @@ if not settings.configured:
 from django.contrib.contenttypes.fields import GenericForeignKey
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.contenttypes.prefetch import GenericPrefetch
-from django.db import NotSupportedError, connections, models
+from django.db import NotSupportedError, connections, models, transaction
 from django.db.models import Count, F, Max, Prefetch, Q
 from django.db.models.expressions import RawSQL
 from django.db.models.sql import Query as DjangoSQLQuery
@@ -1073,6 +1073,50 @@ def test_mti_target_joins_sqlite(sqlite_aliases):
     stock_alias, uni_alias = sqlite_aliases
     _run_mti_target_joins_suite(stock_alias, stock_alias)
     _run_mti_target_joins_suite(stock_alias, uni_alias)
+
+
+@pytest.mark.parametrize("operation", ["update", "bulk_update", "delete"])
+def test_async_writes_through_inherited_join(pg_aliases, operation):
+    stock, unified = pg_aliases
+    _seed_mti_graph(stock)
+
+    def rows(alias):
+        return W14Booking.objects.using(alias).filter(diamond__city="Leiden")
+
+    def codes(alias):
+        return W14Booking.objects.using(alias).order_by("pk").values_list("code", flat=True)
+
+    before = list(codes(stock))
+    bookings = list(W14Booking.objects.using(stock))
+    for booking in bookings:
+        booking.code = "edited"
+    with transaction.atomic(using=stock):
+        if operation == "delete":
+            expected = rows(stock).delete()
+        elif operation == "bulk_update":
+            expected = rows(stock).bulk_update(bookings, ["code"], batch_size=2)
+        else:
+            expected = rows(stock).update(code="edited")
+        after = list(codes(stock))
+        transaction.set_rollback(True, using=stock)
+    assert after != before
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                if operation == "delete":
+                    result = await rows(unified).adelete()
+                elif operation == "bulk_update":
+                    result = await rows(unified).abulk_update(bookings, ["code"], batch_size=2)
+                else:
+                    result = await rows(unified).aupdate(code="edited")
+                assert result == expected
+                assert await stochelo.alist(codes(unified)) == after
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert list(codes(stock)) == before
 
 
 def test_mti_target_joins_postgres(pg_aliases):
