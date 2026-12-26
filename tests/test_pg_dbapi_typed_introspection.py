@@ -1450,7 +1450,15 @@ def test_pg_rejected_write_is_never_retried_as_a_stale_plan(pg_pair, threshold, 
         _unregister_alias(alias)
 
 
-def test_pg_recover_invalidated_prepared_statements(pg_pair):
+@pytest.mark.parametrize(
+    "query, params, extra",
+    [
+        ("SELECT * FROM plan_rows WHERE n = %s", (1,), ()),
+        ("SELECT *, point(1,2) FROM plan_rows WHERE n = %s", (1,), ("(1,2)",)),
+        ("SELECT *, point(1,2) FROM plan_rows WHERE n = 1", None, ("(1,2)",)),
+    ],
+)
+def test_pg_recover_invalidated_prepared_statements(pg_pair, query, params, extra):
     alias = "pg_invalidated_statement"
     cfg = _pg_cfg("stochelo.backends.postgresql")
     cfg["OPTIONS"] = {"prepare_threshold": 0, "server_side_binding": True}
@@ -1477,15 +1485,14 @@ def test_pg_recover_invalidated_prepared_statements(pg_pair):
                 END $$
                 """
             )
-            query = "SELECT * FROM plan_rows WHERE n = %s"
-            cursor.execute(query, (1,))
-            assert cursor.fetchall() == [(1,)]
+            cursor.execute(query, params)
+            assert cursor.fetchall() == [(1, *extra)]
             cursor.execute("SELECT pg_temp.extend_table()")
-            cursor.execute(query, (1,))
-            assert cursor.fetchall() == [(1, 2)]
+            cursor.execute(query, params)
+            assert cursor.fetchall() == [(1, 2, *extra)]
             cursor.execute("SELECT pg_temp.discard_statements()")
-            cursor.execute(query, (1,))
-            assert cursor.fetchall() == [(1, 2)]
+            cursor.execute(query, params)
+            assert cursor.fetchall() == [(1, 2, *extra)]
     finally:
         _unregister_alias(alias)
 

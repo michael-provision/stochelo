@@ -2310,6 +2310,7 @@ fn is_django_cursor_command(sql: &str, mode: PgSqlMode) -> bool {
 }
 
 #[cfg(feature = "python")]
+#[derive(Clone)]
 struct PgStmtEntry {
     stmt: AsyncPgStatement,
     expected_params: usize,
@@ -9848,6 +9849,27 @@ mod py_wire_v2 {
         ),
     }
 
+    async fn run_dbapi_prepared(
+        client: &super::AsyncPgClient,
+        entry: &super::PgStmtEntry,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<DbapiOutcome, postgres::Error> {
+        if entry.stmt.row_description().is_none() {
+            let affected = client.execute(&entry.stmt, params).await?;
+            Ok(DbapiOutcome::NonQuery(affected))
+        } else if entry.has_text_fallback_cols {
+            let rows = client.query_text(&entry.stmt, params).await?;
+            Ok(DbapiOutcome::TextRows(
+                Arc::clone(&entry.col_meta),
+                Arc::clone(&entry.col_types),
+                rows,
+            ))
+        } else {
+            let rows = client.query(&entry.stmt, params).await?;
+            Ok(DbapiOutcome::Rows(Arc::clone(&entry.col_meta), rows))
+        }
+    }
+
     async fn run_dbapi_query_typed(
         client: &super::AsyncPgClient,
         pg_sql: &str,
@@ -12151,10 +12173,6 @@ mod py_wire_v2 {
                                     Err(Err(e)) => return Err(PgExecErr::Pg(e)),
                                 }
                             };
-                            let stmt = entry.stmt.clone();
-                            let col_meta = Arc::clone(&entry.col_meta);
-                            let col_types = Arc::clone(&entry.col_types);
-                            let has_text_fallback = entry.has_text_fallback_cols;
                             let exec_needs_begin = !autocommit && !*in_tx;
                             let exec_ctrl = build_pg_control_batch(
                                 exec_needs_begin,
@@ -12162,151 +12180,46 @@ mod py_wire_v2 {
                                 pending_savepoint_ops,
                             );
                             pending_savepoint_ops.clear();
-                            if has_text_fallback {
-                                let text_res = if let Some(ctrl_sql) = exec_ctrl {
-                                    let (b_res, q_res) = runtime.block_on(pipeline_ordered(
+                            let result = {
+                                let query = run_dbapi_prepared(client, entry, &[]);
+                                if let Some(ctrl_sql) = exec_ctrl {
+                                    let (begin, result) = runtime.block_on(pipeline_ordered(
                                         client.batch_execute(&ctrl_sql),
-                                        client.query_text(&stmt, &[]),
+                                        query,
                                     ));
-                                    match b_res {
-                                        Ok(()) => {
-                                            if exec_needs_begin {
-                                                *in_tx = true;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            return Err(record_pg_query_err(
-                                                e, in_tx, tx_aborted, io_errored,
-                                            ));
-                                        }
+                                    begin.map_err(|e| {
+                                        record_pg_query_err(e, in_tx, tx_aborted, io_errored)
+                                    })?;
+                                    if exec_needs_begin {
+                                        *in_tx = true;
                                     }
-                                    q_res
+                                    result
                                 } else {
-                                    runtime.block_on(client.query_text(&stmt, &[]))
-                                };
-                                match text_res {
-                                    Ok(msgs) => {
-                                        if is_set_tz {
-                                            if *in_tx {
-                                                *tz_changed_in_tx = true;
-                                            }
-                                            refresh_pg_timezone(
-                                                &self.tz_is_utc,
-                                                runtime,
-                                                client,
-                                                timezone_name,
-                                            );
-                                        }
-                                        return Ok(DbapiOutcome::TextRows(
-                                            col_meta, col_types, msgs,
-                                        ));
-                                    }
-                                    Err(e) => {
-                                        return Err(record_pg_query_err(
-                                            e, in_tx, tx_aborted, io_errored,
-                                        ));
-                                    }
+                                    runtime.block_on(query)
                                 }
-                            }
-                            if stmt.row_description().is_none() {
-                                let exec_res = if let Some(ctrl_sql) = exec_ctrl {
-                                    let (b_res, e_res) = runtime.block_on(pipeline_ordered(
-                                        client.batch_execute(&ctrl_sql),
-                                        client.execute(&stmt, &[]),
-                                    ));
-                                    match b_res {
-                                        Ok(()) => {
-                                            if exec_needs_begin {
-                                                *in_tx = true;
-                                            }
+                            };
+                            match result {
+                                Ok(outcome) => {
+                                    if is_set_tz {
+                                        if *in_tx {
+                                            *tz_changed_in_tx = true;
                                         }
-                                        Err(e) => {
-                                            return Err(record_pg_query_err(
-                                                e, in_tx, tx_aborted, io_errored,
-                                            ));
-                                        }
+                                        refresh_pg_timezone(
+                                            &self.tz_is_utc,
+                                            runtime,
+                                            client,
+                                            timezone_name,
+                                        );
                                     }
-                                    e_res
-                                } else {
-                                    runtime.block_on(client.execute(&stmt, &[]))
-                                };
-                                match exec_res {
-                                    Ok(affected) => {
-                                        if is_set_tz {
-                                            if *in_tx {
-                                                *tz_changed_in_tx = true;
-                                            }
-                                            refresh_pg_timezone(
-                                                &self.tz_is_utc,
-                                                runtime,
-                                                client,
-                                                timezone_name,
-                                            );
-                                        }
-                                        return Ok(DbapiOutcome::NonQuery(affected));
-                                    }
-                                    Err(e)
-                                        if attempt == 0
-                                            && !*in_tx
-                                            && is_pg_stale_plan_err(&e) =>
-                                    {
-                                        stmts.clear();
-                                    }
-                                    Err(e) => {
-                                        return Err(record_pg_query_err(
-                                            e, in_tx, tx_aborted, io_errored,
-                                        ));
-                                    }
+                                    return Ok(outcome);
                                 }
-                            } else {
-                                let query_res = if let Some(ctrl_sql) = exec_ctrl {
-                                    let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                                        client.batch_execute(&ctrl_sql),
-                                        client.query(&stmt, &[]),
+                                Err(e) if attempt == 0 && !*in_tx && is_pg_stale_plan_err(&e) => {
+                                    stmts.clear();
+                                }
+                                Err(e) => {
+                                    return Err(record_pg_query_err(
+                                        e, in_tx, tx_aborted, io_errored,
                                     ));
-                                    match b_res {
-                                        Ok(()) => {
-                                            if exec_needs_begin {
-                                                *in_tx = true;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            return Err(record_pg_query_err(
-                                                e, in_tx, tx_aborted, io_errored,
-                                            ));
-                                        }
-                                    }
-                                    q_res
-                                } else {
-                                    runtime.block_on(client.query(&stmt, &[]))
-                                };
-                                match query_res {
-                                    Ok(pg_rows) => {
-                                        if is_set_tz {
-                                            if *in_tx {
-                                                *tz_changed_in_tx = true;
-                                            }
-                                            refresh_pg_timezone(
-                                                &self.tz_is_utc,
-                                                runtime,
-                                                client,
-                                                timezone_name,
-                                            );
-                                        }
-                                        return Ok(DbapiOutcome::Rows(col_meta, pg_rows));
-                                    }
-                                    Err(e)
-                                        if attempt == 0
-                                            && !*in_tx
-                                            && is_pg_stale_plan_err(&e) =>
-                                    {
-                                        stmts.clear();
-                                    }
-                                    Err(e) => {
-                                        return Err(record_pg_query_err(
-                                            e, in_tx, tx_aborted, io_errored,
-                                        ));
-                                    }
                                 }
                             }
                         }
@@ -12342,15 +12255,7 @@ mod py_wire_v2 {
                     .inner
                     .lock()
                     .map_err(|_| PyRuntimeError::new_err("pg session lock poisoned"))?;
-                let cached = guard.stmts.get_mut(sql, mode, oids_slice).map(|e| {
-                    (
-                        e.stmt.clone(),
-                        e.expected_params,
-                        Arc::clone(&e.col_meta),
-                        Arc::clone(&e.col_types),
-                        e.has_text_fallback_cols,
-                    )
-                });
+                let cached = guard.stmts.get_mut(sql, mode, oids_slice).cloned();
                 let should = cached.is_some() || guard.should_prepare(sql, mode, oids_slice);
                 (should, cached)
             };
@@ -12454,91 +12359,84 @@ mod py_wire_v2 {
                 };
             }
 
-            let (stmt, expected_params, col_meta, col_types, has_text_fallback_cols) =
-                match cached_stmt {
-                    Some(hit) => hit,
-                    None => py
-                        .detach(|| {
-                            let mut guard =
-                                self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                            let autocommit = guard.autocommit;
-                            let PgSessionCore {
-                                runtime,
-                                client,
-                                stmts,
-                                begin_sql,
-                                in_tx,
-                                tx_aborted,
-                                io_errored,
-                                pending_savepoint_ops,
-                                ..
-                            } = &mut *guard;
-                            let client = client.as_ref().ok_or(PgExecErr::Closed)?;
-                            let cur_needs_begin = !autocommit && !*in_tx;
-                            let ctrl = build_pg_control_batch(
-                                cur_needs_begin,
-                                begin_sql,
-                                pending_savepoint_ops,
-                            );
-                            pending_savepoint_ops.clear();
-                            let entry = match PgSessionCore::prepare_and_cache(
-                                runtime,
-                                client,
-                                stmts,
-                                sql,
-                                mode,
-                                oids_slice,
-                                ctrl.as_deref(),
-                                cur_needs_begin,
-                                in_tx,
-                                tx_aborted,
-                                io_errored,
-                                false,
-                            ) {
-                                Ok(e) => e,
-                                Err(Ok((exp, got))) => return Err(PgExecErr::ParamCount(exp, got)),
-                                Err(Err(e)) if !*in_tx && is_pg_stale_plan_err(&e) => {
-                                    stmts.clear();
-                                    let retry_begin = !autocommit && !*in_tx;
-                                    let retry_ctrl = build_pg_control_batch(
-                                        retry_begin,
-                                        begin_sql,
-                                        pending_savepoint_ops,
-                                    );
-                                    pending_savepoint_ops.clear();
-                                    PgSessionCore::prepare_and_cache(
-                                        runtime,
-                                        client,
-                                        stmts,
-                                        sql,
-                                        mode,
-                                        oids_slice,
-                                        retry_ctrl.as_deref(),
-                                        retry_begin,
-                                        in_tx,
-                                        tx_aborted,
-                                        io_errored,
-                                        false,
-                                    )
-                                    .map_err(|err| match err {
-                                        Ok((exp, got)) => PgExecErr::ParamCount(exp, got),
-                                        Err(e) => PgExecErr::Pg(e),
-                                    })?
-                                }
-                                Err(Err(e)) => return Err(PgExecErr::Pg(e)),
-                            };
-                            Ok((
-                                entry.stmt.clone(),
-                                entry.expected_params,
-                                Arc::clone(&entry.col_meta),
-                                Arc::clone(&entry.col_types),
-                                entry.has_text_fallback_cols,
-                            ))
-                        })
-                        .map_err(|e| pg_exec_err_to_py(py, e))?,
-                };
+            let mut entry = match cached_stmt {
+                Some(hit) => hit,
+                None => py
+                    .detach(|| {
+                        let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
+                        let autocommit = guard.autocommit;
+                        let PgSessionCore {
+                            runtime,
+                            client,
+                            stmts,
+                            begin_sql,
+                            in_tx,
+                            tx_aborted,
+                            io_errored,
+                            pending_savepoint_ops,
+                            ..
+                        } = &mut *guard;
+                        let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                        let cur_needs_begin = !autocommit && !*in_tx;
+                        let ctrl = build_pg_control_batch(
+                            cur_needs_begin,
+                            begin_sql,
+                            pending_savepoint_ops,
+                        );
+                        pending_savepoint_ops.clear();
+                        let entry = match PgSessionCore::prepare_and_cache(
+                            runtime,
+                            client,
+                            stmts,
+                            sql,
+                            mode,
+                            oids_slice,
+                            ctrl.as_deref(),
+                            cur_needs_begin,
+                            in_tx,
+                            tx_aborted,
+                            io_errored,
+                            false,
+                        ) {
+                            Ok(e) => e,
+                            Err(Ok((exp, got))) => return Err(PgExecErr::ParamCount(exp, got)),
+                            Err(Err(e)) if !*in_tx && is_pg_stale_plan_err(&e) => {
+                                stmts.clear();
+                                let retry_begin = !autocommit && !*in_tx;
+                                let retry_ctrl = build_pg_control_batch(
+                                    retry_begin,
+                                    begin_sql,
+                                    pending_savepoint_ops,
+                                );
+                                pending_savepoint_ops.clear();
+                                PgSessionCore::prepare_and_cache(
+                                    runtime,
+                                    client,
+                                    stmts,
+                                    sql,
+                                    mode,
+                                    oids_slice,
+                                    retry_ctrl.as_deref(),
+                                    retry_begin,
+                                    in_tx,
+                                    tx_aborted,
+                                    io_errored,
+                                    false,
+                                )
+                                .map_err(|err| match err {
+                                    Ok((exp, got)) => PgExecErr::ParamCount(exp, got),
+                                    Err(e) => PgExecErr::Pg(e),
+                                })?
+                            }
+                            Err(Err(e)) => return Err(PgExecErr::Pg(e)),
+                        };
+                        Ok(entry.clone())
+                    })
+                    .map_err(|e| pg_exec_err_to_py(py, e))?,
+            };
 
             let plen = seq.len()?;
+            let expected_params = entry.expected_params;
             if plen != expected_params {
                 return Err(PyValueError::new_err(format!(
                     "expected {expected_params} params, got {plen}"
@@ -12546,99 +12444,9 @@ mod py_wire_v2 {
             }
 
             let mut bound_params: Vec<PgDbapiBoundParam> = Vec::with_capacity(expected_params);
-            for (i, ptype) in stmt.params().iter().enumerate() {
+            for (i, ptype) in entry.stmt.params().iter().enumerate() {
                 let item = seq.get_item(i)?;
                 bound_params.push(bind_pg_dbapi_statement_param(py, &item, ptype)?);
-            }
-
-            if has_text_fallback_cols {
-                let outcome = py
-                    .detach(|| {
-                        let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                        let autocommit = guard.autocommit;
-                        let PgSessionCore {
-                            runtime,
-                            client,
-                            begin_sql,
-                            in_tx,
-                            tx_aborted,
-                            io_errored,
-                            pending_savepoint_ops,
-                            timezone_name,
-                            tz_changed_in_tx,
-                            ..
-                        } = &mut *guard;
-                        let client = client.as_ref().ok_or(PgExecErr::Closed)?;
-                        let params: Vec<_> = bound_params
-                            .iter()
-                            .map(|param| param as &(dyn ToSql + Sync))
-                            .collect();
-                        let needs_begin = !autocommit && !*in_tx;
-                        let ctrl =
-                            build_pg_control_batch(needs_begin, begin_sql, pending_savepoint_ops);
-                        pending_savepoint_ops.clear();
-                        let res = if let Some(ctrl_sql) = ctrl {
-                            let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                                client.batch_execute(&ctrl_sql),
-                                client.query_text(&stmt, &params),
-                            ));
-                            match b_res {
-                                Ok(()) => {
-                                    if needs_begin {
-                                        *in_tx = true;
-                                    }
-                                }
-                                Err(e) => {
-                                    return Err(record_pg_query_err(
-                                        e, in_tx, tx_aborted, io_errored,
-                                    ));
-                                }
-                            }
-                            q_res
-                        } else {
-                            runtime.block_on(client.query_text(&stmt, &params))
-                        };
-                        match res {
-                            Ok(msgs) => {
-                                if is_set_tz {
-                                    if *in_tx {
-                                        *tz_changed_in_tx = true;
-                                    }
-                                    refresh_pg_timezone(
-                                        &self.tz_is_utc,
-                                        runtime,
-                                        client,
-                                        timezone_name,
-                                    );
-                                }
-                                Ok(DbapiOutcome::TextRows(col_meta, col_types, msgs))
-                            }
-                            Err(e) => Err(record_pg_query_err(e, in_tx, tx_aborted, io_errored)),
-                        }
-                    })
-                    .map_err(|e| pg_exec_err_to_py(py, e))?;
-
-                if stmt_keyword_may_change_ddl(kw, sql)
-                    || contains_ascii_ignore_case(sql, "set_config")
-                {
-                    self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut guard) = self.inner.lock()
-                        && guard.in_tx
-                    {
-                        guard.ddl_changed_in_tx = true;
-                    }
-                }
-                return match outcome {
-                    DbapiOutcome::TextRows(cm, ct, msgs) => {
-                        decode_pg_text_rows(py, msgs, cm, ct, use_tz, tz, text_loader)
-                    }
-                    DbapiOutcome::NonQuery(affected) => {
-                        Ok((PyList::empty(py), None, affected as i64))
-                    }
-                    DbapiOutcome::Rows(cm, pg_rows) => {
-                        decode_pg_dbapi_rows(py, self, &pg_rows, cm, use_tz, tz, text_loader)
-                    }
-                };
             }
 
             let outcome = py
@@ -12677,127 +12485,56 @@ mod py_wire_v2 {
                         &heap_refs
                     };
 
-                    let mut cur_stmt = stmt;
-                    let mut cur_col_meta = col_meta;
                     let max_attempts = if *in_tx { 1 } else { 2 };
                     for attempt in 0..max_attempts {
                         let needs_begin = !autocommit && !*in_tx;
                         let ctrl =
                             build_pg_control_batch(needs_begin, begin_sql, pending_savepoint_ops);
                         pending_savepoint_ops.clear();
-                        if cur_stmt.row_description().is_none() {
-                            let exec_res = if let Some(ctrl_sql) = ctrl {
-                                let (b_res, e_res) = runtime.block_on(pipeline_ordered(
+                        let result = {
+                            let query = run_dbapi_prepared(client, &entry, param_slice);
+                            if let Some(ctrl_sql) = ctrl {
+                                let (begin, result) = runtime.block_on(pipeline_ordered(
                                     client.batch_execute(&ctrl_sql),
-                                    client.execute(&cur_stmt, param_slice),
+                                    query,
                                 ));
-                                match b_res {
-                                    Ok(()) => {
-                                        if needs_begin {
-                                            *in_tx = true;
-                                        }
-                                    }
-                                    Err(e) => {
-                                        return Err(record_pg_query_err(
-                                            e, in_tx, tx_aborted, io_errored,
-                                        ));
-                                    }
+                                begin.map_err(|e| {
+                                    record_pg_query_err(e, in_tx, tx_aborted, io_errored)
+                                })?;
+                                if needs_begin {
+                                    *in_tx = true;
                                 }
-                                e_res
+                                result
                             } else {
-                                runtime.block_on(client.execute(&cur_stmt, param_slice))
-                            };
-                            match exec_res {
-                                Ok(affected) => {
-                                    if is_set_tz {
-                                        if *in_tx {
-                                            *tz_changed_in_tx = true;
-                                        }
-                                        refresh_pg_timezone(
-                                            &self.tz_is_utc,
-                                            runtime,
-                                            client,
-                                            timezone_name,
-                                        );
-                                    }
-                                    return Ok(DbapiOutcome::NonQuery(affected));
-                                }
-                                Err(e)
-                                    if attempt == 0
-                                        && !*in_tx
-                                        && is_pg_stale_plan_err(&e) =>
-                                {
-                                    stmts.clear();
-                                    let entry = PgSessionCore::prepare_and_cache(
-                                        runtime, client, stmts, sql, mode, oids_slice, None, false,
-                                        in_tx, tx_aborted, io_errored, false,
-                                    )
-                                    .map_err(|_| PgExecErr::Pg(e))?;
-                                    cur_stmt = entry.stmt.clone();
-                                    cur_col_meta = Arc::clone(&entry.col_meta);
-                                }
-                                Err(e) => {
-                                    return Err(record_pg_query_err(
-                                        e, in_tx, tx_aborted, io_errored,
-                                    ));
-                                }
+                                runtime.block_on(query)
                             }
-                        } else {
-                            let query_res = if let Some(ctrl_sql) = ctrl {
-                                let (b_res, q_res) = runtime.block_on(pipeline_ordered(
-                                    client.batch_execute(&ctrl_sql),
-                                    client.query(&cur_stmt, param_slice),
-                                ));
-                                match b_res {
-                                    Ok(()) => {
-                                        if needs_begin {
-                                            *in_tx = true;
-                                        }
+                        };
+                        match result {
+                            Ok(outcome) => {
+                                if is_set_tz {
+                                    if *in_tx {
+                                        *tz_changed_in_tx = true;
                                     }
-                                    Err(e) => {
-                                        return Err(record_pg_query_err(
-                                            e, in_tx, tx_aborted, io_errored,
-                                        ));
-                                    }
+                                    refresh_pg_timezone(
+                                        &self.tz_is_utc,
+                                        runtime,
+                                        client,
+                                        timezone_name,
+                                    );
                                 }
-                                q_res
-                            } else {
-                                runtime.block_on(client.query(&cur_stmt, param_slice))
-                            };
-                            match query_res {
-                                Ok(pg_rows) => {
-                                    if is_set_tz {
-                                        if *in_tx {
-                                            *tz_changed_in_tx = true;
-                                        }
-                                        refresh_pg_timezone(
-                                            &self.tz_is_utc,
-                                            runtime,
-                                            client,
-                                            timezone_name,
-                                        );
-                                    }
-                                    return Ok(DbapiOutcome::Rows(cur_col_meta, pg_rows));
-                                }
-                                Err(e)
-                                    if attempt == 0
-                                        && !*in_tx
-                                        && is_pg_stale_plan_err(&e) =>
-                                {
-                                    stmts.clear();
-                                    let entry = PgSessionCore::prepare_and_cache(
-                                        runtime, client, stmts, sql, mode, oids_slice, None, false,
-                                        in_tx, tx_aborted, io_errored, false,
-                                    )
-                                    .map_err(|_| PgExecErr::Pg(e))?;
-                                    cur_stmt = entry.stmt.clone();
-                                    cur_col_meta = Arc::clone(&entry.col_meta);
-                                }
-                                Err(e) => {
-                                    return Err(record_pg_query_err(
-                                        e, in_tx, tx_aborted, io_errored,
-                                    ));
-                                }
+                                return Ok(outcome);
+                            }
+                            Err(e) if attempt == 0 && !*in_tx && is_pg_stale_plan_err(&e) => {
+                                stmts.clear();
+                                entry = PgSessionCore::prepare_and_cache(
+                                    runtime, client, stmts, sql, mode, oids_slice, None, false,
+                                    in_tx, tx_aborted, io_errored, false,
+                                )
+                                .map_err(|_| PgExecErr::Pg(e))?
+                                .clone();
+                            }
+                            Err(e) => {
+                                return Err(record_pg_query_err(e, in_tx, tx_aborted, io_errored));
                             }
                         }
                     }
