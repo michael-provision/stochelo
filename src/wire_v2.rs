@@ -11932,7 +11932,7 @@ mod py_wire_v2 {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (sql, params=None, use_tz=false, tz=None, text_loader=None, client_binding=false))]
+        #[pyo3(signature = (sql, params=None, use_tz=false, tz=None, text_loader=None, client_binding=false, nextsets=None))]
         fn dbapi_execute<'py>(
             &self,
             py: Python<'py>,
@@ -11942,12 +11942,14 @@ mod py_wire_v2 {
             tz: Option<&Bound<'py, PyAny>>,
             text_loader: Option<&Bound<'py, PyAny>>,
             client_binding: bool,
+            nextsets: Option<&Bound<'py, PyList>>,
         ) -> PyResult<(Bound<'py, PyList>, Option<Vec<PgColDesc>>, i64)> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
             let kw = first_sql_keyword(sql);
             let no_params = params.is_none() || params.is_some_and(|p| p.is_none());
-            let is_batch = super::is_pg_batch(sql);
+            let is_batch = super::is_pg_batch(sql)
+                || (kw.is_empty() && super::pg_batch_statements(sql).next().is_none());
             let is_multi_stmt = no_params && is_batch;
             let client_literal = client_binding && sql.contains(['\'', '$']);
 
@@ -11963,7 +11965,14 @@ mod py_wire_v2 {
                 let (rewritten, count) = rewrite_django_sql(sql, WireDialect::Postgres);
                 if count == 0 {
                     return self.dbapi_execute(
-                        py, &rewritten, None, use_tz, tz, text_loader, client_binding,
+                        py,
+                        &rewritten,
+                        None,
+                        use_tz,
+                        tz,
+                        text_loader,
+                        client_binding,
+                        nextsets,
                     );
                 }
             }
@@ -12143,13 +12152,22 @@ mod py_wire_v2 {
                         let client = client.as_ref().ok_or(PgExecErr::Closed)?;
                         let mut completed = 0;
                         let query = async {
-                            client.simple_query_raw(sql).await?
-                                .inspect_ok(|msg| {
-                                    if matches!(msg, SimpleQueryMessage::CommandComplete(_)) {
-                                        completed += 1;
-                                    }
-                                })
-                                .try_collect::<Vec<_>>().await
+                            let stream = client.simple_query_raw(sql).await?;
+                            let mut stream = std::pin::pin!(stream);
+                            let mut results = Vec::new();
+                            let mut pending = Vec::new();
+                            while let Some(msg) = stream.try_next().await? {
+                                if matches!(msg, SimpleQueryMessage::CommandComplete(_)) {
+                                    completed += 1;
+                                    results.push((
+                                        std::mem::take(&mut pending),
+                                        stream.command_row_count(),
+                                    ));
+                                } else {
+                                    pending.push(msg);
+                                }
+                            }
+                            Ok::<_, postgres::Error>(results)
                         };
                         let result = if let Some(ctrl_sql) = ctrl {
                             let (b_res, q_res) = runtime.block_on(pipeline_ordered(
@@ -12231,62 +12249,43 @@ mod py_wire_v2 {
                         Ok(msgs)
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
-                let mut rowcount: i64 = -1;
-                let out_rows = PyList::empty(py);
-                let mut col_meta: Option<Vec<PgColDesc>> = None;
-                for m in msgs {
-                    match m {
-                        SimpleQueryMessage::CommandComplete(n) => {
-                            rowcount = n as i64;
-                        }
-                        SimpleQueryMessage::RowDescription(cols) => {
-                            col_meta = Some(
-                                cols.iter()
-                                    .map(|c| (c.name().to_owned(), 25u32, None, None, None, None))
-                                    .collect(),
-                            );
-                        }
-                        SimpleQueryMessage::Row(srow) => {
-                            let cols = srow.columns();
-                            if col_meta.is_none() {
-                                col_meta = Some(
-                                    cols.iter()
-                                        .map(|c| {
-                                            (c.name().to_owned(), 25u32, None, None, None, None)
-                                        })
-                                        .collect(),
-                                );
-                            }
-                            let tup_ptr = unsafe { ffi::PyTuple_New(cols.len() as isize) };
-                            if tup_ptr.is_null() {
-                                return Err(PyErr::fetch(py));
-                            }
-                            let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
-                            for i in 0..cols.len() {
-                                let py_val: Bound<'py, PyAny> = match srow.get(i) {
-                                    None => py.None().into_bound(py),
-                                    Some(s) => s.into_pyobject(py)?.into_any(),
-                                };
-                                unsafe {
-                                    ffi::PyTuple_SET_ITEM(
-                                        tup.as_ptr(),
-                                        i as isize,
-                                        py_val.into_ptr(),
-                                    );
-                                }
-                            }
-                            unsafe {
-                                if ffi::PyList_Append(out_rows.as_ptr(), tup.as_ptr()) != 0 {
-                                    return Err(PyErr::fetch(py));
-                                }
-                            }
-                        }
-                        _ => {}
+                let mut first = None;
+                for (messages, affected) in msgs {
+                    let result =
+                        if let Some(SimpleQueryMessage::RowDescription(cols)) = messages.first() {
+                            let meta = cols
+                                .iter()
+                                .map(|col| {
+                                    let oid = col.type_oid();
+                                    let (display, size, prec, scale) =
+                                        super::decode_pg_col_typemod(oid, col.type_modifier());
+                                    (col.name().to_owned(), oid, display, size, prec, scale)
+                                })
+                                .collect();
+                            let types = cols
+                                .iter()
+                                .map(|col| pg_type_from_hint_oid(col.type_oid()))
+                                .collect();
+                            decode_pg_text_rows(
+                                py,
+                                messages,
+                                Arc::new(meta),
+                                Arc::new(types),
+                                use_tz,
+                                tz,
+                                text_loader,
+                            )?
+                        } else {
+                            (PyList::empty(py), None, affected.map_or(-1, |n| n as i64))
+                        };
+                    if first.is_none() {
+                        first = Some(result);
+                    } else if let Some(nextsets) = nextsets {
+                        nextsets.append(result)?;
                     }
                 }
-                return Ok((out_rows, col_meta, rowcount));
+                return Ok(first.unwrap_or_else(|| (PyList::empty(py), None, -1)));
             }
-
 
             if no_params {
                 let outcome = py
@@ -13267,7 +13266,16 @@ mod py_wire_v2 {
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
             if super::is_pg_transaction_control_batch(sql) {
                 for item in param_list.try_iter()? {
-                    self.dbapi_execute(py, sql, Some(&item?), false, None, None, client_binding)?;
+                    self.dbapi_execute(
+                        py,
+                        sql,
+                        Some(&item?),
+                        false,
+                        None,
+                        None,
+                        client_binding,
+                        None,
+                    )?;
                 }
                 return Ok(0);
             }
