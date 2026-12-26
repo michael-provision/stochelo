@@ -975,6 +975,48 @@ def test_mixed_outer_reference_checks_local_fields(operation):
             operation(W11Book.objects.all())
 
 
+@pytest.mark.parametrize("shape", ["direct", "mixed", "alias", "replaced", "field"])
+def test_filtered_relation_outer_reference_rejects_writes_before_sql(shape):
+    from django.test.utils import CaptureQueriesContext
+
+    data = _seed_dataset()
+    with stochelo.patch_django():
+        books = W11Book.objects.all()
+        name = "score" if shape == "field" else "ref"
+        key = OuterRef("pk") if shape in ("direct", "mixed") else F(name)
+        relation = FilteredRelation("author", condition=Q(author__pk=key))
+        if shape == "mixed":
+            books = books.annotate(ref=OuterRef("pk"), matched=relation)
+        else:
+            if shape == "field":
+                books = books.values("pk")
+            if shape == "replaced":
+                books = books.alias(ref=F("author_id"))
+            if shape != "direct":
+                books = books.annotate(**{name: OuterRef("pk")})
+            books = books.alias(matched=relation)
+        authors = W11Author.objects.filter(Exists(books.filter(matched__isnull=False)))
+        with CaptureQueriesContext(connection) as queries:
+            with pytest.raises(ValueError, match="reference to an outer query"):
+                authors.update(gt=2)
+        assert len(queries) == 0
+    assert list(W11Author.objects.order_by("pk").values_list("gt", flat=True)) == [
+        author.gt for author in data["authors"]
+    ]
+
+
+def test_filtered_relation_can_use_a_local_condition_in_a_correlated_query():
+    data = _seed_dataset()
+    with stochelo.patch_django():
+        inner = W11Book.objects.annotate(
+            ref=OuterRef("pk"),
+            matched=FilteredRelation("author", condition=Q(author__active=True)),
+        ).filter(matched__pk=F("ref"))
+        authors = W11Author.objects.filter(Exists(inner))
+        assert authors._query is None
+        assert list(authors.order_by("pk")) == data["authors"][::2]
+
+
 def test_valid_deferred_outer_reference_stays_native():
     data = _seed_dataset()
     with stochelo.patch_django():
