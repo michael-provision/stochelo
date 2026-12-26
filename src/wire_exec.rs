@@ -8,6 +8,7 @@ use std::time::Duration;
 use postgres::types::{private::BytesMut, to_sql_checked, Format, FromSql, IsNull, Kind, ToSql, Type};
 use postgres::{Client, Row as PgRow, Statement as PgStatement};
 use crate::pg_tls::connect_sync_postgres;
+use crate::wire_v2::{PgWireQueryErr, is_pg_fatal_or_transport_err, is_pg_stale_plan_err};
 use rusqlite::functions::{Aggregate as SqliteAggregate, Context as SqliteFuncContext, FunctionFlags};
 use rusqlite::types::{
     ToSqlOutput as SqliteToSqlOutput, Value as SqliteValue, ValueRef as SqliteValueRef,
@@ -2502,13 +2503,28 @@ pub(crate) fn encode_wire_params_untyped_text(
 }
 
 pub(crate) fn pg_requires_text_input(ty: &Type) -> bool {
+    if let Kind::Domain(inner) = ty.kind() {
+        return pg_requires_text_input(inner);
+    }
     matches!(
         *ty,
-        Type::DATE
+        Type::BOOL
+            | Type::OID
+            | Type::INET
+            | Type::CIDR
+            | Type::UUID
+            | Type::BYTEA
+            | Type::BIT
+            | Type::VARBIT
+            | Type::DATE
             | Type::TIME
             | Type::TIMESTAMP
             | Type::TIMESTAMPTZ
             | Type::INTERVAL
+            | Type::INT2
+            | Type::INT4
+            | Type::INT8
+            | Type::NUMERIC
             | Type::FLOAT4
             | Type::FLOAT8
     )
@@ -2578,8 +2594,8 @@ pub(crate) fn bind_pg_params(
     }
     let mut bound = Vec::with_capacity(params.len());
     for (p, ty) in params.iter().zip(expected_types.iter()) {
-        if pg_requires_text_input(ty)
-            && let WireParam::Str(text) = p
+        if let WireParam::Str(text) = p
+            && pg_requires_text_input(ty)
             && !text.contains('\0')
         {
             bound.push(PgBoundParam::TextFmt(text.clone()));
@@ -2937,19 +2953,46 @@ impl PgConnEntry {
         *counter = counter.saturating_add(1);
     }
 
+    fn query_wire(
+        &mut self,
+        django_sql: &str,
+        params: &[WireParam],
+        param_oids: &[u32],
+    ) -> Result<Vec<PgRow>, PgWireQueryErr> {
+        if !self.should_prepare(django_sql, param_oids) {
+            let rows = Self::query_unnamed(&mut self.client, django_sql, params)?;
+            self.record_hit(django_sql, param_oids);
+            return Ok(rows);
+        }
+        let (_, stmt, expected_params) = Self::get_or_prepare(
+            &mut self.client,
+            &mut self.stmts,
+            &mut self.total_stmts,
+            django_sql,
+            param_oids,
+        )?;
+        if *expected_params != params.len() {
+            return Err(WireError::ParamCountMismatch.into());
+        }
+        let bound = bind_pg_params(params, stmt.params())?;
+        let param_refs: Vec<&(dyn ToSql + Sync)> =
+            bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+        self.client
+            .query(stmt, &param_refs)
+            .map_err(PgWireQueryErr::Pg)
+    }
+
     fn query_unnamed(
         client: &mut Client,
         django_sql: &str,
         params: &[WireParam],
-    ) -> Result<Vec<PgRow>, WireError> {
+    ) -> Result<Vec<PgRow>, PgWireQueryErr> {
         let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
         if count != params.len() {
-            return Err(WireError::ParamCountMismatch);
+            return Err(WireError::ParamCountMismatch.into());
         }
         if params.is_empty() {
-            return client
-                .query_typed(&pg_sql, &[])
-                .map_err(|e| WireError::QueryFailed(e.to_string()));
+            return client.query_typed(&pg_sql, &[]).map_err(PgWireQueryErr::Pg);
         }
         let encoded = encode_wire_params_unnamed(params)?;
         let typed_refs: Vec<(&(dyn ToSql + Sync), Type)> = encoded
@@ -2966,9 +3009,9 @@ impl PgConnEntry {
                     .collect();
                 client
                     .query_typed(&pg_sql, &fb_refs)
-                    .map_err(|err| WireError::QueryFailed(err.to_string()))
+                    .map_err(PgWireQueryErr::Pg)
             }
-            Err(e) => Err(WireError::QueryFailed(e.to_string())),
+            Err(e) => Err(PgWireQueryErr::Pg(e)),
         }
     }
 
@@ -2978,7 +3021,7 @@ impl PgConnEntry {
         total_stmts: &mut usize,
         django_sql: &str,
         param_oids: &[u32],
-    ) -> Result<&'a PgCachedStmtVariant, WireError> {
+    ) -> Result<&'a PgCachedStmtVariant, PgWireQueryErr> {
         let hit_idx = stmts
             .get(django_sql)
             .and_then(|variants| variants.iter().position(|(oids, _, _)| oids.as_slice() == param_oids));
@@ -2991,7 +3034,7 @@ impl PgConnEntry {
         }
         let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
         if count != param_oids.len() {
-            return Err(WireError::ParamCountMismatch);
+            return Err(WireError::ParamCountMismatch.into());
         }
         let prep_types = build_pg_prepare_types(param_oids);
         let stmt = if prep_types.is_empty() {
@@ -3005,14 +3048,14 @@ impl PgConnEntry {
                 Err(e) => Err(e),
             }
         }
-        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        .map_err(PgWireQueryErr::Pg)?;
         #[cfg(feature = "python")]
         if stmt
             .columns()
             .iter()
             .any(|col| !crate::wire_v2::pg_type_has_native_binary_decoder(col.type_()))
         {
-            return Err(WireError::UnsupportedColumnType);
+            return Err(WireError::UnsupportedColumnType.into());
         }
         let variants = stmts.entry(django_sql.to_owned()).or_default();
         variants.push((param_oids.to_vec(), stmt, count));
@@ -3125,74 +3168,44 @@ impl WireConnectionPool {
         django_sql: &str,
         params: &[WireParam],
     ) -> Result<Vec<PgRow>, WireError> {
+        self.query_postgres_rows_detailed(dsn, prepare_threshold, django_sql, params)
+            .map_err(|err| match err {
+                PgWireQueryErr::Pg(err) => WireError::QueryFailed(err.to_string()),
+                PgWireQueryErr::Fallback(err) => err,
+            })
+    }
+
+    fn query_postgres_rows_detailed(
+        &mut self,
+        dsn: &str,
+        prepare_threshold: Option<usize>,
+        django_sql: &str,
+        params: &[WireParam],
+    ) -> Result<Vec<PgRow>, PgWireQueryErr> {
         let pool_key = (dsn.to_owned(), prepare_threshold);
-        for attempt in 0..2 {
-            let needs_connect = match self.postgres.get(&pool_key) {
-                Some(entry) => entry.client.is_closed(),
-                None => true,
-            };
-            if needs_connect {
-                self.postgres.remove(&pool_key);
-                let entry = PgConnEntry::connect(dsn, prepare_threshold)?;
-                self.postgres.insert(pool_key.clone(), entry);
-            }
-            let param_oids = infer_wire_param_oids(params);
-            let use_prepared = self
-                .postgres
-                .get(&pool_key)
-                .expect("inserted")
-                .should_prepare(django_sql, &param_oids);
-
-            if !use_prepared {
-                let entry = self.postgres.get_mut(&pool_key).expect("inserted");
-                match PgConnEntry::query_unnamed(&mut entry.client, django_sql, params) {
-                    Ok(rows) => {
-                        entry.record_hit(django_sql, &param_oids);
-                        return Ok(rows);
-                    }
-                    Err(WireError::ParamCountMismatch) => return Err(WireError::ParamCountMismatch),
-                    Err(WireError::UnsupportedParam) => return Err(WireError::UnsupportedParam),
-                    Err(_) if attempt == 0 => {
-                        self.postgres.remove(&pool_key);
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-
-            let PgConnEntry {
-                client,
-                stmts,
-                total_stmts,
-                ..
-            } = self.postgres.get_mut(&pool_key).expect("inserted");
-            let prep_res =
-                PgConnEntry::get_or_prepare(client, stmts, total_stmts, django_sql, &param_oids);
-            let (_, stmt, expected_params) = match prep_res {
-                Ok(entry) => entry,
-                Err(WireError::QueryFailed(_)) if attempt == 0 => {
-                    self.postgres.remove(&pool_key);
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            if *expected_params != params.len() {
-                return Err(WireError::ParamCountMismatch);
-            }
-            let bound = bind_pg_params(params, stmt.params())?;
-            let param_refs: Vec<&(dyn ToSql + Sync)> =
-                bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-            match client.query(stmt, &param_refs) {
-                Ok(rows) => return Ok(rows),
-                Err(_) if attempt == 0 => {
-                    self.postgres.remove(&pool_key);
-                }
-                Err(e) => return Err(WireError::QueryFailed(e.to_string())),
-            }
+        if self
+            .postgres
+            .get(&pool_key)
+            .is_none_or(|entry| entry.client.is_closed())
+        {
+            let entry = PgConnEntry::connect(dsn, prepare_threshold)?;
+            self.postgres.insert(pool_key.clone(), entry);
         }
-        Err(WireError::QueryFailed(
-            "postgres retry exhausted".to_string(),
-        ))
+        let entry = self.postgres.get_mut(&pool_key).expect("inserted");
+        let param_oids = infer_wire_param_oids(params);
+        let mut result = entry.query_wire(django_sql, params, &param_oids);
+        if matches!(&result, Err(PgWireQueryErr::Pg(e)) if is_pg_stale_plan_err(e))
+            && entry.has_cached(django_sql, &param_oids)
+        {
+            if let Some(variants) = entry.stmts.remove(django_sql) {
+                entry.total_stmts -= variants.len();
+            }
+            result = entry.query_wire(django_sql, params, &param_oids);
+        }
+        if matches!(&result, Err(PgWireQueryErr::Pg(e)) if is_pg_fatal_or_transport_err(e)) {
+            self.postgres.remove(&pool_key);
+        }
+        result
     }
 }
 
@@ -3252,6 +3265,19 @@ pub mod py_wire {
     use postgres::Row as PgRow;
     use rusqlite::types::ValueRef as SqliteValueRef;
     use rusqlite::Row as SqliteRow;
+
+    fn direct_pg_rows(
+        py: Python<'_>,
+        mut pool: std::sync::MutexGuard<'_, super::WireConnectionPool>,
+        dsn: &str,
+        prepare_threshold: Option<usize>,
+        sql: &str,
+        params: &[WireParam],
+    ) -> PyResult<Option<Vec<PgRow>>> {
+        let result = pool.query_postgres_rows_detailed(dsn, prepare_threshold, sql, params);
+        drop(pool);
+        crate::wire_v2::pooled_pg_result(py, result)
+    }
 
     pub(crate) struct OwnedPyPtr(*mut ffi::PyObject);
 
@@ -3817,13 +3843,8 @@ pub mod py_wire {
                 } else {
                     cache.py_false_ptr()
                 })),
-                COERCE_INT | COERCE_COUNT => {
-                    if !f.is_finite() || f < (i64::MIN as f64) || f >= (i64::MAX as f64) {
-                        return Err(WireError::CoercionFailed);
-                    }
-                    OwnedPyPtr::from_new(py, ffi::PyLong_FromLongLong(f as i64))
-                        .map_err(|_| WireError::CoercionFailed)
-                }
+                COERCE_INT | COERCE_COUNT => OwnedPyPtr::from_new(py, ffi::PyLong_FromDouble(f))
+                    .map_err(|_| WireError::CoercionFailed),
                 COERCE_STR => py_float_to_str(py, f),
                 COERCE_DECIMAL if dialect == WireDialect::Postgres => {
                     let decimal = get_cached_decimal_cls(py)?
@@ -4193,8 +4214,13 @@ pub mod py_wire {
                                     .map_err(|_| WireError::CoercionFailed)
                             }
                             COERCE_INT | COERCE_COUNT => {
-                                let n = num.to_i64_trunc().ok_or(WireError::CoercionFailed)?;
-                                OwnedPyPtr::from_new(py, ffi::PyLong_FromLongLong(n))
+                                if let Some(n) = num.to_i64_trunc() {
+                                    return OwnedPyPtr::from_new(py, ffi::PyLong_FromLongLong(n))
+                                        .map_err(|_| WireError::CoercionFailed);
+                                }
+                                let s = num.to_decimal_string().ok_or(WireError::CoercionFailed)?;
+                                let dec = cache.decimal_from_str(py, &s, None)?;
+                                OwnedPyPtr::from_new(py, ffi::PyNumber_Long(dec.as_ptr()))
                                     .map_err(|_| WireError::CoercionFailed)
                             }
                             COERCE_STR => {
@@ -5597,14 +5623,10 @@ pub mod py_wire {
                 Ok(Some(result))
             }
             WireDialect::Postgres => {
-                let pg_rows = match pool.query_postgres_rows_with_threshold(
-                    target,
-                    prep_thresh,
-                    sql,
-                    &wire_params,
-                ) {
-                    Ok(r) => r,
-                    Err(_) => return Ok(None),
+                let Some(pg_rows) =
+                    direct_pg_rows(py, pool, target, prep_thresh, sql, &wire_params)?
+                else {
+                    return Ok(None);
                 };
                 let list_ptr = unsafe { ffi::PyList_New(pg_rows.len() as isize) };
                 if list_ptr.is_null() {
@@ -5939,14 +5961,10 @@ pub mod py_wire {
                 Ok(Some(result))
             }
             WireDialect::Postgres => {
-                let pg_rows = match pool.query_postgres_rows_with_threshold(
-                    target,
-                    prep_thresh,
-                    sql,
-                    &wire_params,
-                ) {
-                    Ok(r) => r,
-                    Err(_) => return Ok(None),
+                let Some(pg_rows) =
+                    direct_pg_rows(py, pool, target, prep_thresh, sql, &wire_params)?
+                else {
+                    return Ok(None);
                 };
                 let list_ptr = unsafe { ffi::PyList_New(pg_rows.len() as isize) };
                 if list_ptr.is_null() {
@@ -6056,14 +6074,10 @@ pub mod py_wire {
                 Ok(())
             }),
             WireDialect::Postgres => {
-                let pg_rows = match pool.query_postgres_rows_with_threshold(
-                    target,
-                    prep_thresh,
-                    sql,
-                    &wire_params,
-                ) {
-                    Ok(r) => r,
-                    Err(_) => return Ok(None),
+                let Some(pg_rows) =
+                    direct_pg_rows(py, pool, target, prep_thresh, sql, &wire_params)?
+                else {
+                    return Ok(None);
                 };
                 for row in &pg_rows {
                     if append_row(row).is_err() {
@@ -6152,14 +6166,10 @@ pub mod py_wire {
                 Ok(())
             }),
             WireDialect::Postgres => {
-                let pg_rows = match pool.query_postgres_rows_with_threshold(
-                    target,
-                    prep_thresh,
-                    sql,
-                    &wire_params,
-                ) {
-                    Ok(r) => r,
-                    Err(_) => return Ok(None),
+                let Some(pg_rows) =
+                    direct_pg_rows(py, pool, target, prep_thresh, sql, &wire_params)?
+                else {
+                    return Ok(None);
                 };
                 for row in &pg_rows {
                     if append_row(row).is_err() {
@@ -6186,6 +6196,7 @@ pub mod py_wire {
     #[pyfunction]
     #[pyo3(signature = (vendor, target, sql, params, prepare_threshold=Some(0)))]
     pub fn wire_exec_count(
+        py: Python<'_>,
         vendor: &str,
         target: &str,
         sql: &str,
@@ -6221,14 +6232,10 @@ pub mod py_wire {
                 }
             }),
             WireDialect::Postgres => {
-                let pg_rows = match pool.query_postgres_rows_with_threshold(
-                    target,
-                    prep_thresh,
-                    sql,
-                    &wire_params,
-                ) {
-                    Ok(r) => r,
-                    Err(_) => return Ok(None),
+                let Some(pg_rows) =
+                    direct_pg_rows(py, pool, target, prep_thresh, sql, &wire_params)?
+                else {
+                    return Ok(None);
                 };
                 match pg_rows.first() {
                     None => Ok(0),
@@ -6263,6 +6270,7 @@ pub mod py_wire {
     #[pyfunction]
     #[pyo3(signature = (vendor, target, sql, params, prepare_threshold=Some(0)))]
     pub fn wire_exec_exists(
+        py: Python<'_>,
         vendor: &str,
         target: &str,
         sql: &str,
@@ -6288,15 +6296,12 @@ pub mod py_wire {
                     .is_some();
                 Ok(hit)
             }),
-            WireDialect::Postgres => match pool.query_postgres_rows_with_threshold(
-                target,
-                prep_thresh,
-                sql,
-                &wire_params,
-            ) {
-                Ok(pg_rows) => Ok(!pg_rows.is_empty()),
-                Err(e) => Err(e),
-            },
+            WireDialect::Postgres => {
+                return Ok(
+                    direct_pg_rows(py, pool, target, prep_thresh, sql, &wire_params)?
+                        .map(|rows| !rows.is_empty()),
+                );
+            }
         };
 
         Ok(res.ok())
@@ -6381,14 +6386,10 @@ pub mod py_wire {
                 fill_from_row(first.map(|r| r as &dyn WireRow))
             }),
             WireDialect::Postgres => {
-                let pg_rows = match pool.query_postgres_rows_with_threshold(
-                    target,
-                    prep_thresh,
-                    sql,
-                    &wire_params,
-                ) {
-                    Ok(r) => r,
-                    Err(_) => return Ok(None),
+                let Some(pg_rows) =
+                    direct_pg_rows(py, pool, target, prep_thresh, sql, &wire_params)?
+                else {
+                    return Ok(None);
                 };
                 fill_from_row(pg_rows.first().map(|r| r as &dyn WireRow))
             }
@@ -6811,7 +6812,10 @@ mod tests {
         let bound = bind_pg_params(&params, &types).unwrap();
         assert_eq!(bound[0], PgBoundParam::Bytes(vec![0, 1, 255]));
         assert_eq!(bound[1], PgBoundParam::Uuid(u));
-        assert_eq!(bound[2], PgBoundParam::Uuid(u));
+        assert_eq!(
+            bound[2],
+            PgBoundParam::TextFmt("11111111222233334444555555555555".into())
+        );
         assert_eq!(bound[5], PgBoundParam::Date(10));
         assert_eq!(bound[6], PgBoundParam::TextFmt("2000-01-11".into()));
         assert_eq!(bound[7], PgBoundParam::Time(3_661_000_000));
@@ -6820,7 +6824,6 @@ mod tests {
         assert_eq!(bound[10], PgBoundParam::Jsonb("{\"k\":1}".to_string()));
         assert_eq!(bound[11], PgBoundParam::Json("{\"k\":2}".to_string()));
 
-        // Aware datetime must be rejected for naive TIMESTAMP; invalid numeric rejected
         assert_eq!(
             bind_pg_params(
                 &[WireParam::DateTime {
@@ -6834,13 +6837,17 @@ mod tests {
         );
         assert_eq!(
             bind_pg_params(&[WireParam::Str("not-a-number".to_string())], &[Type::NUMERIC]),
-            Err(WireError::UnsupportedParam)
+            Ok(vec![PgBoundParam::TextFmt("not-a-number".into())])
         );
     }
 
     #[test]
     fn pg_scalar_array_strings_keep_server_parsing() {
         for (ty, array_ty, text) in [
+            (Type::INT2, Type::INT2_ARRAY, "-32769"),
+            (Type::INT4, Type::INT4_ARRAY, "0x10"),
+            (Type::INT8, Type::INT8_ARRAY, "9223372036854775808"),
+            (Type::NUMERIC, Type::NUMERIC_ARRAY, "1_000.2"),
             (Type::FLOAT4, Type::FLOAT4_ARRAY, "1e50"),
             (Type::FLOAT8, Type::FLOAT8_ARRAY, "1e-999"),
             (Type::DATE, Type::DATE_ARRAY, "20250201"),
@@ -6873,6 +6880,32 @@ mod tests {
             format_pg_array_text_literal_wire(&values).unwrap(),
             r#"{"-1 days +86399999999 microseconds",NULL,"2 days +3 microseconds"}"#
         );
+    }
+
+    #[test]
+    fn pg_string_casts_preserve_whitespace_and_server_syntax() {
+        let flag = Type::new(
+            "flag".into(),
+            999_003,
+            Kind::Domain(Type::BOOL),
+            "public".into(),
+        );
+        for (ty, text) in [
+            (flag, "tr"),
+            (Type::BOOL, "\u{a0}true\u{a0}"),
+            (Type::OID, "-1"),
+            (Type::UUID, "invalid"),
+            (Type::INET, "192.0.2.1 "),
+            (Type::CIDR, "10/8"),
+            (Type::BYTEA, r"\x41"),
+            (Type::BIT, "0"),
+            (Type::VARBIT, "0101"),
+        ] {
+            assert_eq!(
+                bind_pg_params(&[WireParam::Str(text.into())], &[ty]).unwrap(),
+                vec![PgBoundParam::TextFmt(text.into())]
+            );
+        }
     }
 
     #[test]
@@ -6944,10 +6977,8 @@ mod tests {
             &[Type::INET, Type::CIDR, Type::INTERVAL],
         )
         .unwrap();
-        assert_eq!(
-            bound[0],
-            PgBoundParam::Inet(vec![2, 32, 0, 4, 192, 168, 1, 1])
-        );
+        assert_eq!(bound[0], PgBoundParam::TextFmt("192.168.1.1".into()));
+        assert_eq!(bound[1], PgBoundParam::TextFmt("2001:db8::/32".into()));
         assert_eq!(
             bound[2],
             PgBoundParam::Interval(10_000_005, -3, 0)

@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import datetime
 from decimal import Decimal
 import os
@@ -297,6 +297,47 @@ def test_pg_fetchmany_uses_arraysize_and_reports_position(pg_ready, named, size)
     assert read(unified) == read(stock)
 
 
+@pytest.mark.parametrize("named", [False, True])
+def test_pg_composed_query_uses_qualified_identifiers(pg_ready, named):
+    from psycopg import sql
+
+    def read(alias):
+        conn = connections[alias]
+        with transaction.atomic(using=alias):
+            with conn.connection.cursor(name="w16_composed" if named else None) as cur:
+                table, column = 'my"table', 'my.column"'
+                query = sql.SQL("SELECT {} FROM ({}) AS {}").format(
+                    sql.Identifier(table, column),
+                    sql.SQL("SELECT {} AS {}").format(
+                        sql.Literal("O'Brien"), sql.Identifier(column)
+                    ),
+                    sql.Identifier(table),
+                )
+                cur.execute(query)
+                return cur.fetchone()
+
+    unified, stock = pg_ready
+    assert read(unified) == read(stock) == ("O'Brien",)
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_pg_server_binding_reorders_mapping_parameters(pg_ready, named):
+    from contextlib import closing
+
+    for alias in pg_ready:
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["server_side_binding"] = True
+            conn.ensure_connection()
+            name = "w16_mapping" if named else None
+            query = "SELECT %(v)s::int, %(k)s::int, %(v)s::int"
+            with conn.create_cursor(name=name) as cur:
+                with pytest.raises(psycopg.ProgrammingError):
+                    cur.execute(query, {"k": 3})
+            with conn.create_cursor(name=name) as cur:
+                cur.execute(query, {"k": 3, "v": 7})
+                assert cur.fetchone() == (7, 3, 7)
+
+
 def test_pg_named_cursor_fetches_leave_iterator_page_intact(pg_ready):
     def read(alias):
         conn = connections[alias]
@@ -304,12 +345,82 @@ def test_pg_named_cursor_fetches_leave_iterator_page_intact(pg_ready):
             with conn.connection.cursor(name="w16_paged") as cur:
                 cur.itersize = 3
                 cur.execute("SELECT n FROM generate_series(1, 8) AS t(n)")
-                return next(cur), cur.fetchmany(2), next(cur), cur.fetchall(), list(cur), cur.rownumber
+                iterator = iter(cur)
+                return next(iterator), cur.fetchmany(2), next(iterator), cur.fetchall(), list(cur), cur.rownumber
 
     unified, stock = pg_ready
     assert read(unified) == read(stock)
 
 
+
+
+@pytest.mark.parametrize("threshold", [None, 0])
+@pytest.mark.parametrize("scrollable", [False, True])
+def test_pg_fetch_existing_refcursor_keeps_position(pg_ready, threshold, scrollable):
+    from contextlib import closing
+    from psycopg import sql
+
+    for alias in pg_ready:
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["prepare_threshold"] = threshold
+            conn.set_autocommit(False)
+            with conn.connection.cursor() as control:
+                control.execute("CREATE TEMP SEQUENCE w16_read_count")
+                control.execute(
+                    sql.SQL("""
+                        CREATE FUNCTION pg_temp.w16_open(c refcursor) RETURNS refcursor
+                        LANGUAGE plpgsql AS $$
+                        BEGIN
+                            OPEN c {} FOR
+                                SELECT nextval('w16_read_count') AS n FROM generate_series(1, 4);
+                            RETURN c;
+                        END $$
+                    """).format(sql.SQL("SCROLL" if scrollable else "NO SCROLL"))
+                )
+                control.execute("SELECT pg_temp.w16_open(%s)", ('w16_"items',))
+                name = control.fetchone()[0]
+                control.execute(sql.SQL("FETCH NEXT FROM {}").format(sql.Identifier(name)))
+                assert control.fetchone() == (1,)
+                with conn.connection.cursor(name=name, row_factory=psycopg.rows.dict_row) as cur:
+                    assert cur.description is None
+                    assert cur.fetchone() == {"n": 2}
+                    assert cur.rownumber == 1
+                    assert cur.fetchall() == [{"n": 3}, {"n": 4}]
+                assert cur.description is None
+                control.execute("SELECT count(*) FROM pg_cursors WHERE name = %s", (name,))
+                assert control.fetchone() == (0,)
+                control.execute("SELECT last_value FROM w16_read_count")
+                assert control.fetchone() == (4,)
+            conn.rollback()
+
+
+def test_pg_existing_cursor_iterator_returns_all_pages(pg_ready):
+    alias, _ = pg_ready
+    conn = connections[alias]
+    with transaction.atomic(using=alias):
+        with conn.connection.cursor() as control:
+            control.execute("DECLARE w16_pages CURSOR FOR SELECT generate_series(1, 5)")
+        with conn.connection.cursor(name="w16_pages") as cur:
+            cur.itersize = 2
+            assert list(cur) == [(1,), (2,), (3,), (4,), (5,)]
+            assert cur.rownumber == 5
+
+
+def test_pg_close_existing_cursor_without_fetch(pg_ready):
+    for alias in pg_ready:
+        conn = connections[alias]
+        conn.ensure_connection()
+        with conn.connection.cursor() as control:
+            control.execute("DECLARE w16_unread CURSOR WITH HOLD FOR SELECT 1")
+            with conn.connection.cursor(name="w16_unread", withhold=True):
+                pass
+            control.execute("SELECT count(*) FROM pg_cursors WHERE name = 'w16_unread'")
+            assert control.fetchone() == (0,)
+            with conn.connection.cursor(name="w16_unread", withhold=True) as missing:
+                with pytest.raises(psycopg.errors.InvalidCursorName):
+                    missing.fetchall()
+            control.execute("SELECT 2")
+            assert control.fetchone() == (2,)
 def test_pg_negative_client_fetch_is_not_end_of_results(pg_ready):
     unified, _ = pg_ready
     with connections[unified].cursor() as cur:
@@ -317,6 +428,68 @@ def test_pg_negative_client_fetch_is_not_end_of_results(pg_ready):
         with pytest.raises(InterfaceError):
             cur.fetchmany(-1)
         assert cur.fetchone() == (1,)
+
+
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("hold", [False, True])
+def test_pg_scroll_preserves_position_after_invalid_mode(pg_ready, named, hold):
+    def read(alias):
+        conn = connections[alias]
+        conn.ensure_connection()
+        options = {"name": 'w16_"move', "scrollable": True, "withhold": hold} if named else {}
+        with nullcontext() if hold else transaction.atomic(using=alias):
+            with conn.connection.cursor(**options) as cur:
+                cur.execute("SELECT n FROM generate_series(1, 7) AS t(n)")
+                cur.scroll(2)
+                events = [cur.rownumber, cur.fetchone()]
+                cur.scroll(-2)
+                with pytest.raises(ValueError):
+                    cur.scroll(3, "bad")
+                events.extend([cur.rownumber, cur.fetchmany(2)])
+                cur.scroll(4, mode="absolute")
+                events.extend([cur.rownumber, cur.fetchall()])
+                cur.scroll(0, mode="absolute")
+                events.extend([cur.rownumber, cur.fetchone()])
+                return events
+
+    unified, stock = pg_ready
+    assert read(unified) == read(stock) == [2, (3,), 1, [(2,), (3,)], 4, [(5,), (6,), (7,)], 0, (1,)]
+
+
+def test_pg_client_scroll_requires_a_valid_row(pg_ready):
+    for alias in pg_ready:
+        conn = connections[alias]
+        conn.ensure_connection()
+        with conn.connection.cursor() as cur:
+            with pytest.raises(psycopg.ProgrammingError):
+                cur.scroll(0)
+            cur.execute("SELECT 1 WHERE FALSE")
+            with pytest.raises(IndexError):
+                cur.scroll(0)
+            cur.execute("VALUES (1), (2)")
+            assert cur.fetchone() == (1,)
+            for value in (-2, 1):
+                with pytest.raises(IndexError):
+                    cur.scroll(value)
+                assert cur.rownumber == 1
+            assert cur.fetchone() == (2,)
+            cur.scroll(-1)
+            assert cur.fetchone() == (2,)
+        with pytest.raises(psycopg.InterfaceError):
+            cur.scroll(0)
+
+
+def test_pg_named_scroll_respects_forward_only_cursor(pg_ready):
+    for alias in pg_ready:
+        conn = connections[alias]
+        with transaction.atomic(using=alias):
+            with conn.connection.cursor(name="w16_forward", scrollable=False) as cur:
+                cur.execute("SELECT n FROM generate_series(1, 4) AS t(n)")
+                cur.scroll(2)
+                with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState):
+                    cur.scroll(-1)
+                assert cur.rownumber == 2
+            transaction.set_rollback(True, using=alias)
 
 
 def test_pg_named_cursor_can_fetch_backwards(pg_ready):
@@ -415,6 +588,27 @@ def test_named_server_side_cursor_lifecycle_and_pg_cursors(pg_ready):
     assert snap.server_side_cursor_fetches >= 5
 
 
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_pg_raw_named_cursor_keeps_server_binding(pg_ready, server_binding):
+    from contextlib import closing
+
+    for alias in pg_ready:
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["server_side_binding"] = server_binding
+            conn.ensure_connection()
+            query = "SELECT pg_typeof(%s)::text"
+            with conn.create_cursor(name="w16_django") as cur:
+                cur.execute(query, (300,))
+                assert cur.fetchone() == ("smallint" if server_binding else "integer",)
+            with conn.connection.cursor(name="w16_raw", withhold=True) as cur:
+                cur.execute(query, (300,))
+                assert cur.fetchone() == ("smallint",)
+            with conn.connection.cursor(name="w16_product", withhold=True) as cur:
+                with pytest.raises(psycopg.errors.NumericValueOutOfRange):
+                    cur.execute("SELECT %(n)s * %(n)s", {"n": 300})
+                    cur.fetchall()
 def test_disable_server_side_cursors_honored(pg_ready):
     unified_alias, _ = pg_ready
     disabled_alias = "w16_pg_disabled_ssc"

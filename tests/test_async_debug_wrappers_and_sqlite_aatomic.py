@@ -73,6 +73,15 @@ class AsyncObsGroup(models.Model):
         ordering = ["id"]
 
 
+class AsyncObsLinkedView(models.Model):
+    group = models.ForeignKey(AsyncObsGroup, on_delete=models.DO_NOTHING, related_name="+")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_aobs_view"
+        managed = False
+
+
 class AsyncObsView(models.Model):
     code = models.CharField(max_length=48)
 
@@ -468,6 +477,34 @@ async def _run_async_orm_surface(alias: str, seeded: dict[str, Any], prefix: str
     }
 
 
+
+
+@pytest.mark.parametrize(
+    "sql, param, state",
+    [
+        ("%s::smallint::text", "-32769", "22003"),
+        ("%s::integer::text", "\u00a01\u00a0", "22P02"),
+        ("%s::bigint::text", "9223372036854775808", "22003"),
+        ("%s::numeric::text", "invalid", "22P02"),
+    ],
+)
+def test_pg_aatomic_preserves_numeric_text_errors(pg_seeded, sql, param, state):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_seeded["uni"]
+    group = pg_seeded["seeded"]["groups"][0]
+    query = AsyncObsGroup.objects.using(alias).filter(pk=group.pk)
+
+    async def update():
+        async with stochelo.aatomic(using=alias):
+            await query.aupdate(name="pending")
+            await query.aupdate(name=RawSQL(sql, [param], output_field=models.TextField()))
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(django.db.DataError) as raised:
+            async_to_sync(update)()
+    assert raised.value.__cause__.sqlstate == state
+    assert query.get().name == group.name
 @pytest.mark.parametrize("backend_key", ["uni", "std"])
 def test_pg_async_capture_queries_debug_true_and_assert_num_queries(pg_seeded, backend_key):
     alias = pg_seeded[backend_key]
@@ -605,6 +642,77 @@ def test_pg_async_capture_queries_debug_true_and_assert_num_queries(pg_seeded, b
         assert snap_fdc.async_wire_fallbacks == 0
 
 
+
+
+@pytest.mark.parametrize("path", ["sync", "async", "async_tx"])
+@pytest.mark.parametrize("warm", [False, True])
+def test_direct_save_observes_psycopg_dumper(pg_seeded, path, warm):
+    import psycopg
+
+    class Redirect(psycopg.adapt.Dumper):
+        def dump(self, value):
+            return b"grp-1" if value == "grp-2" else value.encode()
+
+    alias = pg_seeded["std"]
+    conn = connections[alias]
+    conn.ensure_connection()
+    groups = AsyncObsGroup.objects.using(alias)
+
+    async def save():
+        group = await groups.aget(code="grp-2")
+        group.name = "updated"
+        await group.asave(using=alias, update_fields=["name"])
+
+    async def in_transaction():
+        async with stochelo.aatomic(using=alias):
+            await save()
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            if warm:
+                assert groups.get(code="grp-2").name == "Edge"
+            conn.connection.adapters.register_dumper(str, Redirect)
+            if path == "sync":
+                group = groups.get(code="grp-2")
+                group.name = "updated"
+                group.save(using=alias, update_fields=["name"])
+            else:
+                async_to_sync(in_transaction if path == "async_tx" else save)()
+        with connections[pg_seeded["uni"]].cursor() as observer:
+            observer.execute("SELECT code, name FROM stochelo_aobs_group ORDER BY id")
+            assert observer.fetchall() == [("grp-1", "updated"), ("grp-2", "Edge")]
+    finally:
+        conn.close()
+        stochelo.close_direct_connections()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_direct_reads_follow_psycopg_loader_registration(pg_seeded, use_async):
+    import psycopg
+
+    class Label(psycopg.adapt.Loader):
+        def load(self, data):
+            return "label:" + bytes(data).decode()
+
+    alias = pg_seeded["std"]
+    conn = connections[alias]
+    conn.ensure_connection()
+
+    def read():
+        rows = AsyncObsGroup.objects.using(alias).values_list("code", flat=True)
+        return async_to_sync(stochelo.alist)(rows) if use_async else list(rows)
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert read() == ["grp-1", "grp-2"]
+            conn.connection.adapters.register_loader("varchar", Label)
+            assert read() == ["label:grp-1", "label:grp-2"]
+            conn.close()
+            conn.ensure_connection()
+            assert read() == ["grp-1", "grp-2"]
+    finally:
+        conn.close()
+        stochelo.close_direct_connections()
 def test_pg_async_aatomic_and_rust_session_debug_logging_and_errors(pg_seeded):
     uni = pg_seeded["uni"]
     seeded = pg_seeded["seeded"]
@@ -896,6 +1004,82 @@ def test_pg_pool_propagates_first_query_error(pg_seeded, pg_rewrite_alias, prepa
             cur.execute("DROP SEQUENCE aobs_calls")
 
 
+@pytest.fixture(params=[None, 0])
+def pg_direct_alias(pg_seeded, request):
+    alias = "aobs_direct"
+    cfg = _pg_cfg("django.db.backends.postgresql")
+    cfg["OPTIONS"]["prepare_threshold"] = request.param
+    _register_alias(alias, cfg)
+    try:
+        yield alias
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
+@pytest.mark.parametrize(
+    "shape", ["models", "related", "flat", "values", "count", "exists", "aggregate"]
+)
+def test_pg_direct_propagates_first_query_error(pg_direct_alias, shape):
+    query = AsyncObsLinkedView.objects.using(pg_direct_alias)
+
+    def read():
+        if shape == "count":
+            return query.count()
+        if shape == "exists":
+            return query.exists()
+        if shape == "aggregate":
+            return query.aggregate(total=Sum("id"))
+        if shape == "flat":
+            return list(query.values_list("id", flat=True))
+        if shape == "values":
+            return list(query.values("id"))
+        if shape == "related":
+            return list(query.select_related("group"))
+        return list(query)
+
+    with connections[pg_direct_alias].cursor() as cur:
+        cur.execute("CREATE SEQUENCE aobs_direct_calls")
+        try:
+            cur.execute(
+                "CREATE VIEW stochelo_aobs_view AS SELECT 1 AS id, 1 AS group_id "
+                "WHERE 10 / (nextval('aobs_direct_calls') - 1) > 0"
+            )
+            with stochelo.patch_django(), stochelo.direct_driver():
+                with pytest.raises(DataError) as raised:
+                    read()
+                assert raised.value.__cause__.sqlstate == "22012"
+                cur.execute("SELECT last_value FROM aobs_direct_calls")
+                assert cur.fetchone() == (1,)
+                assert query.count() == 1
+        finally:
+            cur.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
+            cur.execute("DROP SEQUENCE aobs_direct_calls")
+
+
+def test_pg_direct_refreshes_stale_plan_on_the_same_connection(pg_seeded):
+    alias = pg_seeded["std"]
+
+    def read():
+        return list(AsyncObsView.objects.using(alias).values_list("id", "code"))
+
+    with connections[alias].cursor() as cur, stochelo.patch_django(), stochelo.direct_driver():
+        cur.execute("CREATE VIEW stochelo_aobs_view AS SELECT pg_backend_pid() AS id, 'a'::text AS code")
+        try:
+            [(pid, code)] = read()
+            assert code == "a"
+            cur.execute("SELECT pg_backend_pid()")
+            assert cur.fetchone() != (pid,)
+            cur.execute("DROP VIEW stochelo_aobs_view")
+            cur.execute(
+                "CREATE VIEW stochelo_aobs_view AS SELECT pg_backend_pid() AS id, 'b'::varchar(4) AS code"
+            )
+            assert read() == [(pid, "b")]
+        finally:
+            cur.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
+            stochelo.close_direct_connections()
+
+
 def test_pg_pool_refreshes_stale_plan_on_the_same_connection(pg_seeded):
     alias = pg_seeded["uni"]
 
@@ -1012,6 +1196,21 @@ def _read_rewritten(alias, path, rewrite):
             with transaction.atomic(using=alias):
                 return async_to_sync(read)()
         return async_to_sync(read)()
+
+
+@pytest.mark.parametrize("path", ["pool", "sync", "async"])
+def test_pg_async_wrapper_renders_composed_identifiers(pg_rewrite_alias, path):
+    from psycopg import sql
+
+    def rewrite(execute, statement, params, many, context):
+        if _is_tx_control_sql(statement):
+            return execute(statement, params, many, context)
+        query = sql.SQL("SELECT {} FROM {} ORDER BY {}").format(
+            sql.Identifier("code"), sql.Identifier("stochelo_aobs_group"), sql.Identifier("id")
+        )
+        return execute(query, None, many, context)
+
+    assert _read_rewritten(pg_rewrite_alias, path, rewrite) == ["grp-1", "grp-2"]
 
 
 @pytest.mark.parametrize("path", ["pool", "sync", "async"])

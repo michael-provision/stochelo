@@ -5998,8 +5998,29 @@ pub(crate) fn function_flags_in_scalar(expr: &ScalarExpr) -> u8 {
                 acc |= function_flags_in_scalar(v);
             }
         }
-        ScalarExpr::Window(_)
-        | ScalarExpr::Col(_)
+        ScalarExpr::Window(window) => {
+            use crate::windows::WindowFunc;
+            match &window.func {
+                WindowFunc::Agg(agg) => acc |= function_flags_in_agg(agg),
+                WindowFunc::Lag { expr, default, .. } | WindowFunc::Lead { expr, default, .. } => {
+                    acc |= function_flags_in_scalar(expr);
+                    if let Some(default) = default {
+                        acc |= function_flags_in_scalar(default);
+                    }
+                }
+                WindowFunc::FirstValue(expr) | WindowFunc::LastValue(expr) => {
+                    acc |= function_flags_in_scalar(expr);
+                }
+                WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => {}
+            }
+            for expr in &window.partition_by {
+                acc |= function_flags_in_scalar(expr);
+            }
+            for term in &window.order_by {
+                acc |= function_flags_in_scalar(&term.expr);
+            }
+        }
+        ScalarExpr::Col(_)
         | ScalarExpr::OuterCol { .. }
         | ScalarExpr::Lit(_)
         | ScalarExpr::JsonExtract { .. } => {}
@@ -6236,8 +6257,29 @@ pub fn rewrite_uuid4_pg_legacy_in_scalar(expr: &mut ScalarExpr) {
                 rewrite_uuid4_pg_legacy_in_scalar(v);
             }
         }
-        ScalarExpr::Window(_)
-        | ScalarExpr::Col(_)
+        ScalarExpr::Window(window) => {
+            use crate::windows::WindowFunc;
+            match &mut window.func {
+                WindowFunc::Agg(agg) => rewrite_uuid4_pg_legacy_in_agg(agg),
+                WindowFunc::Lag { expr, default, .. } | WindowFunc::Lead { expr, default, .. } => {
+                    rewrite_uuid4_pg_legacy_in_scalar(expr);
+                    if let Some(default) = default {
+                        rewrite_uuid4_pg_legacy_in_scalar(default);
+                    }
+                }
+                WindowFunc::FirstValue(expr) | WindowFunc::LastValue(expr) => {
+                    rewrite_uuid4_pg_legacy_in_scalar(expr);
+                }
+                WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank => {}
+            }
+            for expr in &mut window.partition_by {
+                rewrite_uuid4_pg_legacy_in_scalar(expr);
+            }
+            for term in &mut window.order_by {
+                rewrite_uuid4_pg_legacy_in_scalar(&mut term.expr);
+            }
+        }
+        ScalarExpr::Col(_)
         | ScalarExpr::OuterCol { .. }
         | ScalarExpr::Lit(_)
         | ScalarExpr::JsonExtract { .. } => {}

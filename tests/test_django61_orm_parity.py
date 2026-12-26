@@ -1471,6 +1471,51 @@ def test_uuid4_uuid7_parity_postgres(pg_aliases, mode):
         assert wire_snap.direct_wire_fallbacks == 0, wire_snap.fallback_reasons
 
 
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
+@pytest.mark.parametrize("position", ["first", "last", "lag", "lead", "default", "aggregate", "partition", "order"])
+def test_window_uuid_legacy_postgres(pg_aliases, monkeypatch, position):
+    from django.db.models.functions import FirstValue, Lag, LastValue, Lead, RowNumber
+
+    alias, _ = pg_aliases
+    W23UuidRow.objects.using(alias).all().delete()
+    W23UuidRow.objects.using(alias).create(label="window")
+    conn = connections[alias]
+    monkeypatch.setattr(conn.features, "is_postgresql_18", False, raising=False)
+    monkeypatch.setattr(conn.features, "supports_uuid7_function", False)
+    monkeypatch.setattr(conn, "pg_version", 150000)
+    statements = []
+
+    def observe(execute, sql, params, many, context):
+        statements.append(sql)
+        return execute(sql, params, many, context)
+
+    def read(expr):
+        window = {
+            "first": models.Window(FirstValue(expr)),
+            "last": models.Window(LastValue(expr)),
+            "lag": models.Window(Lag(expr), order_by="id"),
+            "lead": models.Window(Lead(expr), order_by="id"),
+            "default": models.Window(Lag("uid", default=expr), order_by="id"),
+            "aggregate": models.Window(Count(expr)),
+            "partition": models.Window(RowNumber(), partition_by=expr),
+            "order": models.Window(RowNumber(), order_by=expr),
+        }[position]
+        return list(W23UuidRow.objects.using(alias).annotate(result=window).values_list("result", flat=True))
+
+    with stochelo.patch_django(), conn.execute_wrapper(observe):
+        [value] = read(UUID4())
+        if position in ("first", "last", "default"):
+            assert value.version == 4
+        elif position in ("lag", "lead"):
+            assert value is None
+        else:
+            assert value == 1
+        with pytest.raises(NotSupportedError, match="UUID7"):
+            read(UUID7())
+    [statement] = statements
+    assert "GEN_RANDOM_UUID()" in statement
+
+
 @pytest.mark.skipif(not IS_DJANGO_61 or not PG_AVAILABLE, reason="Django 6.1+ and PG 18 required")
 def test_uuid4_legacy_pg_rewrite_and_uuid7_guard(pg_aliases, monkeypatch):
     stock_alias, _ = pg_aliases

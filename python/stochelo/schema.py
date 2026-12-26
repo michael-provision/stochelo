@@ -149,9 +149,60 @@ def pg_requires_cursor(conn: Any) -> bool:
     if cursor is None:
         return hasattr(raw, "cursor_factory")
     pg = sys.modules.get("django.db.backends.postgresql.base")
-    return cursor is not getattr(pg, "Cursor", None) and cursor is not getattr(
+    if cursor is not getattr(pg, "Cursor", None) and cursor is not getattr(
         pg, "ServerBindingCursor", None
+    ):
+        return True
+    return pg.is_psycopg3 and _has_custom_pg_adapters(conn, raw, pg)
+
+
+def _registered_pg_dumpers(dumpers: dict) -> set[tuple[str, type]]:
+    """Psycopg may cache a class alongside or in place of its qualified name."""
+    return {
+        (f"{key.__module__}.{key.__qualname__}" if isinstance(key, type) else key, value)
+        for key, value in dumpers.items()
+    }
+
+
+def _same_pg_adapters(live: Any, expected: Any) -> bool:
+    return (
+        live._loaders == expected._loaders
+        and live._dumpers_by_oid == expected._dumpers_by_oid
+        and (
+            live._dumpers == expected._dumpers
+            or all(
+                _registered_pg_dumpers(values) == _registered_pg_dumpers(expected._dumpers[fmt])
+                for fmt, values in live._dumpers.items()
+            )
+        )
     )
+
+
+def _has_custom_pg_adapters(conn: Any, raw: Any, pg: Any) -> bool:
+    """Recheck the connection when psycopg replaces a copy-on-write adapter map."""
+    live = raw.adapters
+    cached = getattr(raw, "_stochelo_pg_adapters", None)
+    if cached is not None and _same_pg_adapters(live, cached[0]):
+        return cached[1]
+
+    from psycopg.adapt import AdaptersMap
+
+    snapshot = AdaptersMap(live)
+    expected = pg.get_adapters_template(settings.USE_TZ, conn.timezone)
+    hstore = snapshot.types.get("hstore")
+    citext = snapshot.types.get("citext")
+    if hstore or citext:
+        from psycopg.types import TypeInfo
+        from psycopg.types.hstore import register_hstore
+
+        expected = AdaptersMap(expected)
+        if hstore:
+            register_hstore(TypeInfo("hstore", hstore.oid, hstore.array_oid), expected)
+        if citext:
+            TypeInfo("citext", 0, citext.array_oid).register(expected)
+    custom = not _same_pg_adapters(snapshot, expected)
+    raw._stochelo_pg_adapters = snapshot, custom
+    return custom
 
 
 def is_supported_native_vendor(conn: Any, *, require_tuple_rows: bool = True) -> bool:
@@ -3000,13 +3051,11 @@ def resolve_field_converter(
         return cached
 
     spec = target_schema.local_fields_by_column[column]
-    if vendor == "sqlite" and spec.is_boolean and _is_standard_field_class(spec.field):
+    if vendor == "sqlite" and spec.fast_type_tag == 3:
         res: tuple[bool, tuple[Any, list[Any]] | None] = (True, None)
     else:
         col_expr = spec.field.get_col(target_schema.table)
-        combined = connection.ops.get_db_converters(col_expr) + spec.field.get_db_converters(
-            connection
-        )
+        combined = connection.ops.get_db_converters(col_expr) + col_expr.get_db_converters(connection)
         res = (False, (col_expr, combined) if combined else None)
     target_schema._col_conv_cache[cache_key] = res
     return res
