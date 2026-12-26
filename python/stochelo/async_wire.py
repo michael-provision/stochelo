@@ -30,6 +30,7 @@ from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
 from django.db.models.expressions import BaseExpression, Col, ColPairs, Combinable, DatabaseDefault
+from django.db.models.fields.json import KeyTextTransform, KeyTransform
 from django.db.models.fields.related_descriptors import (
     ForwardManyToOneDescriptor,
     ManyToManyDescriptor,
@@ -37,7 +38,7 @@ from django.db.models.fields.related_descriptors import (
     ReverseOneToOneDescriptor,
 )
 from django.db.models.functions import Cast
-from django.db.models.lookups import Exact, In
+from django.db.models.lookups import Exact, In, Lookup
 from django.db.models.manager import BaseManager
 from django.db.models.query import (
     MAX_GET_RESULTS,
@@ -6647,11 +6648,34 @@ def _is_custom_key_lookup(lookup: Any) -> bool:
     return field.unique and not _is_standard_field_class(field) and lookup.rhs_is_direct_value()
 
 
-def _has_custom_key_filter(query: sql.Query) -> bool:
+def _is_json_column(expr: Any) -> bool:
+    while type(expr) in (KeyTransform, KeyTextTransform):
+        expr = expr.lhs
+    return type(expr) is Col and type(expr.target) is models.JSONField
+
+
+def _is_json_lookup(lookup: Any) -> bool:
     return (
-        getattr(query, "_stochelo_fallback_reason", None) == "has_unsupported_lookup"
-        and not query.combinator
-        and any(_is_custom_key_lookup(lookup) for lookup in query.where.leaves())
+        isinstance(lookup, Lookup)
+        and _is_json_column(lookup.lhs)
+        and (
+            lookup.rhs_is_direct_value()
+            or type(lookup.rhs) is Value
+            or _is_json_column(lookup.rhs)
+        )
+    )
+
+
+def _has_compilable_filter(query: sql.Query) -> bool:
+    reason = getattr(query, "_stochelo_fallback_reason", None)
+    if query.combinator or reason not in (
+        "has_unsupported_lookup", "has_annotations_or_expressions"
+    ):
+        return False
+    return any(
+        _is_json_lookup(lookup)
+        or (reason == "has_unsupported_lookup" and _is_custom_key_lookup(lookup))
+        for lookup in query.where.leaves()
     )
 
 
@@ -6684,8 +6708,8 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
             )
         )
     )
-    key_lookup = _has_custom_key_filter(query)
-    if (query.distinct_fields or query.select_for_update) and not (joined or locked or key_lookup):
+    compiled_filter = _has_compilable_filter(query)
+    if (query.distinct_fields or query.select_for_update) and not (joined or locked or compiled_filter):
         return False
     grouped = (
         reason == "has_annotations_or_expressions"
@@ -6710,7 +6734,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
                 and not models.signals.pre_init.has_listeners(qs.model)
                 and not models.signals.post_init.has_listeners(qs.model)
             )
-        if not (grouped or joined or locked or key_lookup):
+        if not (grouped or joined or locked or compiled_filter):
             return False
         schema = get_native_schema(qs.model)
         return schema is not None and can_hydrate_model_natively(schema)
@@ -6720,7 +6744,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         return False
     if query.combinator:
         return reason == "combined_projection"
-    if grouped or joined or locked or key_lookup:
+    if grouped or joined or locked or compiled_filter:
         return True
     if (
         reason == "has_annotations_or_expressions"
@@ -9064,7 +9088,7 @@ def _materialized_write_query(qs: QuerySet) -> sql.Query | None:
         )
     ):
         reason = getattr(query, "_stochelo_fallback_reason", None)
-        if reason == "has_joins_or_relations" or _has_custom_key_filter(query):
+        if reason == "has_joins_or_relations" or _has_compilable_filter(query):
             return query
         if reason == "has_annotations_or_expressions" and any(
             expr.contains_over_clause for expr in query.annotations.values()
@@ -10238,9 +10262,10 @@ def _prepare_async_upsert_lookup(
             try:
                 query.add_q(models.Q(**kwargs))
                 if lookup_reason == "unsupported_filter_or_value" and any(
-                    _is_custom_key_lookup(lookup) for lookup in query.where.leaves()
+                    _is_custom_key_lookup(lookup) or _is_json_lookup(lookup)
+                    for lookup in query.where.leaves()
                 ):
-                    lookup_reason = "custom_key_lookup"
+                    lookup_reason = "compiled_lookup"
                 compiler = query.get_compiler(connection=conn)
                 compiler.as_sql()
                 if lock and lock[2]:
@@ -10517,7 +10542,7 @@ async def patched_aget_or_create_impl(
         )
         if not ok_sel:
             if type(self) is not QuerySet or sel_reason not in (
-                "has_joins_or_relations", "custom_key_lookup"
+                "has_joins_or_relations", "compiled_lookup"
             ):
                 return await _fb(sel_reason or "unsupported_filter_or_value")
             compiled = True
@@ -10854,7 +10879,7 @@ async def patched_aupdate_or_create_impl(
         )
         if not ok_sel:
             if type(self) is not QuerySet or sel_reason not in (
-                "has_joins_or_relations", "custom_key_lookup"
+                "has_joins_or_relations", "compiled_lookup"
             ):
                 return await _fb(sel_reason or "unsupported_filter_or_value")
             compiled = True

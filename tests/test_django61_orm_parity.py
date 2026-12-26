@@ -1139,6 +1139,66 @@ def test_db_on_delete_parity_postgres(pg_aliases, mode):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("lookup", ["range", "contains", "column", "value"])
+def test_async_json_filters_use_the_current_transaction(pg_aliases, lookup):
+    stock, unified = pg_aliases
+    rows = W23JsonRow.objects.using(stock)
+    rows.all().delete()
+    other = rows.create(label="other", data={"score": 9, "expected": 2, "tags": []})
+
+    async def verify():
+        docs = W23JsonRow.objects.using(unified)
+        async with stochelo.aatomic(using=unified):
+            target = await docs.acreate(
+                label="new", data={"score": 3, "expected": 3, "tags": ["a"]}
+            )
+            if lookup == "range":
+                selected = docs.filter(data__score__range=(1, 5))
+            elif lookup == "contains":
+                selected = docs.alias(tags=F("data__tags")).filter(tags__contains=["a"])
+            elif lookup == "column":
+                selected = docs.filter(data__score=F("data__expected"))
+            else:
+                selected = docs.filter(data__score=Value(3, output_field=models.JSONField()))
+            assert [row.pk async for row in selected] == [target.pk]
+            assert await selected.aupdate(label="changed") == 1
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    assert (await selected.adelete())[0] == 1
+                    assert not await selected.aexists()
+                    raise RuntimeError("undo")
+            assert (await selected.aget()).label == "changed"
+            return target.pk
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        pk = asyncio.run(verify())
+    assert dict(rows.values_list("pk", "label")) == {other.pk: "other", pk: "changed"}
+
+
+def test_async_json_upsert_lookup_sees_pending_rows(pg_aliases):
+    stock, unified = pg_aliases
+    rows = W23JsonRow.objects.using(stock)
+    rows.all().delete()
+
+    async def verify():
+        docs = W23JsonRow.objects.using(unified)
+        async with stochelo.aatomic(using=unified):
+            target, created = await docs.aget_or_create(
+                data__score__range=(1, 5), defaults={"label": "new", "data": {"score": 3}}
+            )
+            assert created
+            updated, created = await docs.aupdate_or_create(
+                data__score__range=(1, 5), defaults={"label": "changed"}
+            )
+            assert not created
+            assert updated.pk == target.pk
+            return target.pk
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        pk = asyncio.run(verify())
+    assert list(rows.values_list("pk", "label")) == [(pk, "changed")]
+
+
 @pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
 def test_json_membership_distinguishes_whole_documents_and_keys(request, aliases):
     stock, unified = request.getfixturevalue(aliases)
