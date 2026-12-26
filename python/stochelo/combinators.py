@@ -1899,10 +1899,10 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
 def _union_exists_projection(
     qs: QuerySet, plan: NativeCombinatorPlan, inherited: bool = False
 ) -> bool | None:
-    if qs._native_combinator_op != "union" or qs._fields is None:
+    if qs._native_combinator_op != "union":
         return False
     has_fields = bool(qs._fields)
-    keep = inherited or plan.keeps_distinct_fields()
+    keep = inherited or (qs._fields is not None and plan.keeps_distinct_fields())
     if keep and any(kind != "col" for kind, _ in qs._native_select_items):
         return None
     for branch in qs._native_combinator_branches:
@@ -1911,6 +1911,16 @@ def _union_exists_projection(
         if branch._fields is not None and bool(branch._fields) != has_fields:
             return None
         nested = branch._native_combinator_plan
+        if (
+            nested is None
+            and branch._native_plan.is_distinct()
+            and branch._native_plan.is_sliced()
+            and (
+                (branch._fields and "a" in branch._native_select_keys)
+                or ("a" in branch._native_annotations and branch._native_annotations["a"].selected)
+            )
+        ):
+            return None
         if nested is not None and _union_exists_projection(branch, nested, keep) is None:
             return None
     return has_fields

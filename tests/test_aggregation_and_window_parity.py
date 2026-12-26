@@ -2617,6 +2617,35 @@ def test_sliced_distinct_exists_replaces_annotation_a(request, env):
             asyncio.run(verify())
 
 
+def test_union_exists_replaces_branch_annotation_a(pg_env):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        scored = books.annotate(a=F("reviews__score"))
+        values = scored.values("a").distinct()[1:]
+        models = scored.distinct()[5:]
+        grouped = scored.values_list("publisher_id", "a").distinct()[2:]
+        scores = books.annotate(score=F("reviews__score")).values("score").distinct()[1:]
+        return (
+            values.union(values),
+            models.union(models, all=True),
+            grouped.union(grouped).union(grouped),
+            scores.union(scores),
+        )
+
+    expected = [qs.exists() for qs in queries(stock)]
+    assert expected == [False, False, False, True]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert [await qs.aexists() for qs in queries(unified)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [qs.exists() for qs in queries(unified)] == expected
+        asyncio.run(verify())
+
+
 def test_aggregate_over_ungrouped_annotations(pg_env):
     stock, unified, _ = pg_env
 
