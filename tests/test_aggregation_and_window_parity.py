@@ -2413,6 +2413,59 @@ def test_ranked_related_prefetch_inside_transaction(pg_env, shape):
     assert snapshot(rows(stock)) == before
 
 
+def test_locked_window_totals_in_async_transaction(pg_env):
+    stock, unified, _ = pg_env
+
+    def ranked(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .annotate(pos=Window(RowNumber(), order_by="pk"))
+            .filter(pos__lte=3)
+            .select_for_update()
+        )
+
+    with transaction.atomic(using=stock):
+        expected = ranked(stock).aggregate(total=Sum("pages"))
+    assert expected == {"total": 1200}
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert await ranked(unified).acount() == 3
+            assert await ranked(unified).aaggregate(total=Sum("pages")) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+def test_locked_distinct_exists_keeps_postgres_error(pg_env):
+    _, unified, _ = pg_env
+
+    async def verify():
+        with pytest.raises(NotSupportedError) as caught:
+            async with stochelo.aatomic(using=unified):
+                await AwpBook.objects.using(unified).distinct().select_for_update().aexists()
+        assert caught.value.__cause__.sqlstate == "0A000"
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+def test_locked_related_fields_validate_after_empty_query(pg_env):
+    _, unified, _ = pg_env
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            books = AwpBook.objects.using(unified).select_related("publisher")
+            locked = books.select_for_update(of=("missing",))
+            assert await stochelo.alist(locked.none()) == []
+            with pytest.raises(FieldError, match="missing"):
+                await stochelo.alist(locked)
+            assert await books.acount() == 5
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_ranked_update_preserves_postgres_lock_error(pg_env):
     _, unified, _ = pg_env
 

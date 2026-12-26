@@ -4310,14 +4310,27 @@ def _prepare_async_queryset(
     qs: QuerySet, method: str, *, for_write: bool = False
 ) -> QuerySet:
     _flush_async_deferred_filter(qs)
-    if getattr(qs, "_native_plan", None) is not None:
+    plan = getattr(qs, "_native_plan", None)
+    if plan is not None:
+        reason = None
         if qs._native_raw_sqls or qs._native_order_raw_sqls:
-            from stochelo.patch import _materialize_django_query, _references_joined_table
+            from stochelo.patch import _references_joined_table
 
             if _references_joined_table(qs):
-                clone = qs._clone()
-                _materialize_django_query(clone, "has_joins_or_relations")
-                return clone
+                reason = "has_joins_or_relations"
+        lock = qs._native_for_update
+        if not for_write and lock is not None and _ACTIVE_ASYNC_TX.get() and (
+            plan.has_group_by()
+            or plan.is_distinct()
+            or any(name != "self" and name not in qs._native_select_related for name in lock[2])
+        ):
+            reason = "select_for_update"
+        if reason is not None:
+            from stochelo.patch import _materialize_django_query
+
+            clone = qs._clone()
+            _materialize_django_query(clone, reason)
+            return clone
         return qs
     if (
         getattr(qs, "_query", None) is None
@@ -6482,7 +6495,18 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         and not qs.model._meta.parents
         and not qs.model._meta.proxy
     )
-    if (query.distinct_fields or query.select_for_update) and not joined:
+    locked = (
+        query.select_for_update
+        and not query.combinator
+        and (
+            reason == "select_for_update"
+            or (
+                reason == "has_annotations_or_expressions"
+                and any(expr.contains_over_clause for expr in query.annotations.values())
+            )
+        )
+    )
+    if (query.distinct_fields or query.select_for_update) and not (joined or locked):
         return False
     grouped = (
         reason == "has_annotations_or_expressions"
@@ -6507,7 +6531,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
                 and not models.signals.pre_init.has_listeners(qs.model)
                 and not models.signals.post_init.has_listeners(qs.model)
             )
-        if not grouped and not joined:
+        if not (grouped or joined or locked):
             return False
         schema = get_native_schema(qs.model)
         return schema is not None and can_hydrate_model_natively(schema)
@@ -6517,7 +6541,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         return False
     if query.combinator:
         return reason == "combined_projection"
-    if grouped or joined:
+    if grouped or joined or locked:
         return True
     if reason in (
         "masked_subquery_ordering", "grouped_expression_ordering", "grouped_projection"
