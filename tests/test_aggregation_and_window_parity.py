@@ -1752,6 +1752,38 @@ def test_project_after_combined_annotation_sort(pg_env, operation):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_replaced_correlated_ordering(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def selected(alias):
+        books = AwpBook.objects.using(alias).filter(publisher_id=OuterRef("pk"))
+        ranked = books.alias(rank=F("pages")).order_by("rank", "pk")
+        counts = books.alias(rank=Count("reviews")).order_by(F("rank").desc(), "pk")
+        return (
+            AwpPublisher.objects.using(alias)
+            .annotate(
+                shortest=Subquery(ranked.values("pk")[:1]),
+                longest=Subquery(ranked.alias(rank=-F("pages")).values("pk")[:1]),
+                by_max=Subquery(counts.annotate(rank=Max("pages")).values("pk")[:1]),
+            )
+            .order_by("pk")
+            .values_list("shortest", "longest", "by_max")
+        )
+
+    expected = list(selected(stock))
+    assert expected[0][0] != expected[0][1] == expected[0][2]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert await stochelo.alist(selected(unified)) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert list(selected(unified)) == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 @pytest.mark.parametrize("shape", ["slice", "distinct", "group", "values", "empty"])
 def test_async_joined_aggregate_subquery(pg_env, shape):
     stock, unified, _ = pg_env

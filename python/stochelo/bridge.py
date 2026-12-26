@@ -2879,9 +2879,11 @@ def _replay_inner_ops_with_outer(
     has_values = False
     has_agg = False
     order_explicit = False
+    order_fields: tuple[Any, ...] = ()
     has_expr_order = False
 
     for op_kind, payload in _iter_ops(getattr(inner_qs, "_native_ops", _OPS_EMPTY)):
+        refresh_order = False
         if op_kind in ("filter", "filter_sticky"):
             negate, f_args, f_kwargs = payload
             cur_sticky_mv = sticky_mv if op_kind == "filter_sticky" else frozenset()
@@ -2960,48 +2962,8 @@ def _replay_inner_ops_with_outer(
                 )
                 sticky_mv = cur_sticky_mv | new_mv
         elif op_kind == "order_by":
-            selected_agg_aliases = (
-                frozenset(
-                    payload_i.alias if kind_i == "agg" else payload_i[0]
-                    for kind_i, payload_i in select_items
-                    if kind_i == "agg" or (kind_i == "expr" and payload_i[1].contains_agg)
-                )
-                if has_values
-                else frozenset(a for a, m in annotations.items() if m.is_agg and m.selected)
-            )
-            if selected_agg_aliases and inner_qs._fields is not None:
-                selected_agg_aliases = selected_agg_aliases.intersection(inner_qs._fields)
-            allowed_grp_exprs: frozenset[str] | None = None
-            grp_col_set = None
-            if plan.has_group_by():
-                grp_col_set = {p for k, p in group_by_items if k == "col"}
-                if not all(ref in grp_col_set for ref in inner_schema.select_refs):
-                    selected_expr_aliases = {
-                        p[0] for k, p in select_items if k == "expr" and not p[1].contains_agg
-                    }
-                    grp_expr_aliases = {p[0] for k, p in group_by_items if k == "expr"}
-                    allowed_grp_exprs = frozenset(selected_expr_aliases & grp_expr_aliases)
-            order_items, req_joins, reason, non_col = build_native_order_by(
-                inner_schema,
-                payload,
-                annotations,
-                selected_agg_aliases,
-                outer_ctx=outer_ctx,
-                subquery_dbs=subquery_dbs,
-                allowed_grouped_expr_aliases=allowed_grp_exprs,
-                grouped_columns=grp_col_set,
-                selected_fields=inner_qs._fields or (),
-                filtered_relations=filtered_relations,
-            )
-            if reason is not None or order_items is None:
-                return None, None, {}, {}, False, False, False, reason or "has_annotations_or_expressions"
-            order_joins = dict(req_joins)
-            if non_col:
-                plan = plan.with_order_by_items(order_items)
-            else:
-                plan = plan.with_order_by([(ref[0], ref[1], desc) for _, ref, desc in order_items])
-            order_explicit = True
-            has_expr_order = non_col
+            order_fields = payload
+            refresh_order = True
         elif op_kind == "reverse":
             if (plan.has_group_by() and not order_explicit) or (
                 inner_schema.has_unsupported_default_ordering and not order_explicit
@@ -3068,6 +3030,7 @@ def _replay_inner_ops_with_outer(
                     return None, None, {}, {}, False, False, False, "has_annotations_or_expressions"
                 incoming[alias] = a_arg
             incoming.update(a_kwargs)
+            refresh_order = order_explicit and not incoming.keys().isdisjoint(annotations)
             req_joins = {}
             added_agg = False
             added_fr_aliases: set[str] = set()
@@ -3308,6 +3271,50 @@ def _replay_inner_ops_with_outer(
             continue
         else:
             return None, None, {}, {}, False, False, False, "has_annotations_or_expressions"
+
+        if refresh_order:
+            selected_agg_aliases = (
+                frozenset(
+                    payload_i.alias if kind_i == "agg" else payload_i[0]
+                    for kind_i, payload_i in select_items
+                    if kind_i == "agg" or (kind_i == "expr" and payload_i[1].contains_agg)
+                )
+                if has_values
+                else frozenset(a for a, m in annotations.items() if m.is_agg and m.selected)
+            )
+            if selected_agg_aliases and inner_qs._fields is not None:
+                selected_agg_aliases = selected_agg_aliases.intersection(inner_qs._fields)
+            allowed_grp_exprs: frozenset[str] | None = None
+            grp_col_set = None
+            if plan.has_group_by():
+                grp_col_set = {p for k, p in group_by_items if k == "col"}
+                if not all(ref in grp_col_set for ref in inner_schema.select_refs):
+                    selected_expr_aliases = {
+                        p[0] for k, p in select_items if k == "expr" and not p[1].contains_agg
+                    }
+                    grp_expr_aliases = {p[0] for k, p in group_by_items if k == "expr"}
+                    allowed_grp_exprs = frozenset(selected_expr_aliases & grp_expr_aliases)
+            order_items, req_joins, reason, non_col = build_native_order_by(
+                inner_schema,
+                order_fields,
+                annotations,
+                selected_agg_aliases,
+                outer_ctx=outer_ctx,
+                subquery_dbs=subquery_dbs,
+                allowed_grouped_expr_aliases=allowed_grp_exprs,
+                grouped_columns=grp_col_set,
+                selected_fields=inner_qs._fields or (),
+                filtered_relations=filtered_relations,
+            )
+            if reason is not None or order_items is None:
+                return None, None, {}, {}, False, False, False, reason or "has_annotations_or_expressions"
+            order_joins = dict(req_joins)
+            if non_col:
+                plan = plan.with_order_by_items(order_items)
+            else:
+                plan = plan.with_order_by([(ref[0], ref[1], desc) for _, ref, desc in order_items])
+            order_explicit = True
+            has_expr_order = non_col
 
     return plan, select_items, joins, order_joins, has_values, order_explicit, has_expr_order, None
 
