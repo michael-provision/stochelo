@@ -10229,6 +10229,10 @@ def _prepare_async_upsert_lookup(
             query = sql.Query(schema.model)
             try:
                 query.add_q(models.Q(**kwargs))
+                if lookup_reason == "unsupported_filter_or_value" and any(
+                    _is_custom_key_lookup(lookup) for lookup in query.where.leaves()
+                ):
+                    lookup_reason = "custom_key_lookup"
                 compiler = query.get_compiler(connection=conn)
                 compiler.as_sql()
                 if lock and lock[2]:
@@ -10504,7 +10508,9 @@ async def patched_aget_or_create_impl(
             for_update=False,
         )
         if not ok_sel:
-            if sel_reason != "has_joins_or_relations" or type(self) is not QuerySet:
+            if type(self) is not QuerySet or sel_reason not in (
+                "has_joins_or_relations", "custom_key_lookup"
+            ):
                 return await _fb(sel_reason or "unsupported_filter_or_value")
             compiled = True
     if compiled:
@@ -10839,7 +10845,9 @@ async def patched_aupdate_or_create_impl(
             for_update=True,
         )
         if not ok_sel:
-            if sel_reason != "has_joins_or_relations" or type(self) is not QuerySet:
+            if type(self) is not QuerySet or sel_reason not in (
+                "has_joins_or_relations", "custom_key_lookup"
+            ):
                 return await _fb(sel_reason or "unsupported_filter_or_value")
             compiled = True
     if compiled:
