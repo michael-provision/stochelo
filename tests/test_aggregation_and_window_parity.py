@@ -1308,6 +1308,45 @@ def test_combined_deferred_fields(pg_env, operation):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_reuse_combined_projection(pg_env, operation):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        left = books.filter(pages__lt=450)
+        right = books.filter(pages__gt=250)
+        fields = ("pk", "publisher__name")
+        projected = getattr(left.values(*fields), operation)(right.values_list(*fields))
+        combined = getattr(left, operation)(right).order_by("pk")
+        return (
+            projected.order_by("-pk").values_list(*fields, named=True),
+            projected.values_list(*fields).values(*fields).order_by("pk"),
+            combined.values("pk")[:2].values_list("pk", flat=True),
+            combined.values(*fields).values_list("pk", flat=True),
+            combined.values("pk").order_by("pages", "pk").values_list("pk"),
+        )
+
+    expected = [(q.count(), q.exists(), list(q)) for q in queries(stock)]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for rows, (count, exists, result) in zip(queries(unified), expected, strict=True):
+                assert await rows.acount() == count
+                assert await rows.aexists() == exists
+                assert await stochelo.alist(rows) == result
+            named = await stochelo.alist(queries(unified)[0])
+            assert named[0]._fields == ("pk", "publisher__name")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        books = AwpBook.objects.using(unified).order_by().annotate(total=F("pages") + 1)
+        masked = getattr(books, operation)(books).values("pk")
+        with pytest.raises(FieldError):
+            masked.values_list("pk", "total")
+        assert [(q.count(), q.exists(), list(q)) for q in queries(unified)] == expected
+        asyncio.run(verify())
+
+
 def test_async_terminal_aggregate_conversion_errors(pg_env):
     stock, unified, _ = pg_env
     books = AwpBook.objects.using(stock)
