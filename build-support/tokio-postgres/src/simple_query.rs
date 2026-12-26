@@ -88,6 +88,23 @@ pin_project! {
 }
 
 impl SimpleQueryStream {
+    pub(crate) fn from_statement(responses: Responses, statement: &crate::Statement) -> Self {
+        let columns = statement.row_description().map(|cols| {
+            cols.iter()
+                .map(|col| SimpleColumn {
+                    name: col.name().to_owned(),
+                    type_oid: col.type_().oid(),
+                    type_modifier: col.type_modifier(),
+                })
+                .collect()
+        });
+        Self {
+            responses,
+            columns,
+            command_row_count: None,
+        }
+    }
+
     /// Returns the row count from the last completed command, if present.
     pub fn command_row_count(&self) -> Option<u64> {
         self.command_row_count

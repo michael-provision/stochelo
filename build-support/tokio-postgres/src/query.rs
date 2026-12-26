@@ -2,7 +2,7 @@ use crate::client::{InnerClient, Responses};
 use crate::codec::FrontendMessage;
 use crate::connection::RequestMessages;
 use crate::prepare::get_type;
-use crate::types::{BorrowToSql, IsNull};
+use crate::types::{BorrowToSql, Format, IsNull};
 use crate::{Column, Error, Portal, Row, Statement};
 use bytes::{Bytes, BytesMut};
 use fallible_iterator::FallibleIterator;
@@ -74,7 +74,7 @@ where
 
         client.with_buf(|buf| {
             frontend::parse("", query, param_oids, buf).map_err(Error::parse)?;
-            encode_bind_raw("", params, "", buf)?;
+            encode_bind_raw("", params, "", Format::Binary, buf)?;
             frontend::describe(b'S', "", buf).map_err(Error::encode)?;
             frontend::execute("", 0, buf).map_err(Error::encode)?;
             frontend::sync(buf);
@@ -135,7 +135,7 @@ where
 
         client.with_buf(|buf| {
             frontend::parse("", query, param_oids, buf).map_err(Error::parse)?;
-            encode_bind_raw("", params, "", buf)?;
+            encode_bind_raw("", params, "", Format::Binary, buf)?;
             frontend::describe(b'S', "", buf).map_err(Error::encode)?;
             frontend::execute("", 0, buf).map_err(Error::encode)?;
             frontend::sync(buf);
@@ -282,6 +282,21 @@ where
     I: IntoIterator<Item = P>,
     I::IntoIter: ExactSizeIterator,
 {
+    encode_bind_as(statement, params, portal, Format::Binary, buf)
+}
+
+fn encode_bind_as<P, I>(
+    statement: &Statement,
+    params: I,
+    portal: &str,
+    format: Format,
+    buf: &mut BytesMut,
+) -> Result<(), Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = P>,
+    I::IntoIter: ExactSizeIterator,
+{
     let params = params.into_iter();
     if params.len() != statement.params().len() {
         return Err(Error::parameters(params.len(), statement.params().len()));
@@ -291,14 +306,38 @@ where
         statement.name(),
         params.zip(statement.params().iter().cloned()),
         portal,
+        format,
         buf,
     )
+}
+
+pub async fn query_text<P, I>(
+    client: &InnerClient,
+    statement: &Statement,
+    params: I,
+) -> Result<crate::SimpleQueryStream, Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = P>,
+    I::IntoIter: ExactSizeIterator,
+{
+    let buf = client.with_buf(|buf| {
+        encode_bind_as(statement, params, "", Format::Text, buf)?;
+        frontend::execute("", 0, buf).map_err(Error::encode)?;
+        frontend::sync(buf);
+        Ok::<_, Error>(buf.split().freeze())
+    })?;
+    let responses = start(client, buf).await?;
+    Ok(crate::SimpleQueryStream::from_statement(
+        responses, statement,
+    ))
 }
 
 fn encode_bind_raw<P, I>(
     statement_name: &str,
     params: I,
     portal: &str,
+    result_format: Format,
     buf: &mut BytesMut,
 ) -> Result<(), Error>
 where
@@ -325,7 +364,7 @@ where
                 Err(e)
             }
         },
-        Some(1),
+        Some(result_format as i16),
         buf,
     );
     match r {

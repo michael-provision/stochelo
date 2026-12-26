@@ -12506,7 +12506,7 @@ mod py_wire_v2 {
                                 let text_res = if let Some(ctrl_sql) = exec_ctrl {
                                     let (b_res, q_res) = runtime.block_on(pipeline_ordered(
                                         client.batch_execute(&ctrl_sql),
-                                        client.simple_query(sql),
+                                        client.query_text(&stmt, &[]),
                                     ));
                                     match b_res {
                                         Ok(()) => {
@@ -12522,7 +12522,7 @@ mod py_wire_v2 {
                                     }
                                     q_res
                                 } else {
-                                    runtime.block_on(client.simple_query(sql))
+                                    runtime.block_on(client.query_text(&stmt, &[]))
                                 };
                                 match text_res {
                                     Ok(msgs) => {
@@ -12938,9 +12938,13 @@ mod py_wire_v2 {
                 )));
             }
 
+            let mut bound_params: Vec<PgDbapiBoundParam> = Vec::with_capacity(expected_params);
+            for (i, ptype) in stmt.params().iter().enumerate() {
+                let item = seq.get_item(i)?;
+                bound_params.push(bind_pg_dbapi_statement_param(py, &item, ptype)?);
+            }
+
             if has_text_fallback_cols {
-                let (pg_sql, _) = rewrite_django_sql(sql, WireDialect::Postgres);
-                let rendered_sql = render_pg_dbapi_sql(py, &pg_sql, seq, oids_slice)?;
                 let outcome = py
                     .detach(|| {
                         let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
@@ -12958,6 +12962,10 @@ mod py_wire_v2 {
                             ..
                         } = &mut *guard;
                         let client = client.as_ref().ok_or(PgExecErr::Closed)?;
+                        let params: Vec<_> = bound_params
+                            .iter()
+                            .map(|param| param as &(dyn ToSql + Sync))
+                            .collect();
                         let needs_begin = !autocommit && !*in_tx;
                         let ctrl =
                             build_pg_control_batch(needs_begin, begin_sql, pending_savepoint_ops);
@@ -12965,7 +12973,7 @@ mod py_wire_v2 {
                         let res = if let Some(ctrl_sql) = ctrl {
                             let (b_res, q_res) = runtime.block_on(pipeline_ordered(
                                 client.batch_execute(&ctrl_sql),
-                                client.simple_query(&rendered_sql),
+                                client.query_text(&stmt, &params),
                             ));
                             match b_res {
                                 Ok(()) => {
@@ -12981,7 +12989,7 @@ mod py_wire_v2 {
                             }
                             q_res
                         } else {
-                            runtime.block_on(client.simple_query(&rendered_sql))
+                            runtime.block_on(client.query_text(&stmt, &params))
                         };
                         match res {
                             Ok(msgs) => {
@@ -13024,12 +13032,6 @@ mod py_wire_v2 {
                         decode_pg_dbapi_rows(py, self, &pg_rows, cm, use_tz, tz, text_loader)
                     }
                 };
-            }
-
-            let mut bound_params: Vec<PgDbapiBoundParam> = Vec::with_capacity(expected_params);
-            for (i, ptype) in stmt.params().iter().enumerate() {
-                let item = seq.get_item(i)?;
-                bound_params.push(bind_pg_dbapi_statement_param(py, &item, ptype)?);
             }
 
             let outcome = py
