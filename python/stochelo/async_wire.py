@@ -3,7 +3,7 @@ import asyncio
 from collections import Counter
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, aclosing, asynccontextmanager
 import contextvars
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as datetime_time, timedelta
@@ -1176,11 +1176,63 @@ def guard_related_manager_fallback(bridge: Any) -> Any:
     return guarded
 
 
-def _guard_prefetch_fallback(qs: QuerySet) -> None:
-    if not _ACTIVE_ASYNC_TX.get() and not any(
-        _has_sync_transaction(_get_same_thread_sync_conn(db)) for db in connections
-    ):
-        return
+_PREFETCH_GUARD: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "stochelo_prefetch_guard", default=frozenset()
+)
+
+
+async def _guard_routed_prefetch(result: Any, aliases: frozenset[str]) -> Any:
+    token = _PREFETCH_GUARD.set(aliases)
+    try:
+        return await result
+    finally:
+        _PREFETCH_GUARD.reset(token)
+
+
+async def _guard_routed_batches(
+    qs: QuerySet, chunk_size: int, aliases: frozenset[str]
+) -> AsyncIterator[Model]:
+    chunked = not connections[qs.db].settings_dict.get("DISABLE_SERVER_SIDE_CURSORS")
+    rows = iter(ModelIterable(qs, chunked_fetch=chunked, chunk_size=chunk_size))
+
+    @sync_to_async
+    def fetch_batch():
+        batch = list(itertools.islice(rows, chunk_size))
+        if batch:
+            models.prefetch_related_objects(batch, *qs._prefetch_related_lookups)
+        return batch
+
+    try:
+        while batch := await _guard_routed_prefetch(fetch_batch(), aliases):
+            for row in batch:
+                yield row
+            if len(batch) < chunk_size:
+                break
+    finally:
+        await sync_to_async(rows.close)()
+
+
+async def _guard_routed_iterator(rows: Any, aliases: frozenset[str]) -> AsyncIterator[Any]:
+    try:
+        while True:
+            try:
+                row = await _guard_routed_prefetch(anext(rows), aliases)
+            except StopAsyncIteration:
+                return
+            yield row
+    finally:
+        await rows.aclose()
+
+
+def _guard_prefetch_fallback(qs: QuerySet) -> frozenset[str]:
+    active = _ACTIVE_ASYNC_TX.get() or {}
+    aliases = {db for db, state in active.items() if state.tx is not None}
+    aliases.update(
+        db for db in connections
+        if db not in active and _has_sync_transaction(_get_same_thread_sync_conn(db))
+    )
+    if not aliases:
+        return frozenset()
     pending = list(qs._prefetch_related_lookups)
     seen: set[int] = set()
     while pending:
@@ -1194,6 +1246,7 @@ def _guard_prefetch_fallback(qs: QuerySet) -> None:
             if source._db is not None:
                 _guard_fallback_alias(source._db, "prefetch_related")
             pending.extend(source._prefetch_related_lookups)
+    return frozenset(aliases) if router.routers else frozenset()
 
 
 def guard_async_fallback(method: Any) -> Any:
@@ -1222,7 +1275,16 @@ def guard_async_fallback(method: Any) -> Any:
                     alias = route(type(instance), instance=instance)
             _guard_fallback_alias(alias, method.__name__)
             if fetches_rows and isinstance(instance, QuerySet) and instance._prefetch_related_lookups:
-                _guard_prefetch_fallback(instance)
+                blocked = _guard_prefetch_fallback(instance)
+                if blocked:
+                    if method.__name__ == "aiterator" and instance._iterable_class is ModelIterable:
+                        chunk_size = kwargs.get("chunk_size", 2000)
+                        if chunk_size is not None and chunk_size > 0:
+                            return _guard_routed_batches(instance, chunk_size, blocked)
+                    result = method(instance, *args, **kwargs)
+                    if method.__name__ in ("__aiter__", "aiterator"):
+                        return _guard_routed_iterator(result, blocked)
+                    return _guard_routed_prefetch(result, blocked)
         return method(instance, *args, **kwargs)
 
     return fallback
@@ -7748,8 +7810,12 @@ def patched_aiter_impl(self: QuerySet, orig_aiter: Any):
 
 @guard_async_fallback
 async def _prefetch_iterator_batch_with_django(qs: QuerySet, batch: list[Model]) -> None:
-    _guard_prefetch_fallback(qs)
-    await aprefetch_related_objects(batch, *qs._prefetch_related_lookups)
+    blocked = _guard_prefetch_fallback(qs)
+    result = aprefetch_related_objects(batch, *qs._prefetch_related_lookups)
+    if blocked:
+        await _guard_routed_prefetch(result, blocked)
+    else:
+        await result
 
 
 async def patched_aiterator_impl(
@@ -7826,8 +7892,9 @@ async def patched_aiterator_impl(
                 for item in batch:
                     yield item
             return
-    async for item in orig_aiterator(self, chunk_size=chunk_size):
-        yield item
+    async with aclosing(orig_aiterator(self, chunk_size=chunk_size)) as stream:
+        async for item in stream:
+            yield item
 
 
 async def _load_in_bulk_relations(

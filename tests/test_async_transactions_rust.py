@@ -2526,6 +2526,56 @@ def test_prefetch_fallback_checks_related_alias(pg_aliases, sync_parent, nested)
         asyncio.run(in_transaction())
 
 
+@pytest.mark.parametrize("sync_parent", [False, True])
+def test_prefetch_fallback_respects_instance_router(pg_aliases, monkeypatch, sync_parent):
+    from django.db import router
+
+    alias, other = pg_aliases["uni"], pg_aliases["aux"]
+    category = AsyncTxCategory.objects.using(alias).create(slug="a", title="committed")
+    accounts = AsyncTxAccount.objects.using(alias)
+    for code in ("routed", "local"):
+        accounts.create(code=code, category=category, created_at=_base_dt())
+
+    class CategoryRouter:
+        def db_for_read(self, model, instance=None, **hints):
+            if model is AsyncTxCategory and isinstance(instance, AsyncTxAccount):
+                return alias if instance.code == "routed" else other
+
+    monkeypatch.setattr(router, "routers", [CategoryRouter()])
+
+    @sync_to_async
+    def open_cursors():
+        with connections[other].cursor() as cursor:
+            cursor.execute("SELECT name FROM pg_cursors WHERE name <> ''")
+            return set(cursor.fetchall())
+
+    async def read():
+        await AsyncTxCategory.objects.using(alias).aupdate(title="pending")
+        rows = accounts.using(other).extra(where=["1=1"]).prefetch_related("category")
+        routed = rows.filter(code="routed")
+        before = await open_cursors()
+        with pytest.raises(NotSupportedError, match="prefetch_related"):
+            await stochelo.alist(routed)
+        with pytest.raises(NotSupportedError, match="prefetch_related"):
+            _ = [row async for row in routed.aiterator(chunk_size=1)]
+        assert await open_cursors() == before
+        stream = rows.filter(code="local").aiterator(chunk_size=1)
+        local = await anext(stream)
+        assert (local.category.title, local.category._state.db) == ("committed", other)
+        await stream.aclose()
+        assert await open_cursors() == before
+
+    async def in_transaction():
+        async with stochelo.aatomic(using=alias):
+            await read()
+
+    if sync_parent:
+        with transaction.atomic(using=alias):
+            asyncio.run(read())
+    else:
+        asyncio.run(in_transaction())
+
+
 def test_aatomic_does_not_serve_stale_fallback_reads(pg_aliases):
     alias = pg_aliases["uni"]
 
