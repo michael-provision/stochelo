@@ -709,6 +709,7 @@ class ModelNativeSchema:
     has_tz_sensitive_field: bool = False
     default_ordering_edges: tuple[JoinEdge, ...] = ()
     order_by_expressions: dict[int, bool | None] = field(default_factory=dict)
+    fixed_ordering: set[int] = field(default_factory=set)
     _ordering_deps: tuple[tuple[Any, Any], ...] = ()
     _base_native_plan: Any = None
     _base_qs_dict: dict[str, Any] | None = None
@@ -805,6 +806,7 @@ def _chain_target_ordering(
     edges_by_key: dict[str, JoinEdge],
     out_ordering: list[tuple[str | None, str, bool]],
     *,
+    owner: ModelNativeSchema | None = None,
     path_is_left: bool = False,
 ) -> None:
     eff_left = path_is_left or fk_edge.nullable
@@ -835,12 +837,18 @@ def _chain_target_ordering(
                 reverse_cache_name=sub_edge.reverse_cache_name,
                 is_mti_parent=sub_edge.is_mti_parent,
             )
-    for t_jk, t_col, t_desc in target_schema.default_ordering:
+    for index, (t_jk, t_col, t_desc) in enumerate(target_schema.default_ordering):
         if t_jk is None or t_jk.startswith("__mti_"):
             eff_jk = resolve_mti_join_key(prefix_key, t_jk)
         else:
             eff_jk = f"{prefix_key}__{t_jk}"
-        out_ordering.append((eff_jk, t_col, t_desc ^ descending))
+        if index in target_schema.order_by_expressions:
+            if owner is not None:
+                owner.fixed_ordering.add(len(out_ordering))
+                owner.order_by_expressions[len(out_ordering)] = target_schema.order_by_expressions[index]
+        else:
+            t_desc ^= descending
+        out_ordering.append((eff_jk, t_col, t_desc))
 
 
 def resolve_m2m_hop_edges(
@@ -995,7 +1003,7 @@ def _resolve_default_ordering(
                 ):
                     return _fail()
                 _record_ord_dep(fk_spec.target_model, target_schema)
-                if target_schema.has_unsupported_default_ordering or target_schema.order_by_expressions:
+                if target_schema.has_unsupported_default_ordering:
                     return _fail()
                 if not target_schema.default_ordering:
                     default_ordering.append((fk_spec.parent_join_key, fk_spec.fk_col, descending))
@@ -1018,6 +1026,7 @@ def _resolve_default_ordering(
                         descending,
                         edges_by_key,
                         default_ordering,
+                        owner=base_schema,
                     )
                 continue
 
@@ -1108,7 +1117,7 @@ def _resolve_default_ordering(
             ):
                 return _fail()
             _record_ord_dep(leaf_fk.target_model, leaf_target)
-            if leaf_target.has_unsupported_default_ordering or leaf_target.order_by_expressions:
+            if leaf_target.has_unsupported_default_ordering:
                 return _fail()
             for edge in hop_edges:
                 if edge.join_key not in edges_by_key:
@@ -1136,6 +1145,7 @@ def _resolve_default_ordering(
                     descending,
                     edges_by_key,
                     default_ordering,
+                    owner=base_schema,
                     path_is_left=any(e.nullable for e in hop_edges),
                 )
             continue
@@ -2485,6 +2495,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         pk_spec.column,
         group_by_pk=schema.can_group_by_pk,
         default_nulls=schema.order_by_expressions or None,
+        fixed_ordering=schema.fixed_ordering or None,
     )
     concrete_model = meta.concrete_model if meta.proxy else model
     concrete_opts = concrete_model._meta

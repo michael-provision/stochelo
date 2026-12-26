@@ -165,6 +165,7 @@ enum SelectItemShape {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OrderTargetShape {
     Col(ColRef),
+    FixedCol(ColRef),
     Alias(String),
 }
 
@@ -777,6 +778,10 @@ fn hash_order_by(h: &mut FastHasher, order_by: &[OrderTerm]) -> bool {
                 h.write_u8(2);
                 h.write_str(a);
             }
+            OrderTarget::FixedCol(cref) => {
+                h.write_u8(3);
+                hash_col_ref(h, cref);
+            }
             OrderTarget::Expr(_) | OrderTarget::Agg(_) => return false,
         }
         h.write_bool(term.descending);
@@ -1082,7 +1087,8 @@ fn matches_order_by(shapes: &[OrderTermShape], order_by: &[OrderTerm]) -> bool {
         st.descending == ot.descending
             && st.nulls_first == ot.nulls_first
             && match (&st.target, &ot.target) {
-                (OrderTargetShape::Col(sc), OrderTarget::Col(oc)) => sc == oc,
+                (OrderTargetShape::Col(sc), OrderTarget::Col(oc))
+                | (OrderTargetShape::FixedCol(sc), OrderTarget::FixedCol(oc)) => sc == oc,
                 (OrderTargetShape::Alias(sa), OrderTarget::Alias(oa)) => sa == oa,
                 _ => false,
             }
@@ -1298,6 +1304,7 @@ fn build_order_by_shapes(order_by: &[OrderTerm]) -> Vec<OrderTermShape> {
         .map(|t| OrderTermShape {
             target: match &t.target {
                 OrderTarget::Col(cref) => OrderTargetShape::Col(cref.clone()),
+                OrderTarget::FixedCol(cref) => OrderTargetShape::FixedCol(cref.clone()),
                 OrderTarget::Alias(a) => OrderTargetShape::Alias(a.clone()),
                 _ => unreachable!("ineligible order_by filtered out"),
             },
@@ -2532,6 +2539,41 @@ mod tests {
                 assert_eq!(compiled.params, vec![param]);
             }
         }
+    }
+
+    #[test]
+    fn reversed_order_cache_distinguishes_fixed_columns() {
+        let schema = test_schema(true);
+        let reversed = |target| {
+            compile_select_cached(
+                &schema,
+                &[],
+                Dialect::Postgres,
+                &[SelectItem::Col(ColRef::base("score"))],
+                &FilterNode::AlwaysTrue,
+                &[],
+                &FilterNode::AlwaysTrue,
+                &[OrderTerm {
+                    target,
+                    descending: false,
+                    nulls_first: Some(false),
+                }],
+                true,
+                false,
+                &[],
+                SliceSpec::default(),
+                false,
+                None,
+            )
+            .unwrap()
+            .sql
+        };
+        let score = ColRef::base("score");
+        let ordinary = reversed(OrderTarget::Col(score.clone()));
+        assert!(ordinary.ends_with(" DESC NULLS FIRST"));
+        let fixed = reversed(OrderTarget::FixedCol(score.clone()));
+        assert!(fixed.ends_with(" ASC NULLS LAST"));
+        assert_eq!(reversed(OrderTarget::Col(score)), ordinary);
     }
 
     #[test]

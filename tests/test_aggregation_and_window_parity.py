@@ -3230,6 +3230,36 @@ def test_aggregation_and_window_parity_postgres(pg_env):
         )
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_related_explicit_field_ordering(request, env, monkeypatch):
+    stock, unified, _ = request.getfixturevalue(env)
+    monkeypatch.setattr(AwpBook._meta, "ordering", [F("bonus").asc(nulls_last=True), "-id"])
+    monkeypatch.setattr(AwpReview._meta, "ordering", ["-book", "id"])
+
+    def queries(alias):
+        reviews = AwpReview.objects.using(alias)
+        return (
+            reviews.values_list("id", flat=True),
+            reviews.reverse().values_list("id", flat=True),
+            reviews.order_by("-book", "id").values("id", "book_id"),
+            reviews.order_by("book", "id").reverse().values("id", "book_id")[:3],
+            reviews.order_by("book__bonus", "id").reverse().values_list("id", flat=True),
+        )
+
+    expected = [list(qs) for qs in queries(stock)]
+    assert expected[1] != expected[0][::-1]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, rows in zip(queries(unified), expected, strict=True):
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(qs) for qs in queries(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_default_field_direction_and_null_placement(pg_env, monkeypatch):
     stock, unified, _ = pg_env
     monkeypatch.setattr(AwpBook._meta, "ordering", [F("bonus").asc(nulls_last=True), "-id"])

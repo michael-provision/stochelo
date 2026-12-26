@@ -282,7 +282,7 @@ pub fn bind_outer_cols_in_filter(
 
 pub fn distinct_order_compatible_with_col(order_by: &[OrderTerm], selected_col: &ColRef) -> bool {
     order_by.iter().all(|term| match &term.target {
-        OrderTarget::Col(cref) => cref == selected_col,
+        OrderTarget::Col(cref) | OrderTarget::FixedCol(cref) => cref == selected_col,
         OrderTarget::Alias(_) | OrderTarget::Expr(_) | OrderTarget::Agg(_) => false,
     })
 }

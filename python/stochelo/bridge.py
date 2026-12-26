@@ -10342,7 +10342,6 @@ def _append_fk_ordering(
         target is None
         or not can_join_mti_target(target, fk.target_join_col)
         or target.has_unsupported_default_ordering
-        or target.order_by_expressions
     ):
         return False
     if not target.default_ordering:
@@ -10364,7 +10363,11 @@ def _append_fk_ordering(
     _chain_target_ordering(
         key, edge, target, descending, required_joins, ordering, path_is_left=path_is_left
     )
-    items.extend(("col", (jk, col), desc) for jk, col, desc in ordering)
+    for index, (jk, col, desc) in enumerate(ordering):
+        if index in target.order_by_expressions:
+            items.append(("fixed_col", (jk, col), desc, target.order_by_expressions[index]))
+        else:
+            items.append(("col", (jk, col), desc))
     return True
 
 
@@ -10748,6 +10751,8 @@ def build_native_order_by(
             return None, {}, "has_joins_or_relations", False
         items.append(("col", (spec.parent_join_key, spec.column), descending))
 
+    if required_joins and not has_non_col:
+        has_non_col = any(item[0] == "fixed_col" for item in items)
     return items, required_joins, None, has_non_col
 
 

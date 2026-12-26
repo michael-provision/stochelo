@@ -203,7 +203,7 @@ impl SubqueryPlan {
             let d = match &term.target {
                 OrderTarget::Expr(e) => e.subquery_depth(),
                 OrderTarget::Agg(a) => a.subquery_depth(),
-                OrderTarget::Col(_) | OrderTarget::Alias(_) => 0,
+                OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => 0,
             };
             depth = depth.max(d);
         }
@@ -229,7 +229,7 @@ impl SubqueryPlan {
             || self.order_by.iter().any(|t| match &t.target {
                 OrderTarget::Expr(e) => e.contains_json_object(),
                 OrderTarget::Agg(a) => a.contains_json_object(),
-                OrderTarget::Col(_) | OrderTarget::Alias(_) => false,
+                OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => false,
             })
     }
 }
@@ -650,7 +650,7 @@ fn order_terms_subquery_depth(terms: &[OrderTerm]) -> usize {
         .map(|t| match &t.target {
             OrderTarget::Expr(e) => e.subquery_depth(),
             OrderTarget::Agg(a) => a.subquery_depth(),
-            OrderTarget::Col(_) | OrderTarget::Alias(_) => 0,
+            OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => 0,
         })
         .max()
         .unwrap_or(0)
@@ -660,7 +660,7 @@ fn order_terms_contains_json_object(terms: &[OrderTerm]) -> bool {
     terms.iter().any(|t| match &t.target {
         OrderTarget::Expr(e) => e.contains_json_object(),
         OrderTarget::Agg(a) => a.contains_json_object(),
-        OrderTarget::Col(_) | OrderTarget::Alias(_) => false,
+        OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => false,
     })
 }
 
@@ -1263,6 +1263,7 @@ pub enum DistinctOnTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub enum OrderTarget {
     Col(ColRef),
+    FixedCol(ColRef),
     Expr(ScalarExpr),
     Alias(String),
     Agg(AggSpec),
@@ -1344,7 +1345,7 @@ pub fn rename_join_keys_in_subquery(
         match &mut term.target {
             OrderTarget::Expr(expr) => rename_join_keys_in_scalar(expr, remap, subq_depth),
             OrderTarget::Agg(agg) => rename_join_keys_in_agg(agg, remap, subq_depth),
-            OrderTarget::Col(_) | OrderTarget::Alias(_) => {}
+            OrderTarget::Col(_) | OrderTarget::FixedCol(_) | OrderTarget::Alias(_) => {}
         }
     }
 }
@@ -1568,7 +1569,7 @@ pub fn rename_join_keys_in_order_terms(
 ) {
     for term in terms {
         match &mut term.target {
-            OrderTarget::Col(cref) => rename_col_ref(cref, remap),
+            OrderTarget::Col(cref) | OrderTarget::FixedCol(cref) => rename_col_ref(cref, remap),
             OrderTarget::Expr(expr) => rename_join_keys_in_scalar(expr, remap, 0),
             OrderTarget::Agg(agg) => rename_join_keys_in_agg(agg, remap, 0),
             OrderTarget::Alias(_) => {}
