@@ -1433,6 +1433,42 @@ def test_pg_hstore_field(pg_env, mode):
 
 
 @pytest.mark.skipif(not PG_AVAILABLE, reason="PostgreSQL 18 is not reachable")
+@pytest.mark.parametrize(
+    "model, fields, condition",
+    [
+        (W16Array2DRow, {"int_grid": [[1, 2], [3, 4]]}, {"int_grid__0__0": 1}),
+        (W16Array2DRow, {"int_grid": [[1, 2], [3, 4]]}, {"int_grid__0_1": [[1, 2]]}),
+        (W16RangeRow, {"int_range": (1, 5)}, {"int_range__gte": (1, 3)}),
+        (W16RangeRow, {"int_range": (1, 5)}, {"int_range__isempty__in": [False]}),
+        (W16HStoreRow, {"data": {"env": "prod"}}, {"data__in": [{"env": "prod"}]}),
+    ],
+)
+def test_async_postgres_field_lookups_in_transaction(pg_env, model, fields, condition):
+    if model is W16HStoreRow and not pg_env["has_hstore"]:
+        pytest.skip("hstore is unavailable")
+    rows = model.objects.using(pg_env["stock"])
+    rows.all().delete()
+    match = rows.create(label="match", **fields)
+    rows.create(label="other")
+    assert rows.get(**condition).pk == match.pk
+    alias = pg_env["uni"]
+
+    async def update():
+        async with stochelo.aatomic(using=alias):
+            query = model.objects.using(alias)
+            selected = query.filter(**condition)
+            assert [row.pk async for row in selected] == [match.pk]
+            assert await selected.aupdate(label="updated") == 1
+            row, created = await query.aupdate_or_create(
+                **condition, defaults={"label": "found"}
+            )
+            assert not created and row.pk == match.pk
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(update())
+    assert list(rows.values_list("label", flat=True)) == ["found", "other"]
+
+
 @pytest.mark.parametrize("mode", ["patch", "direct_driver", "unified_wire"])
 def test_pg_2d_array_field(pg_env, mode):
     stock_alias = pg_env["stock"]

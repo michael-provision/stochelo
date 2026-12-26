@@ -190,6 +190,9 @@ from stochelo.schema import (
     ReverseRelSpec,
     _has_standard_model_methods,
     _is_standard_field_class,
+    _is_standard_pg_array_field,
+    _is_standard_pg_hstore_field,
+    _is_standard_pg_range_field,
     apply_fetch_mode_to_models,
     can_fast_direct_create,
     can_hydrate_model_natively,
@@ -6698,21 +6701,32 @@ def _is_custom_key_lookup(lookup: Any) -> bool:
     return field.unique and not _is_standard_field_class(field) and lookup.rhs_is_direct_value()
 
 
-def _is_json_column(expr: Any) -> bool:
-    while type(expr) in (KeyTransform, KeyTextTransform):
+def _is_pg_field_column(expr: Any) -> bool:
+    while type(expr) in (KeyTransform, KeyTextTransform) or (
+        isinstance(expr, models.Transform)
+        and type(expr).__module__.startswith("django.contrib.postgres.fields.")
+    ):
         expr = expr.lhs
-    return type(expr) is Col and type(expr.target) is models.JSONField
-
-
-def _is_json_lookup(lookup: Any) -> bool:
+    if type(expr) is not Col:
+        return False
+    field = expr.target
     return (
-        isinstance(lookup, Lookup)
-        and _is_json_column(lookup.lhs)
-        and (
-            lookup.rhs_is_direct_value()
-            or type(lookup.rhs) is Value
-            or _is_json_column(lookup.rhs)
-        )
+        type(field) is models.JSONField
+        or _is_standard_pg_array_field(field)
+        or _is_standard_pg_range_field(field)
+        or _is_standard_pg_hstore_field(field)
+    )
+
+
+def _is_pg_field_lookup(lookup: Any) -> bool:
+    if not isinstance(lookup, Lookup) or not _is_pg_field_column(lookup.lhs):
+        return False
+    rhs = lookup.rhs
+    return (
+        lookup.rhs_is_direct_value()
+        or type(rhs) in (Value, Col, Cast)
+        or (type(rhs) is models.Func and rhs.extra.get("function") == "ARRAY")
+        or _is_pg_field_column(rhs)
     )
 
 
@@ -6723,7 +6737,7 @@ def _has_compilable_filter(query: sql.Query) -> bool:
     ):
         return False
     return any(
-        _is_json_lookup(lookup)
+        _is_pg_field_lookup(lookup)
         or (reason == "has_unsupported_lookup" and _is_custom_key_lookup(lookup))
         for lookup in query.where.leaves()
     )
@@ -10312,7 +10326,7 @@ def _prepare_async_upsert_lookup(
             try:
                 query.add_q(models.Q(**kwargs))
                 if lookup_reason == "unsupported_filter_or_value" and any(
-                    _is_custom_key_lookup(lookup) or _is_json_lookup(lookup)
+                    _is_custom_key_lookup(lookup) or _is_pg_field_lookup(lookup)
                     for lookup in query.where.leaves()
                 ):
                     lookup_reason = "compiled_lookup"
