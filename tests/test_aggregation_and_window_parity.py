@@ -2455,6 +2455,38 @@ def test_ranked_related_prefetch_inside_transaction(pg_env, shape):
     assert snapshot(rows(stock)) == before
 
 
+@pytest.mark.parametrize("invalid", [False, True])
+def test_asave_field_iterator_on_expression_fallback(pg_env, invalid):
+    from django.db.models.functions import Floor
+
+    stock, unified, data = pg_env
+    original = data["publishers"][0]
+    publishers = AwpPublisher.objects.using(stock)
+
+    def verify(alias):
+        row = publishers.get(pk=original.pk)
+        row.name = "unselected"
+        row.base_offset = F("missing") if invalid else Floor(F("base_offset") * 1.25)
+        try:
+            save = row.asave(using=alias, update_fields=iter(["base_offset"]))
+            if invalid:
+                with pytest.raises(FieldError):
+                    asyncio.run(save)
+            else:
+                asyncio.run(save)
+            saved = publishers.get(pk=original.pk)
+            assert saved.name == original.name
+            assert saved.base_offset == (original.base_offset if invalid else 12)
+        finally:
+            publishers.filter(pk=original.pk).update(
+                name=original.name, base_offset=original.base_offset
+            )
+
+    verify(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        verify(unified)
+
+
 def test_locked_window_totals_in_async_transaction(pg_env):
     stock, unified, _ = pg_env
 
