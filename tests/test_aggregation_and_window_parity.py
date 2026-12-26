@@ -1755,6 +1755,56 @@ def test_combined_distinct_hidden_ordering(pg_env, operation):
         asyncio.run(verify())
 
 
+def test_grouped_windows_inside_transaction(pg_env):
+    stock, unified, _ = pg_env
+
+    def ranked(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .annotate(n=Count("reviews"))
+            .annotate(pos=Window(RowNumber(), order_by=[F("n").desc(), F("pk").asc()]))
+            .filter(pos__lte=3)
+            .order_by("pos")
+        )
+
+    def groups(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .values("publisher_id")
+            .annotate(n=Count("reviews"))
+            .annotate(pos=Window(RowNumber(), order_by=[F("n").desc(), F("publisher_id").asc()]))
+            .filter(pos__lte=2)
+            .order_by("pos")
+        )
+
+    def snapshot(rows):
+        return [(row.pk, row.publisher.name, row.n, row.pos) for row in rows]
+
+    expected = snapshot(ranked(stock).select_related("publisher"))
+    expected_groups = list(groups(stock))
+    assert len(expected) == 3
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            top = ranked(unified)
+            assert await top.acount() == len(expected)
+            assert await top.aexists()
+            assert await top.aaggregate(total=Sum("pos")) == {"total": 6}
+            assert snapshot(await stochelo.alist(top.select_related("publisher"))) == expected
+            batch = top.prefetch_related("publisher").aiterator(chunk_size=2)
+            assert snapshot([row async for row in batch]) == expected
+            assert await stochelo.alist(groups(unified)) == expected_groups
+            with pytest.raises(RuntimeError, match="roll back"):
+                async with stochelo.aatomic(using=unified):
+                    await AwpReview.objects.using(unified).acreate(book_id=expected[0][0], score=7)
+                    assert (await ranked(unified).afirst()).n == expected[0][2] + 1
+                    raise RuntimeError("roll back")
+            assert (await ranked(unified).afirst()).n == expected[0][2]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_grouped_projection_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
