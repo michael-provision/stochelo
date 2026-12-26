@@ -571,6 +571,57 @@ def test_pg_async_capture_queries_debug_true_and_assert_num_queries(pg_seeded, b
 
 
 
+
+
+@pytest.mark.parametrize("backend", ["std", "uni"])
+@pytest.mark.parametrize("mode", ["sync", "async", "async_tx"])
+@pytest.mark.parametrize("adapter", ["load", "dump"])
+@pytest.mark.parametrize("warm", [False, True])
+def test_pg_reads_inherit_template_adapters(pg_seeded, monkeypatch, backend, mode, adapter, warm):
+    from django.db.backends.postgresql import psycopg_any as pg
+    import psycopg
+
+    class Label(psycopg.adapt.Loader):
+        def load(self, value):
+            return "label:" + bytes(value).decode()
+
+    class Redirect(psycopg.adapt.Dumper):
+        def dump(self, value):
+            return b"grp-1" if value == "grp-2" else value.encode()
+
+    alias = pg_seeded[backend]
+    conn = connections[alias]
+    conn.close()
+    defaults = psycopg.adapt.AdaptersMap(pg.adapters)
+
+    async def read():
+        if mode == "async_tx":
+            async with stochelo.aatomic(using=alias):
+                return await query.aget(code="grp-2")
+        return await query.aget(code="grp-2")
+
+    monkeypatch.setattr(pg, "adapters", defaults)
+    pg.get_adapters_template.cache_clear()
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            query = AsyncObsGroup.objects.using(alias)
+            if warm:
+                assert query.get(code="grp-2").code == "grp-2"
+                conn.close()
+                defaults = pg.get_adapters_template(settings.USE_TZ, conn.timezone)
+            if adapter == "load":
+                defaults.register_loader("varchar", Label)
+                expected = "label:grp-2"
+            else:
+                defaults.register_dumper(str, Redirect)
+                expected = "grp-1"
+            for _ in range(2):
+                row = query.get(code="grp-2") if mode == "sync" else async_to_sync(read)()
+                assert row.code == expected
+    finally:
+        conn.close()
+        pg.get_adapters_template.cache_clear()
+        stochelo.close_direct_connections()
 @pytest.mark.parametrize("path", ["sync", "async", "async_tx"])
 @pytest.mark.parametrize("warm", [False, True])
 def test_direct_save_observes_psycopg_dumper(pg_seeded, path, warm):

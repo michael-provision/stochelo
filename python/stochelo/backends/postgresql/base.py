@@ -69,7 +69,7 @@ from stochelo._native import (
 )
 from stochelo.apps import get_pg_max_prepared_statements
 from stochelo.backends._signals import send_parent_connection_created
-from stochelo.schema import has_pg_factory_options
+from stochelo.schema import has_pg_factory_options, pg_template_overrides
 from stochelo.sync_pool import (
     SyncPgPool,
     close_sync_pools,
@@ -1853,6 +1853,11 @@ class _RustPgDbapiConnection:
         self._info = _RustPgConnectionInfo(session, self)
         self._initial_adapters = psycopg.adapters if adapters is None else adapters
         self.adapters = _PgAdapters(self._initial_adapters)
+        dumpers, loaders = pg_template_overrides(self._initial_adapters)
+        if dumpers or loaders:
+            self.adapters.custom_dumpers = dumpers
+            self.adapters.custom_loaders = loaders
+            self.adapters.requires_cursor = True
         if self.adapters.get_dumper(list, PyFormat.AUTO) is ListDumper:
             self.adapters.register_dumper(list, _DatetimeListDumper)
         self.adapt_context = _PsycopgAdaptContext(self.adapters)
