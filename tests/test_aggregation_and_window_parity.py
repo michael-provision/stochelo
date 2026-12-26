@@ -2452,6 +2452,35 @@ def test_reverse_default_ordering(request, env, path, monkeypatch):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_sliced_window_exists_ignores_related_ordering(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        ranked = (
+            AwpBook.objects.using(alias)
+            .annotate(pos=Window(RowNumber(), order_by=F("id").asc()))
+            .filter(pos__gte=2)
+        )
+        return (
+            ranked.order_by("publisher__name")[3:],
+            ranked.order_by("-reviews__score")[4:],
+            ranked.values("active").order_by(F("reviews__score") + 1)[1:3],
+        )
+
+    expected = [qs.exists() for qs in queries(stock)]
+    assert expected == [True, False, True]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert [await qs.aexists() for qs in queries(unified)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [qs.exists() for qs in queries(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_sliced_exists_discards_ordering(request, env):
     stock, unified, _ = request.getfixturevalue(env)
 
