@@ -1216,7 +1216,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
         if params is not None:
             convert = type(params) not in (list, tuple) or len(params) != _positional_count(sql_str)
             if client_binding:
-                if convert or (params and _needs_client_side_params(sql_str, params)):
+                if convert or "$" in sql_str or (params and _needs_client_side_params(sql_str, params)):
                     sql_str = self.connection.compose_client_sql(sql_str, params)
                     exec_params = None
                 elif params:

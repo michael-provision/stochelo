@@ -435,6 +435,51 @@ def test_pg_prepared_literals_respect_transaction_scope(pg_pair, server_binding,
     assert read(unified) == expected
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+@pytest.mark.parametrize("server_binding", [True, False])
+@pytest.mark.parametrize(
+    ("statement", "params"),
+    [
+        ("INSERT INTO binding_history VALUES ($1)", None),
+        ("SELECT $1::text", ()),
+        ("SELECT %s::int, $2::int", (3,)),
+        ("SELECT %(value)s::int, $2::int", {"value": 3}),
+    ],
+)
+def test_pg_rollback_releases_transaction_after_unbound_parameter(
+    pg_pair, threshold, server_binding, statement, params
+):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                prepare_threshold=threshold, server_side_binding=server_binding
+            )
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE binding_history (v int)")
+                pid = conn.connection.info.backend_pid
+                conn.set_autocommit(False)
+                cur.execute("INSERT INTO binding_history VALUES (1)")
+                with pytest.raises(DatabaseError) as exc:
+                    cur.execute(statement, params)
+                conn.rollback()
+                with connections[stock].cursor() as observer:
+                    observer.execute(
+                        "SELECT xact_start IS NULL FROM pg_stat_activity WHERE pid = %s", [pid]
+                    )
+                    released = observer.fetchone()
+                cur.execute("INSERT INTO binding_history VALUES (2)")
+                conn.commit()
+                cur.execute("SELECT v FROM binding_history ORDER BY v")
+                return exc.value.__cause__.sqlstate, released, cur.fetchall()
+
+    expected = read(stock)
+    assert expected[0] in ("42P02", "08P01")
+    assert expected[1:] == ((True,), [(2,)])
+    assert read(unified) == expected
+
+
 @pytest.mark.parametrize("bound", [False, True])
 def test_pg_text_results_execute_the_prepared_statement_once(pg_pair, bound):
     stock, unified, _ = pg_pair
