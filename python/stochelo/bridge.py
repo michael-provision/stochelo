@@ -107,7 +107,6 @@ from stochelo._native import (
 from stochelo.combinators import (
     _can_use_combined_in_ordering,
     build_antijoin_exists_filter,
-    resolve_m2m_hop_edges,
 )
 from stochelo.coverage_ext import (
     _TUPLE_CMP_LOOKUP_MAP,
@@ -163,6 +162,7 @@ from stochelo.schema import (
     get_rust_schema_meta,
     is_json_null,
     resolve_const_db_default,
+    resolve_m2m_hop_edges,
     resolve_mti_join_key,
     reverse_join_edge,
 )
