@@ -2107,6 +2107,56 @@ def test_projected_get_or_create_inside_transaction(pg_env):
     assert not publishers(stock).filter(name="Pending").exists()
 
 
+def test_projected_update_or_create_inside_transaction(pg_env):
+    stock, unified, _ = pg_env
+
+    def rows(alias):
+        return (
+            AwpPublisher.objects.using(alias)
+            .annotate(offset_before=F("base_offset"))
+            .prefetch_related("books")
+        )
+
+    def snapshot(result):
+        obj, created = result
+        return created, obj.offset_before, obj.base_offset, sorted(book.pages for book in obj.books.all())
+
+    with transaction.atomic(using=stock):
+        expected = snapshot(rows(stock).update_or_create(name="North Press", defaults={"base_offset": 17}))
+        transaction.set_rollback(True, using=stock)
+
+    calls = []
+
+    def offset():
+        calls.append(True)
+        return 17
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                qs = rows(unified)
+                defaults = {"base_offset": offset}
+                assert snapshot(await qs.aupdate_or_create(name="North Press", defaults=defaults)) == expected
+                assert await qs.filter(base_offset=17).aexists()
+                obj, created = await qs.aupdate_or_create(
+                    name="New", defaults=defaults, create_defaults={"base_offset": 23}
+                )
+                assert created and obj.base_offset == 23
+                with pytest.raises(AwpPublisher.MultipleObjectsReturned):
+                    await qs.aupdate_or_create(offset_before__gte=17, defaults=defaults)
+                with pytest.raises(NotSupportedError) as error:
+                    await qs.distinct().aupdate_or_create(name="New", defaults=defaults)
+                assert error.value.__cause__.sqlstate == "0A000"
+                assert calls == [True]
+                assert (await qs.aget(pk=obj.pk)).base_offset == 23
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert rows(stock).get(name="North Press").base_offset == 10
+    assert not rows(stock).filter(name="New").exists()
+
+
 def test_annotated_delete_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 

@@ -10195,29 +10195,22 @@ async def patched_aupdate_or_create_impl(
         or has_non_shadow_query(self)
         or getattr(self, "_native_combinator_plan", None) is not None
         or getattr(self, "_deferred_filter", None) is not None
-        or plan.has_group_by()
-        or plan.is_sliced()
-        or plan.is_distinct()
-        or plan.has_distinct_on()
-        or getattr(self, "_native_annotations", None)
         or getattr(self, "_native_filtered_relations", None)
         or getattr(self, "_native_has_outer_ref", False)
-        or getattr(self, "_native_select_related", ())
-        or getattr(self, "_prefetch_related_lookups", ())
-        or (
-            getattr(self, "_native_for_update", None) is not None
-            and _get_active_async_tx(self.db) is None
+        or self._iterable_class not in (
+            ModelIterable, ValuesIterable, ValuesListIterable,
+            FlatValuesListIterable, NamedValuesListIterable,
         )
-        or self._iterable_class is not ModelIterable
-        or self._fields is not None
     ):
         return await _fb("unsupported_upsert_plan")
 
-    ok_def, is_deferred_active, selected_specs = _resolve_upsert_deferred_specs(
-        schema, getattr(self, "_native_deferred", None)
-    )
-    if not ok_def:
-        return await _fb("deferred_fields")
+    compiled = _needs_compiled_upsert(self, plan)
+    if compiled and type(self) is not QuerySet:
+        return await _fb("unsupported_upsert_plan")
+    if compiled or getattr(self, "_native_for_update", None) is not None:
+        self._for_write = True
+        if _get_active_async_tx(self.db) is None:
+            return await _fb("unsupported_upsert_plan")
 
     ok_create, create_reason = can_native_create(schema)
     if not ok_create:
@@ -10258,51 +10251,69 @@ async def patched_aupdate_or_create_impl(
             return await _fb("unsupported_write_option")
         if has_update_callables:
             return await _fb("callable_defaults")
-    preserved = () if full_save else tuple(
-        s for s in write_meta.extra_uoc_specs
-        if not s.auto_now and s.name not in update_defaults and s.attname not in update_defaults
-    )
-    blocked_field = None
-    if is_deferred_active and preserved:
-        selected = {s.attname for s in selected_specs}
-        missing = [s.attname for s in preserved if s.attname not in selected]
-        if missing:
-            if HAS_FETCH_MODES and self._fetch_mode is models.FETCH_RAISE:
-                blocked_field = missing[0]
-            else:
-                selected.update(missing)
-                selected_specs = tuple(s for s in schema.concrete_fields if s.attname in selected)
-    conn = target.conn
+    query = None
+    if compiled:
+        if not target.in_transaction:
+            return await _fb("unsupported_upsert_plan")
+        query = _upsert_lookup_query(self, kwargs)
+        query.select_for_update = True
+        query.select_for_update_nowait = False
+        query.select_for_update_skip_locked = False
+        query.select_for_update_of = ()
+        query.select_for_no_key_update = False
+        lookup_is_empty = False
+    else:
+        ok_def, is_deferred_active, selected_specs = _resolve_upsert_deferred_specs(
+            schema, getattr(self, "_native_deferred", None)
+        )
+        if not ok_def:
+            return await _fb("deferred_fields")
 
-    (
-        ok_sel,
-        lookup_is_empty,
-        sql_sel_fu,
-        sel_params,
-        attnames,
-        coercions_b,
-        use_inline,
-        sel_converters,
-        sel_reason,
-    ) = _prepare_async_upsert_lookup(
-        self,
-        plan,
-        schema,
-        kwargs,
-        target,
-        db_alias,
-        is_deferred_active=is_deferred_active,
-        selected_specs=selected_specs,
-        for_update=True,
-    )
-    if not ok_sel:
-        return await _fb(sel_reason or "unsupported_filter_or_value")
+        preserved = () if full_save else tuple(
+            s for s in write_meta.extra_uoc_specs
+            if not s.auto_now and s.name not in update_defaults and s.attname not in update_defaults
+        )
+        blocked_field = None
+        if is_deferred_active and preserved:
+            selected = {s.attname for s in selected_specs}
+            missing = [s.attname for s in preserved if s.attname not in selected]
+            if missing:
+                if HAS_FETCH_MODES and self._fetch_mode is models.FETCH_RAISE:
+                    blocked_field = missing[0]
+                else:
+                    selected.update(missing)
+                    selected_specs = tuple(s for s in schema.concrete_fields if s.attname in selected)
+        conn = target.conn
 
-    pk_col_idx = (
-        tuple(attnames.index(s.attname) for s in schema.pk_specs)
-        if schema.is_composite_pk
-        else attnames.index(schema.pk_spec.attname)
-    )
+        (
+            ok_sel,
+            lookup_is_empty,
+            sql_sel_fu,
+            sel_params,
+            attnames,
+            coercions_b,
+            use_inline,
+            sel_converters,
+            sel_reason,
+        ) = _prepare_async_upsert_lookup(
+            self,
+            plan,
+            schema,
+            kwargs,
+            target,
+            db_alias,
+            is_deferred_active=is_deferred_active,
+            selected_specs=selected_specs,
+            for_update=True,
+        )
+        if not ok_sel:
+            return await _fb(sel_reason or "unsupported_filter_or_value")
+
+        pk_col_idx = (
+            tuple(attnames.index(s.attname) for s in schema.pk_specs)
+            if schema.is_composite_pk
+            else attnames.index(schema.pk_spec.attname)
+        )
 
     def _locked_object(rows: list[Any]) -> Any:
         if sel_converters:
@@ -10313,6 +10324,25 @@ async def patched_aupdate_or_create_impl(
         return rows[0]
 
     async def _run_locked_update() -> Any | None:
+        if query is not None:
+            rows = await _fetch_compiled_upsert_rows(self, target, query)
+            if len(rows) > 1:
+                _raise_multiple_objects(cls, len(rows))
+            if not rows:
+                return None
+            obj = rows[0]
+            for name, value in resolve_callables(update_defaults):
+                setattr(obj, name, value)
+            fields = None
+            if not full_save:
+                fields = set(update_defaults)
+                for spec in write_meta.extra_uoc_specs:
+                    fields.update((spec.name, spec.attname))
+            await patched_model_asave_impl(
+                obj, None, using=db_alias, update_fields=fields, save_target=target
+            )
+            return obj
+
         probe_rows = None
         prepared = None
         if not full_save and not has_update_callables and blocked_field is None:
