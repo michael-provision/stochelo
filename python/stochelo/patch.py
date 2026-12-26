@@ -132,6 +132,7 @@ from stochelo.bridge import (
     materialize_annotate_args_kwargs,
     materialize_filter_args_kwargs,
     snapshot_filter_payload,
+    snapshot_query_args,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
     prepare_internal_update_assignments,
@@ -2982,7 +2983,7 @@ def _apply_native_annotate(
             )
             if fr_reason is not None or fr_meta is None:
                 if fr_reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
-                    next_ops = _push_op(self._native_ops, orig_name, (args, kwargs))
+                    next_ops = _push_op(self._native_ops, orig_name, snapshot_query_args(args, kwargs))
                     clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
                     clone._native_has_outer_ref = True
                     clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
@@ -3043,7 +3044,7 @@ def _apply_native_annotate(
             )
             if reason is not None or agg_meta is None:
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
-                    next_ops = _push_op(self._native_ops, orig_name, (args, kwargs))
+                    next_ops = _push_op(self._native_ops, orig_name, snapshot_query_args(args, kwargs))
                     clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
                     clone._native_has_outer_ref = True
                     clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
@@ -3074,7 +3075,7 @@ def _apply_native_annotate(
                 or scalar_meta.needs_output_field
             ):
                 if reason == "has_outer_ref" or _has_deferred_outer_annotations(self):
-                    next_ops = _push_op(self._native_ops, orig_name, (args, kwargs))
+                    next_ops = _push_op(self._native_ops, orig_name, snapshot_query_args(args, kwargs))
                     clone = _clone_native_queryset(self, plan.clone_plan(), next_ops)
                     clone._native_has_outer_ref = True
                     clone._native_state_mask |= _MASK_OUTER_REF | _MASK_OUTER_REF_DEFERRED
@@ -3281,7 +3282,7 @@ def _apply_native_annotate(
         next_plan = next_plan.with_select_items(_to_rust_select_items(tuple(model_items)))
         next_group_by = tuple(model_group_terms)
 
-    next_ops = _push_op(self._native_ops, orig_name, (args, kwargs))
+    next_ops = _push_op(self._native_ops, orig_name, snapshot_query_args(args, kwargs))
     clone = _clone_native_queryset(self, next_plan, next_ops)
     next_mask = clone._native_state_mask
     if merged_joins:
