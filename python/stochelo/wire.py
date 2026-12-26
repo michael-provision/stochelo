@@ -2711,7 +2711,7 @@ def _map_expr_coercion(
     if coerce_kind == "float":
         return COERCE_FLOAT
     if coerce_kind == "str":
-        return COERCE_STR
+        return COERCE_NONE
     if coerce_kind == "decimal" or (coerce_kind is None and value_kind == "decimal"):
         return COERCE_DECIMAL
     if coerce_kind == "date" or (coerce_kind is None and value_kind == "date"):
@@ -2761,7 +2761,7 @@ def _map_agg_coercion(
     if coerce_kind in ("sum_int", "int"):
         return COERCE_INT
     if coerce_kind == "str":
-        return COERCE_STR
+        return COERCE_NONE
     if coerce_kind == "bool":
         return COERCE_BOOL
     if coerce_kind == "bool_cast":
