@@ -4002,6 +4002,8 @@ def _aggregate_subquery_plan(
     schema = qs._native_schema
     if schema.is_mti:
         return None
+    if qs._fields is None and plan.has_group_by() and not schema.model._meta.concrete_model._meta.managed:
+        return None
     if schema.is_composite_pk and (plan.has_group_by() or plan.has_qualify()):
         return None
     aliases = {meta.alias for meta in aggregates}
