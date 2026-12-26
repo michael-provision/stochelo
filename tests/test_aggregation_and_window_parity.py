@@ -2381,6 +2381,47 @@ def test_grouped_subquery_hidden_ordering(request, env):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("chained", [False, True])
+def test_reverse_default_ordering(request, env, chained, monkeypatch):
+    stock, unified, _ = request.getfixturevalue(env)
+    if chained:
+        monkeypatch.setattr(AwpPublisher._meta, "ordering", ["books__title", "pk"])
+    ordering = ["publisher", "id"] if chained else ["reviews__score", "id"]
+    monkeypatch.setattr(AwpBook._meta, "ordering", ordering)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        return (
+            books.values_list("publisher_id").annotate(n=Count("pk")),
+            books.values_list("id", flat=True),
+            books[5:],
+        )
+
+    def results(alias):
+        grouped, ids, tail = queries(alias)
+        return sorted(grouped), ids.count(), list(ids), tail.exists()
+
+    expected = results(stock)
+    assert [n for _, n in expected[0]] == ([9, 4] if chained else [4, 2])
+    assert expected[1] == 5
+    assert len(expected[2]) > expected[1]
+    assert expected[3] is False
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            grouped, ids, tail = queries(unified)
+            assert sorted(await stochelo.alist(grouped)) == expected[0]
+            assert await ids.acount() == expected[1]
+            assert await stochelo.alist(ids) == expected[2]
+            assert await tail.aexists() is False
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert results(unified) == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_sliced_exists_discards_ordering(request, env):
     stock, unified, _ = request.getfixturevalue(env)
 

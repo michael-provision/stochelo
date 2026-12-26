@@ -164,6 +164,7 @@ from stochelo.schema import (
     is_json_null,
     resolve_const_db_default,
     resolve_mti_join_key,
+    reverse_join_edge,
 )
 from stochelo.windows import (
     _merge_win_flags,
@@ -1788,21 +1789,7 @@ def resolve_join_path(
                 return None, None, None, False, "model_inheritance_or_proxy"
             rel_hop_schemas.append(cur_schema)
             next_key = seg if cur_key is None else f"{cur_key}__{seg}"
-            edge_parent_key = resolve_mti_join_key(cur_key, rev.source_join_key)
-            edges.append(
-                JoinEdge(
-                    join_key=next_key,
-                    parent_join_key=edge_parent_key,
-                    left_col=rev.source_col,
-                    target_schema=target_schema,
-                    right_col=rev.target_fk_col,
-                    nullable=True,
-                    is_multi_valued=(not rev.is_one_to_one),
-                    cache_name=rev.cache_name,
-                    reverse_cache_name=(rev.target_fk_name if rev.is_one_to_one else None),
-                    is_parent_link_reverse=rev.is_parent_link,
-                )
-            )
+            edges.append(reverse_join_edge(rev, next_key, cur_key, target_schema))
             if target_schema.is_mti:
                 edges.extend(
                     build_mti_target_parent_edges(
@@ -2709,7 +2696,10 @@ def attach_default_ordering_joins(
     order_joins: dict[str, JoinEdge] | None = None,
 ) -> tuple[NativeQueryPlan, dict[str, JoinEdge]]:
     if not order_explicit:
-        if not schema.default_ordering_edges or (plan.has_group_by() and not plan.is_distinct()):
+        if not schema.default_ordering_edges or (
+            plan.has_group_by() and not plan.is_distinct()
+            and not any(edge.is_multi_valued for edge in schema.default_ordering_edges)
+        ):
             return plan, existing_joins
         if not plan.has_projected_default_ordering():
             order_joins = {edge.join_key: edge for edge in schema.default_ordering_edges}
