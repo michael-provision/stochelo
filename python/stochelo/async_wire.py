@@ -6250,10 +6250,17 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         and type(query) is sql.Query
         and not query.extra
         and not query.select_for_update
-        and not query.distinct_fields
     ):
         return False
     reason = getattr(query, "_stochelo_fallback_reason", None)
+    joined = (
+        reason in ("has_joins_or_relations", "model_inheritance_or_proxy")
+        and not query.combinator
+        and not qs.model._meta.parents
+        and not qs.model._meta.proxy
+    )
+    if query.distinct_fields and not joined:
+        return False
     grouped_window = (
         reason == "has_annotations_or_expressions"
         and not query.combinator
@@ -6261,7 +6268,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         and any(expr.contains_over_clause for expr in query.annotations.values())
     )
     if qs._iterable_class is ModelIterable:
-        if not grouped_window:
+        if not grouped_window and not joined:
             return False
         schema = get_native_schema(qs.model)
         return schema is not None and can_hydrate_model_natively(schema)
@@ -6271,7 +6278,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         return False
     if query.combinator:
         return reason == "combined_projection"
-    if grouped_window:
+    if grouped_window or joined:
         return True
     if reason == "has_annotations_or_expressions":
         return any(
@@ -7983,6 +7990,8 @@ async def patched_aaggregate_impl(
         if target is not None:
             from stochelo.patch import _async_aggregate_expressions, _compiled_async_aggregate
 
+            if self._query.distinct_fields:
+                raise NotImplementedError("aggregate() + distinct(fields) not implemented.")
             expressions = _async_aggregate_expressions(self, args, kwargs)
             if not expressions:
                 return {}

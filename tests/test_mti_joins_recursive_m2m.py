@@ -997,6 +997,42 @@ def test_refresh_keeps_generator_fields_on_fallback(pg_aliases, model, use_async
     assert obj.name == "stored"
 
 
+def test_async_reads_through_inherited_join(pg_aliases):
+    stock, unified = pg_aliases
+    _seed_mti_graph(stock)
+
+    def rows(alias):
+        return W14Booking.objects.using(alias).filter(diamond__city="Leiden")
+
+    def projected(alias):
+        return rows(alias).values_list("code", "diamond__city", "diamond__alt_code")
+
+    expected = list(projected(stock))
+    summary = rows(stock).aggregate(total=Count("pk"))
+    assert len(expected) == 1
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            selected = rows(unified)
+            assert await selected.acount() == len(expected)
+            assert await selected.aexists()
+            assert await selected.aaggregate(total=Count("pk")) == summary
+            with pytest.raises(NotImplementedError, match="distinct"):
+                await selected.distinct("code").aaggregate(total=Count("pk"))
+            booking = await selected.select_related("diamond").aget()
+            assert (booking.code, booking.diamond.city, booking.diamond.alt_code) == expected[0]
+            with pytest.raises(RuntimeError, match="roll back"):
+                async with stochelo.aatomic(using=unified):
+                    await W14Booking.objects.using(unified).filter(pk=booking.pk).aupdate(code="temp")
+                    stream = projected(unified).aiterator(chunk_size=1)
+                    assert [row async for row in stream] == [("temp", *expected[0][1:])]
+                    raise RuntimeError("roll back")
+            assert await stochelo.alist(projected(unified)) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_mti_target_joins_sqlite(sqlite_aliases):
     stock_alias, uni_alias = sqlite_aliases
     _run_mti_target_joins_suite(stock_alias, stock_alias)
