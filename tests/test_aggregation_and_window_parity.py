@@ -2380,6 +2380,33 @@ def test_prefetch_alias_order(request, env):
                 list(rows(unified, True).only("score").fetch_mode(models.FETCH_RAISE))
 
 
+def test_locked_window_rejects_autocommit(pg_env):
+    stock, unified, _ = pg_env
+
+    def locked(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .annotate(pos=Window(RowNumber(), order_by="pk"))
+            .filter(pos__lte=3)
+            .select_for_update()
+        )
+
+    with pytest.raises(transaction.TransactionManagementError) as expected:
+        locked(stock).get(pages=200)
+
+    async def verify():
+        with pytest.raises(transaction.TransactionManagementError) as got:
+            await locked(unified).aget(pages=200)
+        assert got.value.args == expected.value.args
+        with pytest.raises(transaction.TransactionManagementError) as streamed:
+            _ = [row async for row in locked(unified).aiterator(chunk_size=1)]
+        assert streamed.value.args == expected.value.args
+        assert await AwpBook.objects.using(unified).filter(pages=200).aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_sliced_group_iterator_on_parent_session(pg_env):
     from asgiref.sync import async_to_sync
 
