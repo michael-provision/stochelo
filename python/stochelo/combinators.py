@@ -1419,10 +1419,7 @@ def execute_combinator_get(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str
     clone = qs._chain()
     if not comb_plan.is_sliced():
         clone = clone.order_by()
-        clone = clone[:MAX_GET_RESULTS]
-        limit: int | None = MAX_GET_RESULTS
-    else:
-        limit = None
+    clone = clone[:MAX_GET_RESULTS]
 
     num = len(clone)
     if num == 1:
@@ -1431,7 +1428,7 @@ def execute_combinator_get(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str
         raise qs.model.DoesNotExist(
             f"{qs.model._meta.object_name} matching query does not exist."
         )
-    returned_desc = num if not limit or num < limit else f"more than {limit - 1}"
+    returned_desc = num if num < MAX_GET_RESULTS else f"more than {MAX_GET_RESULTS - 1}"
     raise qs.model.MultipleObjectsReturned(
         f"get() returned more than one {qs.model._meta.object_name} -- "
         f"it returned {returned_desc}!"

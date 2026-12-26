@@ -3228,6 +3228,49 @@ def test_aatomic_decorator_forms(pg_aliases):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("method", ["get", "aget"])
+@pytest.mark.parametrize("combined", [False, True])
+def test_sliced_get_limits_locked_rows(pg_aliases, method, combined):
+    from django.db.models.query import MAX_GET_RESULTS
+
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+    size = MAX_GET_RESULTS + 5
+    accounts.bulk_create([
+        AsyncTxAccount(code=str(i), balance=i, created_at=_base_dt()) for i in range(size)
+    ])
+    if combined:
+        rows = accounts.filter(balance__lt=2).union(accounts.filter(balance__gte=2))
+    else:
+        rows = accounts.select_for_update()
+    rows = rows.order_by("balance")[1:]
+
+    def verify(error):
+        if not combined:
+            with _open_psycopg_conn() as observer:
+                unlocked = observer.execute(
+                    "SELECT balance FROM stochelo_async_tx_account ORDER BY balance FOR UPDATE SKIP LOCKED"
+                )
+                assert [row[0] for row in unlocked] == list(range(MAX_GET_RESULTS + 1, size))
+        assert f"more than {MAX_GET_RESULTS - 1}" in str(error)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(AsyncTxAccount.MultipleObjectsReturned) as exc:
+                await rows.aget()
+            verify(exc.value)
+            assert (await rows[:1].aget()).balance == 1
+
+    if method == "aget":
+        asyncio.run(read())
+    else:
+        with transaction.atomic(using=alias):
+            with pytest.raises(AsyncTxAccount.MultipleObjectsReturned) as exc:
+                rows.get()
+            verify(exc.value)
+            assert rows[:1].get().balance == 1
+
+
 @pytest.mark.parametrize("sync_parent", [False, True])
 @pytest.mark.parametrize("buffered", [False, True])
 def test_aiterator_locks_only_fetched_batches(pg_aliases, sync_parent, buffered, monkeypatch):
