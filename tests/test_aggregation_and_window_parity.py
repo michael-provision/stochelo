@@ -1420,6 +1420,55 @@ def test_one_shot_related_upsert(request, env, update):
     assert list(rows(stock)) == before
 
 
+def _publishers_by_pages(alias, key="original"):
+    publishers = AwpPublisher.objects.using(alias).annotate(original=F("books__pages"))
+    return publishers.order_by(key, "pk").filter(books__pages__in=[350, 600])
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_filter_preserves_order_by_related_annotation(request, env):
+    stock, native, _ = request.getfixturevalue(env)
+
+    def pages(alias):
+        return list(_publishers_by_pages(alias).values_list("original", flat=True))
+
+    assert pages(stock) == [200, 350, 400, 450, 600]
+    assert _publishers_by_pages(stock, "books__pages").first().name == "South House"
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert _publishers_by_pages(native, "books__pages").first().name == "South House"
+        assert _publishers_by_pages(native).first().name == "North Press"
+        assert pages(native) == [200, 350, 400, 450, 600]
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_correlated_subquery_preserves_related_annotation_order(request, env):
+    stock, native, _ = request.getfixturevalue(env)
+
+    def selected(alias):
+        first = _publishers_by_pages(alias).filter(base_offset__lte=OuterRef("base_offset"))
+        return AwpPublisher.objects.using(alias).filter(pk__in=first.values("pk")[:1])
+
+    assert selected(stock).get().name == "North Press"
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert selected(native).get().name == "North Press"
+
+
+def test_update_preserves_related_annotation_order(pg_env):
+    stock, native, _ = pg_env
+    assert _publishers_by_pages(stock).first().name == "North Press"
+
+    async def update():
+        async with stochelo.aatomic(using=native):
+            first = _publishers_by_pages(native).values("pk")[:1]
+            publishers = AwpPublisher.objects.using(native)
+            assert await publishers.filter(pk__in=first).aupdate(base_offset=99) == 1
+            assert (await publishers.aget(base_offset=99)).name == "North Press"
+            raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(RuntimeError, match="roll back"):
+        asyncio.run(update())
+
+
 def test_aggregation_and_window_parity_sqlite(sqlite_env):
     stock_alias, uni_alias, _ = sqlite_env
     for native_alias in (stock_alias, uni_alias):

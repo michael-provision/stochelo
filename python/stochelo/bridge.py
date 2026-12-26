@@ -3076,6 +3076,7 @@ def _replay_inner_ops_with_outer(
                         ann_changed,
                     ) = retire_res
                     if did_split and ann_changed:
+                        refresh_order = order_explicit
                         wf, hf, req_joins, reason, is_empty = build_native_filter(
                             inner_schema,
                             f_args,
