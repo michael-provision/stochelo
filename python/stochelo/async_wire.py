@@ -141,6 +141,7 @@ from stochelo.combinators import (
     _has_combinator_order_error,
     _native_first_last_preserves_ordering,
     _needs_django_combined_count,
+    _needs_django_combined_projection,
     _pack_projection_rows,
     _raise_combinator_compile_error,
     _selected_model_ann_items,
@@ -6237,6 +6238,35 @@ async def _prefetch_first_async_batch(
     return True
 
 
+async def _execute_combined_projection(
+    qs: QuerySet, target: _AsyncExecTarget
+) -> tuple[bool, list[Any] | None]:
+    compiler = build_combinator_django_query(qs).get_compiler(connection=target.conn)
+    try:
+        statement, params = compiler.as_sql()
+    except EmptyResultSet:
+        record_native_execution(empty_short_circuit=True)
+        _ASYNC_WIRE_TELEMETRY.record_execution()
+        record_external_wire_execution()
+        return True, []
+
+    result = await _target_exec_values_list(
+        target, statement, tuple(params), bytes([_PG_CURSOR_COLUMN]) * compiler.col_count, flat=False
+    )
+    if result is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
+        return False, None
+    _record_target_wire_execution(target)
+    rows = compiler.results_iter(results=(result,), tuple_expected=True)
+    names = qs._native_select_keys
+    if qs._iterable_class is ValuesIterable:
+        return True, [{name: row[i] for i, name in enumerate(names)} for row in rows]
+    if qs._iterable_class is NamedValuesListIterable:
+        row_type = create_namedtuple_class(*names)
+        return True, [tuple.__new__(row_type, row) for row in rows]
+    return True, list(rows)
+
+
 async def _try_async_wire_combinator_select(
     qs: QuerySet,
     comb_plan: Any,
@@ -6292,6 +6322,9 @@ async def _try_async_wire_combinator_select(
     if not await _supports_async_combinator(comb_plan, target):
         _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
         return False, None
+
+    if _needs_django_combined_projection(qs):
+        return await _execute_combined_projection(qs, target)
 
     is_empty, sql_str, resolved_params = _compile_async_combined_read(
         qs, comb_plan, conn, extend_ordering=extend_ordering, count=False

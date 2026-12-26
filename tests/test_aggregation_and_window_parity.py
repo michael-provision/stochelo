@@ -958,6 +958,44 @@ def test_async_empty_aggregate_filter_in_subquery(pg_env, shape):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_combined_implicit_projection(request, env, operation):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def combined(alias, related):
+        books = AwpBook.objects.using(alias).order_by()
+        branch = books.select_related("publisher") if related else books.only("title")
+        return getattr(branch, operation)(branch.filter(pages__gte=350)).order_by("pk")
+
+    def projections(alias):
+        rows = combined(alias, True)
+        return rows.values(), rows.values_list(), rows[:2].values_list(named=True)
+
+    expected = [list(rows) for rows in projections(stock)]
+    assert len(expected[1][0]) > len(expected[0][0])
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for rows, result in zip(projections(unified), expected, strict=True):
+                assert await stochelo.alist(rows) == result
+            deferred = combined(unified, False)
+            with pytest.raises(IndexError):
+                await stochelo.alist(deferred.values())
+            assert await stochelo.alist(deferred.none().values()) == []
+            assert await stochelo.alist(deferred.values_list("pk", flat=True)) == keys
+
+    with pytest.raises(IndexError):
+        list(combined(stock, False).values())
+    keys = list(combined(stock, False).values_list("pk", flat=True))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(rows) for rows in projections(unified)] == expected
+        with pytest.raises(IndexError):
+            list(combined(unified, False).values())
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_empty_aggregate_filter_skips_its_argument(request, env):
     from django.db.models.expressions import RawSQL
