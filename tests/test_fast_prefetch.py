@@ -885,6 +885,48 @@ def test_prefetch_manager_inherits_parent_fetch_mode(request, aliases, lookup):
         asyncio.run(async_scenario(native))
 
 
+@pytest.mark.parametrize(
+    "key", ["home_pub__id", "home_pub__pk", "pub_by_code__code"]
+)
+def test_combined_target_key_ordering(pg_aliases, key):
+    stock, unified, _ = pg_aliases
+
+    def queries(alias):
+        authors = W16Author.objects.using(alias).order_by()
+        rows = authors.filter(name="Ada").union(authors.exclude(name="Ada"))
+        keys = authors.values("name", "home_pub_id", "pub_by_code")
+        return (
+            rows.order_by(key, "name"),
+            rows.values_list("name", flat=True).order_by(key, "name"),
+            keys.union(keys.all()).order_by(key, "name"),
+        )
+
+    expected = [list(qs) for qs in queries(stock)]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, rows in zip(queries(unified), expected, strict=True):
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+def test_combined_target_key_respects_to_field(pg_aliases):
+    from django.db import DatabaseError
+
+    stock, unified, _ = pg_aliases
+
+    def read(alias):
+        authors = W16Author.objects.using(alias).order_by().values("pub_by_code")
+        with pytest.raises(DatabaseError, match="ORDER BY term"):
+            list(authors.union(authors.all()).order_by("pub_by_code__pk"))
+
+    read(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        read(unified)
+
+
 @pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
 @pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
 def test_combined_queries_preserve_first_parent(request, aliases, operation):
