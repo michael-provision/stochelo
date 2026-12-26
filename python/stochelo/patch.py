@@ -1,4 +1,5 @@
 from collections import Counter
+from collections.abc import Callable
 from contextlib import aclosing, contextmanager, nullcontext
 import copy
 import datetime
@@ -8331,6 +8332,55 @@ def _patched_in_bulk(
             _release_read_probe_if_held()
 
 
+def _prepare_in_bulk_projection(
+    qs: QuerySet, field_name: str,
+) -> tuple[QuerySet, Callable, Callable]:
+    iter_cls = qs._iterable_class
+    selected_fields = qs._native_select_keys
+    qs_vals: QuerySet = qs
+
+    def _identity_obj(obj: Any) -> Any:
+        return obj
+
+    get_obj: Any = _identity_obj
+    if issubclass(iter_cls, ValuesIterable):
+        values_select = (
+            qs._fields
+            if qs._fields
+            else tuple(k for k in selected_fields if k not in qs._native_annotations)
+        )
+        if field_name not in values_select:
+            qs_vals = qs_vals.values(field_name, *selected_fields)
+
+            def _pop_key_obj(obj: dict[str, Any]) -> dict[str, Any]:
+                del obj[field_name]
+                return obj
+
+            get_obj = _pop_key_obj
+        get_key: Any = operator.itemgetter(field_name)
+    elif issubclass(iter_cls, ValuesListIterable):
+        try:
+            field_index = selected_fields.index(field_name)
+        except ValueError:
+            field_index = 0
+            if issubclass(iter_cls, NamedValuesListIterable):
+                qs_vals = qs_vals.values_list(field_name, *selected_fields, named=True)
+            else:
+                qs_vals = qs_vals.values_list(field_name, *selected_fields)
+                get_obj = operator.itemgetter(slice(1, None))
+        get_key = operator.itemgetter(field_index)
+    else:
+        values_select = qs._fields if qs._fields else selected_fields
+        if values_select == (field_name,):
+            get_key = _identity_obj
+        else:
+            qs_vals = qs_vals.values_list(field_name, *selected_fields)
+            get_key = operator.itemgetter(0)
+            get_obj = operator.itemgetter(1)
+
+    return qs_vals, get_key, get_obj
+
+
 def _patched_in_bulk_impl(
     self: QuerySet,
     id_list: Any,
@@ -8408,48 +8458,7 @@ def _patched_in_bulk_impl(
     conn_in_bulk = connections[db_alias]
 
     if not is_model_iter:
-        selected_fields = self._native_select_keys
-        qs_vals: QuerySet = self
-
-        def _identity_obj(obj: Any) -> Any:
-            return obj
-
-        get_obj: Any = _identity_obj
-        if issubclass(iter_cls, ValuesIterable):
-            values_select = (
-                self._fields
-                if self._fields
-                else tuple(k for k in selected_fields if k not in self._native_annotations)
-            )
-            if field_name not in values_select:
-                qs_vals = qs_vals.values(field_name, *selected_fields)
-
-                def _pop_key_obj(obj: dict[str, Any]) -> dict[str, Any]:
-                    del obj[field_name]
-                    return obj
-
-                get_obj = _pop_key_obj
-            get_key: Any = operator.itemgetter(field_name)
-        elif issubclass(iter_cls, ValuesListIterable):
-            try:
-                field_index = selected_fields.index(field_name)
-            except ValueError:
-                field_index = 0
-                if issubclass(iter_cls, NamedValuesListIterable):
-                    qs_vals = qs_vals.values_list(field_name, *selected_fields, named=True)
-                else:
-                    qs_vals = qs_vals.values_list(field_name, *selected_fields)
-                    get_obj = operator.itemgetter(slice(1, None))
-            get_key = operator.itemgetter(field_index)
-        else:
-            values_select = self._fields if self._fields else selected_fields
-            if values_select == (field_name,):
-                get_key = _identity_obj
-            else:
-                qs_vals = qs_vals.values_list(field_name, *selected_fields)
-                get_key = operator.itemgetter(0)
-                get_obj = operator.itemgetter(1)
-
+        qs_vals, get_key, get_obj = _prepare_in_bulk_projection(self, field_name)
         if id_tuple is not None:
             batch_size = conn_in_bulk.ops.bulk_batch_size(list(opts.pk_fields), id_tuple)
             if batch_size and batch_size < len(id_tuple):
