@@ -1151,6 +1151,68 @@ def test_async_terminal_aggregate_conversion_errors(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("kind", ["key", "selected", "related"])
+def test_combined_foreign_key_ordering(request, env, kind, monkeypatch):
+    stock, unified, _ = request.getfixturevalue(env)
+    monkeypatch.setattr(AwpPublisher._meta, "ordering", ["-name"])
+    field = "publisher__name" if kind == "related" else "publisher"
+    monkeypatch.setattr(AwpBook._meta, "ordering", [field, "-pk"])
+
+    def combine(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        if kind == "key":
+            books = books.values("publisher__pk", "pk")
+        elif kind == "selected":
+            books = books.values("publisher", "pk")
+        else:
+            books = books.values("publisher__name", "pk")
+        return books.filter(pages__lte=400).union(books.filter(pages__gt=400))
+
+    expected = list(combine(stock).order_by(field, "-pk"))
+    if django.VERSION >= (6, 1):
+        assert list(combine(stock)) == expected
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = combine(unified)
+            assert await stochelo.alist(rows.order_by(field, "-pk")) == expected
+            if django.VERSION >= (6, 1):
+                assert await rows[:2].acount() == 2
+                assert await stochelo.alist(rows) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert list(combine(unified).order_by(field, "-pk")) == expected
+        if django.VERSION >= (6, 1):
+            assert list(combine(unified)) == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+def test_combined_foreign_key_hidden_ordering(pg_env, monkeypatch):
+    stock, unified, _ = pg_env
+    monkeypatch.setattr(AwpPublisher._meta, "ordering", ["-name"])
+
+    def books(alias):
+        rows = AwpBook.objects.using(alias).order_by()
+        return rows.filter(pages__lte=400).union(rows.filter(pages__gt=400))
+
+    expected = list(books(stock).order_by("publisher", "pk"))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = books(unified)
+            assert await stochelo.alist(rows.order_by("publisher", "pk")) == expected
+            titles = AwpBook.objects.using(unified).order_by().values("title")
+            hidden = titles.union(titles.all()).order_by("publisher")
+            with pytest.raises(DatabaseError, match="ORDER BY term"):
+                await stochelo.alist(hidden)
+            assert await hidden.acount() == len(expected)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 @pytest.mark.parametrize("shape", ["all", "slice", "empty", "none"])
 def test_async_decimal_aggregate_output(pg_env, shape):
     stock, unified, _ = pg_env

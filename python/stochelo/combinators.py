@@ -528,6 +528,16 @@ def _combinator_default_order_terms(
     if not schema.default_ordering:
         return [], False
     terms: list[tuple[int, bool]] = []
+    if schema.default_ordering_edges:
+        parsed = _parse_combinator_order_items(qs.model._meta.ordering)
+        if parsed is None:
+            return None, True
+        for raw, desc in parsed:
+            index = _resolve_combinator_order_index(qs, raw)
+            if index is None:
+                return None, True
+            terms.append((index, desc))
+        return terms, False
     if qs._fields is None:
         for jk, col, desc in schema.default_ordering:
             if jk is not None:
@@ -891,19 +901,11 @@ def _resolve_combinator_order_index(
         ann_aliases, _ = _selected_model_ann_items(qs)
         if raw_name in ann_aliases:
             return len(schema.columns) + ann_aliases.index(raw_name)
-        fk_spec = schema.forward_fks_by_name.get(raw_name)
-        if fk_spec is not None:
-            t_schema = get_native_schema(fk_spec.target_model)
-            if t_schema is None or t_schema.default_ordering or t_schema.has_unsupported_default_ordering:
-                return None
-            col = fk_spec.fk_col
-        else:
-            spec = schema.fields_by_lookup_name.get(raw_name)
-            if spec is None:
-                return None
-            col = spec.column
+        spec = schema.fields_by_lookup_name.get(raw_name)
+        if spec is None:
+            return None
         try:
-            return schema.columns.index(col)
+            return schema.columns.index(spec.column)
         except ValueError:
             return None
 
@@ -928,6 +930,11 @@ def _resolve_combinator_order_index(
         for cand in (spec.name, spec.attname):
             if cand in keys:
                 return keys.index(cand)
+        if not qs._native_tuple_packs:
+            column = ("col", (spec.parent_join_key, spec.column))
+            for index, item in enumerate(qs._native_select_items[:len(keys)]):
+                if item == column:
+                    return index
     return None
 
 
@@ -1003,12 +1010,6 @@ def _can_project_extra_order_cols(qs: QuerySet) -> bool:
 def _resolve_extra_order_column(schema: ModelNativeSchema, raw_name: str) -> str | None:
     if raw_name == "pk":
         return None if schema.is_composite_pk else schema.pk_spec.column
-    fk_spec = schema.forward_fks_by_name.get(raw_name)
-    if fk_spec is not None:
-        t_schema = get_native_schema(fk_spec.target_model)
-        if t_schema is None or t_schema.default_ordering or t_schema.has_unsupported_default_ordering:
-            return None
-        return fk_spec.fk_col
     spec = schema.fields_by_lookup_name.get(raw_name)
     if spec is None or spec.parent_join_key is not None:
         return None
@@ -1109,10 +1110,7 @@ def apply_combinator_order_by(
                 and any(branch._fields for branch in qs._native_combinator_branches)
                 and not schema.is_composite_pk
                 and not schema.has_unsupported_default_ordering
-                and all(
-                    raw in schema.fields_by_lookup_name and raw not in schema.forward_fks_by_name
-                    for raw, _ in parsed
-                )
+                and all(raw in schema.fields_by_lookup_name for raw, _ in parsed)
             ):
                 result = clone_combinator_queryset(qs, comb_plan.with_order_by([]), next_ops)
                 result._native_combinator_default_order_error = True
