@@ -8171,6 +8171,12 @@ async def _async_create_on_target(
                 rel_obj._state.fields_cache[rev_name] = instance
         return True, instance, None
 
+    if any(
+        spec.field.has_default() and callable(spec.field.default)
+        for spec in schema.concrete_fields
+    ):
+        return await _async_create_from_model(target, db_alias, cls(**kwargs))
+
     prepare_value = target.prepare_write_value
     if upsert:
         prepare_value = None if _can_delegate_upsert(target) else target.prepare_field_value

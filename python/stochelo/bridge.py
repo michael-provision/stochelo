@@ -11975,6 +11975,8 @@ def prepare_create_payload(
             db_val = None
         else:
             def_val = spec.field.get_default()
+            if spec.field.default is not models.NOT_PROVIDED and callable(spec.field.default):
+                kwargs[spec.attname] = def_val
             if isinstance(def_val, DatabaseDefault):
                 if not (spec.has_now_db_default or spec.has_const_db_default):
                     return False, None, None, None, False, (), "custom_field_presave_or_default"

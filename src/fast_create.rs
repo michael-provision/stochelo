@@ -1086,6 +1086,15 @@ pub mod py_fast_create {
                     conn,
                 )?
                 else {
+                    for (i, prior) in meta.fields[..idx].iter().enumerate() {
+                        if provided_vals[i].is_none()
+                            && matches!(prior.default_kind, FastDefaultKind::Callable)
+                            && let Some(value) = &resolved_py[i]
+                        {
+                            kwargs.set_item(prior.attname.bind(py), value.bind(py))?;
+                        }
+                    }
+                    kwargs.set_item(field.attname.bind(py), val)?;
                     return Ok(None);
                 };
                 resolved_py[idx] = Some(py_v);
