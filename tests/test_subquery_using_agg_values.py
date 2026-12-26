@@ -884,7 +884,6 @@ class TestPostAggValuesProjection:
                 .order_by("-total", "run_id")
                 .values("run_id")
             ),
-            expect_fallbacks=1,
         )
         assert_equiv(
             lambda: sorted(

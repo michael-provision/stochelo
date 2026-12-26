@@ -2791,7 +2791,6 @@ def can_project_post_agg_values(
     had_values: bool,
     prev_select_items: tuple[tuple[str, Any], ...],
     has_expr_order: bool,
-    order_by_aliases: tuple[str, ...] | list[str] = (),
 ) -> bool:
     if not group_by_items:
         return False
@@ -2830,14 +2829,6 @@ def can_project_post_agg_values(
         else:
             return False
     if has_expr_order:
-        if order_by_aliases:
-            new_selected_aliases = {
-                (p.alias if k == "agg" else p[0])
-                for k, p in select_items
-                if k in ("agg", "expr")
-            }
-            if not set(order_by_aliases).issubset(new_selected_aliases):
-                return False
         group_by_expr_aliases.update(
             p[0] for k, p in prev_select_items
             if k == "expr" and not p[1].contains_agg and not p[1].is_literal
@@ -3001,7 +2992,6 @@ def _replay_inner_ops_with_outer(
                 has_values,
                 select_items,
                 has_expr_order,
-                order_by_aliases=plan.order_by_aliases(),
             ):
                 return None, None, {}, {}, False, False, False, "has_annotations_or_expressions"
             plan, joins, mv_joins = _attach_joins_local(plan, joins, req_joins, mv_joins)

@@ -3289,6 +3289,28 @@ pub(crate) mod py_bindings {
             }
         }
 
+        fn set_projection(&mut self, items: Vec<SelectItem>) {
+            for term in &mut self.order_by {
+                let OrderTarget::Alias(name) = &term.target else {
+                    continue;
+                };
+                let matches = |item: &SelectItem| match item {
+                    SelectItem::Agg(agg) => &agg.alias == name,
+                    SelectItem::Expr { alias, .. } => alias == name,
+                    SelectItem::Col(_) => false,
+                };
+                if items.iter().any(matches) {
+                    continue;
+                }
+                term.target = match self.select_items.iter().find(|item| matches(item)) {
+                    Some(SelectItem::Agg(agg)) => OrderTarget::Agg(agg.clone()),
+                    Some(SelectItem::Expr { expr, .. }) => OrderTarget::Expr(expr.clone()),
+                    _ => continue,
+                };
+            }
+            self.select_items = items;
+        }
+
         fn selected_ordering(&self) -> &[OrderTerm] {
             if self.order_by_explicit || !self.order_by.is_empty() {
                 &self.order_by
@@ -5267,10 +5289,11 @@ pub(crate) mod py_bindings {
 
         fn with_select_columns(&self, py: Python<'_>, columns: Vec<(Option<String>, String)>) -> Self {
             let mut next = self.clone_with_py(py);
-            next.select_items = columns
+            let items = columns
                 .into_iter()
                 .map(|(join_key, col)| SelectItem::Col(ColRef { join_key, col }))
                 .collect();
+            next.set_projection(items);
             next
         }
 
@@ -5313,7 +5336,7 @@ pub(crate) mod py_bindings {
                     }
                 }
             }
-            next.select_items = parsed;
+            next.set_projection(parsed);
             Ok(next)
         }
 
