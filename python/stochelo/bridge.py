@@ -6931,7 +6931,8 @@ def _build_lookup_atom(
         if lookup_name == "exact":
             if spec.field.get_lookup("exact") is not JSONExact:
                 return None, "has_unsupported_lookup"
-            prep_lookup = "json_exact_none" if _DJANGO_61 and value is None else "exact"
+            implicit_null = value is None
+            prep_lookup = "json_exact_none" if _DJANGO_61 and implicit_null else "exact"
             if is_json_null(value):
                 value = None
             elif isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
@@ -6941,12 +6942,16 @@ def _build_lookup_atom(
                 target = target.target_field
             if target.encoder is None and not _is_valid_json_value(value):
                 return None, "has_unsupported_lookup"
-            return (
-                NativeFilter.atom(
-                    spec.column, "exact", DeferredDbPrep(target, value, prep_lookup), join_key
-                ),
-                None,
-            )
+            param = DeferredDbPrep(target, value, prep_lookup)
+            if implicit_null and current_negated:
+                return NativeFilter.expr_cmp(
+                    NativeExpr.col(spec.column, join_key),
+                    "exact",
+                    NativeExpr.lit(param),
+                    guard_lhs_null=False,
+                    guard_rhs_null=False,
+                ), None
+            return NativeFilter.atom(spec.column, "exact", param, join_key), None
         return None, "has_unsupported_lookup"
 
     if spec.is_binary and lookup_name not in ("exact", "isnull", "in"):
