@@ -6694,13 +6694,16 @@ async def _prefetch_first_async_batch(
     return True
 
 
-def _is_custom_key_lookup(lookup: Any) -> bool:
-    if not isinstance(lookup, (Exact, In)) or not isinstance(lookup.lhs, Col):
+def _is_custom_field_lookup(lookup: Lookup) -> bool:
+    if not isinstance(lookup.lhs, Col) or not lookup.rhs_is_direct_value():
         return False
     field = lookup.lhs.target
     if isinstance(field, models.ForeignKey):
         field = field.target_field
-    return field.unique and not _is_standard_field_class(field) and lookup.rhs_is_direct_value()
+    return not _is_standard_field_class(field) and (
+        type(lookup).__module__ == "django.db.models.lookups"
+        or (field.unique and isinstance(lookup, (Exact, In)))
+    )
 
 
 def _is_pg_field_column(expr: Any) -> bool:
@@ -6723,6 +6726,8 @@ def _is_pg_field_column(expr: Any) -> bool:
 def _is_compilable_field_lookup(lookup: Any) -> bool:
     if not isinstance(lookup, Lookup):
         return False
+    if _is_custom_field_lookup(lookup):
+        return True
     if isinstance(lookup, In) and type(lookup.rhs) is models.ExpressionList:
         return True
     if type(lookup.lhs) in (Col, ColPairs) and isinstance(lookup.rhs, BaseExpression):
@@ -6761,11 +6766,7 @@ def _has_compilable_filter(query: sql.Query) -> bool:
         query.where.contains_over_clause or query.where.contains_aggregate
     ):
         return True
-    return any(
-        _is_compilable_field_lookup(lookup)
-        or (reason == "has_unsupported_lookup" and _is_custom_key_lookup(lookup))
-        for lookup in query.where.leaves()
-    )
+    return any(_is_compilable_field_lookup(lookup) for lookup in query.where.leaves())
 
 
 def _is_compilable_set_branch(query: sql.Query) -> bool:
@@ -10364,8 +10365,7 @@ def _prepare_async_upsert_lookup(
             try:
                 query.add_q(models.Q(**kwargs))
                 if lookup_reason == "unsupported_filter_or_value" and any(
-                    _is_custom_key_lookup(lookup) or _is_compilable_field_lookup(lookup)
-                    for lookup in query.where.leaves()
+                    _is_compilable_field_lookup(lookup) for lookup in query.where.leaves()
                 ):
                     lookup_reason = "compiled_lookup"
                 compiler = query.get_compiler(connection=conn)
