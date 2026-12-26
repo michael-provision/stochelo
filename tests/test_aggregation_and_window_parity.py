@@ -1218,6 +1218,54 @@ def test_nested_cascade_respects_descendant_delete_signals(pg_env):
         models.signals.pre_delete.disconnect(listener, sender=AwpReview)
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("update", [False, True])
+def test_one_shot_related_upsert(request, env, update):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def options():
+        return {"books__pages__in": iter([200]), "defaults": {"base_offset": 17}}
+
+    def snapshot(result):
+        obj, created = result
+        return obj.pk, obj.name, obj.base_offset, created
+
+    def rows(alias):
+        return AwpPublisher.objects.using(alias).order_by("pk").values_list("name", "base_offset")
+
+    def sync(alias):
+        with transaction.atomic(using=alias):
+            qs = AwpPublisher.objects.using(alias)
+            result = qs.update_or_create(**options()) if update else qs.get_or_create(**options())
+            state = snapshot(result), list(rows(alias))
+            transaction.set_rollback(True, using=alias)
+            return state
+
+    before = list(rows(stock))
+    expected = sync(stock)
+    assert expected[0][-1] is False
+    assert len(expected[1]) == len(before)
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                qs = AwpPublisher.objects.using(unified)
+                if update:
+                    result = await qs.aupdate_or_create(**options())
+                else:
+                    result = await qs.aget_or_create(**options())
+                assert (snapshot(result), await stochelo.alist(rows(unified))) == expected
+                with pytest.raises(AwpPublisher.MultipleObjectsReturned):
+                    await qs.filter(books__isnull=False).aget_or_create(**options())
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert sync(unified) == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+    assert list(rows(stock)) == before
+
+
 def test_aggregation_and_window_parity_sqlite(sqlite_env):
     stock_alias, uni_alias, _ = sqlite_env
     for native_alias in (stock_alias, uni_alias):

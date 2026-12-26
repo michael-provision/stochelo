@@ -52,9 +52,9 @@ from stochelo.bridge import (
     _prep_scalar_value,
     _prep_write_scalar,
     apply_row_converters,
-    build_native_filter,
     commit_uncommitted_file_fields,
     kwargs_has_uncommitted_file,
+    materialize_filter_args_kwargs,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
     prepare_internal_update_assignments,
@@ -1648,24 +1648,23 @@ def _build_upsert_lookup_plan(
     if PROHIBITED_FILTER_KWARGS.intersection(kwargs):
         return False, False, None, "unsupported_filter_or_value"
 
-    sub_dbs: set[str] = set(getattr(qs, "_native_subquery_dbs", ()))
+    lookup = qs
     lookup_plan = plan
     if kwargs:
-        where_filter, having_filter, required_joins, reason, filter_is_empty = build_native_filter(
-            schema,
-            (),
-            kwargs,
-            annotations={},
-            under_negation=False,
-            existing_multi_valued_joins=frozenset(),
-            allow_antijoin=True,
-            subquery_dbs=sub_dbs,
-            filtered_relations={},
-        )
-        if reason is not None or having_filter is not None or required_joins:
-            return False, False, None, reason or "unsupported_filter_or_value"
-        if not filter_is_empty and where_filter is not None:
-            lookup_plan = lookup_plan.with_filter(where_filter, False)
+        _, materialized = materialize_filter_args_kwargs((), kwargs)
+        if materialized is not kwargs:
+            kwargs.update(materialized)
+        lookup = qs.filter(**kwargs)
+        lookup_plan = getattr(lookup, "_native_plan", None)
+        if (
+            lookup_plan is None
+            or has_non_shadow_query(lookup)
+            or getattr(lookup, "_native_has_outer_ref", False)
+            or getattr(lookup, "_deferred_filter", None) is not None
+        ):
+            return False, False, None, "unsupported_filter_or_value"
+
+    sub_dbs = getattr(lookup, "_native_subquery_dbs", ())
 
     if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
         return False, False, None, "cross_db_subquery"
