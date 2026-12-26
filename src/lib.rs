@@ -2153,18 +2153,20 @@ pub(crate) mod py_bindings {
         }
 
         #[staticmethod]
-        #[pyo3(signature = (col, op, matches_all, sqlite_value=None, join_key=None))]
+        #[pyo3(signature = (col, op, matches_all, sqlite_value=None, join_key=None, *, nullable=true))]
         fn integer_overflow(
             col: String,
             op: &str,
             matches_all: bool,
             sqlite_value: Option<i64>,
             join_key: Option<String>,
+            nullable: bool,
         ) -> PyResult<Self> {
             let op = parse_cmp_op(op)?;
             if matches!(op, ExprCmpOp::IsNull(_)) {
                 return Err(PyValueError::new_err("expected an integer comparison"));
             }
+            let nullable = nullable || join_key.is_some();
             Ok(Self {
                 node: FilterNode::Atom {
                     col_ref: ColRef { join_key, col },
@@ -2172,6 +2174,7 @@ pub(crate) mod py_bindings {
                         op,
                         matches_all,
                         sqlite_value,
+                        nullable,
                     }),
                 },
                 opaque_values: Vec::new(),

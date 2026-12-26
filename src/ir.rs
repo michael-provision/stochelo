@@ -342,6 +342,7 @@ pub struct IntegerOverflow {
     pub op: ExprCmpOp,
     pub matches_all: bool,
     pub sqlite_value: Option<i64>,
+    pub nullable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -861,7 +862,7 @@ impl FilterNode {
             Self::Atom {
                 lookup: Lookup::IntegerOverflow(overflow),
                 ..
-            } => !overflow.matches_all,
+            } => !overflow.matches_all || !overflow.nullable,
             Self::Atom {
                 lookup: Lookup::InList(vals),
                 ..
@@ -905,10 +906,14 @@ impl FilterNode {
             Self::Atom {
                 lookup: Lookup::IntegerOverflow(overflow),
                 ..
-            } if !overflow.matches_all
+            } if (!overflow.matches_all || !overflow.nullable)
                 && (overflow.sqlite_value.is_none() || dialect == Some(Dialect::Postgres)) =>
             {
-                Self::AlwaysFalse
+                if overflow.matches_all {
+                    Self::AlwaysTrue
+                } else {
+                    Self::AlwaysFalse
+                }
             }
             Self::Atom {
                 lookup: Lookup::InList(ref vals),
