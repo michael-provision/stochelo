@@ -3230,6 +3230,33 @@ def test_aggregation_and_window_parity_postgres(pg_env):
         )
 
 
+def test_default_field_direction_and_null_placement(pg_env, monkeypatch):
+    stock, unified, _ = pg_env
+    monkeypatch.setattr(AwpBook._meta, "ordering", [F("bonus").asc(nulls_last=True), "-id"])
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        rows = books.values("id", "bonus")
+        yield rows
+        yield books.reverse().values_list("bonus", flat=True)[:2]
+        yield books.order_by("id").values_list("bonus", flat=True)
+        if django.VERSION >= (6, 1):
+            yield rows.order_by().union(rows.filter(active=True).order_by())
+
+    expected = [list(qs) for qs in queries(stock)]
+    assert expected[0][-1]["bonus"] is None
+    assert expected[1][0] is None
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, rows in zip(queries(unified), expected, strict=True):
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(qs) for qs in queries(unified)] == expected
+        asyncio.run(verify())
+
+
 def test_field_expression_default_ordering(pg_env, monkeypatch):
     stock, unified, _ = pg_env
     monkeypatch.setattr(AwpPublisher._meta, "ordering", ["-name"])

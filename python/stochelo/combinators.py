@@ -507,7 +507,9 @@ def _combinator_default_order_terms(
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if schema is None:
         return None, False
-    if schema.has_unsupported_default_ordering:
+    if schema.has_unsupported_default_ordering or any(
+        value is not None for value in schema.order_by_expressions.values()
+    ):
         return None, True
     if not schema.default_ordering:
         return [], False
@@ -1218,7 +1220,7 @@ def _can_extend_combined_ordering(qs: QuerySet) -> bool:
             if operation == "order_by":
                 terms = _parse_combinator_order_items(fields) or ()
                 return any(raw not in qs._native_schema.fields_by_lookup_name for raw, _ in terms)
-    return bool(qs._native_schema.default_ordering_edges)
+    return bool(qs._native_schema.default_ordering_edges or qs._native_schema.order_by_expressions)
 
 
 def _can_reuse_combinator_projection(qs: QuerySet, fields: tuple[Any, ...]) -> bool:

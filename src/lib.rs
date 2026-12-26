@@ -513,13 +513,14 @@ pub(crate) mod py_bindings {
     #[pymethods]
     impl NativeSchema {
         #[new]
-        #[pyo3(signature = (table, columns, default_ordering, pk_column, *, group_by_pk=false))]
+        #[pyo3(signature = (table, columns, default_ordering, pk_column, *, group_by_pk=false, default_nulls=None))]
         fn new(
             table: String,
             columns: Vec<(String, bool)>,
             default_ordering: Vec<(Option<String>, String, bool)>,
             pk_column: String,
             group_by_pk: bool,
+            default_nulls: Option<HashMap<usize, Option<bool>>>,
         ) -> Self {
             let mut nullable_by_col = HashMap::with_capacity(columns.len());
             let mut default_columns = Vec::with_capacity(columns.len());
@@ -529,10 +530,15 @@ pub(crate) mod py_bindings {
             }
             let ordering = default_ordering
                 .into_iter()
-                .map(|(join_key, col, descending)| OrderTerm {
+                .enumerate()
+                .map(|(i, (join_key, col, descending))| OrderTerm {
                     target: OrderTarget::Col(ColRef { join_key, col }),
                     descending,
-                    nulls_first: None,
+                    nulls_first: default_nulls
+                        .as_ref()
+                        .and_then(|map| map.get(&i))
+                        .copied()
+                        .flatten(),
                 })
                 .collect();
             Self {
