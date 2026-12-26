@@ -1386,6 +1386,37 @@ def test_reuse_combined_projection(pg_env, operation):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_reverse_join_predicates_in_conditional_expressions(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        higher = Q(rating__lt=F("reviews__score"))
+        flag = Case(When(~Q(reviews__verified=True), then=1), default=0)
+        return (
+            books.annotate(flag=flag).values_list("id", "flag").order_by("id", "flag"),
+            books.annotate(flag=Case(When(~higher, then=1), default=0))
+            .values_list("id", "flag").order_by("id", "flag"),
+            books.annotate(n=Count("reviews", filter=higher)).values_list("id", "n").order_by("id"),
+        )
+
+    expected = [list(qs) for qs in queries(stock)]
+    assert expected[0][0][0] == expected[0][1][0]
+    assert [flag for _, flag in expected[0][:2]] == [0, 1]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, rows in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == len(rows)
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(qs) for qs in queries(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_case_with_reverse_joins(request, env):
     stock, unified, _ = request.getfixturevalue(env)
 
