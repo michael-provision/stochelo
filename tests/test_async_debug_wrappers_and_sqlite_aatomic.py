@@ -1060,6 +1060,37 @@ def _read_rewritten(alias, path, rewrite):
 
 
 @pytest.mark.parametrize("path", ["pool", "sync", "async"])
+def test_pg_async_wrapper_renders_composed_identifiers(pg_rewrite_alias, path):
+    from psycopg import sql
+
+    def rewrite(execute, statement, params, many, context):
+        if _is_tx_control_sql(statement):
+            return execute(statement, params, many, context)
+        query = sql.SQL("SELECT {} FROM {} ORDER BY {}").format(
+            sql.Identifier("code"), sql.Identifier("stochelo_aobs_group"), sql.Identifier("id")
+        )
+        return execute(query, None, many, context)
+
+    assert _read_rewritten(pg_rewrite_alias, path, rewrite) == ["grp-1", "grp-2"]
+
+
+@pytest.mark.parametrize("path", ["pool", "sync", "async"])
+def test_pg_async_wrapper_preserves_server_parameter_types(pg_rewrite_alias, path):
+    from psycopg.types.numeric import Oid
+
+    conn = connections[pg_rewrite_alias]
+    conn.close()
+    conn.settings_dict["OPTIONS"]["server_side_binding"] = True
+
+    def rewrite(execute, statement, params, many, context):
+        if _is_tx_control_sql(statement):
+            return execute(statement, params, many, context)
+        return execute("SELECT pg_typeof(%s)::text", (Oid(7),), many, context)
+
+    assert _read_rewritten(pg_rewrite_alias, path, rewrite) == ["oid"]
+
+
+@pytest.mark.parametrize("path", ["pool", "sync", "async"])
 def test_pg_async_wrapper_decodes_the_first_execution(pg_rewrite_alias, path):
     alias = pg_rewrite_alias
     group = AsyncObsGroup.objects.using(alias).first()
