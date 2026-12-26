@@ -172,7 +172,7 @@ from stochelo.prefetch import (
     _set_m2m_cache_filter,
 )
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
-from stochelo.related_defer import resolve_deferred_projection
+from stochelo.related_defer import resolve_deferred_projection, validate_deferred_fields
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
     FieldSpec,
@@ -7045,6 +7045,7 @@ async def try_async_wire_select(
 
     if plan.has_distinct_on():
         if plan.is_known_empty():
+            validate_deferred_fields(qs, include_related=True)
             record_native_execution(empty_short_circuit=True)
             _ASYNC_WIRE_TELEMETRY.record_execution()
             record_external_wire_execution()
@@ -7237,6 +7238,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
         return False, 0
 
+    validate_deferred_fields(qs)
     order_explicit = bool(getattr(qs, "_native_order_explicit", False))
     if (
         (plan.is_sliced() or plan.has_distinct_on())
@@ -7346,6 +7348,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
         return False, False
 
+    validate_deferred_fields(qs)
     order_explicit = bool(getattr(qs, "_native_order_explicit", False))
     if (
         (plan.is_sliced() or plan.has_distinct_on())
@@ -7379,6 +7382,8 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
 
     if plan.has_distinct_on():
         if plan.is_known_empty():
+            if plan.is_sliced():
+                validate_deferred_fields(qs, include_related=True)
             record_native_execution(empty_short_circuit=True)
             _ASYNC_WIRE_TELEMETRY.record_execution()
             record_external_wire_execution()
