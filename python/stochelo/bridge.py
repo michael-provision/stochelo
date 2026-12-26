@@ -2812,7 +2812,7 @@ def can_project_post_agg_values(
     group_by_items: tuple[tuple[str, Any], ...],
     schema: ModelNativeSchema,
     annotations: dict[str, AnnotationMeta],
-    had_values: bool,
+    plan: NativeQueryPlan,
     prev_select_items: tuple[tuple[str, Any], ...],
     has_expr_order: bool,
 ) -> bool:
@@ -2859,7 +2859,7 @@ def can_project_post_agg_values(
         )
         if group_by_expr_aliases:
             new_expr_aliases = {p[0] for k, p in select_items if k == "expr"}
-            if not group_by_expr_aliases.issubset(new_expr_aliases):
+            if not group_by_expr_aliases.issubset(new_expr_aliases) and plan.has_subquery():
                 return False
     return True
 
@@ -3025,7 +3025,7 @@ def _replay_inner_ops_with_outer(
                 group_by_items,
                 inner_schema,
                 annotations,
-                has_values,
+                plan,
                 select_items,
                 has_expr_order,
             ):

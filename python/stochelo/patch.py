@@ -5321,7 +5321,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         target_qs._native_group_by,
         target_qs._native_schema,
         annotations,
-        target_qs._fields is not None,
+        plan,
         target_qs._native_select_items,
         bool(target_qs._native_has_expr_order),
     ):
@@ -5524,7 +5524,7 @@ def _patched_values_list(
         target_qs._native_group_by,
         target_qs._native_schema,
         annotations,
-        target_qs._fields is not None,
+        plan,
         target_qs._native_select_items,
         bool(target_qs._native_has_expr_order),
     ):
