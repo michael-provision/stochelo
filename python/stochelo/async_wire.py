@@ -9820,6 +9820,50 @@ def _can_delegate_upsert(target: _AsyncExecTarget) -> bool:
     )
 
 
+def _needs_compiled_upsert(qs: QuerySet, plan: Any) -> bool:
+    return bool(
+        plan.has_group_by()
+        or plan.is_sliced()
+        or plan.is_distinct()
+        or plan.has_distinct_on()
+        or qs._native_annotations
+        or qs._native_select_related
+        or qs._prefetch_related_lookups
+        or qs._fields is not None
+    )
+
+
+def _upsert_lookup_query(qs: QuerySet, kwargs: dict[str, Any]) -> sql.Query:
+    from stochelo.patch import _build_django_query_from_native
+
+    query = _build_django_query_from_native(qs).chain()
+    if kwargs:
+        if query.is_sliced:
+            raise TypeError("Cannot filter a query once a slice has been taken.")
+        query.add_q(models.Q(**kwargs))
+    if query.can_filter() and not query.distinct_fields:
+        query.clear_ordering(force=True)
+    query.set_limits(high=MAX_GET_RESULTS)
+    return query
+
+
+async def _fetch_compiled_upsert_rows(
+    qs: QuerySet, target: _AsyncExecTarget, query: sql.Query
+) -> list[Any]:
+    lookups = qs._prefetch_related_lookups if qs._iterable_class is ModelIterable else ()
+    ok, rows = await _execute_compiled_projection(qs, target, query.clone())
+    if not ok or rows is None:
+        raise _UpsertFallback("async_wire_exec_fallback")
+    if rows and lookups:
+        supported, reason = _preflight_async_prefetch_lookups(qs.model, qs._native_schema, lookups)
+        if not supported:
+            raise _UpsertFallback(reason or "prefetch_related")
+        ok, reason = await _run_async_prefetch_related(rows, lookups, qs.db, target)
+        if not ok:
+            raise _UpsertFallback(reason or "prefetch_related")
+    return rows
+
+
 async def patched_aget_or_create_impl(
     self: QuerySet,
     orig_aget_or_create: Any,
@@ -9847,29 +9891,22 @@ async def patched_aget_or_create_impl(
         or has_non_shadow_query(self)
         or getattr(self, "_native_combinator_plan", None) is not None
         or getattr(self, "_deferred_filter", None) is not None
-        or plan.has_group_by()
-        or plan.is_sliced()
-        or plan.is_distinct()
-        or plan.has_distinct_on()
-        or getattr(self, "_native_annotations", None)
         or getattr(self, "_native_filtered_relations", None)
         or getattr(self, "_native_has_outer_ref", False)
-        or getattr(self, "_native_select_related", ())
-        or getattr(self, "_prefetch_related_lookups", ())
-        or (
-            getattr(self, "_native_for_update", None) is not None
-            and _get_active_async_tx(self.db) is None
+        or self._iterable_class not in (
+            ModelIterable, ValuesIterable, ValuesListIterable,
+            FlatValuesListIterable, NamedValuesListIterable,
         )
-        or self._iterable_class is not ModelIterable
-        or self._fields is not None
     ):
         return await _fb("unsupported_upsert_plan")
 
-    ok_def, is_deferred_active, selected_specs = _resolve_upsert_deferred_specs(
-        schema, getattr(self, "_native_deferred", None)
-    )
-    if not ok_def:
-        return await _fb("deferred_fields")
+    compiled = _needs_compiled_upsert(self, plan)
+    if compiled and type(self) is not QuerySet:
+        return await _fb("unsupported_upsert_plan")
+    if compiled or getattr(self, "_native_for_update", None) is not None:
+        self._for_write = True
+        if _get_active_async_tx(self.db) is None:
+            return await _fb("unsupported_upsert_plan")
 
     ok_create, create_reason = can_native_create(schema)
     if not ok_create:
@@ -9892,55 +9929,63 @@ async def patched_aget_or_create_impl(
         return await _fb(reason or "guard_rejected")
     conn = target.conn
 
-    (
-        ok_sel,
-        lookup_is_empty,
-        sql_sel,
-        sel_params,
-        attnames,
-        coercions_b,
-        use_inline,
-        sel_converters,
-        sel_reason,
-    ) = _prepare_async_upsert_lookup(
-        self,
-        plan,
-        schema,
-        kwargs,
-        target,
-        db_alias,
-        is_deferred_active=is_deferred_active,
-        selected_specs=selected_specs,
-        for_update=False,
-    )
-    if not ok_sel:
-        return await _fb(sel_reason or "unsupported_filter_or_value")
+    query = None
+    if compiled:
+        if not target.in_transaction:
+            return await _fb("unsupported_upsert_plan")
+        query = _upsert_lookup_query(self, kwargs)
+    else:
+        ok_def, is_deferred_active, selected_specs = _resolve_upsert_deferred_specs(
+            schema, getattr(self, "_native_deferred", None)
+        )
+        if not ok_def:
+            return await _fb("deferred_fields")
+        (
+            ok_sel,
+            lookup_is_empty,
+            sql_sel,
+            sel_params,
+            attnames,
+            coercions_b,
+            use_inline,
+            sel_converters,
+            sel_reason,
+        ) = _prepare_async_upsert_lookup(
+            self,
+            plan,
+            schema,
+            kwargs,
+            target,
+            db_alias,
+            is_deferred_active=is_deferred_active,
+            selected_specs=selected_specs,
+            for_update=False,
+        )
+        if not ok_sel:
+            return await _fb(sel_reason or "unsupported_filter_or_value")
+
+    async def _lookup() -> list[Any]:
+        if query is not None:
+            return await _fetch_compiled_upsert_rows(self, target, query)
+        if lookup_is_empty:
+            return []
+        rows = await _target_exec_models(
+            target, sql_sel, sel_params, cls, db_alias, attnames, coercions_b, use_inline
+        )
+        if rows is None:
+            raise _UpsertFallback("async_wire_exec_fallback")
+        if sel_converters and rows:
+            _apply_model_attr_converters_fast(rows, attnames, sel_converters, conn)
+        if len(rows) == 1:
+            if HAS_FETCH_MODES:
+                apply_fetch_mode_to_models(rows, getattr(self, "_fetch_mode", None))
+            _apply_known_related_objects(self, rows)
+            _record_target_wire_execution(target)
+        return rows
 
     async def _get_or_create() -> tuple[Any, bool]:
-        if lookup_is_empty:
-            hydrated: list[Any] = []
-        else:
-            rows = await _target_exec_models(
-                target,
-                sql_sel,
-                sel_params,
-                cls,
-                db_alias,
-                attnames,
-                coercions_b,
-                use_inline,
-            )
-            if rows is None:
-                raise _UpsertFallback("async_wire_exec_fallback")
-            if sel_converters and rows:
-                _apply_model_attr_converters_fast(rows, attnames, sel_converters, conn)
-            hydrated = rows
-
+        hydrated = await _lookup()
         if len(hydrated) == 1:
-            if HAS_FETCH_MODES:
-                apply_fetch_mode_to_models(hydrated, getattr(self, "_fetch_mode", None))
-            _apply_known_related_objects(self, hydrated)
-            _record_target_wire_execution(target)
             return hydrated[0], False
         if len(hydrated) > 1:
             _raise_multiple_objects(cls, len(hydrated))
@@ -9955,27 +10000,11 @@ async def patched_aget_or_create_impl(
         try:
             return await _insert_for_upsert(target, db_alias, schema, resolved, self)
         except IntegrityError:
-            if lookup_is_empty:
-                raise
-            retry_rows = await _target_exec_models(
-                target,
-                sql_sel,
-                sel_params,
-                cls,
-                db_alias,
-                attnames,
-                coercions_b,
-                use_inline,
-            )
-            if retry_rows is None:
-                raise
-            if sel_converters and retry_rows:
-                _apply_model_attr_converters_fast(retry_rows, attnames, sel_converters, conn)
+            try:
+                retry_rows = await _lookup()
+            except _UpsertFallback:
+                retry_rows = []
             if len(retry_rows) == 1:
-                if HAS_FETCH_MODES:
-                    apply_fetch_mode_to_models(retry_rows, getattr(self, "_fetch_mode", None))
-                _apply_known_related_objects(self, retry_rows)
-                _record_target_wire_execution(target)
                 return retry_rows[0], False
             if len(retry_rows) > 1:
                 _raise_multiple_objects(cls, len(retry_rows))
