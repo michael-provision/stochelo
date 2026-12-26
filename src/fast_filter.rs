@@ -3330,7 +3330,7 @@ pub mod py_fast_filter {
             field: &FastFieldMeta,
             field_lookup_name: &str,
             lookup: StdLookup,
-            col_join_key: Option<String>,
+            owner_join_key: Option<&str>,
             mut hops: Vec<ResolvedHop<'py>>,
             val: &Bound<'py, PyAny>,
             current_negated: bool,
@@ -3340,13 +3340,13 @@ pub mod py_fast_filter {
             }
 
             let mut col_ref = ColRef {
-                join_key: col_join_key,
+                join_key: resolve_mti_join_key(owner_join_key, field.parent_join_key.as_deref()),
                 col: field.column.clone(),
             };
             let mut nullable = field.nullable;
             let relation = (field.is_fk
                 && owner_schema.forward_fks.contains_key(&field.field_name))
-            .then(|| match &col_ref.join_key {
+            .then(|| match owner_join_key {
                 Some(parent) => format!("{parent}__{}", field.field_name),
                 None => field.field_name.clone(),
             });
@@ -3664,7 +3664,7 @@ pub mod py_fast_filter {
                         field,
                         key,
                         StdLookup::Exact,
-                        field.parent_join_key.clone(),
+                        None,
                         Vec::new(),
                         val,
                         current_negated,
@@ -3735,16 +3735,12 @@ pub mod py_fast_filter {
                                     &mut hops,
                                 )?
                             {
-                                let eff_jk = resolve_mti_join_key(
-                                    Some(part0),
-                                    target_field.parent_join_key.as_deref(),
-                                );
                                 return self.build_atom_from_resolved(
                                     target_ref,
                                     target_field,
                                     part1,
                                     StdLookup::Exact,
-                                    eff_jk,
+                                    Some(part0),
                                     hops,
                                     val,
                                     current_negated,
@@ -3763,7 +3759,7 @@ pub mod py_fast_filter {
                             local_field,
                             part0,
                             lookup,
-                            local_field.parent_join_key.clone(),
+                            None,
                             Vec::new(),
                             val,
                             current_negated,
@@ -3780,7 +3776,7 @@ pub mod py_fast_filter {
                         local_field,
                         part0,
                         lookup,
-                        local_field.parent_join_key.clone(),
+                        None,
                         Vec::new(),
                         val,
                         current_negated,
@@ -3795,16 +3791,12 @@ pub mod py_fast_filter {
                 let target_ref = target_meta.get();
                 let last = parts[n - 1];
                 if let Some(target_field) = target_ref.get_field(last) {
-                    let eff_jk = resolve_mti_join_key(
-                        Some(&join_key),
-                        target_field.parent_join_key.as_deref(),
-                    );
                     return self.build_atom_from_resolved(
                         target_ref,
                         target_field,
                         last,
                         StdLookup::Exact,
-                        eff_jk,
+                        Some(&join_key),
                         hops,
                         val,
                         current_negated,
@@ -3840,16 +3832,12 @@ pub mod py_fast_filter {
                     && !(field.is_fk && field.fk_related_field_names.contains(last))
                     && let Some(lookup) = StdLookup::from_name(last)
                 {
-                    let eff_jk = resolve_mti_join_key(
-                        Some(&join_key),
-                        field.parent_join_key.as_deref(),
-                    );
                     return self.build_atom_from_resolved(
                         target_ref,
                         field,
                         penult,
                         lookup,
-                        eff_jk,
+                        Some(&join_key),
                         hops,
                         val,
                         current_negated,

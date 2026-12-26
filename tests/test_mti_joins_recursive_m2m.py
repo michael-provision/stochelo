@@ -1033,6 +1033,35 @@ def test_async_inherited_join_locks_each_fetched_row(pg_aliases):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("model", [W14Venue, W14ConcertHall, W14Booking])
+def test_lock_non_null_inherited_foreign_key(pg_aliases, model):
+    stock, unified = pg_aliases
+    _seed_mti_graph(stock)
+    relation = "venue__owner" if model is W14Booking else "owner"
+
+    def locked(alias):
+        return (
+            model.objects.using(alias)
+            .filter(**{relation + "__isnull": False})
+            .select_related(relation)
+            .order_by("pk")
+            .select_for_update(of=(relation,))
+        )
+
+    with transaction.atomic(using=stock):
+        expected = list(locked(stock))
+    assert expected
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert await stochelo.alist(locked(unified)) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with transaction.atomic(using=unified):
+            assert list(locked(unified)) == expected
+        asyncio.run(verify())
+
+
 def test_async_reads_through_inherited_join(pg_aliases):
     stock, unified = pg_aliases
     _seed_mti_graph(stock)
