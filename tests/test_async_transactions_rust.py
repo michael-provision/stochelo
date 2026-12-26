@@ -2484,6 +2484,48 @@ def test_aatomic_guards_signal_fallbacks_for_queryset_and_model(pg_aliases):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("sync_parent", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+def test_prefetch_fallback_checks_related_alias(pg_aliases, sync_parent, nested):
+    from django.db.models import Prefetch
+
+    alias, other = pg_aliases["uni"], pg_aliases["aux"]
+    category = AsyncTxCategory.objects.using(alias).create(slug="a", title="committed")
+    account = AsyncTxAccount.objects.using(alias).create(
+        code="account", category=category, created_at=_base_dt(1)
+    )
+    account.tags.add(AsyncTxTag.objects.using(alias).create(code="tag", label="committed"))
+
+    async def read():
+        tags = AsyncTxTag.objects.using(alias)
+        await tags.aupdate(label="pending")
+        related = Prefetch("tags", queryset=tags.extra(where=["1=1"]))
+        accounts = AsyncTxAccount.objects.using(other).prefetch_related(related)
+        if nested:
+            rows = AsyncTxCategory.objects.using(other).extra(where=["1=1"]).prefetch_related(
+                Prefetch("accounts", queryset=accounts, to_attr="loaded")
+            )
+        else:
+            rows = accounts
+        assert await rows.acount() == 1
+        with pytest.raises(NotSupportedError, match="prefetch_related"):
+            await stochelo.alist(rows)
+        with pytest.raises(NotSupportedError, match="prefetch_related"):
+            _ = [row async for row in rows.aiterator()]
+        assert (await tags.aget()).label == "pending"
+        assert (await tags.using(other).aget()).label == "committed"
+
+    async def in_transaction():
+        async with stochelo.aatomic(using=alias):
+            await read()
+
+    if sync_parent:
+        with transaction.atomic(using=alias):
+            asyncio.run(read())
+    else:
+        asyncio.run(in_transaction())
+
+
 def test_aatomic_does_not_serve_stale_fallback_reads(pg_aliases):
     alias = pg_aliases["uni"]
 
