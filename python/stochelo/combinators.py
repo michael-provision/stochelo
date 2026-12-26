@@ -1195,7 +1195,6 @@ def apply_combinator_values(
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
     if (
         expressions
-        or comb_plan.is_sliced()
         or qs._fields is not None
         or (qs._native_combinator_default_order_error and not _can_extend_combined_ordering(qs))
     ):
@@ -1253,8 +1252,7 @@ def apply_combinator_values_list(
 ) -> QuerySet:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
     if (
-        comb_plan.is_sliced()
-        or qs._fields is not None
+        qs._fields is not None
         or (qs._native_combinator_default_order_error and not _can_extend_combined_ordering(qs))
         or any(not isinstance(field, str) for field in fields)
         or len(set(fields)) != len(fields)
