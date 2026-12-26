@@ -2842,6 +2842,8 @@ def _filter_or_exclude_inplace_materialized(
             self._native_state_mask |= _MASK_STICKY_MV
         if having_filter is not None:
             _with_correlated_groups(self, plan)
+        if did_split_mv and ann_changed and self._native_order_explicit:
+            _project_ordering(self)
         return
 
     if self._query is None:
