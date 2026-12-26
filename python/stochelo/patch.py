@@ -3283,7 +3283,7 @@ def _apply_native_annotate(
             else:
                 next_plan = next_plan.with_group_by_items(_group_by_items_to_rust(group_terms))
             if self._native_has_expr_order and next_plan.has_ungrouped_ordering_expression():
-                return _fallback("has_annotations_or_expressions")
+                return _fallback("grouped_expression_ordering")
             next_group_by = tuple(group_terms)
 
         new_select_keys = tuple(keys_list)
@@ -4613,6 +4613,8 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
             clone._native_order_explicit = True
             return clone
         clone = self._chain()
+        if reason == "has_annotations_or_expressions" and plan.has_group_by():
+            reason = "grouped_expression_ordering"
         _materialize_django_query(clone, reason or "has_annotations_or_expressions")
         return _ORIG_METHODS["order_by"](clone, *field_names)
 
