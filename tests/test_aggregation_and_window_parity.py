@@ -2066,6 +2066,47 @@ def test_window_delete_inside_transaction(pg_env):
     assert list(ids(stock)) == before
 
 
+def test_projected_get_or_create_inside_transaction(pg_env):
+    stock, unified, seed = pg_env
+
+    def publishers(alias):
+        return AwpPublisher.objects.using(alias).annotate(total=Count("books")).prefetch_related("books")
+
+    def reviews(alias):
+        return AwpReview.objects.using(alias).select_related("book").only("score", "book__title")
+
+    def snapshot(result):
+        obj, created = result
+        return created, obj.total, sorted(book.pages for book in obj.books.all())
+
+    def related(result):
+        obj, created = result
+        return created, obj.get_deferred_fields(), obj.book.title, obj.book.get_deferred_fields()
+
+    expected = snapshot(publishers(stock).get_or_create(name="North Press"))
+    expected_review = related(reviews(stock).get_or_create(score=5))
+    pk = seed["publishers"][0].pk
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                rows = publishers(unified)
+                assert snapshot(await rows.aget_or_create(name="North Press")) == expected
+                assert related(await reviews(unified).aget_or_create(score=5)) == expected_review
+                names = rows.values_list("name", flat=True)
+                assert await names.aget_or_create(pk=pk) == ("North Press", False)
+                with pytest.raises(AwpPublisher.MultipleObjectsReturned):
+                    await rows.aget_or_create(total__gt=0)
+                obj, created = await rows.aget_or_create(name="Pending")
+                assert created and not hasattr(obj, "total")
+                assert snapshot(await rows.aget_or_create(name="Pending")) == (False, 0, [])
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert not publishers(stock).filter(name="Pending").exists()
+
+
 def test_annotated_delete_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
