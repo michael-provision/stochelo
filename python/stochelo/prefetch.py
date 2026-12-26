@@ -1,5 +1,6 @@
 import copy
 import sys
+from inspect import getattr_static
 from typing import Any
 
 from django.core.exceptions import FieldError
@@ -3151,7 +3152,10 @@ def _try_run_pipelined_top_level_prefetch(
         if cur_full_to in done_queries or cur_full_to in seen_full_to:
             continue
         if cur_to_attr is not None:
-            if cur_to_attr in seen_to_attrs:
+            destination = getattr_static(cur_model, cur_to_attr, None)
+            if cur_to_attr in seen_to_attrs or (
+                hasattr(type(destination), "__get__") and not isinstance(destination, cached_property)
+            ):
                 skipped_prefixes.add(cur_rel_to)
                 continue
             try:
