@@ -2052,8 +2052,7 @@ def _resolve_wire_params(
                 return None
         wrapped = _OBJ_GETATTR(settings, "_wrapped")
         use_tz = bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
-        check_naive = (not use_tz and conn.timezone_name != "UTC") or use_tz
-        if check_naive:
+        if use_tz or (not allow_client_binding and conn.timezone_name != "UTC"):
             def _contains_naive_dt(val: Any) -> bool:
                 vt = type(val)
                 if vt is datetime.datetime:

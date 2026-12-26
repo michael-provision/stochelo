@@ -851,6 +851,44 @@ def test_async_combined_bulk_loads_missing_keys(pg_aliases, operation, expected)
     asyncio.run(read())
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_aatomic_naive_local_datetimes(pg_aliases, monkeypatch, backend, server_binding):
+    from django.test import override_settings
+
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    accounts = AsyncTxAccount.objects.using(alias)
+    winter = datetime.datetime(2026, 1, 15, 12)
+    summer = datetime.datetime(2026, 7, 15, 12)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await accounts.acreate(code="winter", created_at=winter)
+            await accounts.abulk_create([
+                AsyncTxAccount(code="summer", created_at=summer),
+                AsyncTxAccount(code="other", created_at=winter),
+            ])
+            assert await accounts.filter(created_at=winter).acount() == 2
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=alias):
+                    assert await accounts.filter(created_at=winter).aupdate(created_at=summer) == 2
+                    raise RuntimeError("undo")
+            assert (await accounts.aget(code="winter")).created_at == winter
+
+    with override_settings(USE_TZ=False, TIME_ZONE="America/Toronto"):
+        asyncio.run(write())
+    with _open_psycopg_conn() as observer:
+        rows = observer.execute(
+            "SELECT code, created_at AT TIME ZONE 'UTC' FROM stochelo_async_tx_account"
+        ).fetchall()
+    assert dict(rows) == {
+        "winter": winter.replace(hour=17),
+        "summer": summer.replace(hour=16),
+        "other": winter.replace(hour=17),
+    }
+
+
 def test_aatomic_commit_persists_all_async_writes_zero_fallbacks(pg_aliases):
     alias = pg_aliases["uni"]
 
