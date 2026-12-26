@@ -20156,6 +20156,23 @@ impl AsyncPgDsnPool {
         })
     }
 
+    async fn checkin_after_write_error(
+        &self,
+        mut entry: AsyncPgClientEntry,
+        err: &postgres::Error,
+        rollback: bool,
+    ) {
+        if entry.client.is_closed()
+            || (rollback && entry.client.batch_execute("ROLLBACK").await.is_err())
+        {
+            return;
+        }
+        if is_pg_stale_plan_err(err) {
+            entry.stmts.clear();
+        }
+        self.checkin(entry).await;
+    }
+
     async fn execute_write(
         &self,
         django_sql: &str,
@@ -20247,9 +20264,7 @@ impl AsyncPgDsnPool {
                         return Ok(res);
                     }
                     Err(e) => {
-                        if !entry.client.is_closed() {
-                            self.checkin(entry).await;
-                        }
+                        self.checkin_after_write_error(entry, &e, false).await;
                         return Err(AsyncPgWriteErr::Pg(e));
                     }
                 }
@@ -20292,9 +20307,7 @@ impl AsyncPgDsnPool {
                     return Ok(res);
                 }
                 Err(e) => {
-                    if !entry.client.is_closed() {
-                        self.checkin(entry).await;
-                    }
+                    self.checkin_after_write_error(entry, &e, false).await;
                     return Err(AsyncPgWriteErr::Pg(e));
                 }
             }
@@ -20486,13 +20499,7 @@ impl AsyncPgDsnPool {
             match step_res {
                 Ok(res) => results.push(res),
                 Err(e) => {
-                    if atomic && !entry.client.is_closed() {
-                        if entry.client.batch_execute("ROLLBACK").await.is_ok() {
-                            self.checkin(entry).await;
-                        }
-                    } else if !entry.client.is_closed() {
-                        self.checkin(entry).await;
-                    }
+                    self.checkin_after_write_error(entry, &e, atomic).await;
                     return Err(AsyncPgWriteErr::Pg(e));
                 }
             }
@@ -20678,10 +20685,7 @@ impl AsyncPgDsnPool {
         let rows = match entry.client.query(&sel_stmt, &sel_refs).await {
             Ok(r) => r,
             Err(e) => {
-                if !entry.client.is_closed() && entry.client.batch_execute("ROLLBACK").await.is_ok()
-                {
-                    self.checkin(entry).await;
-                }
+                self.checkin_after_write_error(entry, &e, true).await;
                 return Err(AsyncPgWriteErr::Pg(e));
             }
         };
@@ -20750,10 +20754,7 @@ impl AsyncPgDsnPool {
         let affected = match entry.client.execute(&upd_stmt, &upd_refs).await {
             Ok(n) => n,
             Err(e) => {
-                if !entry.client.is_closed() && entry.client.batch_execute("ROLLBACK").await.is_ok()
-                {
-                    self.checkin(entry).await;
-                }
+                self.checkin_after_write_error(entry, &e, true).await;
                 return Err(AsyncPgWriteErr::Pg(e));
             }
         };
