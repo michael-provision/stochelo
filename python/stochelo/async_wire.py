@@ -1882,7 +1882,7 @@ def _execute_wrapper_cursor(
             if row is None:
                 statement, values = sql, ()
             elif server_binding:
-                statement, ordered = _server_params(sql, row)
+                statement, ordered = _server_params(sql, row, template)
                 values = tuple(ordered)
             else:
                 query = PostgresClientQuery(Transformer(template))

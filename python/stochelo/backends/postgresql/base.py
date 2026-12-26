@@ -609,9 +609,30 @@ def _compose_client_sql(sql: str, params: Any, context) -> str:
     return query.query.decode()
 
 
-def _server_params(sql: str, params: Any, transformer=None) -> tuple[str, Sequence[Any]]:
-    if transformer is not None:
-        statement = PostgresQuery(transformer)
+_SIGNED_LIMITS = {Int2: 1 << 15, Int4: 1 << 31, Int8: 1 << 63}
+
+
+def _needs_server_dumpers(params: Any, *, many: bool = False) -> bool:
+    for row in params if many else (params,):
+        if type(row) not in (tuple, list):
+            return True
+        for value in row:
+            cls = type(value)
+            if cls not in _SERVER_BINDABLE_TYPES:
+                return True
+            limit = _SIGNED_LIMITS.get(cls)
+            if limit is not None and not -limit <= value < limit:
+                return True
+    return False
+
+
+def _server_params(sql: str, params: Any, context=None) -> tuple[str, Sequence[Any]]:
+    if context is not None and (
+        isinstance(context, Transformer)
+        or _positional_count(sql) is None
+        or _needs_server_dumpers(params)
+    ):
+        statement = PostgresQuery(Transformer.from_context(context))
         statement.convert(sql, params)
         values = []
         for oid, fmt, data in zip(statement.types, statement.formats or (), statement.params or (), strict=True):
@@ -1347,7 +1368,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
                     exec_params = None
                 elif params:
                     exec_params = pg_client_numeric_params(params)
-            elif convert or self._adapters.custom_dumpers:
+            elif convert or self._adapters.custom_dumpers or _needs_server_dumpers(params):
                 native_sql = True
         self._last_sql = sql_str
         self._last_params = tuple(exec_params) if type(exec_params) is list else exec_params
@@ -1355,7 +1376,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
 
         self._use_tz, self._tz = _resolve_wrapper_tz(self._wrapper)
         if native_sql:
-            sql_str, exec_params = _server_params(sql_str, params, self._dump_transformer)
+            sql_str, exec_params = _server_params(sql_str, params, self._parameter_context())
             if not exec_params:
                 exec_params = None
         results = []
@@ -1414,6 +1435,7 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
                 or streamed
                 or self._adapters.custom_dumpers
                 or (rows and _batch_requires_conversion(sql_str, rows))
+                or (not client_binding and _needs_server_dumpers(rows, many=True))
                 or (client_binding and _needs_client_side_params(sql_str, rows, many=True))
             ):
                 rowcount = 0
@@ -1683,7 +1705,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         _, tz = self._resolve_tz()
         native_sql = exec_params is not None
         if native_sql:
-            sql_str, exec_params = _server_params(sql_str, exec_params, self._dump_transformer)
+            sql_str, exec_params = _server_params(sql_str, exec_params, self._parameter_context())
         self._session.declare_server_cursor(
             self.name,
             sql_str,

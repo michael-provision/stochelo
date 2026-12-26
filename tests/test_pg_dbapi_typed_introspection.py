@@ -1119,6 +1119,37 @@ def test_pg_explicit_integer_widths(pg_pair, threshold, server_binding):
     assert run(unified) == expected
 
 
+@pytest.mark.parametrize("threshold", [None, 0])
+@pytest.mark.parametrize("method", ["single", "many", "named"])
+def test_pg_server_binding_preserves_explicit_scalar_types(pg_pair, threshold, method):
+    from psycopg.types.numeric import Float4, Oid
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(server_side_binding=True, prepare_threshold=threshold)
+            conn.ensure_connection()
+            values = (Oid(7), Float4(1.234567891234), (1, 2), [Oid(7), None])
+            select = "SELECT pg_typeof(%s)::text, %s::float8, %s::text, pg_typeof(%s)::text"
+            if method == "named":
+                with conn.connection.cursor(name="typed_values", withhold=True) as cur:
+                    cur.execute(select, values)
+                    return cur.fetchall()
+            with conn.connection.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE typed_values (kind text, n float8, pair text, array_kind text)")
+                insert = "INSERT INTO typed_values " + select
+                if method == "many":
+                    cur.executemany(insert, [values, values])
+                else:
+                    cur.execute(insert, values)
+                cur.execute("SELECT * FROM typed_values")
+                return cur.fetchall()
+
+    stock, unified, _ = pg_pair
+    expected = read(stock)
+    assert expected[0] == ("oid", 1.2345678806304932, "(1,2)", "oid[]")
+    assert read(unified) == expected
+
+
 def test_pg_values_cte_uuid_and_all_param_types(pg_pair):
     stock_alias, unified_alias, (u1, u2, _u3) = pg_pair
     d = datetime.date(2026, 6, 15)
