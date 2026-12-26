@@ -1158,6 +1158,54 @@ def test_combined_explain_with_related_ordering(request, env, project, monkeypat
         assert explain(unified) == expected
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_combined_deferred_fields(pg_env, operation):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        for branch, ordering in (
+            (books.only("title"), "-pk"),
+            (books.only("publisher", "price", "meta", "pubdate"), "price"),
+            (books.defer("title", "publisher_id", "rating"), "-pages"),
+        ):
+            combined = getattr(branch, operation)(branch.filter(pages__gte=350))
+            yield combined.order_by(ordering, "pk")
+
+    def snapshot(rows):
+        return [
+            (row.pk, row.get_deferred_fields(), {k: v for k, v in vars(row).items() if k != "_state"})
+            for row in rows
+        ]
+
+    expected = [snapshot(rows) for rows in queries(stock)]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for rows, result in zip(queries(unified), expected, strict=True):
+                assert await rows.acount() == len(result)
+                assert await rows.aexists() == bool(result)
+                assert snapshot(await stochelo.alist(rows)) == result
+            titles, priced, _ = queries(unified)
+            projected = titles.order_by("-pages", "pk").values_list("pk", flat=True)
+            assert await stochelo.alist(projected) == expected_keys
+            if django.VERSION < (6, 1):
+                with pytest.raises(TypeError):
+                    await priced[:2].acount()
+            else:
+                assert await priced[:2].acount() == len(expected[1][:2])
+
+    titles, priced, _ = queries(stock)
+    expected_keys = list(titles.order_by("-pages", "pk").values_list("pk", flat=True))
+    if django.VERSION < (6, 1):
+        with pytest.raises(TypeError):
+            priced[:2].count()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [snapshot(rows) for rows in queries(unified)] == expected
+        asyncio.run(verify())
+
+
 def test_async_terminal_aggregate_conversion_errors(pg_env):
     stock, unified, _ = pg_env
     books = AwpBook.objects.using(stock)
