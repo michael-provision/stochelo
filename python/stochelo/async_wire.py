@@ -134,6 +134,7 @@ from stochelo.cascade import (
 from stochelo.combinators import (
     _can_extend_combined_ordering,
     _combined_model_attnames,
+    _combined_related_columns,
     _combinator_exists_plan,
     _compile_combinator_count,
     _compile_combinator_exists,
@@ -4541,16 +4542,34 @@ async def _prepare_async_model_select_spec(
             None,
         )
 
+    base_field_attnames = (
+        tuple(s.attname for s in base_specs) if is_deferred_active else schema.attnames
+    )
+    return _projected_model_select_spec(
+        model, db_alias, schema, conn, sql_str, resolved_params, exec_items, joins_by_key,
+        base_field_attnames + ann_aliases, rel_offsets, fetch_mode,
+    )
+
+
+def _projected_model_select_spec(
+    model: type[Model],
+    db_alias: str,
+    schema: ModelNativeSchema,
+    conn: Any,
+    sql_str: str,
+    resolved_params: tuple[Any, ...],
+    exec_items: tuple[tuple[str, Any], ...],
+    joins_by_key: dict[str, JoinEdge],
+    base_attnames: tuple[str, ...],
+    rel_offsets: list[tuple[str, JoinEdge, int, int | None, tuple[Any, ...]]],
+    fetch_mode: Any,
+) -> tuple[bool, dict[str, Any] | None, str | None]:
     v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
         schema, exec_items, joins_by_key, conn, allow_cursor=True
     )
     if not v_eligible:
         return False, None, "non_primitive_or_converter"
 
-    base_field_attnames = (
-        tuple(s.attname for s in base_specs) if is_deferred_active else schema.attnames
-    )
-    base_attnames = base_field_attnames + ann_aliases if ann_aliases else base_field_attnames
     base_use_inline = not any(
         hasattr(getattr(model, att, None), "__set__") for att in base_attnames
     )
@@ -6177,6 +6196,10 @@ def _compile_async_combined_read(
             return True, "", ()
         if count:
             statement = f"SELECT COUNT(*) FROM ({statement}) subquery"
+        elif qs._native_select_related and any(
+            branch.annotation_select for branch in query.combined_queries
+        ):
+            return False, "", None
         return False, statement, _PgCursorParams(params)
 
     if count:
@@ -6288,18 +6311,29 @@ async def _try_async_wire_combinator_select(
 
     if iterable_cls is ModelIterable:
         ann_aliases, _ = _selected_model_ann_items(qs)
-        if ann_aliases or qs._native_deferred[0]:
+        fetch_mode = None if iterator_peers is not None else getattr(qs, "_fetch_mode", None)
+        if ann_aliases or qs._native_deferred[0] or qs._native_select_related:
             exec_items = qs._native_select_items
-            v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
-                schema, exec_items, joins_by_key, conn, allow_cursor=True
+            rel_offsets = []
+            if qs._native_select_related:
+                columns, rel_offsets = _combined_related_columns(qs, joins_by_key)
+                if any(
+                    not can_hydrate_model_natively(edge.target_schema)
+                    for _, edge, *_ in rel_offsets
+                ):
+                    _ASYNC_WIRE_TELEMETRY.record_fallback("custom_model_hydration")
+                    return False, None
+                exec_items = tuple(("col", ref) for ref in columns)
+            ok, spec, reason = _projected_model_select_spec(
+                qs.model, qs.db, schema, conn, sql_str, resolved_params, exec_items, joins_by_key,
+                _combined_model_attnames(qs) + ann_aliases, rel_offsets, fetch_mode,
             )
-            if not v_eligible:
-                _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+            if not ok or spec is None:
+                _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "non_primitive_or_converter")
                 return False, None
-            base_attnames = _combined_model_attnames(qs) + ann_aliases
-            use_inline = not any(
-                hasattr(getattr(qs.model, att, None), "__set__") for att in base_attnames
-            )
+            if iterator_peers is not None:
+                iterator_peers.rel_chain = spec.get("rel_chain", ())
+            result = await _exec_async_model_select_spec(spec, target)
         else:
             eligible, coercions_b, use_inline, custom_converters = _get_model_wire_meta_hybrid(
                 schema, conn, allow_cursor=True
@@ -6307,21 +6341,14 @@ async def _try_async_wire_combinator_select(
             if not eligible:
                 _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
                 return False, None
-            base_attnames = schema.attnames
-        result = await _target_exec_models(
-            target,
-            sql_str,
-            resolved_params,
-            qs.model,
-            qs.db,
-            base_attnames,
-            coercions_b,
-            use_inline,
-        )
-        if result is not None and custom_converters:
-            _apply_model_attr_converters_fast(result, base_attnames, custom_converters, conn)
-        if result and HAS_FETCH_MODES and iterator_peers is None:
-            apply_fetch_mode_to_models(result, getattr(qs, "_fetch_mode", None))
+            result = await _target_exec_models(
+                target, sql_str, resolved_params, qs.model, qs.db, schema.attnames,
+                coercions_b, use_inline,
+            )
+            if result is not None and custom_converters:
+                _apply_model_attr_converters_fast(result, schema.attnames, custom_converters, conn)
+            if result and fetch_mode is not None:
+                apply_fetch_mode_to_models(result, fetch_mode)
         if result and qs._known_related_objects:
             _apply_known_related_objects(qs, result)
         if result and qs._prefetch_related_lookups:

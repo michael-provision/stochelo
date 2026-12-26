@@ -253,6 +253,25 @@ def _selected_model_ann_items(qs: QuerySet) -> tuple[tuple[str, ...], tuple[tupl
     return tuple(aliases), tuple(items)
 
 
+def _combined_related_columns(
+    qs: QuerySet, joins: dict[str, JoinEdge]
+) -> tuple[
+    list[tuple[str | None, str]],
+    list[tuple[str, JoinEdge, int, int | None, tuple[FieldSpec, ...]]],
+]:
+    columns = list(qs._native_schema.select_refs)
+    offsets = []
+    positions = {}
+    for key in qs._native_select_related:
+        edge = joins[key]
+        specs = edge.target_schema.concrete_fields
+        parent = positions.get(edge.parent_join_key)
+        positions[key] = len(offsets)
+        offsets.append((key, edge, len(columns), parent, specs))
+        columns.extend((key, spec.column) for spec in specs)
+    return columns, offsets
+
+
 def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | None:
     comb = getattr(qs, "_native_combinator_plan", None)
     if comb is not None:
@@ -263,6 +282,12 @@ def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | N
         return plan
     next_plan = plan
     existing_joins = getattr(qs, "_native_joins", {})
+    if qs._native_select_related:
+        from stochelo.bridge import attach_select_related_joins
+
+        next_plan, existing_joins = attach_select_related_joins(qs, next_plan, existing_joins)
+        columns, _ = _combined_related_columns(qs, existing_joins)
+        next_plan = next_plan.with_select_columns(columns)
     order_explicit = bool(getattr(qs, "_native_order_explicit", False))
     order_joins = getattr(qs, "_native_order_joins", None)
     if order_explicit and order_joins:
@@ -338,8 +363,18 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
     schema = getattr(qs, "_native_schema", None)
     if schema is None or schema.is_mti or not _supports_combinator_projection(qs):
         return False
-    if getattr(qs, "_native_select_related", ()):
-        return False
+    if qs._native_select_related:
+        if (
+            qs._native_deferred[0]
+            or qs._native_annotations
+            or qs._native_filtered_relations
+            or plan.has_group_by()
+            or any(
+                edge.target_schema.is_mti or edge.target_schema.is_composite_pk
+                for edge in qs._native_related_joins.values()
+            )
+        ):
+            return False
     deferred = getattr(qs, "_native_deferred", (frozenset(), True))
     if deferred and deferred[0] and qs._iterable_class is ModelIterable:
         if (
@@ -482,6 +517,8 @@ def _branches_are_compatible(primary: QuerySet, others: tuple[QuerySet, ...]) ->
                 return False
             if other.model._meta.concrete_model is not p_concrete:
                 return False
+            if primary._native_select_related != other._native_select_related:
+                return False
             if (
                 (primary._native_deferred[0] or other._native_deferred[0])
                 and primary._native_deferred != other._native_deferred
@@ -622,7 +659,10 @@ def _init_combinator_queryset(
     qs._native_order_joins = {}
     qs._native_filtered_relations = dict(getattr(primary, "_native_filtered_relations", {}))
     qs._native_multi_valued_joins = frozenset()
-    qs._native_select_related = ()
+    qs._native_select_related = primary._native_select_related
+    if qs._native_select_related:
+        qs._native_related_joins = primary._native_related_joins
+        qs._native_joins = primary._native_related_joins | qs._native_joins
     qs._native_has_agg_annotations = False
     qs._native_has_expr_order = False
     qs._native_has_outer_ref = False
@@ -1571,7 +1611,11 @@ def execute_combinator_fetch(
     visible_cols: int | None = getattr(qs, "_native_combinator_visible_cols", None)
     joins_by_key = getattr(qs, "_native_joins", {})
     ann_aliases: tuple[str, ...] = ()
-    if iterable_cls is ModelIterable:
+    rel_offsets = []
+    if qs._native_select_related:
+        columns, rel_offsets = _combined_related_columns(qs, joins_by_key)
+        wire_items = tuple(("col", ref) for ref in columns)
+    elif iterable_cls is ModelIterable:
         ann_aliases, _ = _selected_model_ann_items(qs)
         wire_items = qs._native_select_items if ann_aliases or qs._native_deferred[0] else ()
     else:
@@ -1588,13 +1632,13 @@ def execute_combinator_fetch(
             wire_items,
             joins_by_key,
             ann_aliases,
-            [],
+            rel_offsets,
             is_deferred_active=bool(qs._native_deferred[0]),
             fetch_mode=fetch_mode,
         )
         if wire_ok and wire_rows is not None:
             if iterable_cls is ModelIterable and wire_rows:
-                if fetch_mode is not None:
+                if fetch_mode is not None and not rel_offsets:
                     apply_fetch_mode_to_models(wire_rows, fetch_mode)
                 if qs._known_related_objects:
                     _apply_known_related_objects(qs, wire_rows)
@@ -1603,6 +1647,11 @@ def execute_combinator_fetch(
             qs._result_cache = wire_rows
             _finish_combinator_fetch(qs)
             return
+
+    if rel_offsets:
+        record_fallback_execution("has_joins_or_relations")
+        orig_fetch_all(qs)
+        return
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))

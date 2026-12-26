@@ -1319,6 +1319,44 @@ def test_combined_foreign_key_hidden_ordering(pg_env, monkeypatch):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_combined_select_related(pg_env, operation):
+    stock, unified, _ = pg_env
+
+    def query(alias):
+        reviews = AwpReview.objects.using(alias).order_by().select_related("book__publisher")
+        return getattr(reviews, operation)(reviews.filter(score__gte=4)).order_by("pk")
+
+    def snapshot(rows):
+        return [
+            (r.pk, r.book.title, r.book.meta, r.book.price, r.book.publisher.name)
+            for r in rows
+        ]
+
+    expected = snapshot(query(stock))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = query(unified)
+            assert await rows.acount() == len(expected)
+            assert snapshot([r async for r in rows.aiterator(chunk_size=1)]) == expected
+            assert snapshot(await stochelo.alist(rows)) == expected
+            with pytest.raises(RuntimeError, match="roll back"):
+                async with stochelo.aatomic(using=unified):
+                    await AwpPublisher.objects.using(unified).aupdate(name="pending")
+                    first = await query(unified).afirst()
+                    assert first.book.publisher.name == "pending"
+                    raise RuntimeError("roll back")
+            assert snapshot([await query(unified).afirst()]) == expected[:1]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows = list(query(unified))
+        assert all("book" in r._state.fields_cache for r in rows)
+        assert all("publisher" in r.book._state.fields_cache for r in rows)
+        assert snapshot(rows) == expected
+        asyncio.run(verify())
+
+
 @pytest.mark.parametrize("shape", ["all", "slice", "empty", "none"])
 def test_async_decimal_aggregate_output(pg_env, shape):
     stock, unified, _ = pg_env
