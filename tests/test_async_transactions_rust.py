@@ -1345,8 +1345,9 @@ def test_async_bulk_create_conversion_error(pg_aliases, backend, shape):
                 with pytest.raises(IntegrityError if shape == "conflict" else ValueError):
                     await accounts.abulk_create(objects, batch_size=batch_size)
                 if atomic:
-                    with pytest.raises(TransactionManagementError):
+                    with pytest.raises(TransactionManagementError) as blocked:
                         await accounts.acount()
+                    assert blocked.value.__cause__ is None
                 else:
                     assert await accounts.acount() == 1
             assert (await accounts.aget()).note == ("" if atomic else "pending")

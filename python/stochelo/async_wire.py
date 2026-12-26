@@ -3368,7 +3368,9 @@ async def _exec_write_batch_sequential(
         end, apply_group = insert_groups
         results = []
         for with_pk, batch in ((True, statements[:end]), (False, statements[end:])):
-            part = await _target_exec_write_batch(exec_target, batch, False, client_binding=client_binding)
+            part = await _target_exec_write_batch(
+                exec_target, batch, False, client_binding=client_binding, mark_rollback=False
+            )
             if part is None:
                 return None
             apply_group(with_pk, part)
@@ -3404,6 +3406,7 @@ async def _target_exec_write_batch(
     *,
     insert_groups: _InsertGroups | None = None,
     client_binding: bool = False,
+    mark_rollback: bool = True,
 ) -> list[tuple[int, Any]] | None:
     target.last_short_circuited = False
     if client_binding:
@@ -8238,6 +8241,7 @@ async def _exec_bulk_create_groups(
             atomic,
             insert_groups=(with_pk_end, apply_group) if mixed else None,
             client_binding=client_binding,
+            mark_rollback=False,
         )
         if results is None:
             return False
