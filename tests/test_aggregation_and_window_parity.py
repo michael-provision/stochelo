@@ -1039,6 +1039,68 @@ def test_unsupported_any_value_respects_postgres_query_shape(pg_env, monkeypatch
 
 
 @pytest.mark.parametrize("shape", ["all", "slice", "empty", "none"])
+def test_async_terminal_aggregate_fields(pg_env, shape):
+    from django.db.models.expressions import RawSQL
+
+    stock, unified, _ = pg_env
+
+    def books(alias):
+        qs = AwpBook.objects.using(alias)
+        if shape == "slice":
+            return qs.order_by("pk")[:2]
+        if shape == "empty":
+            return qs.filter(pages__lt=0)
+        if shape == "none":
+            return qs.none()
+        return qs
+
+    def metrics():
+        return {
+            "total": Sum("pages", output_field=models.TextField()),
+            "number": Count("pk", output_field=models.BooleanField()),
+            "average": Avg("price", default=Value("0")),
+            "skipped": Sum("title", filter=Q(pk__in=[]), default=7, output_field=IntegerField()),
+        }
+
+    expected = books(stock).aggregate(**metrics())
+    raw = books(stock).aggregate(total=Sum(RawSQL("2::integer", [])))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            qs = books(unified)
+            result = await qs.aaggregate(**metrics())
+            assert result == expected
+            assert all(type(result[k]) is type(v) for k, v in expected.items())
+            total = await qs.aaggregate(total=Sum(RawSQL("2::integer", [])))
+            assert total == raw
+            assert type(total["total"]) is type(raw["total"])
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+def test_async_terminal_aggregate_conversion_errors(pg_env):
+    stock, unified, _ = pg_env
+    books = AwpBook.objects.using(stock)
+    with pytest.raises(ValueError):
+        books.aggregate(low=Min("title", output_field=IntegerField()))
+    with pytest.raises(ValueError):
+        books.none().aggregate(total=Sum("pages", default="bad"))
+
+    async def verify():
+        qs = AwpBook.objects.using(unified)
+        async with stochelo.aatomic(using=unified):
+            with pytest.raises(ValueError):
+                await qs.aaggregate(low=Min("title", output_field=IntegerField()))
+            with pytest.raises(ValueError):
+                await qs.none().aaggregate(total=Sum("pages", default="bad"))
+            assert await qs.acount() > 0
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+@pytest.mark.parametrize("shape", ["all", "slice", "empty", "none"])
 def test_async_decimal_aggregate_output(pg_env, shape):
     stock, unified, _ = pg_env
 
