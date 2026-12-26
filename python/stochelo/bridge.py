@@ -1518,6 +1518,9 @@ def _prep_scalar_value(
 
     if spec.is_boolean:
         if type(value) is bool:
+            if spec.fast_type_tag != 3:
+                target = spec.field.target_field if spec.is_foreign_key else spec.field
+                return True, DeferredDbPrep(target, value, lookup_name)
             return True, value
         return False, None
 
