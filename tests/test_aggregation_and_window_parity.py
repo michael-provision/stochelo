@@ -3649,6 +3649,53 @@ def test_async_bulk_lookup_inside_transaction(pg_env, combined):
     assert snapshot(rows(stock).in_bulk()) == before
 
 
+def test_grouped_subquery_on_transaction_connection(pg_env):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        publishers = AwpPublisher.objects.using(alias).order_by("name")
+        books = (
+            AwpBook.objects.using(alias)
+            .filter(publisher_id=OuterRef("pk"), pages__gt=0)
+            .values("publisher_id")
+            .annotate(n=Count("pk"))
+            .order_by(-Random())
+        )
+        annotated = publishers.annotate(second=Subquery(books.values("n")[1:2]))
+        multiple = publishers.filter(pk__in=Subquery(books.values("publisher_id")[1:]))
+        return annotated, multiple.values_list("name", flat=True)
+
+    def snapshot(alias):
+        annotated, names = queries(alias)
+        return [p.second for p in annotated], list(names)
+
+    expected = snapshot(stock)
+    with transaction.atomic(using=stock):
+        AwpBook.objects.using(stock).filter(pages=450).update(pages=0)
+        pending = snapshot(stock)
+        transaction.set_rollback(True, using=stock)
+    assert pending != expected
+
+    async def compare(result):
+        annotated, names = queries(unified)
+        assert [p.second async for p in annotated.aiterator(chunk_size=2)] == result[0]
+        assert await names.acount() == len(result[1])
+        assert await stochelo.alist(names) == result[1]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            await compare(expected)
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    await AwpBook.objects.using(unified).filter(pages=450).aupdate(pages=0)
+                    await compare(pending)
+                    raise RuntimeError("undo")
+            await compare(expected)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_ungrouped_aggregate_row_methods(pg_env):
     stock, unified, _ = pg_env
 
