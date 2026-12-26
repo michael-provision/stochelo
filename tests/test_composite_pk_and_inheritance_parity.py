@@ -2530,10 +2530,15 @@ def test_composite_bulk_update_transaction(pg_read_env, batch_size):
             asyncio.run(write(alias))
 
 
-def test_joined_composite_bulk_update(pg_read_env):
+@pytest.mark.parametrize("expression", [False, True])
+def test_joined_composite_bulk_update(pg_read_env, expression):
+    from django.db.models.functions import Upper
+
     stock, native, _ = pg_read_env
-    changes = [CpiUser(pk=(1, 1), email="changed"), CpiUser(pk=(2, 1), email="ignored")]
     original = list(CpiUser.objects.using(stock).order_by("pk").values_list("email", flat=True))
+    new_email = Upper("email") if expression else "changed"
+    changes = [CpiUser(pk=(1, 1), email=new_email), CpiUser(pk=(2, 1), email="ignored")]
+    expected = original[0].upper() if expression else "changed"
 
     async def write():
         users = CpiUser.objects.using(native)
@@ -2541,7 +2546,7 @@ def test_joined_composite_bulk_update(pg_read_env):
             async with stochelo.aatomic(using=native):
                 selected = users.filter(tenant__name="tenant-alpha")
                 assert await selected.abulk_update(changes, ["email"]) == 1
-                assert [user.email async for user in users.order_by("pk")] == ["changed", *original[1:]]
+                assert [user.email async for user in users.order_by("pk")] == [expected, *original[1:]]
                 raise RuntimeError("undo")
         assert [user.email async for user in users.order_by("pk")] == original
 

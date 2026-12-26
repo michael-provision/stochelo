@@ -1464,6 +1464,54 @@ def test_sqlite_raw_sql_aggregate_does_not_retry_invalid_value(sqlite_env):
         conn.close()
 
 
+def test_scoped_bulk_update_in_async_transaction(pg_env):
+    from asgiref.sync import async_to_sync
+
+    stock, unified, _ = pg_env
+
+    def scores(alias):
+        return ErpItem.objects.using(alias).order_by("pk").values_list("score", flat=True)
+
+    initial = list(scores(stock))
+
+    async def verify():
+        items = ErpItem.objects.using(unified)
+        async with stochelo.aatomic(using=unified):
+            changes = await stochelo.alist(items.order_by("pk"))
+            selected = items.alias(adjusted=F("score") + 5).filter(adjusted__lt=40)
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    for item in changes:
+                        item.score = F("adjusted")
+                    assert await selected.abulk_update(changes, ["score"], batch_size=1) == 2
+                    assert await stochelo.alist(scores(unified)) == [15, 30, 40]
+                    for item in changes:
+                        item.score = F("score") + 1
+                    grouped = items.annotate(total=Count("notes")).filter(total__gte=2)
+                    assert await grouped.abulk_update(changes, ["score"]) == 1
+                    scoped = items.filter(notes__body__contains="by").distinct()
+                    assert await scoped.abulk_update(changes, ["score"]) == 2
+                    assert await stochelo.alist(scores(unified)) == [17, 31, 40]
+                    drafts = items.alias(
+                        draft=FilteredRelation("notes", condition=Q(notes__body__startswith="Draft"))
+                    ).filter(draft__isnull=False)
+                    assert await drafts.abulk_update(changes, ["score"]) == 1
+                    assert await stochelo.alist(scores(unified)) == [17, 32, 40]
+                    raise RuntimeError("undo")
+            assert await stochelo.alist(scores(unified)) == initial
+            with pytest.raises(TypeError, match="Cannot filter a query once a slice has been taken"):
+                async with stochelo.aatomic(using=unified):
+                    await items[:1].abulk_update(changes, ["score"])
+            changes[1].score = None
+            with pytest.raises(IntegrityError):
+                async with stochelo.aatomic(using=unified):
+                    await selected.abulk_update(changes, ["score"], batch_size=1)
+            assert await stochelo.alist(scores(unified)) == initial
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        async_to_sync(verify)()
+
+
 def test_postgres_raw_sql_preserves_naive_timestamp(pg_env):
     from django.test import override_settings
 
