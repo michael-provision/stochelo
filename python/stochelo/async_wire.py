@@ -6812,7 +6812,9 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         and reason in ("has_joins_or_relations", "has_unsupported_lookup", "has_annotations_or_expressions")
         and _is_compilable_set_branch(query)
     )
-    if (query.distinct_fields or query.select_for_update) and not (joined or locked or compiled_filter):
+    if (query.distinct_fields or query.select_for_update) and not (
+        joined or locked or compiled_filter or combined
+    ):
         return False
     grouped = (
         reason == "has_annotations_or_expressions"
@@ -7801,7 +7803,7 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
                 )
             clone = self._chain()
             sliced = comb_plan.is_sliced() if comb_plan is not None else self._query.is_sliced
-            if not sliced:
+            if not sliced and (comb_plan is not None or not self._query.distinct_fields):
                 clone = clone.order_by()
             clone = clone[:MAX_GET_RESULTS]
             ok, rows = await try_async_wire_select(clone)
