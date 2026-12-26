@@ -17,7 +17,6 @@ import zoneinfo
 import django
 import psycopg
 from psycopg import sql as psycopg_sql
-from psycopg._copy_base import _parse_row_text, format_row_text
 from psycopg._queries import (
     MAX_CACHED_STATEMENT_LENGTH,
     MAX_CACHED_STATEMENT_PARAMS,
@@ -44,6 +43,7 @@ from django.db.backends.postgresql.base import (
     CursorMixin as DjangoPgCursorMixin,
     DatabaseWrapper as DjangoPgDatabaseWrapper,
     ServerBindingCursor,
+    psycopg_version,
 )
 from django.db.backends.postgresql.introspection import (
     DatabaseIntrospection as DjangoPgDatabaseIntrospection,
@@ -83,6 +83,12 @@ from stochelo.wire import (
     register_fork_handler,
     resolve_pg_prepare_threshold,
 )
+
+if psycopg_version() < (3, 2):
+    from psycopg.copy import _parse_row_text, format_row_text
+else:
+    from psycopg._copy_base import _parse_row_text, format_row_text
+
 
 register_fork_handler()
 
@@ -319,6 +325,15 @@ def _quote_pg_literal(value: Any) -> str:
 
 def _quote_pg_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
+
+
+def _render_pg_composable(query: psycopg_sql.Composable, context: Any) -> str:
+    if psycopg_version() < (3, 2):
+        if type(query) is psycopg_sql.Identifier:
+            return ".".join(_quote_pg_ident(part) for part in query._obj)
+        if type(query) is psycopg_sql.Composed:
+            return "".join(_render_pg_composable(part, context) for part in query)
+    return query.as_string(context)
 
 
 def _strip_trailing_kw(rest: str, kw: str) -> str | None:
@@ -1201,7 +1216,7 @@ class _RustPgCursorMixin(DjangoPgCursorMixin):
         if type(query) is str:
             return query
         if isinstance(query, psycopg_sql.Composable):
-            return query.as_string(self._parameter_context())
+            return _render_pg_composable(query, self._parameter_context())
         if isinstance(query, bytes):
             return query.decode()
         return str(query)
@@ -1719,7 +1734,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
                 psycopg_sql.Literal(size), psycopg_sql.Identifier(self.name)
             )
             rows, col_meta, _ = self._session.dbapi_execute(
-                query.as_string(self.connection.adapters.for_parameters(self.connection)),
+                _render_pg_composable(query, self.connection.adapters.for_parameters(self.connection)),
                 None,
                 use_tz=use_tz,
                 tz=tz,
@@ -1779,24 +1794,33 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
             except Exception:
                 pass
 
-    def __iter__(self):
-        self._check_open()
-        return self
+    if hasattr(psycopg.ServerCursor, "__next__"):
+        def __iter__(self):
+            self._check_open()
+            return self
 
-    def __next__(self):
-        self._check_open()
-        if self._iter_idx >= len(self._iter_buf):
-            if self._exhausted:
-                raise StopIteration
-            self._iter_buf = self._fetch(self.itersize)
-            self._iter_idx = 0
-            self._exhausted = len(self._iter_buf) < self.itersize
-            if not self._iter_buf:
-                raise StopIteration
-        row = self._iter_buf[self._iter_idx]
-        self._iter_idx += 1
-        self._pos += 1
-        return row
+        def __next__(self):
+            self._check_open()
+            if self._iter_idx >= len(self._iter_buf):
+                if self._exhausted:
+                    raise StopIteration
+                self._iter_buf = self._fetch(self.itersize)
+                self._iter_idx = 0
+                self._exhausted = len(self._iter_buf) < self.itersize
+                if not self._iter_buf:
+                    raise StopIteration
+            row = self._iter_buf[self._iter_idx]
+            self._iter_idx += 1
+            self._pos += 1
+            return row
+    else:
+        def __iter__(self):
+            while page := self._fetch(self.itersize):
+                for row in page:
+                    self._pos += 1
+                    yield row
+                if len(page) < self.itersize:
+                    return
 
     def __enter__(self):
         return self
@@ -1852,6 +1876,33 @@ def _build_timestamptz_loader(wrapper: "DatabaseWrapper") -> type[TimestamptzLoa
     return WrapperTimestamptzLoader
 
 
+def _text_transformer(template: AdaptersMap, session, wrapper, cursor=None) -> Transformer:
+    adapters = _PgResultAdapters(template)
+    if cursor is not None:
+        for oid in template.custom_loaders:
+            loader = template.get_loader(oid, Format.TEXT)
+            if issubclass(loader, psycopg.adapt.Loader) and not loader.__module__.startswith("psycopg."):
+                adapters.text_loaders[oid] = _build_cursor_loader(loader, cursor)
+    context = _PsycopgAdaptContext(template, session)
+    for name, loader in (
+        ("date", DateLoader),
+        ("timestamp", TimestampLoader),
+        ("timestamptz", _build_timestamptz_loader(wrapper)),
+        ("interval", IntervalLoader),
+    ):
+        oid = adapters.types[name].oid
+        if oid in getattr(template, "custom_loaders", ()) or (
+            name != "timestamptz"
+            and adapters.get_loader(oid, Format.TEXT) is not psycopg.adapters.get_loader(oid, Format.TEXT)
+        ):
+            continue
+        setting = "IntervalStyle" if name == "interval" else "DateStyle"
+        adapters.text_loaders[oid] = _build_temporal_loader(
+            loader, session, context, setting
+        )
+    return Transformer(_PsycopgAdaptContext(adapters))
+
+
 class _RustPgDbapiConnection:
     def __init__(
         self,
@@ -1905,30 +1956,7 @@ class _RustPgDbapiConnection:
         return _PgTextParameters(self._session)
 
     def text_transformer(self, template: AdaptersMap, cursor=None) -> Transformer:
-        adapters = _PgResultAdapters(template)
-        if cursor is not None:
-            for oid in template.custom_loaders:
-                loader = template.get_loader(oid, Format.TEXT)
-                if issubclass(loader, psycopg.adapt.Loader) and not loader.__module__.startswith("psycopg."):
-                    adapters.text_loaders[oid] = _build_cursor_loader(loader, cursor)
-        context = _PsycopgAdaptContext(template, self._session)
-        for name, loader in (
-            ("date", DateLoader),
-            ("timestamp", TimestampLoader),
-            ("timestamptz", _build_timestamptz_loader(self._wrapper)),
-            ("interval", IntervalLoader),
-        ):
-            oid = adapters.types[name].oid
-            if oid in getattr(template, "custom_loaders", ()) or (
-                name != "timestamptz"
-                and adapters.get_loader(oid, Format.TEXT) is not psycopg.adapters.get_loader(oid, Format.TEXT)
-            ):
-                continue
-            setting = "IntervalStyle" if name == "interval" else "DateStyle"
-            adapters.text_loaders[oid] = _build_temporal_loader(
-                loader, self._session, context, setting
-            )
-        return Transformer(_PsycopgAdaptContext(adapters))
+        return _text_transformer(template, self._session, self._wrapper, cursor)
 
     def load_text(self, type_oid: int, value: str) -> Any:
         if self._text_transformer is None:

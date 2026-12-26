@@ -13,7 +13,6 @@ import itertools
 import math
 import operator
 import os
-import re
 import threading
 import time
 from typing import Any, Callable
@@ -57,6 +56,7 @@ from django.db.transaction import Atomic as _DjangoAtomic, TransactionManagement
 
 from stochelo import shadow as _shadow
 from stochelo._native import (
+    async_wire_exec_cursor,
     FUNCTION_ANY_VALUE,
     NativeExpr,
     NativeFilter,
@@ -226,6 +226,8 @@ from stochelo.upserts import (
 )
 from stochelo.wire import (
     COERCE_DATETIME_UTC,
+    COERCE_JSON,
+    COERCE_JSON_KEY,
     DirectWireCursorDebugWrapper,
     DirectWireCursorWrapper,
     DirectWirePgCursorDebugWrapper,
@@ -266,7 +268,6 @@ from stochelo.wire import (
     resolve_pg_prepare_threshold,
 )
 
-_NAMED_PARAM_RE = re.compile(r"%\(([^)]+)\)s")
 _SYNC_AATOMIC_LOCKS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
 ] = weakref.WeakKeyDictionary()
@@ -655,47 +656,6 @@ def _record_async_debug_query(
                 "alias": obs_conn.alias,
             },
         )
-
-
-def _convert_named_pg_params_safe(
-    sql_str: str, params: Mapping[str, Any]
-) -> tuple[str, tuple[Any, ...]]:
-    out: list[str] = []
-    ordered: list[Any] = []
-    i = 0
-    n = len(sql_str)
-    while i < n:
-        ch = sql_str[i]
-        if ch == "'" or ch == '"':
-            quote = ch
-            start = i
-            i += 1
-            while i < n:
-                if sql_str[i] == quote:
-                    if i + 1 < n and sql_str[i + 1] == quote:
-                        i += 2
-                    else:
-                        i += 1
-                        break
-                else:
-                    i += 1
-            out.append(sql_str[start:i])
-        elif ch == "%" and i + 1 < n and sql_str[i + 1] == "(":
-            m = _NAMED_PARAM_RE.match(sql_str, i)
-            if m is not None:
-                ordered.append(params[m.group(1)])
-                out.append("%s")
-                i = m.end()
-            else:
-                out.append(ch)
-                i += 1
-        else:
-            start = i
-            i += 1
-            while i < n and sql_str[i] not in ("'", '"', "%"):
-                i += 1
-            out.append(sql_str[start:i])
-    return "".join(out), tuple(ordered)
 
 
 def _sync_bridge_resolve_ok(bridge: "_SyncTxBridge", val: Any) -> None:
@@ -1759,7 +1719,6 @@ class _AsyncExecTarget:
     in_transaction: bool = False
     wire_execs: int = 0
     last_short_circuited: bool = False
-    had_wrapper_fallback: bool = False
     write_lock: asyncio.Lock | None = None
     writing: bool = False
 
@@ -1868,95 +1827,96 @@ def _record_target_wire_execution(target: _AsyncExecTarget) -> None:
         record_external_wire_execution()
 
 
-def _exec_async_raw_fallback_sync(
+def _execute_wrapper_cursor(
     target: _AsyncExecTarget,
     obs_conn: Any,
-    eff_sql: Any,
-    eff_params: Any,
-    eff_many: bool,
+    sql: Any,
+    params: Any,
+    many: bool,
     fetch_mode: str,
     shim: Any,
+    cancel_state: list[Any] | None,
+    cancel_lock: LockType | None,
 ) -> Any:
-    if target.kind == "rust_session" and target.rust_session is not None:
-        session = target.rust_session
-        sql_text = str(eff_sql)
-        if eff_many:
-            rows_in = list(eff_params)
-            if rows_in and isinstance(rows_in[0], Mapping):
-                sql_text, _ = _convert_named_pg_params_safe(sql_text, rows_in[0])
-                rows_in = [_convert_named_pg_params_safe(str(eff_sql), r)[1] for r in rows_in]
-            with obs_conn.wrap_database_errors:
-                rc = session.dbapi_executemany(sql_text, rows_in)
-            if shim is not None:
-                shim.rowcount = rc
-            if fetch_mode == "write_rowcount":
-                return (rc, None)
-            if fetch_mode in ("all", "write_returning_all"):
-                return []
-            return None
-        exec_params = eff_params
-        if isinstance(exec_params, Mapping):
-            sql_text, exec_params = _convert_named_pg_params_safe(sql_text, exec_params)
-        use_tz = bool(getattr(settings, "USE_TZ", False))
-        tz = obs_conn.timezone if use_tz else None
-        with obs_conn.wrap_database_errors:
-            rows, col_meta, rc = session.dbapi_execute(
-                sql_text, exec_params, use_tz=use_tz, tz=tz
-            )
-        if shim is not None:
-            shim.rowcount = rc
-            shim.description = col_meta
-        if fetch_mode in ("all", "write_returning_all"):
-            return rows
-        if fetch_mode == "one":
-            return rows[0] if rows else None
-        if fetch_mode == "write_rowcount":
-            return (rc, None)
-        if fetch_mode == "write_returning_single":
-            return (rc, rows[0][0] if rows else None)
-        return None
+    import psycopg
+    from django.db.backends.postgresql.psycopg_any import get_adapters_template
+    from psycopg._queries import PostgresClientQuery
+    from psycopg.adapt import Transformer
+    from psycopg.pq import Format
+    from stochelo.backends.postgresql.base import (
+        Column, _render_pg_composable, _resolve_pg_type_display, _resolve_wrapper_tz, _server_params,
+        _text_transformer, _uses_server_side_binding,
+    )
 
-    if target.kind == "pool":
-        import psycopg
+    if target.kind == "rust_session" or (target.kind == "pool" and many):
+        with ExitStack() as stack:
+            conn = target.conn
+            if target.kind == "pool":
+                conn = obs_conn.copy()
+                stack.callback(conn.close)
+                conn.ensure_connection()
+            cur = stack.enter_context(conn.connection.cursor())
+            if many:
+                cur.executemany(sql, params)
+            else:
+                cur.execute(sql, params)
+            shim.rowcount = cur.rowcount
+            shim.description = cur.description
+            shim.statusmessage = getattr(cur, "statusmessage", None)
+            rows = cur.fetchall() if fetch_mode != "write_rowcount" and cur.description is not None else []
+    else:
+        template = get_adapters_template(settings.USE_TZ, obs_conn.timezone)
+        if isinstance(sql, psycopg.sql.Composable):
+            sql = _render_pg_composable(sql, template)
+        elif isinstance(sql, bytes):
+            sql = sql.decode()
 
-        with obs_conn.wrap_database_errors:
-            raw_conn = psycopg.connect(target.dsn, autocommit=True)
-        try:
-            with obs_conn.wrap_database_errors:
-                with raw_conn.cursor() as cur:
-                    if eff_many:
-                        cur.executemany(eff_sql, eff_params)
-                    elif eff_params is None:
-                        cur.execute(eff_sql)
-                    else:
-                        cur.execute(eff_sql, eff_params)
-                    if shim is not None:
-                        shim.rowcount = cur.rowcount
-                        shim.description = cur.description
-                        shim.statusmessage = getattr(cur, "statusmessage", None)
-                        raw_q = getattr(cur, "_query", None)
-                        if raw_q is not None:
-                            shim._query = raw_q
-                        raw_lq = getattr(cur, "last_query", None)
-                        if raw_lq is not None:
-                            shim.last_query = raw_lq
-                    if fetch_mode in ("all", "write_returning_all"):
-                        return cur.fetchall()
-                    if fetch_mode == "one":
-                        return cur.fetchone()
-                    if fetch_mode == "write_rowcount":
-                        return (cur.rowcount, None)
-                    if fetch_mode == "write_returning_single":
-                        row = cur.fetchone()
-                        return (cur.rowcount, row[0] if row is not None else None)
-                    return None
-        finally:
-            try:
-                raw_conn.close()
-            except Exception:
-                pass
+        server_binding = _uses_server_side_binding(obs_conn)
+        simple = not many and (not server_binding or target.prepare_threshold != 0)
 
-    return None
+        def execute(row):
+            if row is None:
+                statement, values = sql, ()
+            elif server_binding:
+                statement, ordered = _server_params(sql, row)
+                values = tuple(ordered)
+            else:
+                query = PostgresClientQuery(Transformer(template))
+                query.convert(sql, row)
+                statement, values = query.query.decode(), ()
+            if target.kind == "aatomic":
+                return _run_aatomic_sync(
+                    target.tx_state.tx, "exec_cursor_async", (statement, values, simple), cancel_state, cancel_lock
+                )
+            return async_wire_exec_cursor(target.dsn, statement, values, simple, target.prepare_threshold)
+
+        if many:
+            shim.rowcount = sum(max(execute(row)[2], 0) for row in params)
+            rows = []
+        else:
+            data, meta, shim.rowcount, formats = execute(params)
+            shim.description = None if meta is None else [
+                Column(*col, None, _resolve_pg_type_display(template, col[1])) for col in meta
+            ]
+            rows = []
+            if data and fetch_mode != "write_rowcount":
+                tx = _text_transformer(template, formats, obs_conn)
+
+                def load_text(oid, value):
+                    return tx.get_loader(oid, Format.TEXT).load(value.encode())
+
+                use_tz, tz = _resolve_wrapper_tz(obs_conn)
+                rows = data.rows(0, len(data), use_tz, tz, load_text)
+
+    if fetch_mode != "write_rowcount" and shim.description is None:
+        raise psycopg.ProgrammingError("the last operation didn't produce records")
+    if fetch_mode == "one":
+        return rows[0] if rows else None
+    if fetch_mode == "write_rowcount":
+        return (shim.rowcount, None)
+    if fetch_mode == "write_returning_single":
+        return (shim.rowcount, rows[0][0] if rows else None)
+    return rows
 
 
 async def _run_async_wrapped_exec(
@@ -1978,36 +1938,24 @@ async def _run_async_wrapped_exec(
     queries_logged = obs.queries_logged
     cursor_instrumented = obs.cursor_instrumented
     debug_instrumented = obs.debug_instrumented
-    can_raw_fallback = target.kind in ("pool", "rust_session")
 
     def _run_in_worker() -> tuple[str, Any]:
-        def _resolve_eff_for_rust(
-            eff_sql: Any, eff_params: Any, eff_many: bool
-        ) -> tuple[bool, str | None, tuple[Any, ...] | None]:
-            if eff_many or not isinstance(eff_sql, str):
-                return False, None, None
-            if eff_params is params:
-                return True, eff_sql, params
-            if eff_params is None:
-                return True, eff_sql, ()
-            if isinstance(eff_params, (tuple, list)):
-                try:
-                    wire_p = _resolve_wire_params(eff_params, obs_conn)
-                except Exception:
-                    return False, None, None
-                if wire_p is None:
-                    return False, None, None
-                return True, eff_sql, wire_p
-            if isinstance(eff_params, Mapping) and target.kind == "aatomic":
-                rewritten_sql, pos_params = _convert_named_pg_params_safe(eff_sql, eff_params)
-                try:
-                    wire_p = _resolve_wire_params(pos_params, obs_conn)
-                except Exception:
-                    return False, None, None
-                if wire_p is None:
-                    return False, None, None
-                return True, rewritten_sql, wire_p
-            return False, None, None
+        def _execute(eff_sql, eff_params, eff_many, cursor):
+            with obs_conn.wrap_database_errors:
+                if not eff_many and eff_sql is sql_str and eff_params is params:
+                    res = rust_sync_fn(eff_sql, params)
+                    if res is not None:
+                        if rowcount_fn is not None:
+                            cursor.rowcount = rowcount_fn(res)
+                        return "wire", res
+                res = _execute_wrapper_cursor(
+                    target, obs_conn, eff_sql, eff_params, eff_many, fetch_mode, cursor, cancel_state, cancel_lock
+                )
+                if eff_many and target.kind == "pool":
+                    _ASYNC_WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
+                else:
+                    target.wire_execs += 1
+                return "cursor", res
 
         if cursor_instrumented or debug_instrumented:
             state: list[Any] = [False, "short_circuit", None]
@@ -2017,30 +1965,7 @@ async def _run_async_wrapped_exec(
                 if getattr(obs_conn, "needs_rollback", False):
                     obs_conn.validate_no_broken_transaction()
                 span_cursor._record_executed(eff_sql, eff_params)
-                can_rust, wire_sql, wire_params = _resolve_eff_for_rust(
-                    eff_sql, eff_params, eff_many
-                )
-                if can_rust and wire_sql is not None and wire_params is not None:
-                    try:
-                        res = rust_sync_fn(wire_sql, wire_params)
-                    except Exception:
-                        with obs_conn.wrap_database_errors:
-                            raise
-                    if res is not None:
-                        state[1] = "wire"
-                        state[2] = res
-                        if rowcount_fn is not None:
-                            span_cursor.rowcount = rowcount_fn(res)
-                        return None
-                if can_raw_fallback:
-                    fb_res = _exec_async_raw_fallback_sync(
-                        target, obs_conn, eff_sql, eff_params, eff_many, fetch_mode, span_cursor
-                    )
-                    state[1] = "fallback"
-                    state[2] = fb_res
-                    return None
-                state[1] = "miss"
-                state[2] = None
+                state[1], state[2] = _execute(eff_sql, eff_params, eff_many, span_cursor)
                 return None
 
             span_cursor = _DirectWireSpanCursor(
@@ -2127,7 +2052,7 @@ async def _run_async_wrapped_exec(
         state = [False, "short_circuit", None]
         eff_info: list[Any] = [sql_str, params]
 
-        def _base_exec(eff_sql: Any, eff_params: Any, eff_many: Any, eff_context: Any) -> Any:
+        def _base_exec(eff_sql: Any, eff_params: Any, eff_many: Any = None, eff_context: Any = None) -> Any:
             state[0] = True
             if getattr(obs_conn, "needs_rollback", False):
                 obs_conn.validate_no_broken_transaction()
@@ -2141,36 +2066,12 @@ async def _run_async_wrapped_exec(
                     eff_cursor.last_query = shim.last_query
                 except Exception:
                     pass
-            can_rust, wire_sql, wire_params = _resolve_eff_for_rust(
-                eff_sql, eff_params, bool(eff_many)
-            )
-            if can_rust and wire_sql is not None and wire_params is not None:
+            state[1], state[2] = _execute(eff_sql, eff_params, False, shim)
+            if eff_cursor is not shim:
                 try:
-                    res = rust_sync_fn(wire_sql, wire_params)
+                    eff_cursor.rowcount = shim.rowcount
                 except Exception:
-                    with obs_conn.wrap_database_errors:
-                        raise
-                if res is not None:
-                    state[1] = "wire"
-                    state[2] = res
-                    if rowcount_fn is not None:
-                        rc = rowcount_fn(res)
-                        shim.rowcount = rc
-                        if eff_cursor is not shim:
-                            try:
-                                eff_cursor.rowcount = rc
-                            except Exception:
-                                pass
-                    return shim
-            if can_raw_fallback:
-                fb_res = _exec_async_raw_fallback_sync(
-                    target, obs_conn, eff_sql, eff_params, bool(eff_many), fetch_mode, shim
-                )
-                state[1] = "fallback"
-                state[2] = fb_res
-                return shim
-            state[1] = "miss"
-            state[2] = None
+                    pass
             return shim
 
         executor_fn: Any = _base_exec
@@ -2227,6 +2128,31 @@ async def _run_async_wrapped_exec(
         raise
 
 
+def _run_aatomic_sync(
+    tx: Any, method_name: str, op_args: tuple[Any, ...], cancel_state: list[Any], cancel_lock: LockType
+) -> Any:
+    bridge = _SyncTxBridge(tx)
+    with cancel_lock:
+        if cancel_state[0]:
+            raise asyncio.CancelledError()
+        cancel_state[1] = bridge
+    try:
+        op_id = getattr(tx, method_name)(
+            bridge,
+            bridge,
+            _sync_bridge_resolve_ok,
+            _sync_bridge_resolve_err,
+            *op_args,
+        )
+        if op_id:
+            bridge.attach_op(op_id)
+        return bridge.wait_result()
+    finally:
+        with cancel_lock:
+            if cancel_state[1] is bridge:
+                cancel_state[1] = None
+
+
 def _make_aatomic_sync_runner(
     tx: Any,
     method_name: str,
@@ -2236,27 +2162,9 @@ def _make_aatomic_sync_runner(
     cancel_lock = threading.Lock()
 
     def _run_sync(eff_sql: str, eff_params: tuple[Any, ...]) -> Any:
-        bridge = _SyncTxBridge(tx)
-        with cancel_lock:
-            if cancel_state[0]:
-                raise asyncio.CancelledError()
-            cancel_state[1] = bridge
-        try:
-            op_args = build_args(eff_sql, eff_params)
-            op_id = getattr(tx, method_name)(
-                bridge,
-                bridge,
-                _sync_bridge_resolve_ok,
-                _sync_bridge_resolve_err,
-                *op_args,
-            )
-            if op_id:
-                bridge.attach_op(op_id)
-            return bridge.wait_result()
-        finally:
-            with cancel_lock:
-                if cancel_state[1] is bridge:
-                    cancel_state[1] = None
+        return _run_aatomic_sync(
+            tx, method_name, build_args(eff_sql, eff_params), cancel_state, cancel_lock
+        )
 
     return _run_sync, cancel_state, cancel_lock
 
@@ -2280,6 +2188,23 @@ async def _run_async_debug_only(
             _record_async_debug_query(
                 obs.obs_conn, obs.log_conns, sql_str, params, time.monotonic() - start
             )
+
+
+def _convert_cursor_json(rows, coercions, relations=()):
+    if not rows:
+        return
+    columns = [i for i, tag in enumerate(coercions) if tag in (COERCE_JSON, COERCE_JSON_KEY)]
+    for relation in relations:
+        columns.extend(
+            relation[4] + i for i, tag in enumerate(relation[3]) if tag in (COERCE_JSON, COERCE_JSON_KEY)
+        )
+    if columns:
+        for index, row in enumerate(rows):
+            values = list(row)
+            for col in columns:
+                if col < len(values):
+                    values[col] = coerce_output_value(values[col], "json", False)
+            rows[index] = tuple(values)
 
 
 async def _target_exec_models(
@@ -2328,9 +2253,8 @@ async def _target_exec_models(
         if status == "short_circuit":
             target.last_short_circuited = True
             return []
-        if status == "fallback":
-            target.had_wrapper_fallback = True
-            _ASYNC_WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
+        if status == "cursor":
+            _convert_cursor_json(res, coercions_b)
             return hydrate_models(
                 model_cls, ModelState, db_alias, attnames, [False] * len(attnames), res
             )
@@ -2468,9 +2392,8 @@ async def _target_exec_models_with_relations(
         if status == "short_circuit":
             target.last_short_circuited = True
             return []
-        if status == "fallback":
-            target.had_wrapper_fallback = True
-            _ASYNC_WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
+        if status == "cursor":
+            _convert_cursor_json(res, base_coercions_b, rel_payload)
             rel_hydrate = [
                 (rp[0], rp[1], rp[2], [False] * len(rp[2]), rp[4], rp[5], rp[6], rp[7])
                 for rp in rel_payload
@@ -2592,9 +2515,8 @@ async def _target_exec_models_with_key(
         if status == "short_circuit":
             target.last_short_circuited = True
             return ([], [])
-        if status == "fallback":
-            target.had_wrapper_fallback = True
-            _ASYNC_WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
+        if status == "cursor":
+            _convert_cursor_json(res, coercions_b)
             key_idx = len(attnames)
             base_rows = [r[:key_idx] for r in res]
             keys = [r[key_idx] for r in res]
@@ -2702,9 +2624,8 @@ async def _target_exec_values(
         if status == "short_circuit":
             target.last_short_circuited = True
             return []
-        if status == "fallback":
-            target.had_wrapper_fallback = True
-            _ASYNC_WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
+        if status == "cursor":
+            _convert_cursor_json(res, coercions_b)
             return [dict(zip(field_names, r)) for r in res]
         return None
 
@@ -2794,9 +2715,8 @@ async def _target_exec_values_list(
         if status == "short_circuit":
             target.last_short_circuited = True
             return []
-        if status == "fallback":
-            target.had_wrapper_fallback = True
-            _ASYNC_WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
+        if status == "cursor":
+            _convert_cursor_json(res, coercions_b)
             return [r[0] for r in res] if flat else list(res)
         return None
 
@@ -2918,9 +2838,7 @@ async def _target_exec_count(
         if status == "short_circuit":
             target.last_short_circuited = True
             return 0
-        if status == "fallback":
-            target.had_wrapper_fallback = True
-            _ASYNC_WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
+        if status == "cursor":
             return int(res[0]) if res else 0
         return None
 
@@ -2975,9 +2893,7 @@ async def _target_exec_exists(
         if status == "short_circuit":
             target.last_short_circuited = True
             return False
-        if status == "fallback":
-            target.had_wrapper_fallback = True
-            _ASYNC_WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
+        if status == "cursor":
             return res is not None
         return None
 
@@ -3065,9 +2981,7 @@ async def _target_exec_aggregate(
         if status == "short_circuit":
             target.last_short_circuited = True
             return dict(zip(aliases, empty_defaults))
-        if status == "fallback":
-            target.had_wrapper_fallback = True
-            _ASYNC_WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
+        if status == "cursor":
             if res is None:
                 return dict(zip(aliases, empty_defaults))
             if coerce_kinds is not None:
@@ -3193,9 +3107,7 @@ async def _target_exec_write(
         if status == "short_circuit":
             target.last_short_circuited = True
             return (0, None)
-        if status == "fallback":
-            target.had_wrapper_fallback = True
-            _ASYNC_WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
+        if status == "cursor":
             return res
         return None
 
@@ -3292,9 +3204,8 @@ async def _target_exec_write_returning(
         if status == "short_circuit":
             target.last_short_circuited = True
             return []
-        if status == "fallback":
-            target.had_wrapper_fallback = True
-            _ASYNC_WIRE_TELEMETRY.record_fallback("wrapper_mutated_fallback")
+        if status == "cursor":
+            _convert_cursor_json(res, coercions_b)
             return res
         return None
 
@@ -3516,9 +3427,6 @@ async def _target_exec_write_batch(
                 raise
             target.wire_execs += tx_target.wire_execs
             target.last_short_circuited = tx_target.last_short_circuited
-            target.had_wrapper_fallback = (
-                target.had_wrapper_fallback or tx_target.had_wrapper_fallback
-            )
             return out
 
         return await _exec_write_batch_sequential(target, statements, insert_groups)
@@ -3691,9 +3599,6 @@ async def _target_exec_select_for_update_and_write(
                 raise
             target.wire_execs += tx_target.wire_execs
             target.last_short_circuited = tx_target.last_short_circuited
-            target.had_wrapper_fallback = (
-                target.had_wrapper_fallback or tx_target.had_wrapper_fallback
-            )
             return res
 
         return await _run_on_tx(target)

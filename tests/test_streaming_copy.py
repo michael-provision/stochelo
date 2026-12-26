@@ -297,6 +297,29 @@ def test_pg_fetchmany_uses_arraysize_and_reports_position(pg_ready, named, size)
     assert read(unified) == read(stock)
 
 
+@pytest.mark.parametrize("named", [False, True])
+def test_pg_composed_query_uses_qualified_identifiers(pg_ready, named):
+    from psycopg import sql
+
+    def read(alias):
+        conn = connections[alias]
+        with transaction.atomic(using=alias):
+            with conn.connection.cursor(name="w16_composed" if named else None) as cur:
+                table, column = 'my"table', 'my.column"'
+                query = sql.SQL("SELECT {} FROM ({}) AS {}").format(
+                    sql.Identifier(table, column),
+                    sql.SQL("SELECT {} AS {}").format(
+                        sql.Literal("O'Brien"), sql.Identifier(column)
+                    ),
+                    sql.Identifier(table),
+                )
+                cur.execute(query)
+                return cur.fetchone()
+
+    unified, stock = pg_ready
+    assert read(unified) == read(stock) == ("O'Brien",)
+
+
 def test_pg_named_cursor_fetches_leave_iterator_page_intact(pg_ready):
     def read(alias):
         conn = connections[alias]
@@ -304,7 +327,8 @@ def test_pg_named_cursor_fetches_leave_iterator_page_intact(pg_ready):
             with conn.connection.cursor(name="w16_paged") as cur:
                 cur.itersize = 3
                 cur.execute("SELECT n FROM generate_series(1, 8) AS t(n)")
-                return next(cur), cur.fetchmany(2), next(cur), cur.fetchall(), list(cur), cur.rownumber
+                iterator = iter(cur)
+                return next(iterator), cur.fetchmany(2), next(iterator), cur.fetchall(), list(cur), cur.rownumber
 
     unified, stock = pg_ready
     assert read(unified) == read(stock)
