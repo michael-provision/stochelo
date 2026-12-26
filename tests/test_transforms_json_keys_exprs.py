@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 from decimal import Decimal
 import os
@@ -764,6 +765,67 @@ def test_excluded_transform_membership_updates_matching_rows(request, fixture, l
             assert rows.exclude(condition).update(title="changed") == len(expected)
         assert list(rows.filter(title="changed").values_list("pk", flat=True)) == expected
         transaction.set_rollback(True, using=alias)
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_unified_db", "pg_unified_db"])
+@pytest.mark.parametrize(
+    "field, threshold",
+    [
+        ("event_dt__year", 2024.5),
+        ("event_dt__date__iso_year", 2025.5),
+        ("category__created_at__year", 2023.5),
+    ],
+)
+def test_year_alias_updates_match_django(request, fixture, field, threshold):
+    alias = request.getfixturevalue(fixture)
+    rows = TjkRecord.objects.using(alias)
+    expected = list(
+        rows.alias(y=F(field)).filter(y__gte=threshold).values_list("pk", flat=True)
+    )
+    with transaction.atomic(using=alias):
+        with stochelo.patch_django(), stochelo.direct_driver():
+            selected = rows.alias(y=F(field)).filter(y__gte=threshold)
+            assert list(selected.values_list("pk", flat=True)) == expected
+            assert selected.update(title="changed") == len(expected)
+        assert list(rows.filter(title="changed").values_list("pk", flat=True)) == expected
+        transaction.set_rollback(True, using=alias)
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        {"event_dt__year": "2024"},
+        {"event_dt__month__gte": 4.5},
+        {"event_dt__date__range": ("2024-01-01", "2024-12-31")},
+        {"event_dt__time__in": ["06:15:30", "14:45:05"]},
+    ],
+)
+def test_async_temporal_filters_accept_django_inputs(pg_unified_db, condition):
+    rows = TjkRecord.objects.using(pg_unified_db)
+    expected = list(rows.filter(**condition).order_by("pk").values_list("pk", flat=True))
+
+    async def read():
+        async with stochelo.aatomic(using=pg_unified_db):
+            selected = rows.filter(**condition).order_by("pk")
+            return [row.pk async for row in selected]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert asyncio.run(read()) == expected
+
+
+def test_async_reverse_exclusion_with_year_input(pg_unified_db):
+    rows = TjkCategory.objects.using(pg_unified_db)
+    expected = list(
+        rows.exclude(records__event_dt__year="2024").order_by("pk").values_list("pk", flat=True)
+    )
+
+    async def read():
+        async with stochelo.aatomic(using=pg_unified_db):
+            selected = rows.exclude(records__event_dt__year="2024").order_by("pk")
+            return [row.pk async for row in selected]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert asyncio.run(read()) == expected
 
 
 def test_tjk_chained_transforms_sqlite(sqlite_db):

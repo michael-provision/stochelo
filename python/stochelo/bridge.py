@@ -80,6 +80,8 @@ from django.db.models.functions import (
     Coalesce,
     Concat,
     ConcatPair,
+    ExtractIsoYear,
+    ExtractYear,
     JSONObject,
     Length,
     Lower,
@@ -785,6 +787,23 @@ class ScalarExprMeta:
                 object.__setattr__(self, "coerce_kind", None)
         elif self.coerce_kind is None:
             object.__setattr__(self, "coerce_kind", self.value_kind)
+
+
+def _transform_meta(
+    applied: tuple[NativeExpr, str, models.Field, list[tuple[type, str]], str | None],
+    nullable: bool,
+    ungrouped_col_refs: tuple[tuple[str | None, str], ...] = (),
+) -> ScalarExprMeta:
+    expr, kind, _, chain, coerce = applied
+    return ScalarExprMeta(
+        native_expr=expr,
+        value_kind=kind,
+        is_col=False,
+        nullable=nullable,
+        coerce_kind=coerce,
+        ungrouped_col_refs=ungrouped_col_refs,
+        is_year_lookup=chain[-1][0] in (ExtractYear, ExtractIsoYear),
+    )
 
 
 def _rhs_needs_null_guard(rhs_meta: ScalarExprMeta) -> bool:
@@ -4266,17 +4285,7 @@ def build_native_scalar_expr(
                     parts[1:],
                 )
                 if applied is not None:
-                    tf_expr, tf_kind, _, _, tf_coerce = applied
-                    return (
-                        ScalarExprMeta(
-                            native_expr=tf_expr,
-                            value_kind=tf_kind,
-                            is_col=False,
-                            nullable=base_spec.nullable,
-                            coerce_kind=tf_coerce,
-                        ),
-                        None,
-                    )
+                    return _transform_meta(applied, base_spec.nullable), None
             return None, reason or "has_joins_or_relations"
         spec = target_ctx.schema.fields_by_lookup_name.get(ref_name)
         if spec is not None:
@@ -4419,18 +4428,9 @@ def build_native_scalar_expr(
                             parts[1:],
                         )
                         if applied is not None:
-                            tf_expr, tf_kind, _, _, tf_coerce = applied
-                            return (
-                                ScalarExprMeta(
-                                    native_expr=tf_expr,
-                                    value_kind=tf_kind,
-                                    is_col=False,
-                                    nullable=t_ann.scalar.nullable,
-                                    coerce_kind=tf_coerce,
-                                    ungrouped_col_refs=t_ann.scalar.ungrouped_col_refs,
-                                ),
-                                None,
-                            )
+                            return _transform_meta(
+                                applied, t_ann.scalar.nullable, t_ann.scalar.ungrouped_col_refs
+                            ), None
             base_spec = schema.fields_by_lookup_name.get(parts[0])
             if base_spec is not None and not base_spec.is_foreign_key:
                 base_kind = _field_value_kind(base_spec)
@@ -4441,18 +4441,9 @@ def build_native_scalar_expr(
                     parts[1:],
                 )
                 if applied is not None:
-                    tf_expr, tf_kind, _, _, tf_coerce = applied
-                    return (
-                        ScalarExprMeta(
-                            native_expr=tf_expr,
-                            value_kind=tf_kind,
-                            is_col=False,
-                            nullable=base_spec.nullable,
-                            coerce_kind=tf_coerce,
-                            ungrouped_col_refs=((base_spec.parent_join_key, base_spec.column),),
-                        ),
-                        None,
-                    )
+                    return _transform_meta(
+                        applied, base_spec.nullable, ((base_spec.parent_join_key, base_spec.column),)
+                    ), None
             for split_idx in range(len(parts) - 2, 0, -1):
                 j_edges, j_schema, j_key, _, j_reason = resolve_join_path(
                     schema,
@@ -4475,20 +4466,11 @@ def build_native_scalar_expr(
                     parts[split_idx + 1 :],
                 )
                 if applied is not None:
-                    tf_expr, tf_kind, _, _, tf_coerce = applied
                     _record_edges(required_joins, j_edges)
                     eff_nullable = any(e.nullable for e in j_edges) or j_spec.nullable
-                    return (
-                        ScalarExprMeta(
-                            native_expr=tf_expr,
-                            value_kind=tf_kind,
-                            is_col=False,
-                            nullable=eff_nullable,
-                            coerce_kind=tf_coerce,
-                            ungrouped_col_refs=((eff_j_jk, j_spec.column),),
-                        ),
-                        None,
-                    )
+                    return _transform_meta(
+                        applied, eff_nullable, ((eff_j_jk, j_spec.column),)
+                    ), None
             j_spec_f, j_col_ref_f, j_path_f, j_reason_f = _resolve_json_col_and_prefix(
                 schema,
                 name,
@@ -11067,14 +11049,8 @@ def build_native_select_fields(
                         parts[1:],
                     )
                     if applied_tf is not None:
-                        tf_expr, tf_kind, _, _, tf_coerce = applied_tf
-                        tf_meta = ScalarExprMeta(
-                            native_expr=tf_expr,
-                            value_kind=tf_kind,
-                            is_col=False,
-                            nullable=tf_base.nullable,
-                            coerce_kind=tf_coerce,
-                            ungrouped_col_refs=((tf_base.parent_join_key, tf_base.column),),
+                        tf_meta = _transform_meta(
+                            applied_tf, tf_base.nullable, ((tf_base.parent_join_key, tf_base.column),)
                         )
                         out_keys.append(item)
                         out_items.append(("expr", (item, tf_meta)))
