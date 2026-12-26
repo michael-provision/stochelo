@@ -276,7 +276,6 @@ from stochelo.wire import (
     _apply_row_converters_fast,
     _apply_values_dict_converters_fast,
     _build_rel_attr_converter_plan,
-    _convert_pg_datetime,
     _format_debug_sql,
     _get_items_wire_coercions_hybrid,
     _get_model_wire_meta_hybrid,
@@ -286,6 +285,7 @@ from stochelo.wire import (
     _is_debug_cursor_wrapper_instrumented,
     _is_make_debug_cursor_overridden,
     _map_agg_coercion,
+    _pg_datetime_converter,
     _resolve_wire_col_coercion_hybrid,
     _resolve_wire_params as _resolve_params,
     _unwrap_conn,
@@ -8806,8 +8806,10 @@ async def patched_aaggregate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return await orig_aaggregate(self, *args, **kwargs)
 
-    for alias in datetime_aliases:
-        result[alias] = _convert_pg_datetime(result[alias], None, conn)
+    if datetime_aliases:
+        convert = _pg_datetime_converter(tz_key)
+        for alias in datetime_aliases:
+            result[alias] = convert(result[alias], None, conn)
     _record_target_wire_execution(target)
     return result
 

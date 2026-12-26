@@ -623,6 +623,29 @@ def test_naive_wire_results_follow_session_timezone(pg_unified_db):
         transaction.set_rollback(True, using=alias)
 
 
+@override_settings(USE_TZ=False, TIME_ZONE="UTC")
+def test_async_aggregate_follows_transaction_timezone(pg_unified_db):
+    from asgiref.sync import async_to_sync
+
+    alias, _ = pg_unified_db
+    rows = WrtLedgerEntry.objects.using(alias).filter(label="async-session-timezone")
+
+    async def bounds():
+        return await rows.aaggregate(first=Min("recorded_at"), last=Max("recorded_at"))
+
+    with transaction.atomic(using=alias):
+        for month, hour in ((1, 17), (7, 16)):
+            rows.create(label="async-session-timezone", recorded_at=datetime.datetime(2026, month, 15, hour))
+        with connections[alias].cursor() as cursor:
+            cursor.execute("SET LOCAL TIME ZONE 'America/Toronto'")
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert async_to_sync(bounds)() == {
+                "first": datetime.datetime(2026, 1, 15, 12),
+                "last": datetime.datetime(2026, 7, 15, 12),
+            }
+        transaction.set_rollback(True, using=alias)
+
+
 def _assert_deferred_fields_on_wire(alias: str) -> None:
     def run_deferred():
         only_objs = list(
