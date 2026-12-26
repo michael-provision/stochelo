@@ -4095,7 +4095,16 @@ def build_json_path_filter(
     if getattr(target, "encoder", None) is not None:
         return None, "has_unsupported_lookup"
 
-    if last in ("gt", "gte", "lt", "lte") and len(segments) >= 2:
+    if last in ("gt", "gte", "lt", "lte"):
+        if not is_nested:
+            if not bridge._lookup_class_is_standard(spec.field, last):
+                return None, "has_unsupported_lookup"
+            if value is None:
+                raise ValueError("Cannot use None as a query value")
+            if not bridge._is_valid_json_value(value):
+                return None, "has_unsupported_lookup"
+            param = bridge.DeferredDbPrep(target, value, last)
+            return NativeFilter.atom(spec.column, last, param, join_key), None
         t = type(value)
         if t is int and _I64_MIN <= value <= _I64_MAX:
             sqlite_val = value

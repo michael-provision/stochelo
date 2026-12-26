@@ -435,6 +435,27 @@ def _seed_json_docs(alias: str) -> tuple[uuid.UUID, uuid.UUID]:
     return u1, u2
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("lookup", ["gt", "gte", "lt", "lte"])
+def test_json_column_comparisons_update_the_same_rows(request, fixture, lookup):
+    stock, unified = request.getfixturevalue(fixture)
+    _clear_tables(stock)
+    docs = W13Doc.objects.using(stock)
+    for value in (None, 0, 1, 2, "zero", {lookup: 1}, {"other": 2}):
+        docs.create(data=value)
+
+    def selected(alias):
+        return W13Doc.objects.using(alias).filter(**{f"data__{lookup}": 1})
+
+    expected = list(selected(stock).values_list("pk", flat=True))
+    key = {f"data__{lookup}__exact": 1}
+    by_key = docs.get(**key)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert W13Doc.objects.using(unified).get(**key) == by_key
+        assert selected(unified).update(label="matched") == len(expected)
+    assert list(docs.filter(label="matched").values_list("pk", flat=True)) == expected
+
+
 def test_json_contains_and_text_lookups_sqlite(sqlite_aliases):
     stock_alias, uni_alias = sqlite_aliases
     _seed_json_docs(stock_alias)
