@@ -9637,13 +9637,23 @@ def _prepare_async_upsert_lookup(
         db_alias,
         force_for_update=for_update,
         select_refs=select_refs,
+        in_async_transaction=target.in_transaction,
     )
     if not ok_plan:
-        if kwargs and not _can_delegate_upsert(target) and sql.Query.add_q is _ORIG_QUERY_ADD_Q:
+        lock = None if for_update else getattr(qs, "_native_for_update", None)
+        if (
+            (kwargs or lock)
+            and not _can_delegate_upsert(target)
+            and sql.Query.add_q is _ORIG_QUERY_ADD_Q
+        ):
             query = sql.Query(schema.model)
             try:
                 query.add_q(models.Q(**kwargs))
-                query.get_compiler(connection=conn).as_sql()
+                compiler = query.get_compiler(connection=conn)
+                compiler.as_sql()
+                if lock and lock[2]:
+                    query.select_for_update_of = lock[2]
+                    compiler.get_select_for_update_of_arguments()
             except EmptyResultSet:
                 return True, True, "", (), attnames, coercions_b, use_inline, custom_converters, None
         return (
@@ -9783,7 +9793,10 @@ async def patched_aget_or_create_impl(
         or getattr(self, "_native_has_outer_ref", False)
         or getattr(self, "_native_select_related", ())
         or getattr(self, "_prefetch_related_lookups", ())
-        or getattr(self, "_native_for_update", None) is not None
+        or (
+            getattr(self, "_native_for_update", None) is not None
+            and _get_active_async_tx(self.db) is None
+        )
         or self._iterable_class is not ModelIterable
         or self._fields is not None
     ):
@@ -10099,7 +10112,10 @@ async def patched_aupdate_or_create_impl(
         or getattr(self, "_native_has_outer_ref", False)
         or getattr(self, "_native_select_related", ())
         or getattr(self, "_prefetch_related_lookups", ())
-        or getattr(self, "_native_for_update", None) is not None
+        or (
+            getattr(self, "_native_for_update", None) is not None
+            and _get_active_async_tx(self.db) is None
+        )
         or self._iterable_class is not ModelIterable
         or self._fields is not None
     ):
