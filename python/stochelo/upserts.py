@@ -1584,7 +1584,7 @@ def _compile_bulk_update_where(
     where_prefix = f"{del_prefix} WHERE "
     if del_sql.startswith(where_prefix):
         where_expr = del_sql[len(where_prefix) :]
-        return True, False, f" AND ({where_expr})", resolve_db_params(del_params, conn), None
+        return True, False, f" AND ({where_expr})", tuple(del_params), None
     return False, False, "", (), "direct_query_access"
 
 
@@ -1739,26 +1739,25 @@ def _execute_upsert_lookup(
         sql_sel = _get_exact_lookup_sql(
             schema.table, select_cols, filter_terms, MAX_GET_RESULTS, use_for_update
         )
-        resolved_params = resolve_db_params(filter_params, conn)
+        raw_params = filter_params
     else:
         is_empty, sql_sel, raw_params = lookup_plan.compile_select(conn.vendor)
         if is_empty:
             return []
-        resolved_params = resolve_db_params(raw_params, conn)
 
     wire_ok, wire_objs = try_execute_wire_model_select(
         conn,
         schema,
         db_alias,
         sql_sel,
-        resolved_params,
+        raw_params,
         selected_specs=hydrate_specs,
         fetch_mode=fetch_mode,
     )
     if wire_ok and wire_objs is not None:
         return wire_objs
     with conn.cursor() as cursor:
-        cursor.execute(sql_sel, resolved_params)
+        cursor.execute(sql_sel, resolve_db_params(raw_params, conn))
         rows = cursor.fetchall()
     if not rows:
         return []
@@ -1936,7 +1935,7 @@ def native_bulk_update(
                         rows_updated += int(wire_res[0])
                 else:
                     cur = lazy_cur.get()
-                    cur.execute(sql_str, exec_params)
+                    cur.execute(sql_str, resolve_db_params(exec_params, conn))
                     if cur.rowcount and cur.rowcount > 0:
                         rows_updated += int(cur.rowcount)
 
