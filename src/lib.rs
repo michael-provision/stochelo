@@ -507,16 +507,19 @@ pub(crate) mod py_bindings {
     #[derive(Clone)]
     pub struct NativeSchema {
         inner: Arc<TableSchema>,
+        group_by_pk: bool,
     }
 
     #[pymethods]
     impl NativeSchema {
         #[new]
+        #[pyo3(signature = (table, columns, default_ordering, pk_column, *, group_by_pk=false))]
         fn new(
             table: String,
             columns: Vec<(String, bool)>,
             default_ordering: Vec<(Option<String>, String, bool)>,
             pk_column: String,
+            group_by_pk: bool,
         ) -> Self {
             let mut nullable_by_col = HashMap::with_capacity(columns.len());
             let mut default_columns = Vec::with_capacity(columns.len());
@@ -533,6 +536,7 @@ pub(crate) mod py_bindings {
                 })
                 .collect();
             Self {
+                group_by_pk,
                 inner: Arc::new(TableSchema {
                     table,
                     nullable_by_col,
@@ -3267,6 +3271,7 @@ pub(crate) mod py_bindings {
     pub struct NativeQueryPlan {
         join_history: JoinHistory,
         schema: Arc<TableSchema>,
+        group_by_pk: bool,
         joins: Vec<JoinSpec>,
         select_items: Vec<SelectItem>,
         filter: FilterNode,
@@ -3291,6 +3296,7 @@ pub(crate) mod py_bindings {
             Self {
                 join_history: self.join_history.clone(),
                 schema: Arc::clone(&self.schema),
+                group_by_pk: self.group_by_pk,
                 joins: self.joins.clone(),
                 select_items: self.select_items.clone(),
                 filter: self.filter.clone(),
@@ -3333,6 +3339,14 @@ pub(crate) mod py_bindings {
             self.select_items = items;
         }
 
+        fn column_group(&self, col: ColRef) -> GroupByTerm {
+            if self.group_by_pk && col.join_key.is_none() && col.col == self.schema.pk_column {
+                GroupByTerm::PrimaryKey(col)
+            } else {
+                GroupByTerm::Col(col)
+            }
+        }
+
         fn selected_ordering(&self) -> &[OrderTerm] {
             if self.order_by_explicit || !self.order_by.is_empty() {
                 &self.order_by
@@ -3363,6 +3377,7 @@ pub(crate) mod py_bindings {
 
         fn select_grouping(
             &self,
+            dialect: Dialect,
             keep_default: bool,
         ) -> (Cow<'_, [SelectItem]>, Cow<'_, [GroupByTerm]>) {
             let mut items = Cow::Borrowed(self.select_items.as_slice());
@@ -3371,12 +3386,32 @@ pub(crate) mod py_bindings {
             if keep_default && !ordering.is_empty() {
                 for item in collect_distinct_extra_select(&self.select_items, ordering) {
                     if let SelectItem::Col(col) = &item {
-                        let group = GroupByTerm::Col(col.clone());
+                        let group = self.column_group(col.clone());
                         if !groups.contains(&group) {
                             groups.to_mut().push(group);
                         }
                     }
                     items.to_mut().push(item);
+                }
+            }
+            if dialect == Dialect::Postgres
+                && self.group_by_pk
+                && !groups.is_empty()
+                && !groups
+                    .iter()
+                    .any(|g| matches!(g, GroupByTerm::PrimaryKey(_)))
+            {
+                let pk = |col: &ColRef| col.join_key.is_none() && col.col == self.schema.pk_column;
+                let selected = items.iter().any(|item| {
+                    matches!(item, SelectItem::Col(c)
+                    | SelectItem::Expr { expr: ScalarExpr::Col(c), .. } if pk(c))
+                });
+                let ordered = keep_default && self.effective_ordering().iter().any(|term|
+                    matches!(&term.target, OrderTarget::Col(c) | OrderTarget::Expr(ScalarExpr::Col(c)) if pk(c)));
+                if selected || ordered {
+                    groups.to_mut().push(GroupByTerm::PrimaryKey(ColRef::base(
+                        &self.schema.pk_column,
+                    )));
                 }
             }
             (items, groups)
@@ -3715,7 +3750,7 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn compile_select_compiled(&self, dialect: Dialect) -> CompiledQuery {
-            let (items, groups) = self.select_grouping(true);
+            let (items, groups) = self.select_grouping(dialect, true);
             if matches!(self.qualify, FilterNode::AlwaysTrue)
                 && let Some(cached) = crate::plan_cache::compile_select_cached(
                     &self.schema,
@@ -3774,7 +3809,7 @@ pub(crate) mod py_bindings {
             order_pk: Option<(Option<String>, String, bool)>,
             reverse_existing: bool,
         ) -> CompiledQuery {
-            let (items, groups) = self.select_grouping(order_pk.is_none());
+            let (items, groups) = self.select_grouping(dialect, order_pk.is_none());
             let pk_term: [OrderTerm; 1];
             let (eff_ordering, eff_reversed): (&[OrderTerm], bool) =
                 if let Some((join_key, col, descending)) = order_pk {
@@ -3862,7 +3897,7 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn compile_count_compiled(&self, dialect: Dialect) -> CompiledQuery {
-            let (items, groups) = self.select_grouping(self.slice.is_sliced());
+            let (items, groups) = self.select_grouping(dialect, self.slice.is_sliced());
             if matches!(self.qualify, FilterNode::AlwaysTrue)
                 && let Some(cached) = crate::plan_cache::compile_count_cached(
                     &self.schema,
@@ -4142,6 +4177,7 @@ pub(crate) mod py_bindings {
             Self {
                 join_history: JoinHistory::default(),
                 schema: Arc::clone(&schema.inner),
+                group_by_pk: schema.group_by_pk,
                 joins: Vec::new(),
                 select_items,
                 filter: FilterNode::AlwaysTrue,
@@ -4371,7 +4407,9 @@ pub(crate) mod py_bindings {
             }
             for term in &mut next.group_by {
                 match term {
-                    GroupByTerm::Col(col_ref) => rename_col_ref(col_ref, &remap),
+                    GroupByTerm::Col(col_ref) | GroupByTerm::PrimaryKey(col_ref) => {
+                        rename_col_ref(col_ref, &remap)
+                    }
                     GroupByTerm::Expr(expr) => rename_join_keys_in_scalar(expr, &remap, 0),
                 }
             }
@@ -4493,7 +4531,7 @@ pub(crate) mod py_bindings {
                     SelectItem::Agg(agg) => agg.contains_json_object(),
                 })
                 || self.group_by.iter().any(|t| match t {
-                    GroupByTerm::Col(_) => false,
+                    GroupByTerm::Col(_) | GroupByTerm::PrimaryKey(_) => false,
                     GroupByTerm::Expr(e) => e.contains_json_object(),
                 })
                 || self.effective_ordering().iter().any(|t| match &t.target {
@@ -5052,7 +5090,7 @@ pub(crate) mod py_bindings {
             let mut next = self.clone_with_py(py);
             next.group_by = cols
                 .into_iter()
-                .map(|(join_key, col)| GroupByTerm::Col(ColRef { join_key, col }))
+                .map(|(join_key, col)| self.column_group(ColRef { join_key, col }))
                 .collect();
             next
         }
@@ -5083,7 +5121,7 @@ pub(crate) mod py_bindings {
             let mut retain_ordering = has_order_by_wrapper;
             for term in ordering {
                 if let OrderTarget::Col(col) = &term.target {
-                    let group = GroupByTerm::Col(col.clone());
+                    let group = self.column_group(col.clone());
                     if !next.group_by.contains(&group) {
                         next.group_by.push(group);
                         retain_ordering = true;
@@ -5100,7 +5138,7 @@ pub(crate) mod py_bindings {
                             let mut columns = Vec::new();
                             expr.collect_ungrouped_col_refs(&mut columns);
                             for col in columns {
-                                let group = GroupByTerm::Col(col);
+                                let group = self.column_group(col);
                                 if !next.group_by.contains(&group) {
                                     next.group_by.push(group);
                                 }
@@ -5127,14 +5165,22 @@ pub(crate) mod py_bindings {
                 match kind.as_str() {
                     "col" => {
                         let (jk, col): (Option<String>, String) = payload.extract()?;
-                        parsed.push(GroupByTerm::Col(ColRef { join_key: jk, col }));
+                        parsed.push(self.column_group(ColRef { join_key: jk, col }));
                     }
                     "expr" => {
                         let expr_ref: PyRef<'_, NativeExpr> = payload.extract()?;
                         let mut cloned = expr_ref.clone_with_py(py);
                         let map = merge_opaque_values(&mut next.opaque_values, cloned.opaque_values);
                         remap_opaque_scalar(&mut cloned.expr, &map);
-                        parsed.push(GroupByTerm::Expr(cloned.expr));
+                        if let ScalarExpr::Col(col) = &cloned.expr
+                            && self.group_by_pk
+                            && col.join_key.is_none()
+                            && col.col == self.schema.pk_column
+                        {
+                            parsed.push(GroupByTerm::PrimaryKey(col.clone()));
+                        } else {
+                            parsed.push(GroupByTerm::Expr(cloned.expr));
+                        }
                     }
                     other => {
                         return Err(PyValueError::new_err(format!(
@@ -5524,7 +5570,7 @@ pub(crate) mod py_bindings {
                 if elide_empty && (!self.filter.contains_subquery() || self.is_known_empty(true)) {
                     return compiled_to_py(py, inner, &self.opaque_values);
                 }
-                let (items, groups) = self.select_grouping(false);
+                let (items, groups) = self.select_grouping(Dialect::Postgres, false);
                 inner = crate::compiler::compile_select(
                     &self.schema,
                     &self.joins,

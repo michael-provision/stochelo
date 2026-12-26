@@ -2310,6 +2310,12 @@ fn push_group_by_with_order_cols(
         return;
     }
     out.push_str(" GROUP BY ");
+    let grouped_pk = dialect == Dialect::Postgres
+        && group_by
+            .iter()
+            .any(|term| matches!(term, GroupByTerm::PrimaryKey(_)));
+    let redundant =
+        |col: &ColRef| grouped_pk && col.join_key.is_none() && col.col != schema.pk_column;
     let mut group_subqueries = *subq_counter;
     let mut emitted_cols: Vec<&ColRef> = Vec::with_capacity(group_by.len() + order_by.len());
     let mut emitted_exprs: Vec<&ScalarExpr> = Vec::new();
@@ -2317,8 +2323,8 @@ fn push_group_by_with_order_cols(
     let mut emitted_count = 0usize;
     for term in group_by {
         match term {
-            GroupByTerm::Col(cref) => {
-                if !emitted_cols.contains(&cref) {
+            GroupByTerm::Col(cref) | GroupByTerm::PrimaryKey(cref) => {
+                if !redundant(cref) && !emitted_cols.contains(&cref) {
                     if emitted_count > 0 {
                         out.push_str(", ");
                     }
@@ -2328,6 +2334,9 @@ fn push_group_by_with_order_cols(
                 }
             }
             GroupByTerm::Expr(expr) => {
+                if matches!(expr, ScalarExpr::Col(col) if redundant(col)) {
+                    continue;
+                }
                 if let Some(pos) = select_items.and_then(|items| {
                     items.iter().position(|si| match si {
                         SelectItem::Expr { expr: sel_expr, .. } => sel_expr == expr,
@@ -2367,6 +2376,7 @@ fn push_group_by_with_order_cols(
     for (index, item) in select_items.unwrap_or_default().iter().enumerate() {
         if let SelectItem::Expr { expr, .. } = item
             && !emitted_exprs.contains(&expr)
+            && !matches!(expr, ScalarExpr::Col(col) if redundant(col))
             && groupable_projection(expr)
         {
             let _ = write!(out, ", {}", index + 1);
@@ -2393,7 +2403,7 @@ fn push_group_by_with_order_cols(
         }
     }
     for cref in projected_cols.chain(ordered_cols).chain(&aggregate_cols) {
-        if !emitted_cols.contains(&cref) {
+        if !redundant(cref) && !emitted_cols.contains(&cref) {
             if emitted_count > 0 {
                 out.push_str(", ");
             }
@@ -4097,9 +4107,9 @@ pub(crate) fn extra_group_items(
     let mut extra = Vec::new();
     for item in items {
         let needed = match item {
-            SelectItem::Col(col) => !group_by
-                .iter()
-                .any(|term| matches!(term, GroupByTerm::Col(c) if c == col)),
+            SelectItem::Col(col) => !group_by.iter().any(
+                |term| matches!(term, GroupByTerm::Col(c) | GroupByTerm::PrimaryKey(c) if c == col),
+            ),
             SelectItem::Expr { expr, .. } => {
                 groupable_projection(expr)
                     && !group_by.iter().any(|term| matches!(term, GroupByTerm::Expr(e) if e == expr))
@@ -4192,7 +4202,7 @@ pub fn compile_count_with_distinct_targets(
             let mut projected = extra_group_items(select_items, group_by);
             if projected.is_empty() {
                 projected.push(match &group_by[0] {
-                    GroupByTerm::Col(c) => SelectItem::Col(c.clone()),
+                    GroupByTerm::Col(c) | GroupByTerm::PrimaryKey(c) => SelectItem::Col(c.clone()),
                     GroupByTerm::Expr(e) => SelectItem::Expr {
                         alias: "__g0".to_string(),
                         expr: e.clone(),
