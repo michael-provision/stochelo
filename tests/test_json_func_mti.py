@@ -84,6 +84,7 @@ class W13CustomEncoder(json.JSONEncoder):
 class W13Account(models.Model):
     handle = models.CharField(max_length=64)
     meta = models.JSONField(null=True)
+    settings = models.JSONField(default=dict)
 
     class Meta:
         app_label = "contenttypes"
@@ -550,6 +551,32 @@ def test_excluding_json_none_keeps_sql_null_out_of_updates(request, fixture):
     assert list(docs.filter(label__isnull=True).values_list("pk", flat=True)) == [
         sql_null.pk,
         json_null.pk,
+    ]
+
+
+@pytest.mark.parametrize("lookup", ["contains", "contained_by"])
+@pytest.mark.parametrize("target", ["settings", "meta"])
+def test_excluding_json_comparisons_through_optional_account(pg_aliases, lookup, target):
+    stock, unified = pg_aliases
+    _clear_tables(stock)
+    value = {"enabled": True}
+    account = W13Account.objects.using(stock).create(handle="a", settings=value, meta=value)
+    docs = W13Doc.objects.using(stock)
+    match = docs.create(account=account, data=value)
+    docs.create(account=account, data={"enabled": False})
+    orphan = docs.create(data=value)
+    docs.create(data=None)
+    condition = {f"data__{lookup}": F(f"account__{target}")}
+    expected = list(docs.exclude(**condition).values_list("pk", flat=True))
+    assert match.pk not in expected
+    assert (orphan.pk in expected) == (target == "meta")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        selected = W13Doc.objects.using(unified).exclude(**condition)
+        assert list(selected.values_list("pk", flat=True)) == expected
+        assert selected.delete()[0] == len(expected)
+    assert list(docs.values_list("pk", flat=True)) == [
+        pk for pk in (match.pk, orphan.pk) if pk not in expected
     ]
 
 

@@ -1,7 +1,7 @@
 use crate::compiler::{
-    col_ref_effective_nullable, compile_filter, escape_like, push_cmp_op, push_col_ref,
-    quote_identifier, render_agg_expr_ctx, render_expr_ctx, render_scalar_expr_ctx,
-    scalar_expr_can_be_null, OuterCtx, SqlExpr,
+    OuterCtx, SqlExpr, col_ref_effective_nullable, col_ref_target_nullable, compile_filter,
+    escape_like, push_cmp_op, push_col_ref, quote_identifier, render_agg_expr_ctx, render_expr_ctx,
+    render_scalar_expr_ctx, scalar_expr_can_be_null,
 };
 use crate::ir::{
     AggFunc, AggSpec, ArithOp, ColRef, Dialect, ExprCmpOp, FilterNode, GroupByTerm, JoinKind,
@@ -1891,42 +1891,27 @@ pub fn compile_coverage_ext_filter(
                 path: path.clone(),
                 op: op.clone(),
             }));
-            let needs_col_not_null = *guard_col_null && !matches!(op, JsonLookupOp::IsNull(_));
-            if under_negation
-                && needs_col_not_null
-                && col_ref_effective_nullable(schema, joins, col_ref)
-            {
-                let mut guarded =
-                    SqlExpr::And(Box::new(base), Box::new(SqlExpr::IsNotNull(col_ref.clone())));
-                if let JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } =
-                    op
-                    && let ScalarExpr::Col(other_col) = rhs.as_ref()
-                    && other_col != col_ref
-                    && col_ref_effective_nullable(schema, joins, other_col)
-                {
-                    guarded = SqlExpr::And(
-                        Box::new(guarded),
-                        Box::new(SqlExpr::IsNotNull(other_col.clone())),
-                    );
-                }
-                guarded
-            } else if under_negation && needs_col_not_null {
-                if let JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } =
-                    op
-                    && let ScalarExpr::Col(other_col) = rhs.as_ref()
-                    && other_col != col_ref
-                    && col_ref_effective_nullable(schema, joins, other_col)
-                {
-                    SqlExpr::And(
-                        Box::new(base),
-                        Box::new(SqlExpr::IsNotNull(other_col.clone())),
-                    )
-                } else {
-                    base
-                }
-            } else {
-                base
+            if !under_negation || !*guard_col_null || matches!(op, JsonLookupOp::IsNull(_)) {
+                return base;
             }
+            let mut guarded = base;
+            if col_ref_effective_nullable(schema, joins, col_ref) {
+                guarded = SqlExpr::And(
+                    Box::new(guarded),
+                    Box::new(SqlExpr::IsNotNull(col_ref.clone())),
+                );
+            }
+            if let JsonLookupOp::ContainsExpr { rhs } | JsonLookupOp::ContainedByExpr { rhs } = op
+                && let ScalarExpr::Col(other_col) = rhs.as_ref()
+                && other_col != col_ref
+                && col_ref_target_nullable(schema, joins, other_col)
+            {
+                guarded = SqlExpr::And(
+                    Box::new(guarded),
+                    Box::new(SqlExpr::IsNotNull(other_col.clone())),
+                );
+            }
+            guarded
         }
         CoverageExtFilter::DecimalAggCmp { agg, op, rhs } => {
             let base = SqlExpr::CoverageExt(Box::new(CoverageExtSqlExpr::DecimalAggCmp {
