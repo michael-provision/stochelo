@@ -1672,6 +1672,37 @@ def test_sliced_composite_annotation_count_by_pk(request, fixture):
         assert count(native) == expected
 
 
+@pytest.mark.parametrize("named", [False, True])
+def test_repeated_composite_projection(pg_read_env, named):
+    stock, native, _ = pg_read_env
+
+    def rows(alias):
+        return (
+            CpiComment.objects.using(alias).order_by("tenant_id", "id")
+            .values_list("pk", "score", "pk", named=named)
+        )
+
+    expected = list(rows(stock))
+    assert expected[0][0] == expected[0][2] == (1, 1)
+
+    async def verify():
+        actual = [row async for row in rows(native).aiterator(chunk_size=2)]
+        assert actual == expected
+        if named:
+            assert actual[0]._fields == expected[0]._fields
+        assert await rows(native).aget(pk=(1, 1)) == expected[0]
+        assert await rows(native).acount() == len(expected)
+
+    async def in_transaction():
+        async with stochelo.aatomic(using=native):
+            await verify()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(in_transaction())
+        with transaction.atomic(using=native):
+            asyncio.run(verify())
+
+
 def test_sliced_distinct_exists_replaces_alias_with_composite_projection(pg_read_env):
     stock, native, _ = pg_read_env
 

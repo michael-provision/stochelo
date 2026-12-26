@@ -29,7 +29,7 @@ from django.db import (
 from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
-from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault
+from django.db.models.expressions import BaseExpression, Col, ColPairs, Combinable, DatabaseDefault
 from django.db.models.fields.related_descriptors import (
     ForwardManyToOneDescriptor,
     ManyToManyDescriptor,
@@ -6678,6 +6678,14 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
     if query.combinator:
         return reason == "combined_projection"
     if grouped or joined or locked:
+        return True
+    if (
+        reason == "has_annotations_or_expressions"
+        and qs._iterable_class in (ValuesListIterable, NamedValuesListIterable)
+        and query.annotation_select
+        and any(isinstance(expr, ColPairs) for expr in query.select)
+        and all(isinstance(expr, (Col, ColPairs)) for expr in query.annotation_select.values())
+    ):
         return True
     if reason in (
         "masked_subquery_ordering", "grouped_expression_ordering", "grouped_projection"
