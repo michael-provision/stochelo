@@ -1509,6 +1509,42 @@ def test_hidden_subquery_ordering_in_async_transaction(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_group_by_hidden_order_expression(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        totals = books.values("active").annotate(n=Count("reviews"))
+        return (
+            totals.order_by(F("pages") % 200, "active", "n").values_list("n", "active", named=True),
+            totals.order_by((F("reviews__score") * 2).desc(nulls_last=True), "active", "n"),
+            books.order_by(F("pages") - F("id"), "active")
+            .values("active").annotate(n=Count("reviews"))[1:4],
+            books.alias(rank=Coalesce("bonus", 0))
+            .values("active").annotate(n=Count("reviews"))
+            .order_by("-rank", "active").values("n").distinct(),
+        )
+
+    def results(alias):
+        return [(qs.count(), qs.exists(), list(qs)) for qs in queries(alias)]
+
+    expected = results(stock)
+    assert len(expected[1][2]) > 2
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, exists, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await qs.aexists() == exists
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert results(unified) == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_async_terminal_aggregate_conversion_errors(pg_env):
     stock, unified, _ = pg_env
     books = AwpBook.objects.using(stock)

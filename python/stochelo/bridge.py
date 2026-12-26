@@ -10464,6 +10464,7 @@ def build_native_order_by(
                     and not expr_meta.contains_agg
                     and not expr_meta.is_literal
                     and not (type(inner) is F and inner.name in allowed_grouped_expr_aliases)
+                    and not expr_meta.native_expr.can_group_ordering()
                 ):
                     return None, {}, "has_annotations_or_expressions", False
                 items.append(
@@ -10511,6 +10512,7 @@ def build_native_order_by(
                     and not expr_meta.contains_agg
                     and not expr_meta.is_literal
                     and item.name not in allowed_grouped_expr_aliases
+                    and not expr_meta.native_expr.can_group_ordering()
                 ):
                     return None, {}, "has_annotations_or_expressions", False
                 items.append(("expr", expr_meta.native_expr, False))
@@ -10543,6 +10545,7 @@ def build_native_order_by(
                     allowed_grouped_expr_aliases is not None
                     and not expr_meta.contains_agg
                     and not expr_meta.is_literal
+                    and not expr_meta.native_expr.can_group_ordering()
                 ):
                     return None, {}, "has_annotations_or_expressions", False
                 items.append(("expr", expr_meta.native_expr, False))
@@ -10577,6 +10580,7 @@ def build_native_order_by(
                         allowed_grouped_expr_aliases is not None
                         and not ann.scalar.is_literal
                         and raw not in allowed_grouped_expr_aliases
+                        and not ann.scalar.native_expr.can_group_ordering()
                     ):
                         return None, {}, "has_annotations_or_expressions", False
                     items.append(("expr", ann.scalar.native_expr, descending))

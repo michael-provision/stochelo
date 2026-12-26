@@ -541,6 +541,21 @@ pub(crate) mod py_bindings {
         }
     }
 
+    fn can_group_ordering(expr: &ScalarExpr) -> bool {
+        if !crate::compiler::groupable_projection(expr)
+            || expr.contains_subquery()
+            || crate::windows::scalar_window_flags(expr).0
+            || crate::coverage_ext::function_flags_in_scalar(expr)
+                & crate::coverage_ext::FUNCTION_RAW_SQL
+                != 0
+        {
+            return false;
+        }
+        let mut columns = Vec::new();
+        expr.collect_ungrouped_col_refs(&mut columns);
+        !columns.is_empty()
+    }
+
     #[pyclass]
     pub struct NativeExpr {
         expr: ScalarExpr,
@@ -798,6 +813,10 @@ pub(crate) mod py_bindings {
 
         fn has_json_object(&self) -> bool {
             self.expr.contains_json_object()
+        }
+
+        fn can_group_ordering(&self) -> bool {
+            can_group_ordering(&self.expr)
         }
 
         #[staticmethod]
@@ -5037,12 +5056,16 @@ pub(crate) mod py_bindings {
 
         fn has_ungrouped_ordering_expression(&self) -> bool {
             self.effective_ordering().iter().any(|term| {
-                matches!(&term.target, OrderTarget::Expr(expr)
-                    if !expr.contains_agg()
-                        && !matches!(expr, ScalarExpr::Lit(_))
-                        && !self.group_by.iter().any(|group| {
-                            matches!(group, GroupByTerm::Expr(e) if e == expr)
-                        }))
+                let OrderTarget::Expr(expr) = &term.target else {
+                    return false;
+                };
+                !expr.contains_agg()
+                    && !matches!(expr, ScalarExpr::Lit(_))
+                    && !self
+                        .group_by
+                        .iter()
+                        .any(|group| matches!(group, GroupByTerm::Expr(e) if e == expr))
+                    && !can_group_ordering(expr)
             })
         }
 
