@@ -1937,6 +1937,44 @@ def test_async_save_expressions(pg_read_env, operation):
             assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("upsert", [False, True])
+def test_compiled_save_keeps_composite_key_and_transaction(pg_read_env, upsert):
+    stock, native, seed = pg_read_env
+    first, second = seed["tenants"]
+    key = (first.pk, 1)
+    other = (second.pk, 1)
+
+    async def update(alias):
+        entries = CpiComment.objects.using(alias)
+        with pytest.raises(RuntimeError, match="undo"):
+            async with stochelo.aatomic(using=alias):
+                await entries.filter(pk=key).aupdate(score=13)
+                await entries.acreate(pk=other, text="other", score=33)
+                score = models.functions.Floor(F("score") * 1.25)
+                if upsert:
+                    row, created = await entries.aupdate_or_create(
+                        pk=key, defaults={"score": score, "text": "changed"}
+                    )
+                    assert not created
+                else:
+                    row = await entries.aget(pk=key)
+                    row.score = score
+                    row.text = "changed"
+                    await row.asave(using=alias, update_fields=["score", "text"])
+                assert row.score == 16
+                saved = await entries.aget(pk=key)
+                assert (saved.score, saved.text) == (16, "changed")
+                assert (await entries.aget(pk=other)).score == 33
+                assert (await entries.aget(pk=(first.pk, 2))).score == 20
+                raise RuntimeError("undo")
+        assert (await entries.aget(pk=key)).score == 10
+        assert not await entries.filter(pk=other).aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(update(alias))
+
+
 @pytest.mark.parametrize("expression", [F("missing"), Count("score"), models.Window(Sum("score"))])
 def test_async_save_expression_errors(pg_read_env, expression):
     stock, native, seed = pg_read_env
