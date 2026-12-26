@@ -3000,13 +3000,11 @@ def resolve_field_converter(
         return cached
 
     spec = target_schema.local_fields_by_column[column]
-    if vendor == "sqlite" and spec.is_boolean and _is_standard_field_class(spec.field):
+    if vendor == "sqlite" and spec.fast_type_tag == 3:
         res: tuple[bool, tuple[Any, list[Any]] | None] = (True, None)
     else:
         col_expr = spec.field.get_col(target_schema.table)
-        combined = connection.ops.get_db_converters(col_expr) + spec.field.get_db_converters(
-            connection
-        )
+        combined = connection.ops.get_db_converters(col_expr) + col_expr.get_db_converters(connection)
         res = (False, (col_expr, combined) if combined else None)
     target_schema._col_conv_cache[cache_key] = res
     return res
