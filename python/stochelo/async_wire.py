@@ -6641,6 +6641,14 @@ def _is_custom_key_lookup(lookup: Any) -> bool:
     return field.unique and not _is_standard_field_class(field) and lookup.rhs_is_direct_value()
 
 
+def _has_custom_key_filter(query: sql.Query) -> bool:
+    return (
+        getattr(query, "_stochelo_fallback_reason", None) == "has_unsupported_lookup"
+        and not query.combinator
+        and any(_is_custom_key_lookup(lookup) for lookup in query.where.leaves())
+    )
+
+
 def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
     query = qs._query
     if type(qs) is not QuerySet or type(query) is not sql.Query or query.extra:
@@ -6670,11 +6678,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
             )
         )
     )
-    key_lookup = (
-        reason == "has_unsupported_lookup"
-        and not query.combinator
-        and any(_is_custom_key_lookup(lookup) for lookup in query.where.leaves())
-    )
+    key_lookup = _has_custom_key_filter(query)
     if (query.distinct_fields or query.select_for_update) and not (joined or locked or key_lookup):
         return False
     grouped = (
@@ -9052,7 +9056,7 @@ def _materialized_write_query(qs: QuerySet) -> sql.Query | None:
         )
     ):
         reason = getattr(query, "_stochelo_fallback_reason", None)
-        if reason == "has_joins_or_relations":
+        if reason == "has_joins_or_relations" or _has_custom_key_filter(query):
             return query
         if reason == "has_annotations_or_expressions" and any(
             expr.contains_over_clause for expr in query.annotations.values()
