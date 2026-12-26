@@ -1755,6 +1755,35 @@ def test_combined_distinct_hidden_ordering(pg_env, operation):
         asyncio.run(verify())
 
 
+def test_grouped_subquery_ordering_inside_transaction(pg_env):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        reviews = AwpReview.objects.using(alias).filter(book_id=OuterRef("pk")).order_by("-score")
+        best = Subquery(reviews.values("score")[:1])
+        totals = books.values("active").annotate(n=Count("reviews"))
+        return (
+            totals.order_by(Exists(reviews).desc(), "active", "n"),
+            totals.order_by(best.asc(nulls_last=True), "active", "n").values("n")[1:3],
+            books.order_by(Exists(reviews), "active", "pk")
+            .values("active").annotate(n=Count("reviews")).values_list("n", flat=True),
+        )
+
+    expected = [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+    assert all(rows for _, _, rows in expected)
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, exists, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await qs.aexists() == exists
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_combined_foreign_key_hidden_ordering(pg_env, monkeypatch):
     stock, unified, _ = pg_env
     monkeypatch.setattr(AwpPublisher._meta, "ordering", ["-name"])

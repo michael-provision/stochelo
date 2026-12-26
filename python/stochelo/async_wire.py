@@ -6261,7 +6261,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
             if isinstance(expr, BaseExpression)
             for node in expr.flatten()
         )
-    if reason == "masked_subquery_ordering":
+    if reason in ("masked_subquery_ordering", "grouped_expression_ordering"):
         return isinstance(query.group_by, tuple) and bool(query.group_by)
     return (
         reason == "ungrouped_aggregate"
