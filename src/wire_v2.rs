@@ -415,6 +415,14 @@ fn pg_untyped_argument_start(sql: &str, name: &str, end: usize) -> Option<usize>
     .then_some(next + 1)
 }
 
+fn pg_starts_with_param(bytes: &[u8], start: usize) -> bool {
+    let mut pos = skip_pg_ws_and_comments(bytes, start);
+    while bytes.get(pos) == Some(&b'(') {
+        pos = skip_pg_ws_and_comments(bytes, pos + 1);
+    }
+    bytes.get(pos) == Some(&b'%')
+}
+
 pub(crate) fn pg_needs_client_binding_for_params(sql: &str, has_untyped: bool) -> bool {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -460,9 +468,18 @@ pub(crate) fn pg_needs_client_binding_for_params(sql: &str, has_untyped: bool) -
         return true;
     }
     let mut update_assignment = sql[kw_start..i].eq_ignore_ascii_case("UPDATE");
-    if !has_untyped && !update_assignment && !bytes.contains(&b'$') && !bytes.contains(&b';') {
+    let check_order = sql
+        .rsplit_once('%')
+        .is_some_and(|(prefix, _)| contains_ascii_ignore_case(prefix, "order"));
+    if !has_untyped
+        && !update_assignment
+        && !check_order
+        && !bytes.contains(&b'$')
+        && !bytes.contains(&b';')
+    {
         return false;
     }
+    let mut saw_order_by = false;
     let mut call_depth = 0usize;
     let mut assignment_depth = 0usize;
     let mut j = 0usize;
@@ -551,15 +568,11 @@ pub(crate) fn pg_needs_client_binding_for_params(sql: &str, has_untyped: bool) -
         } else if b == b';' {
             saw_semi = true;
             j += 1;
-        } else if update_assignment && assignment_depth == 0 && call_depth == 0 && b == b'=' {
-            j += 1;
-            let mut pos = skip_pg_ws_and_comments(bytes, j);
-            while bytes.get(pos) == Some(&b'(') {
-                pos = skip_pg_ws_and_comments(bytes, pos + 1);
-            }
-            if bytes.get(pos) == Some(&b'%') {
-                return true;
-            }
+        } else if ((update_assignment && assignment_depth == 0 && call_depth == 0 && b == b'=')
+            || (saw_order_by && b == b','))
+            && pg_starts_with_param(bytes, j + 1)
+        {
+            return true;
         } else if has_untyped && b == b'%' {
             if bytes.get(j + 1) == Some(&b'%') {
                 j += 2;
@@ -605,9 +618,22 @@ pub(crate) fn pg_needs_client_binding_for_params(sql: &str, has_untyped: bool) -
         } else if update_assignment && b == b')' {
             assignment_depth = assignment_depth.saturating_sub(1);
             j += 1;
-        } else if (has_untyped || update_assignment) && (b.is_ascii_alphabetic() || b == b'_')
+        } else if (has_untyped || update_assignment || check_order)
+            && (b.is_ascii_alphabetic() || b == b'_')
             && let Some((name, end)) = read_pg_keyword(sql, j)
         {
+            if check_order
+                && name.eq_ignore_ascii_case("ORDER")
+                && let Some((next, by_end)) = read_pg_keyword(sql, end)
+                && next.eq_ignore_ascii_case("BY")
+            {
+                if pg_starts_with_param(bytes, by_end) {
+                    return true;
+                }
+                saw_order_by = true;
+                j = by_end;
+                continue;
+            }
             if update_assignment && assignment_depth == 0 && name.eq_ignore_ascii_case("WHERE") {
                 update_assignment = false;
             }
@@ -21447,6 +21473,26 @@ mod tests {
         assert!(is_dml_keyword(first_sql_keyword(
             "/* My comment */ DELETE FROM t WHERE id = 1"
         )));
+    }
+
+    #[test]
+    fn pg_order_by_params_preserve_client_side_positions() {
+        for sql in [
+            "SELECT id FROM t ORDER BY %s DESC",
+            "SELECT id FROM t order /* tag */ BY name, ((%s))",
+            "SELECT * FROM (SELECT id FROM t ORDER BY (%s) LIMIT 5) AS top",
+        ] {
+            assert!(pg_needs_client_side_binding(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM t WHERE id = %s ORDER BY n",
+            "SELECT * FROM t ORDER BY n LIMIT %s",
+            "SELECT * FROM t ORDER BY n + %s",
+            "SELECT 'ORDER BY %s' FROM t",
+            "SELECT * FROM t /* ORDER BY %s */",
+        ] {
+            assert!(!pg_needs_client_side_binding(sql), "{sql}");
+        }
     }
 
     #[test]
