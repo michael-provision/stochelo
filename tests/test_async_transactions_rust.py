@@ -1169,6 +1169,32 @@ def test_async_delete_allows_plain_distinct(pg_aliases):
     asyncio.run(write())
 
 
+@pytest.mark.parametrize(
+    "sql, value",
+    [
+        ("%s::boolean::text", "\u00a0true\u00a0"),
+        ("%s::oid::text", "\u00a01\u00a0"),
+        ("%s::inet::text", "192.0.2.1 "),
+        ("%s::cidr::text", "192.0.2.1 "),
+    ],
+)
+def test_aatomic_preserves_string_cast_errors(pg_aliases, sql, value):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_aliases["uni"]
+    rows = AsyncTxAccount.objects.using(alias)
+    rows.create(code="a", note="old", created_at=_base_dt())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.aupdate(note=RawSQL(sql, [value], output_field=models.TextField()))
+
+    with pytest.raises(DataError) as raised:
+        asyncio.run(write())
+    assert raised.value.__cause__.sqlstate == "22P02"
+    assert rows.get().note == "old"
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock"])
 @pytest.mark.parametrize("operation", ["save", "insert", "create", "update", "empty"])
 @pytest.mark.parametrize("field", ["balance", "amount", "created_at"])
