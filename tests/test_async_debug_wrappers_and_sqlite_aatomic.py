@@ -892,6 +892,29 @@ def test_pg_async_aatomic_and_rust_session_debug_logging_and_errors(pg_seeded):
         assert get_pool_stats().in_use_connections == 0
 
 
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("order", ["ORDER BY %s", "ORDER /* sort */ BY fixed, ((%s))"])
+def test_pg_cursor_parameter_as_sort_position(server_binding, order):
+    def rows(alias, engine):
+        cfg = _pg_cfg(engine)
+        cfg["OPTIONS"]["server_side_binding"] = server_binding
+        _register_alias(alias, cfg)
+        try:
+            with connections[alias].cursor() as cursor:
+                cursor.execute(
+                    "SELECT n, fixed FROM (VALUES (1, 0), (2, 0), (3, 0)) AS t(n, fixed) "
+                    f"{order} DESC, n",
+                    (1,),
+                )
+                return [n for n, _ in cursor.fetchall()]
+        finally:
+            _unregister_alias(alias)
+
+    expected = rows("aobs_order_std", "django.db.backends.postgresql")
+    assert expected == ([1, 2, 3] if server_binding else [3, 2, 1])
+    assert rows("aobs_order_uni", "stochelo.backends.postgresql") == expected
+
+
 @pytest.fixture
 def pg_rewrite_alias(pg_seeded):
     alias = "aobs_rewrite"
