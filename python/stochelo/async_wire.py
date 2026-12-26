@@ -182,6 +182,7 @@ from stochelo.schema import (
     M2MRelSpec,
     ModelNativeSchema,
     ReverseRelSpec,
+    _has_standard_model_methods,
     apply_fetch_mode_to_models,
     can_fast_direct_create,
     can_hydrate_model_natively,
@@ -4772,9 +4773,22 @@ async def _exec_async_model_select_spec(
     return result
 
 
+def _inherited_forward_schema(model: type[models.Model], attr: str) -> ModelNativeSchema | None:
+    if len(model._meta.parents) < 2:
+        return None
+    descriptor = getattr(model, attr, None)
+    if not isinstance(descriptor, ForwardManyToOneDescriptor):
+        return None
+    owner = descriptor.field.model
+    if owner not in model._meta.all_parents:
+        return None
+    schema = get_native_schema(owner)
+    return schema if schema is not None and attr in schema.forward_fks_by_name else None
+
+
 def _preflight_async_prefetch_lookups(
     root_model: type[models.Model],
-    root_schema: ModelNativeSchema,
+    root_schema: ModelNativeSchema | None,
     lookups: tuple[Any, ...],
 ) -> tuple[bool, str | None]:
     if sql.Query.add_q is not _ORIG_QUERY_ADD_Q:
@@ -4805,7 +4819,9 @@ def _preflight_async_prefetch_lookups(
         cur_schema: ModelNativeSchema | None = root_schema
         for idx, attr_name in enumerate(parts):
             if cur_schema is None:
-                return False, "prefetch_unsupported_model"
+                cur_schema = _inherited_forward_schema(cur_model, attr_name)
+                if cur_schema is None:
+                    return False, "prefetch_unsupported_model"
             is_leaf = idx == len(parts) - 1
             cur_to_attr = leaf_to_attr if is_leaf else None
             if cur_to_attr is not None:
@@ -5944,7 +5960,7 @@ async def _run_async_prefetch_related(
                 type(o) is not cur_model for o in cursor.instances
             ):
                 return False, "prefetch_heterogeneous_instances"
-            cur_schema = get_native_schema(cur_model)
+            cur_schema = get_native_schema(cur_model) or _inherited_forward_schema(cur_model, attr_name)
             if cur_schema is None:
                 return False, "prefetch_unsupported_model"
 
@@ -6253,7 +6269,14 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
     ):
         return False
     reason = getattr(query, "_stochelo_fallback_reason", None)
-    joined = (
+    multiple_parents = (
+        len(qs.model._meta.parents) > 1
+        and not qs.model._meta.proxy
+        and not query.combinator
+        and getattr(qs, "_native_fallback_reason", None) == "model_inheritance_or_proxy"
+        and not query.select_for_update
+    )
+    joined = multiple_parents or (
         reason in ("has_joins_or_relations", "model_inheritance_or_proxy")
         and not query.combinator
         and not qs.model._meta.parents
@@ -6268,6 +6291,12 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         and any(expr.contains_over_clause for expr in query.annotations.values())
     )
     if qs._iterable_class is ModelIterable:
+        if multiple_parents:
+            return (
+                _has_standard_model_methods(qs.model)
+                and not models.signals.pre_init.has_listeners(qs.model)
+                and not models.signals.post_init.has_listeners(qs.model)
+            )
         if not grouped_window and not joined:
             return False
         schema = get_native_schema(qs.model)

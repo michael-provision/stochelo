@@ -1033,6 +1033,41 @@ def test_async_reads_through_inherited_join(pg_aliases):
         asyncio.run(verify())
 
 
+def test_async_multiple_parent_reads(pg_aliases):
+    stock, unified = pg_aliases
+    _seed_mti_graph(stock)
+
+    def venues(alias):
+        return W14DiamondChild.objects.using(alias).filter(alt_code="ALT-1")
+
+    def snapshot(venue):
+        return venue.pk, venue.city, venue.alt_code, venue.notes, venue.owner.handle
+
+    expected = snapshot(venues(stock).select_related("owner").get())
+    columns = ("city", "alt_code", "notes")
+    projection = list(venues(stock).values(*columns))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = venues(unified)
+            assert await rows.acount() == 1
+            assert await rows.aexists()
+            assert await rows.aaggregate(city=Max("city")) == {"city": expected[1]}
+            assert await stochelo.alist(rows.values(*columns)) == projection
+            assert snapshot(await rows.select_related("owner").aget()) == expected
+            stream = rows.prefetch_related("owner").aiterator(chunk_size=1)
+            assert [snapshot(row) async for row in stream] == [expected]
+            with pytest.raises(RuntimeError, match="roll back"):
+                async with stochelo.aatomic(using=unified):
+                    await W14BasePlace.objects.using(unified).filter(pk=expected[0]).aupdate(city="new")
+                    assert (await rows.only("city").aget()).city == "new"
+                    raise RuntimeError("roll back")
+            assert (await rows.only("city").aget()).city == expected[1]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_mti_target_joins_sqlite(sqlite_aliases):
     stock_alias, uni_alias = sqlite_aliases
     _run_mti_target_joins_suite(stock_alias, stock_alias)
