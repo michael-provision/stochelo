@@ -357,6 +357,31 @@ def test_abulk_update_deferred_missing_row(pg_aliases):
     asyncio.run(update())
 
 
+def test_async_live_lookup_change_keeps_the_transaction(pg_aliases):
+    from django.db.models.functions import Length
+    from django.test.utils import register_lookup
+
+    alias = pg_aliases["uni"]
+    categories = AsyncTxCategory.objects.using(alias)
+
+    class Rollback(Exception):
+        pass
+
+    async def read():
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                category = await categories.acreate(slug="test", title="pending")
+                with register_lookup(models.CharField, Length):
+                    target = categories.filter(title__length=7)
+                assert await target.acount() == 1
+                assert await target.aupdate(title="changed") == 1
+                assert (await categories.aget(pk=category.pk)).title == "changed"
+                raise Rollback
+
+    asyncio.run(read())
+    assert not categories.exists()
+
+
 def test_aatomic_commit_persists_all_async_writes_zero_fallbacks(pg_aliases):
     alias = pg_aliases["uni"]
 

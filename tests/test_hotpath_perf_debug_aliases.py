@@ -480,6 +480,212 @@ def test_prefetched_reverse_filter_resolves_the_parent_on_first_use(action):
         assert not south.authors.exists()
 
 
+@pytest.mark.parametrize("context", [True, False])
+def test_lazy_querysets_survive_uninstall_without_running_sql(context):
+    import copy
+
+    class Unhashable(QuerySet):
+        __hash__ = None
+
+    data = _seed_library("default")
+    north, south = data["orgs"]
+    before = HdaOrg.objects.filter(region="na")
+    original = QuerySet.query
+
+    def build():
+        filtered = HdaOrg.objects.filter(verified=True)
+        recovered = before.order_by("name")
+        custom = Unhashable(model=HdaOrg).filter(region="eu")
+        grouped = HdaOrg.objects.annotate(total=Count("authors")).order_by("total")
+        values = grouped.values_list("name", "total")[:1]
+        combined = filtered.order_by().union(custom.order_by()).order_by("name")
+        return filtered, recovered, custom, values, combined, copy.deepcopy(filtered)
+
+    with CaptureQueriesContext(connection) as queries:
+        if context:
+            with stochelo.patch_django():
+                with stochelo.patch_django():
+                    retained = build()
+                assert retained[0]._query is None
+        else:
+            stochelo.install()
+            try:
+                retained = build()
+                assert retained[0]._query is None
+            finally:
+                stochelo.uninstall()
+    assert len(queries) == 0
+    assert QuerySet.query is original
+    filtered, recovered, custom, values, combined, cloned = retained
+    assert filtered.exists()
+    assert list(recovered) == list(cloned) == [north]
+    assert list(custom) == [south]
+    assert list(values) == [(south.name, 1)]
+    assert list(combined) == [north, south]
+    assert filtered.update(name="changed") == 1
+    south.refresh_from_db()
+    assert south.name == "South House"
+    assert HdaOrg.objects.get(pk=north.pk).name == "changed"
+
+
+@pytest.mark.parametrize("relation", ["authors", "tags"])
+def test_prefetched_querysets_keep_results_and_filters_on_patch_exit(relation):
+    data = _seed_library("default")
+    parent = data["orgs"][0] if relation == "authors" else data["books"][0]
+    with stochelo.patch_django():
+        obj = type(parent).objects.prefetch_related(relation).get(pk=parent.pk)
+        items = getattr(obj, relation).all()
+        assert items._result_cache is not None
+    with CaptureQueriesContext(connection) as queries:
+        assert len(list(items)) == 2
+    assert len(queries) == 0
+    assert set(items.all().values_list("pk", flat=True)) == set(
+        getattr(parent, relation).values_list("pk", flat=True)
+    )
+
+
+def test_materialized_queryset_can_be_pickled_after_patch_exit():
+    import pickle
+
+    north, _ = _seed_library("default")["orgs"]
+    with stochelo.patch_django():
+        qs = HdaOrg.objects.filter(verified=True)
+        qs.query.add_ordering("-name")
+    restored = pickle.loads(pickle.dumps(qs))
+    assert list(restored) == [north]
+
+
+def test_patch_exit_releases_dead_querysets_and_preserves_live_subqueries():
+    from django.db.models import Exists, OuterRef
+
+    north, _ = _seed_library("default")["orgs"]
+    with stochelo.patch_django():
+        temporary = HdaOrg.objects.filter(verified=False)
+        discarded = weakref.ref(temporary)
+        del temporary
+        gc.collect()
+        assert discarded() is None
+        matching = HdaAuthor.objects.filter(org=OuterRef("pk"), active=True)
+        retained = HdaOrg.objects.filter(Exists(matching))
+    assert list(retained) == [north]
+
+
+@pytest.mark.parametrize("prefetched", [True, False])
+def test_queryset_exit_keeps_deferred_reverse_filter(prefetched):
+    north, south = _seed_library("default")["orgs"]
+    with stochelo.patch_django():
+        if prefetched:
+            north = HdaOrg.objects.prefetch_related("authors").get(pk=north.pk)
+        related = north.authors.all()
+    north.pk = south.pk
+    assert related.all().update(rank=42) == 1
+    assert list(HdaAuthor.objects.order_by("pk").values_list("rank", flat=True)) == [1, 2, 42]
+
+
+@pytest.mark.parametrize("instance", [True, False])
+@pytest.mark.parametrize("action", ["update", "delete", "chain"])
+def test_live_lookup_change_preserves_the_existing_filter(instance, action):
+    from django.db.models.query_utils import RegisterLookupMixin
+    from django.test.utils import register_lookup
+
+    class MatchAll(Lookup):
+        lookup_name = "gt"
+
+        def as_sql(self, compiler, connection):
+            return "1 = 1", []
+
+    _seed_library("default")
+    field = HdaAuthor._meta.get_field("name") if instance else models.CharField
+    original = RegisterLookupMixin.__dict__["register_lookup"]
+    with stochelo.patch_django():
+        target = HdaAuthor.objects.filter(name__gt="Grace")
+        assert target._query is None
+        with register_lookup(field, MatchAll):
+            assert target._query is None
+            assert HdaAuthor.objects.filter(name__gt="Z").count() == 3
+            if action == "delete":
+                assert target.delete()[1][HdaAuthor._meta.label] == 1
+            elif action == "update":
+                assert target.extra(where=["1=1"]).update(rank=42) == 1
+            else:
+                assert list(target.filter(name__gt="Z").values_list("name", flat=True)) == ["Linus"]
+    assert RegisterLookupMixin.__dict__["register_lookup"] is original
+    assert list(HdaAuthor.objects.filter(rank__lt=3).values_list("name", flat=True)) == ["Ada", "Grace"]
+    if action == "update":
+        assert HdaAuthor.objects.get(name="Linus").rank == 42
+
+
+@pytest.mark.parametrize("registry_change", ["available", "installed"])
+def test_preserve_lookup_before_related_app_is_hidden(registry_change):
+    from django.apps.registry import Apps
+
+    class MatchNone(Lookup):
+        lookup_name = "gt"
+
+        def as_sql(self, compiler, connection):
+            return "1 = 0", []
+
+    data = _seed_library("default")
+    original = getattr(Apps, f"set_{registry_change}_apps")
+    with stochelo.patch_django(), CaptureQueriesContext(connection) as queries:
+        retained = HdaOrg.objects.filter(authors__name__gt="Grace")
+        assert retained._query is None
+        getattr(apps, f"set_{registry_change}_apps")([])
+        try:
+            HdaOrg._meta._expire_cache()
+            models.CharField.register_lookup(MatchNone)
+        finally:
+            getattr(apps, f"unset_{registry_change}_apps")()
+        try:
+            assert len(queries) == 0
+            assert not HdaOrg.objects.filter(authors__name__gt="Grace").exists()
+            assert list(retained.extra(where=["1=1"])) == [data["orgs"][1]]
+        finally:
+            models.CharField._unregister_lookup(MatchNone)
+    assert getattr(Apps, f"set_{registry_change}_apps") is original
+
+
+def test_live_lookup_change_keeps_the_projection_after_unregister():
+    from django.db.models.functions import Length
+    from django.test.utils import register_lookup
+
+    _seed_library("default")
+    with CaptureQueriesContext(connection) as queries, stochelo.patch_django():
+        with register_lookup(models.CharField, Length):
+            names = HdaAuthor.objects.filter(name__length=5).values_list("name__length", flat=True)
+    assert len(queries) == 0
+    assert list(names) == [5, 5]
+
+
+@pytest.mark.parametrize("body_fails", [True, False])
+def test_queryset_exit_restores_hooks_after_replay_error(monkeypatch, body_fails):
+    from stochelo import patch
+
+    north, _ = _seed_library("default")["orgs"]
+    original = QuerySet.query
+    build = patch._build_django_query_from_native
+
+    def fail_one(qs, **kwargs):
+        if qs is broken:
+            raise ValueError("replay failed")
+        return build(qs, **kwargs)
+
+    with pytest.raises(RuntimeError if body_fails else ValueError) as error:
+        with stochelo.patch_django():
+            retained = HdaOrg.objects.filter(verified=True)
+            broken = HdaOrg.objects.filter(verified=False)
+            monkeypatch.setattr(patch, "_build_django_query_from_native", fail_one)
+            if body_fails:
+                raise RuntimeError("operation failed")
+    if body_fails:
+        assert "replay failed" in error.value.__notes__[0]
+    else:
+        assert str(error.value) == "replay failed"
+    assert QuerySet.query is original
+    assert not stochelo.is_installed()
+    assert list(retained) == [north]
+
+
 def test_queryset_indexing_across_repeated_patch_cycles():
     original = QuerySet.__getitem__
 

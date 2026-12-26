@@ -14,13 +14,15 @@ def _has_ops(ops: Any) -> bool:
     return ops is not None and ops != ()
 
 
-def _iter_ops(ops: Any) -> tuple[tuple[str, Any], ...]:
+def _iter_ops(ops: Any, *, stop_at: str | None = None) -> tuple[tuple[str, Any], ...]:
     if ops is None:
         return ()
     rev: list[tuple[str, Any]] = []
     node = ops
     while node is not None:
         rev.append((node[1], node[2]))
+        if node[1] == stop_at:
+            break
         node = node[0]
     rev.reverse()
     return tuple(rev)
