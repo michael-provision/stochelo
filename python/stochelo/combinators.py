@@ -3,6 +3,7 @@ import json
 from operator import itemgetter
 from typing import Any, Callable
 
+from django.core.exceptions import FieldDoesNotExist, FieldError
 from django.db import DatabaseError, NotSupportedError, connections
 from django.db.models import F
 from django.db.models.base import ModelState
@@ -32,6 +33,7 @@ from stochelo._native import (
 )
 from stochelo.oplog import _OPS_EMPTY, _iter_ops
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query, new_native_queryset
+from stochelo.related_defer import resolve_deferred_projection
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
     HAS_FETCH_MODES,
@@ -341,8 +343,16 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
     if getattr(qs, "_native_select_related", ()):
         return False
     deferred = getattr(qs, "_native_deferred", (frozenset(), True))
-    if deferred and deferred[0]:
-        return False
+    if deferred and deferred[0] and qs._iterable_class is ModelIterable:
+        if (
+            schema.is_composite_pk
+            or qs._known_related_objects
+            or qs._prefetch_related_lookups
+            or qs._native_filtered_relations
+            or qs._native_annotations
+            or plan.is_distinct()
+        ):
+            return False
     if getattr(qs, "_native_for_update", None) is not None:
         return False
     if getattr(qs, "_native_distinct_fields", ()):
@@ -474,6 +484,11 @@ def _branches_are_compatible(primary: QuerySet, others: tuple[QuerySet, ...]) ->
                 return False
             if other.model._meta.concrete_model is not p_concrete:
                 return False
+            if (
+                (primary._native_deferred[0] or other._native_deferred[0])
+                and primary._native_deferred != other._native_deferred
+            ):
+                return False
             _, p_ann_items = _selected_model_ann_items(primary)
             _, o_ann_items = _selected_model_ann_items(other)
             if len(p_ann_items) != len(o_ann_items):
@@ -544,7 +559,7 @@ def _combinator_default_order_terms(
             if jk is not None:
                 return None, True
             try:
-                terms.append((schema.columns.index(col), desc))
+                terms.append((qs._native_select_refs.index((jk, col)), desc))
             except ValueError:
                 return None, True
         return terms, False
@@ -614,7 +629,7 @@ def _init_combinator_queryset(
     qs._native_has_expr_order = False
     qs._native_has_outer_ref = False
     qs._native_order_explicit = bool(ops) and any(op == "order_by" for op, _ in ops)
-    qs._native_deferred = (frozenset(), True)
+    qs._native_deferred = primary._native_deferred if primary._fields is None else (frozenset(), True)
     qs._native_for_update = None
     qs._native_distinct_fields = ()
     qs._native_fallback_reason = None
@@ -803,6 +818,33 @@ def _clear_combined_ordering(qs: QuerySet, *, reset_outer: bool) -> QuerySet | N
     return cleared
 
 
+def _project_deferred_branches(branches: tuple[QuerySet, ...]) -> bool:
+    primary = branches[0]
+    try:
+        ok, specs, _ = resolve_deferred_projection(
+            primary._native_schema, primary._native_deferred, (), {}
+        )
+    except (FieldDoesNotExist, FieldError):
+        return False
+    if not ok or specs is None:
+        return False
+    refs = tuple((spec.parent_join_key, spec.column) for spec in specs)
+    items = tuple(("col", ref) for ref in refs)
+    for branch in branches:
+        if branch._native_combinator_plan is None:
+            branch._native_plan = branch._native_plan.with_select_columns(list(refs))
+            branch._native_select_refs = refs
+            branch._native_select_items = items
+    return True
+
+
+def _combined_model_attnames(qs: QuerySet) -> tuple[str, ...]:
+    schema = qs._native_schema
+    if qs._native_deferred[0]:
+        return tuple(schema.fields_by_column[col].attname for _, col in qs._native_select_refs)
+    return schema.attnames
+
+
 def combine_querysets(
     primary: QuerySet,
     combinator: str,
@@ -847,7 +889,13 @@ def combine_querysets(
     if not shared_projection and all_native_combinator(primary, other_qs):
         others = tuple(_cleared_branch(b) for b in other_qs) if _DJANGO_61 else other_qs
         if not any(b is None for b in others):
-            branches = (primary, *others)
+            branches = tuple(q._chain() for q in (primary, *others))
+            if (
+                primary._fields is None
+                and primary._native_deferred[0]
+                and not _project_deferred_branches(branches)
+            ):
+                branches = None
     if branches is None:
         mat_primary = primary._chain()
         if getattr(mat_primary, "_native_plan", None) is not None or getattr(
@@ -860,8 +908,8 @@ def combine_querysets(
             return orig_fn(mat_primary, *other_qs, all=all)
         return orig_fn(mat_primary, *other_qs)
 
-    cloned_branches = tuple(q._chain() for q in branches)
-    branch_plans = [_get_branch_plan(b) for b in cloned_branches]
+    primary = branches[0]
+    branch_plans = [_get_branch_plan(b) for b in branches]
     comb_plan = NativeCombinatorPlan.make(combinator, all if combinator == "union" else False, branch_plans)
     default_order_err = False
     if _DJANGO_61:
@@ -875,7 +923,7 @@ def combine_querysets(
         combinator,
         all if combinator == "union" else False,
         comb_plan,
-        cloned_branches,
+        branches,
         (),
     )
     out_qs._native_combinator_default_order_error = default_order_err
@@ -923,7 +971,7 @@ def _resolve_combinator_order_index(
         if spec is None:
             return None
         try:
-            return schema.columns.index(spec.column)
+            return qs._native_select_refs.index((spec.parent_join_key, spec.column))
         except ValueError:
             return None
 
@@ -1177,6 +1225,9 @@ def _reapply_combinator_ordering(
 def _can_extend_combined_ordering(qs: QuerySet) -> bool:
     if not qs._native_combinator_default_order_error:
         return False
+    primary = qs._native_combinator_branches[0]
+    if primary._fields is None and primary._native_deferred[0]:
+        return True
     if qs._native_order_explicit:
         for operation, fields in reversed(qs._native_combinator_ops):
             if operation == "order_by":
@@ -1514,7 +1565,7 @@ def execute_combinator_fetch(
     ann_aliases: tuple[str, ...] = ()
     if iterable_cls is ModelIterable:
         ann_aliases, _ = _selected_model_ann_items(qs)
-        wire_items = qs._native_select_items if ann_aliases else ()
+        wire_items = qs._native_select_items if ann_aliases or qs._native_deferred[0] else ()
     else:
         wire_items = qs._native_select_items
     fetch_mode = getattr(qs, "_fetch_mode", None) if HAS_FETCH_MODES else None
@@ -1530,7 +1581,7 @@ def execute_combinator_fetch(
             joins_by_key,
             ann_aliases,
             [],
-            is_deferred_active=False,
+            is_deferred_active=bool(qs._native_deferred[0]),
             fetch_mode=fetch_mode,
         )
         if wire_ok and wire_rows is not None:
@@ -1573,7 +1624,8 @@ def execute_combinator_fetch(
         rows = apply_row_coercions_fn(rows, coercions, is_sqlite)
 
     if iterable_cls is ModelIterable:
-        model_attnames = schema.attnames + ann_aliases if ann_aliases else schema.attnames
+        base_attnames = _combined_model_attnames(qs)
+        model_attnames = base_attnames + ann_aliases
         if can_hydrate_model_natively(schema):
             qs._result_cache = hydrate_models(
                 qs.model,
@@ -1589,7 +1641,7 @@ def execute_combinator_fetch(
             qs._result_cache = hydrate_models_from_db(
                 qs.model,
                 qs.db,
-                schema.attnames,
+                base_attnames,
                 bool_mask,
                 rows,
                 ann_aliases=ann_aliases,
@@ -1640,6 +1692,13 @@ def _clear_count_branch_ordering(qs: QuerySet, plan: NativeCombinatorPlan) -> bo
     return True
 
 
+def _needs_django_combined_count(qs: QuerySet, plan: NativeCombinatorPlan) -> bool:
+    return plan.is_sliced() and (
+        _can_extend_combined_ordering(qs)
+        or (not _DJANGO_61 and bool(qs._native_deferred[0]) and plan.is_ordered())
+    )
+
+
 def _compile_combinator_count(qs: QuerySet, plan: NativeCombinatorPlan, vendor: str):
     clear_branches = _clear_count_branch_ordering(qs, plan)
     if (
@@ -1665,7 +1724,7 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
         record_fallback_execution("unsupported_vendor")
         return orig_count(qs)
 
-    if comb_plan.is_sliced() and _can_extend_combined_ordering(qs):
+    if _needs_django_combined_count(qs, comb_plan):
         record_fallback_execution("unsupported_default_ordering")
         return orig_count(qs)
     err_code, is_empty, sql_str, params = _compile_combinator_count(qs, comb_plan, conn.vendor)

@@ -133,11 +133,13 @@ from stochelo.cascade import (
 )
 from stochelo.combinators import (
     _can_extend_combined_ordering,
+    _combined_model_attnames,
     _combinator_exists_plan,
     _compile_combinator_count,
     _compile_combinator_exists,
     _has_combinator_order_error,
     _native_first_last_preserves_ordering,
+    _needs_django_combined_count,
     _pack_projection_rows,
     _raise_combinator_compile_error,
     _selected_model_ann_items,
@@ -6163,7 +6165,11 @@ def _compile_async_combined_read(
     qs: QuerySet, plan: Any, conn: Any, *, extend_ordering: bool, count: bool
 ) -> tuple[bool, str, tuple[Any, ...] | None]:
     if extend_ordering:
-        compiler = build_combinator_django_query(qs).get_compiler(connection=conn)
+        query = build_combinator_django_query(qs)
+        if count and django.VERSION < (6, 1) and qs._native_deferred[0]:
+            query.default_cols = False
+            query.select = (query.model._meta.pk.get_col(query.get_initial_alias()),)
+        compiler = query.get_compiler(connection=conn)
         try:
             statement, params = compiler.as_sql()
         except EmptyResultSet:
@@ -6250,7 +6256,7 @@ async def _try_async_wire_combinator_select(
 
     if iterable_cls is ModelIterable:
         ann_aliases, _ = _selected_model_ann_items(qs)
-        if ann_aliases:
+        if ann_aliases or qs._native_deferred[0]:
             exec_items = qs._native_select_items
             v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
                 schema, exec_items, joins_by_key, conn, allow_cursor=True
@@ -6258,7 +6264,7 @@ async def _try_async_wire_combinator_select(
             if not v_eligible:
                 _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
                 return False, None
-            base_attnames = schema.attnames + ann_aliases
+            base_attnames = _combined_model_attnames(qs) + ann_aliases
             use_inline = not any(
                 hasattr(getattr(qs.model, att, None), "__set__") for att in base_attnames
             )
@@ -6374,7 +6380,7 @@ async def _try_async_wire_combinator_count(
 
     is_empty, sql_str, resolved_params = _compile_async_combined_read(
         qs, comb_plan, conn,
-        extend_ordering=comb_plan.is_sliced() and _can_extend_combined_ordering(qs),
+        extend_ordering=_needs_django_combined_count(qs, comb_plan),
         count=True,
     )
 
