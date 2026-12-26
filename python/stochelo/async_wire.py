@@ -7781,9 +7781,12 @@ async def patched_ain_bulk_impl(
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
     retained = None
     if plan is None or schema is None:
-        if _get_active_async_tx(self.db) is None or not (
+        if not (
             getattr(self, "_native_combinator_plan", None) is not None
             or _is_compiled_aggregate_projection(self)
+        ) or (
+            _get_active_async_tx(self.db) is None
+            and not _has_sync_transaction(_get_same_thread_sync_conn(self.db))
         ):
             return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
         retained = self.query
@@ -7842,7 +7845,7 @@ async def patched_ain_bulk_impl(
         if retained is not None
         else getattr(self, "_native_deferred", (frozenset(), True))
     )
-    extra_select_related: str | None = None
+    base_qs = self
     undefer_names: tuple[str, ...] | None = None
     clear_defer = False
     load_key = is_model and field_name != "pk"
@@ -7861,19 +7864,29 @@ async def patched_ain_bulk_impl(
         rel_model = field_spec.field.related_model
         rel_schema = get_native_schema(rel_model)
         if (
-            rel_schema is not None
-            and not (rel_schema.is_mti and not rel_schema.parent_joins)
-            and is_standard_base_manager(rel_model)
-            and can_hydrate_model_natively(rel_schema)
-            and not (deferred and deferred[0])
-            and retained is None
-            and not plan.has_group_by()
-            and (not plan.is_distinct() or plan.has_distinct_on())
+            rel_schema is None
+            or (rel_schema.is_mti and not rel_schema.parent_joins)
+            or not is_standard_base_manager(rel_model)
+            or not can_hydrate_model_natively(rel_schema)
         ):
-            extra_select_related = field_name
-        else:
             _ASYNC_WIRE_TELEMETRY.record_fallback("fk_object_in_bulk_key")
             return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
+        if (
+            getattr(self, "_native_for_update", None) is not None
+            or self._prefetch_related_lookups
+            or (deferred and deferred[0])
+            or retained is not None
+            or plan.has_group_by()
+            or (plan.is_distinct() and not plan.has_distinct_on())
+        ):
+            base_qs = self._chain()
+            base_qs._prefetch_related_lookups += (field_name,)
+            load_key = False
+        else:
+            base_qs = self.select_related(field_name)
+            if getattr(base_qs, "_native_plan", None) is None:
+                _ASYNC_WIRE_TELEMETRY.record_fallback("fk_object_in_bulk_key")
+                return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
     if load_key and deferred and deferred[0]:
         ok_def, base_specs, _ = resolve_deferred_projection(
@@ -7904,16 +7917,10 @@ async def patched_ain_bulk_impl(
                 _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
                 return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
-    base_qs = self
     if not is_model:
         from stochelo.patch import _prepare_in_bulk_projection
 
         base_qs, get_key, get_obj = _prepare_in_bulk_projection(self, field_name, retained)
-    if extra_select_related is not None:
-        base_qs = base_qs.select_related(extra_select_related)
-        if getattr(base_qs, "_native_plan", None) is None:
-            _ASYNC_WIRE_TELEMETRY.record_fallback("fk_object_in_bulk_key")
-            return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
     if clear_defer:
         base_qs = base_qs.defer(None)
         if getattr(base_qs, "_native_plan", None) is None:

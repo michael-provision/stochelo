@@ -1052,6 +1052,55 @@ def test_async_pg_distinct_on_full_parity(pg_setup):
 # =====================================================================
 
 
+@pytest.mark.parametrize("shape", ["plain", "deferred", "joined"])
+def test_async_in_bulk_relation_key_preserves_locks(pg_setup, shape):
+    unified, stock, other, seeded = pg_setup
+    first, second = seeded["folders"][:2]
+
+    def profiles(alias):
+        rows = W23Profile.objects.using(alias).select_for_update(skip_locked=True)
+        if shape == "joined":
+            return rows.select_related("folder")
+        if shape == "deferred":
+            return rows.defer("folder")
+        return rows
+
+    async def read():
+        async with stochelo.aatomic(using=unified):
+            return await profiles(unified).ain_bulk(field_name="folder")
+
+    with transaction.atomic(using=other):
+        W23Folder.objects.using(other).select_for_update().get(pk=first.pk)
+        with transaction.atomic(using=stock):
+            expected = profiles(stock).in_bulk(field_name="folder")
+        assert set(expected) == ({second} if shape == "joined" else {first, second})
+        with stochelo.patch_django(), stochelo.direct_driver():
+            actual = asyncio.run(read())
+        assert actual == expected
+        assert all(row.folder is key for key, row in actual.items())
+
+
+@pytest.mark.parametrize("shape", ["prefetched", "union"])
+def test_async_in_bulk_relation_key_respects_queryset(pg_setup, shape):
+    unified, stock, _, seeded = pg_setup
+
+    def profiles(alias):
+        rows = W23Profile.objects.using(alias)
+        if shape == "union":
+            return rows.filter(handle="h-alpha").union(rows.filter(handle="h-beta"))
+        folders = W23Folder.objects.using(alias).only("id")
+        return rows.prefetch_related(Prefetch("folder", queryset=folders))
+
+    expected = profiles(stock).in_bulk(field_name="folder")
+    assert set(expected) == set(seeded["folders"][:2])
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=unified):
+        actual = asyncio.run(profiles(unified).ain_bulk(field_name="folder"))
+    assert actual == expected
+    assert {key: key.get_deferred_fields() for key in actual} == {
+        key: key.get_deferred_fields() for key in expected
+    }
+
+
 def test_async_ain_bulk_fk_object_and_deferred_keys_pg18(pg_setup):
     pg_uni, pg_std, _, seeded = pg_setup
     orgs = seeded["orgs"]
