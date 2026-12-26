@@ -770,6 +770,7 @@ class ScalarExprMeta:
     trimmed_join: str | None = None
     is_empty_subquery: bool = False
     is_uncorrelated_subquery: bool = False
+    boolean_spec: FieldSpec | None = None
 
     def requires_lookup_fallback(self, lookup_name: str) -> bool:
         return self.contains_window or (
@@ -4175,6 +4176,7 @@ def build_native_scalar_expr(
                     ungrouped_col_refs=((spec.parent_join_key, spec.column),),
                     col_target_nullable=spec.nullable,
                     output_type=_column_output_type(spec),
+                    boolean_spec=spec if spec.is_boolean else None,
                 ),
                 None,
             )
@@ -4361,6 +4363,7 @@ def build_native_scalar_expr(
                             nullable=eff_nullable,
                             col_ref=(eff_jk, target_spec.column),
                             output_type=_column_output_type(target_spec),
+                            boolean_spec=target_spec if target_spec.is_boolean else None,
                             ungrouped_col_refs=((eff_jk, target_spec.column),),
                             col_target_nullable=col_target_nullable,
                             trimmed_join=original_key if original_key != join_key else None,
@@ -4514,6 +4517,7 @@ def build_native_scalar_expr(
                     ungrouped_col_refs=((spec.parent_join_key, spec.column),),
                     col_target_nullable=spec.nullable,
                     output_type=_column_output_type(spec),
+                    boolean_spec=spec if spec.is_boolean else None,
                 ),
                 None,
             )
@@ -7955,6 +7959,8 @@ def _build_reverse_rel_in_subquery(
 def _prep_annotation_value(
     meta: ScalarExprMeta | AggMeta, value: Any, lookup_name: str
 ) -> tuple[bool, Any]:
+    if isinstance(meta, ScalarExprMeta) and meta.boolean_spec is not None:
+        return _prep_scalar_value(meta.boolean_spec, value, lookup_name)
     if meta.value_kind == "float" and not (isinstance(meta, ScalarExprMeta) and meta.is_col):
         ok, prepared = _prep_kind_value("float", value)
         return (True, DeferredFloat(prepared)) if ok else (False, None)
