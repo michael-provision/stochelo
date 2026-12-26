@@ -7806,7 +7806,7 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
             plan = getattr(clone, "_native_plan", None)
             if plan is not None or _is_compiled_aggregate_projection(clone):
                 if plan is None:
-                    if clone._query.can_filter():
+                    if clone._query.can_filter() and not clone._query.distinct_fields:
                         clone = clone.order_by()
                     clone._query.set_limits(high=MAX_GET_RESULTS)
                     limit = MAX_GET_RESULTS

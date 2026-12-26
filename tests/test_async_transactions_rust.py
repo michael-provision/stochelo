@@ -434,6 +434,24 @@ def test_correlated_aggregate_order_survives_projection(pg_aliases, method):
     asyncio.run(read())
 
 
+def test_async_get_preserves_distinct_on_order(pg_aliases):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for offset, code in enumerate(("old", "new")):
+                await accounts.acreate(code=code, note=code, balance=5, created_at=_base_dt(offset))
+            matches = accounts.filter(code__in=[F("note"), "other"]).distinct("balance")
+            latest = matches.order_by("balance", "-created_at")
+            earliest = matches.order_by("balance", "created_at")
+            assert (await latest.aget()).code == "new"
+            assert (await earliest.aget()).code == "old"
+            assert await latest.values_list("code", flat=True).aget() == "new"
+
+    asyncio.run(read())
+
+
 @pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
 def test_async_combined_earliest_latest(pg_aliases, operation):
     alias = pg_aliases["uni"]
