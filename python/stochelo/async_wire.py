@@ -2292,20 +2292,21 @@ async def _target_exec_models(
                     coercions_b,
                     use_inline,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_models,
-            target.dsn,
-            sql_str,
-            params,
-            model_cls,
-            ModelState,
-            db_alias,
-            attnames,
-            coercions_b,
-            use_inline,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_models,
+                target.dsn,
+                sql_str,
+                params,
+                model_cls,
+                ModelState,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -2443,21 +2444,22 @@ async def _target_exec_models_with_relations(
                     base_use_inline,
                     rel_payload,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_models_with_relations,
-            target.dsn,
-            sql_str,
-            params,
-            model_cls,
-            ModelState,
-            db_alias,
-            base_attnames,
-            base_coercions_b,
-            base_use_inline,
-            rel_payload,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_models_with_relations,
+                target.dsn,
+                sql_str,
+                params,
+                model_cls,
+                ModelState,
+                db_alias,
+                base_attnames,
+                base_coercions_b,
+                base_use_inline,
+                rel_payload,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -2558,20 +2560,21 @@ async def _target_exec_models_with_key(
                     coercions_b,
                     use_inline,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_models_with_key,
-            target.dsn,
-            sql_str,
-            params,
-            model_cls,
-            ModelState,
-            db_alias,
-            attnames,
-            coercions_b,
-            use_inline,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_models_with_key,
+                target.dsn,
+                sql_str,
+                params,
+                model_cls,
+                ModelState,
+                db_alias,
+                attnames,
+                coercions_b,
+                use_inline,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -2653,16 +2656,17 @@ async def _target_exec_values(
                     field_names,
                     coercions_b,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_values,
-            target.dsn,
-            sql_str,
-            params,
-            field_names,
-            coercions_b,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_values,
+                target.dsn,
+                sql_str,
+                params,
+                field_names,
+                coercions_b,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -2744,16 +2748,17 @@ async def _target_exec_values_list(
                     coercions_b,
                     flat,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_values_list,
-            target.dsn,
-            sql_str,
-            params,
-            coercions_b,
-            flat,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_values_list,
+                target.dsn,
+                sql_str,
+                params,
+                coercions_b,
+                flat,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -2789,14 +2794,15 @@ async def _target_exec_count_raw(
                 sql_str,
                 params,
             )
-    return await loop.run_in_executor(
-        executor,
-        async_wire_exec_count,
-        target.dsn,
-        sql_str,
-        params,
-        target.prepare_threshold,
-    )
+    with target.conn.wrap_database_errors:
+        return await loop.run_in_executor(
+            executor,
+            async_wire_exec_count,
+            target.dsn,
+            sql_str,
+            params,
+            target.prepare_threshold,
+        )
 
 
 async def _target_exec_count(
@@ -2917,14 +2923,15 @@ async def _target_exec_exists(
                     sql_str,
                     params,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_exists,
-            target.dsn,
-            sql_str,
-            params,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_exists,
+                target.dsn,
+                sql_str,
+                params,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())
@@ -3027,17 +3034,18 @@ async def _target_exec_aggregate(
                     coercions_b,
                     empty_defaults,
                 )
-        return await loop.run_in_executor(
-            executor,
-            async_wire_exec_aggregate,
-            target.dsn,
-            sql_str,
-            params,
-            aliases,
-            coercions_b,
-            empty_defaults,
-            target.prepare_threshold,
-        )
+        with target.conn.wrap_database_errors:
+            return await loop.run_in_executor(
+                executor,
+                async_wire_exec_aggregate,
+                target.dsn,
+                sql_str,
+                params,
+                aliases,
+                coercions_b,
+                empty_defaults,
+                target.prepare_threshold,
+            )
 
     res = (
         await _run_async_debug_only(target, sql_str, params, _raw())

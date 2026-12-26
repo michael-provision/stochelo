@@ -27,6 +27,7 @@ if not settings.configured:
     django.setup()
 
 from django.db import (
+    DataError,
     DatabaseError,
     IntegrityError,
     NotSupportedError,
@@ -69,6 +70,15 @@ class AsyncObsGroup(models.Model):
         app_label = "contenttypes"
         db_table = "stochelo_aobs_group"
         ordering = ["id"]
+
+
+class AsyncObsView(models.Model):
+    code = models.CharField(max_length=48)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_aobs_view"
+        managed = False
 
 
 class AsyncObsTag(models.Model):
@@ -717,6 +727,66 @@ def pg_rewrite_alias(pg_seeded):
         yield alias
     finally:
         _unregister_alias(alias)
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("shape", ["models", "flat", "values", "count", "exists", "aggregate"])
+def test_pg_pool_propagates_first_query_error(pg_seeded, pg_rewrite_alias, prepared, shape):
+    alias = pg_seeded["uni"] if prepared else pg_rewrite_alias
+    query = AsyncObsView.objects.using(alias)
+
+    async def read():
+        if shape == "count":
+            return await query.acount()
+        if shape == "exists":
+            return await query.aexists()
+        if shape == "aggregate":
+            return await query.aaggregate(total=Sum("id"))
+        if shape == "flat":
+            return await stochelo.alist(query.values_list("code", flat=True))
+        if shape == "values":
+            return await stochelo.alist(query.values("code"))
+        return await stochelo.alist(query)
+
+    with connections[alias].cursor() as cur:
+        cur.execute("CREATE SEQUENCE aobs_calls")
+        try:
+            cur.execute(
+                "CREATE VIEW stochelo_aobs_view AS SELECT 1 AS id, 'ok'::text AS code "
+                "WHERE 10 / (nextval('aobs_calls') - 1) > 0"
+            )
+            with stochelo.patch_django(), stochelo.direct_driver():
+                with pytest.raises(DataError) as raised:
+                    async_to_sync(read)()
+                assert raised.value.__cause__.sqlstate == "22012"
+                cur.execute("SELECT last_value FROM aobs_calls")
+                assert cur.fetchone() == (1,)
+                assert async_to_sync(query.acount)() == 1
+                assert get_pool_stats().in_use_connections == 0
+        finally:
+            cur.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
+            cur.execute("DROP SEQUENCE aobs_calls")
+
+
+def test_pg_pool_refreshes_stale_plan_on_the_same_connection(pg_seeded):
+    alias = pg_seeded["uni"]
+
+    async def read():
+        return await stochelo.alist(AsyncObsView.objects.using(alias).values_list("id", "code"))
+
+    with connections[alias].cursor() as cur, stochelo.patch_django(), stochelo.direct_driver():
+        cur.execute("CREATE VIEW stochelo_aobs_view AS SELECT pg_backend_pid() AS id, 'a'::text AS code")
+        try:
+            [(pid, code)] = async_to_sync(read)()
+            assert code == "a"
+            cur.execute("DROP VIEW stochelo_aobs_view")
+            cur.execute(
+                "CREATE VIEW stochelo_aobs_view AS SELECT pg_backend_pid() AS id, 'b'::varchar(4) AS code"
+            )
+            assert async_to_sync(read)() == [(pid, "b")]
+            assert get_pool_stats().in_use_connections == 0
+        finally:
+            cur.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
 
 
 def _read_rewritten(alias, path, rewrite):
