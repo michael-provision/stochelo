@@ -868,6 +868,48 @@ def _run_fallback_and_error_suite(stock_alias: str, native_alias: str) -> None:
     )
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_projected_distinct_combined_exists(pg_env, operation):
+    stock, unified, seed = pg_env
+
+    def query(alias):
+        rows = AwpReview.objects.using(alias).order_by()
+        left = rows.filter(score__gte=4).distinct()
+        right = rows.filter(score__lt=5)
+        return getattr(left, operation)(right).values_list("pk", flat=True).order_by("pk")
+
+    def exists(rows):
+        try:
+            return rows.exists()
+        except FieldError as exc:
+            return str(exc)
+
+    expected = [exists(query(stock)[offset:]) for offset in (1, 20)]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = query(unified)
+            for offset, result in zip((1, 20), expected, strict=True):
+                if isinstance(result, str):
+                    with pytest.raises(FieldError) as exc:
+                        await rows[offset:].aexists()
+                    assert str(exc.value) == result
+                else:
+                    assert await rows[offset:].aexists() is result
+            if operation == "union":
+                count = await rows.acount()
+                assert not await rows[count:].aexists()
+                with pytest.raises(RuntimeError, match="roll back"):
+                    async with stochelo.aatomic(using=unified):
+                        await AwpReview.objects.using(unified).acreate(book_id=seed["books"][0].pk, score=7)
+                        assert await rows[count:].aexists()
+                        raise RuntimeError("roll back")
+                assert not await rows[count:].aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 @pytest.mark.parametrize("shape", ["slice", "distinct", "group"])
 def test_async_empty_aggregate_filter_in_subquery(pg_env, shape):
     stock, unified, _ = pg_env

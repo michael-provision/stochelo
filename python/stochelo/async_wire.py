@@ -6467,14 +6467,28 @@ async def _try_async_wire_combinator_count(
     return True, int(result)
 
 
+def _compile_async_combined_exists(
+    qs: QuerySet, plan: Any, conn: Any
+) -> tuple[bool, str, tuple[Any, ...] | None]:
+    projection = _union_exists_projection(qs, plan) if plan is not None else None
+    if projection is None:
+        query = build_combinator_django_query(qs).exists()
+        try:
+            sql, params = query.get_compiler(connection=conn).as_sql()
+        except EmptyResultSet:
+            return True, "", ()
+        return False, sql, _PgCursorParams(params)
+    error, empty, sql, params = _compile_combinator_exists(qs, plan, "postgresql", projection)
+    if error is not None:
+        _raise_combinator_compile_error(error)
+    return empty, sql, () if empty else _resolve_wire_params(params, conn)
+
+
 async def _try_async_wire_combinator_exists(
     qs: QuerySet,
     comb_plan: Any,
 ) -> tuple[bool, bool]:
-    comb_plan = _combinator_exists_plan(qs, comb_plan)
-    if comb_plan is None:
-        _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
-        return False, False
+    plan = _combinator_exists_plan(qs, comb_plan)
 
     target, reason = await _resolve_async_pg_target(qs)
     if reason is not None or target is None:
@@ -6482,27 +6496,17 @@ async def _try_async_wire_combinator_exists(
         return False, False
     conn = target.conn
 
-    if not await _supports_async_combinator(comb_plan, target):
+    if not await _supports_async_combinator(plan if plan is not None else comb_plan, target):
         _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
         return False, False
 
-    keep_projection = _union_exists_projection(qs, comb_plan)
-    if keep_projection is None:
-        _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
-        return False, False
-    err_code, is_empty, sql_str, params = _compile_combinator_exists(
-        qs, comb_plan, "postgresql", keep_projection
-    )
-    if err_code is not None:
-        _raise_combinator_compile_error(err_code)
-
+    is_empty, sql_str, resolved_params = _compile_async_combined_exists(qs, plan, conn)
     if is_empty:
         record_native_execution(empty_short_circuit=True)
         _ASYNC_WIRE_TELEMETRY.record_execution()
         record_external_wire_execution()
         return True, False
 
-    resolved_params = _resolve_wire_params(params, conn)
     if resolved_params is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return False, False
