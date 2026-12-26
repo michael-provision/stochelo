@@ -929,13 +929,19 @@ pub mod py_fast_create {
             }
         }
 
-        // Phase 2a: resolve non-callable defaults and auto_now / auto_now_add before invoking callables.
+        let mut defaults = Vec::new();
+        let mut timestamps = Vec::new();
         for (idx, field) in meta.fields.iter().enumerate() {
             if resolved_py[idx].is_some() {
                 continue;
             }
             match field.default_kind {
-                FastDefaultKind::Callable => {}
+                FastDefaultKind::Callable => {
+                    let Some(factory) = field.default_obj.as_ref() else {
+                        return Ok(None);
+                    };
+                    defaults.push((idx, factory.bind(py)));
+                }
                 FastDefaultKind::NoneVal => {
                     resolved_py[idx] = Some(py.None());
                     resolved_db[idx] = Some(py.None());
@@ -988,77 +994,23 @@ pub mod py_fast_create {
                     resolved_py[idx] = Some(py_v);
                     resolved_db[idx] = Some(db_v);
                 }
-                FastDefaultKind::AutoNowDateTime => {
+                FastDefaultKind::AutoNowDateTime
+                | FastDefaultKind::AutoNowDate
+                | FastDefaultKind::AutoNowTime => {
                     if !extract_params {
                         resolved_py[idx] = Some(py.None());
                         resolved_db[idx] = Some(py.None());
-                    } else {
-                        let Some(val) = now_dt else {
-                            return Ok(None);
-                        };
-                        let Some((py_v, db_v)) = prep_field_value(
-                            py,
-                            field,
-                            val,
-                            is_sqlite,
-                            use_tz,
-                            extract_params,
-                            conn,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        resolved_py[idx] = Some(py_v);
-                        resolved_db[idx] = Some(db_v);
+                        continue;
                     }
-                }
-                FastDefaultKind::AutoNowDate => {
-                    if !extract_params {
-                        resolved_py[idx] = Some(py.None());
-                        resolved_db[idx] = Some(py.None());
-                    } else {
-                        let Some(val) = now_date else {
-                            return Ok(None);
-                        };
-                        let Some((py_v, db_v)) = prep_field_value(
-                            py,
-                            field,
-                            val,
-                            is_sqlite,
-                            use_tz,
-                            extract_params,
-                            conn,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        resolved_py[idx] = Some(py_v);
-                        resolved_db[idx] = Some(db_v);
-                    }
-                }
-                FastDefaultKind::AutoNowTime => {
-                    if !extract_params {
-                        resolved_py[idx] = Some(py.None());
-                        resolved_db[idx] = Some(py.None());
-                    } else {
-                        let Some(val) = now_time else {
-                            return Ok(None);
-                        };
-                        let Some((py_v, db_v)) = prep_field_value(
-                            py,
-                            field,
-                            val,
-                            is_sqlite,
-                            use_tz,
-                            extract_params,
-                            conn,
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        resolved_py[idx] = Some(py_v);
-                        resolved_db[idx] = Some(db_v);
-                    }
+                    let clock = match field.default_kind {
+                        FastDefaultKind::AutoNowDateTime => now_dt,
+                        FastDefaultKind::AutoNowDate => now_date,
+                        _ => now_time,
+                    };
+                    let Some(clock) = clock else {
+                        return Ok(None);
+                    };
+                    timestamps.push((idx, clock));
                 }
                 FastDefaultKind::NowDbDefault | FastDefaultKind::Fallback => {
                     return Ok(None);
@@ -1066,42 +1018,31 @@ pub mod py_fast_create {
             }
         }
 
-        // Phase 2b: invoke callable defaults only after all static checks have passed.
-        for (idx, field) in meta.fields.iter().enumerate() {
-            if resolved_py[idx].is_some() {
-                continue;
-            }
-            if matches!(field.default_kind, FastDefaultKind::Callable) {
-                let Some(callable_obj) = field.default_obj.as_ref() else {
-                    return Ok(None);
-                };
-                let val = callable_obj.bind(py).call0()?;
-                let Some((py_v, db_v)) = prep_field_value(
-                    py,
-                    field,
-                    &val,
-                    is_sqlite,
-                    use_tz,
-                    extract_params,
-                    conn,
-                )?
-                else {
-                    for (i, prior) in meta.fields[..idx].iter().enumerate() {
-                        if provided_vals[i].is_none()
-                            && matches!(prior.default_kind, FastDefaultKind::Callable)
-                            && let Some(value) = &resolved_py[i]
-                        {
-                            kwargs.set_item(prior.attname.bind(py), value.bind(py))?;
-                        }
-                    }
-                    kwargs.set_item(field.attname.bind(py), val)?;
-                    return Ok(None);
-                };
-                resolved_py[idx] = Some(py_v);
-                resolved_db[idx] = Some(db_v);
+        for (idx, factory) in defaults.into_iter().chain(timestamps) {
+            let field = &meta.fields[idx];
+            let val = if field.default_kind.is_auto_now() && !factory.is_callable() {
+                factory.clone()
             } else {
+                factory.call0()?
+            };
+            let Some((py_v, db_v)) =
+                prep_field_value(py, field, &val, is_sqlite, use_tz, extract_params, conn)?
+            else {
+                for (i, prior) in meta.fields.iter().enumerate() {
+                    if provided_vals[i].is_none()
+                        && matches!(prior.default_kind, FastDefaultKind::Callable)
+                        && let Some(value) = &resolved_py[i]
+                    {
+                        kwargs.set_item(prior.attname.bind(py), value.bind(py))?;
+                    }
+                }
+                if matches!(field.default_kind, FastDefaultKind::Callable) {
+                    kwargs.set_item(field.attname.bind(py), val)?;
+                }
                 return Ok(None);
-            }
+            };
+            resolved_py[idx] = Some(py_v);
+            resolved_db[idx] = Some(db_v);
         }
 
         let pk_val_is_none = resolved_py[meta.pk_index]

@@ -559,6 +559,10 @@ def requires_model_init(
     return False
 
 
+def _current_time() -> datetime.time:
+    return datetime.datetime.now().time()
+
+
 def try_fast_create_instance_and_params(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
@@ -575,17 +579,7 @@ def try_fast_create_instance_and_params(
         return None
     wrapped = _OBJ_GETATTR(settings, "_wrapped")
     use_tz = bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
-    now_dt: Any = None
-    now_date: Any = None
-    now_time: Any = None
-    if extract_params and schema.auto_now_or_add_fields:
-        for spec in schema.auto_now_or_add_fields:
-            if spec.is_datetime and now_dt is None:
-                now_dt = timezone.now()
-            elif spec.is_date and now_date is None:
-                now_date = datetime.date.today()
-            elif spec.is_time and now_time is None:
-                now_time = datetime.datetime.now().time()
+    needs_clock = extract_params and schema.auto_now_or_add_fields
     return fast_create_instance_and_params(
         fc_meta,
         kwargs,
@@ -595,9 +589,9 @@ def try_fast_create_instance_and_params(
         extract_params,
         adding,
         conn,
-        now_dt,
-        now_date,
-        now_time,
+        timezone.now if needs_clock else None,
+        datetime.date.today if needs_clock else None,
+        _current_time if needs_clock else None,
     )
 
 _BULK_DEFAULT_MARKER = object()
