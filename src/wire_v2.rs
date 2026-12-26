@@ -1992,7 +1992,7 @@ pub(crate) fn is_pg_stale_plan_or_prepare_err(e: &postgres::Error) -> bool {
     is_pg_prepare_type_mismatch(e) || is_pg_stale_plan_err(e)
 }
 
-fn is_pg_stale_plan_err(e: &postgres::Error) -> bool {
+pub(crate) fn is_pg_stale_plan_err(e: &postgres::Error) -> bool {
     if is_pg_fatal_or_transport_err(e) {
         return false;
     }
@@ -2684,7 +2684,7 @@ pub(crate) fn try_local_savepoint_rollback(
     false
 }
 
-enum PgWireQueryErr {
+pub(crate) enum PgWireQueryErr {
     Fallback(#[allow(dead_code)] WireError),
     Pg(postgres::Error),
 }
@@ -16756,6 +16756,13 @@ mod py_wire_v2 {
             let rt = super::get_async_pg_runtime()?;
             rt.block_on(pool.query_rows_detailed(sql, params))
         });
+        pooled_pg_result(py, result)
+    }
+
+    pub(crate) fn pooled_pg_result(
+        py: Python<'_>,
+        result: Result<Vec<PgRow>, PgWireQueryErr>,
+    ) -> PyResult<Option<Vec<PgRow>>> {
         match result {
             Ok(rows) => Ok(Some(rows)),
             Err(PgWireQueryErr::Fallback(WireError::AcquireTimeout(msg))) => {
@@ -19233,6 +19240,9 @@ mod py_wire_v2 {
         Ok(())
     }
 }
+
+#[cfg(feature = "python")]
+pub(crate) use py_wire_v2::pooled_pg_result;
 
 #[cfg(feature = "python")]
 pub fn register_wire_v2(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {

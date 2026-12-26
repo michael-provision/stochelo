@@ -3663,6 +3663,14 @@ def _hydrate_fallback_select_rows(
     return rows
 
 
+def _execute_direct(conn: Any, execute: Callable[..., Any], *args: Any) -> Any:
+    try:
+        return execute(*args)
+    except Exception:
+        with conn.wrap_database_errors:
+            raise
+
+
 def _run_wrapped_select_call(
     conn: Any,
     sql_str: str,
@@ -3819,7 +3827,8 @@ def try_execute_wire_select(
                         with conn.wrap_database_errors:
                             raise
                 else:
-                    result = wire_exec_models(
+                    result = _execute_direct(
+                        conn, wire_exec_models,
                         vendor,
                         target,
                         sql_str,
@@ -3889,7 +3898,8 @@ def try_execute_wire_select(
                         with conn.wrap_database_errors:
                             raise
                 else:
-                    rows = wire_exec_values_list(
+                    rows = _execute_direct(
+                        conn, wire_exec_values_list,
                         vendor,
                         target,
                         sql_str,
@@ -4034,7 +4044,8 @@ def try_execute_wire_select(
                             with conn.wrap_database_errors:
                                 raise
                     else:
-                        result = wire_exec_models_with_relations(
+                        result = _execute_direct(
+                            conn, wire_exec_models_with_relations,
                             vendor,
                             target,
                             sql_str,
@@ -4134,7 +4145,8 @@ def try_execute_wire_select(
                         with conn.wrap_database_errors:
                             raise
                 else:
-                    rows = wire_exec_values_list(
+                    rows = _execute_direct(
+                        conn, wire_exec_values_list,
                         vendor,
                         target,
                         sql_str,
@@ -4345,7 +4357,8 @@ def try_execute_wire_select(
                         with conn.wrap_database_errors:
                             raise
                 else:
-                    rows = wire_exec_values_list(
+                    rows = _execute_direct(
+                        conn, wire_exec_values_list,
                         vendor,
                         target,
                         sql_str,
@@ -4460,7 +4473,8 @@ def try_execute_wire_select(
                         with conn.wrap_database_errors:
                             raise
                 else:
-                    result = wire_exec_models_with_relations(
+                    result = _execute_direct(
+                        conn, wire_exec_models_with_relations,
                         vendor,
                         target,
                         sql_str,
@@ -4550,7 +4564,8 @@ def try_execute_wire_select(
                         with conn.wrap_database_errors:
                             raise
                 else:
-                    result = wire_exec_models(
+                    result = _execute_direct(
+                        conn, wire_exec_models,
                         vendor,
                         target,
                         sql_str,
@@ -4616,7 +4631,8 @@ def try_execute_wire_select(
                     with conn.wrap_database_errors:
                         raise
             else:
-                result = wire_exec_values(
+                result = _execute_direct(
+                    conn, wire_exec_values,
                     vendor,
                     target,
                     sql_str,
@@ -4670,7 +4686,8 @@ def try_execute_wire_select(
                     with conn.wrap_database_errors:
                         raise
             else:
-                result = wire_exec_values_list(
+                result = _execute_direct(
+                    conn, wire_exec_values_list,
                     vendor,
                     target,
                     sql_str,
@@ -4723,7 +4740,8 @@ def try_execute_wire_select(
                     with conn.wrap_database_errors:
                         raise
             else:
-                result = wire_exec_values_list(
+                result = _execute_direct(
+                    conn, wire_exec_values_list,
                     vendor,
                     target,
                     sql_str,
@@ -4844,7 +4862,8 @@ def try_execute_wire_count(
                 with conn.wrap_database_errors:
                     raise
         else:
-            result = wire_exec_count(
+            result = _execute_direct(
+                conn, wire_exec_count,
                 vendor, target, sql_str, resolved_params, _resolve_wire_pg_prepare_threshold(conn)
             )
     else:
@@ -4942,7 +4961,8 @@ def try_execute_wire_exists(
                 with conn.wrap_database_errors:
                     raise
         else:
-            result = wire_exec_exists(
+            result = _execute_direct(
+                conn, wire_exec_exists,
                 vendor, target, sql_str, resolved_params, _resolve_wire_pg_prepare_threshold(conn)
             )
     else:
@@ -5083,7 +5103,8 @@ def try_execute_wire_aggregate(
                 with conn.wrap_database_errors:
                     raise
         else:
-            result = wire_exec_aggregate(
+            result = _execute_direct(
+                conn, wire_exec_aggregate,
                 vendor,
                 target,
                 sql_str,
@@ -5433,7 +5454,8 @@ def try_execute_wire_model_select(
                     with conn.wrap_database_errors:
                         raise
             else:
-                result = wire_exec_models(
+                result = _execute_direct(
+                    conn, wire_exec_models,
                     vendor,
                     target,
                     sql_str,
@@ -5487,7 +5509,8 @@ def try_execute_wire_model_select(
                 with conn.wrap_database_errors:
                     raise
         else:
-            rows = wire_exec_values_list(
+            rows = _execute_direct(
+                conn, wire_exec_values_list,
                 vendor,
                 target,
                 sql_str,
@@ -5588,7 +5611,8 @@ def try_execute_wire_rows(
                 with conn.wrap_database_errors:
                     raise
         else:
-            rows = wire_exec_values_list(
+            rows = _execute_direct(
+                conn, wire_exec_values_list,
                 vendor,
                 target,
                 sql_str,
@@ -6883,7 +6907,8 @@ def try_execute_wire_values_list(
                 with conn.wrap_database_errors:
                     raise
         else:
-            out = wire_exec_values_list(
+            out = _execute_direct(
+                conn, wire_exec_values_list,
                 vendor,
                 target,
                 sql_str,
@@ -6994,7 +7019,8 @@ def try_execute_wire_coerced_rows(
                 with conn.wrap_database_errors:
                     raise
         else:
-            rows = wire_exec_values_list(
+            rows = _execute_direct(
+                conn, wire_exec_values_list,
                 vendor,
                 target,
                 sql_str,

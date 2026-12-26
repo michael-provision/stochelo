@@ -72,6 +72,15 @@ class AsyncObsGroup(models.Model):
         ordering = ["id"]
 
 
+class AsyncObsLinkedView(models.Model):
+    group = models.ForeignKey(AsyncObsGroup, on_delete=models.DO_NOTHING, related_name="+")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_aobs_view"
+        managed = False
+
+
 class AsyncObsView(models.Model):
     code = models.CharField(max_length=48)
 
@@ -783,6 +792,82 @@ def test_pg_pool_propagates_first_query_error(pg_seeded, pg_rewrite_alias, prepa
         finally:
             cur.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
             cur.execute("DROP SEQUENCE aobs_calls")
+
+
+@pytest.fixture(params=[None, 0])
+def pg_direct_alias(pg_seeded, request):
+    alias = "aobs_direct"
+    cfg = _pg_cfg("django.db.backends.postgresql")
+    cfg["OPTIONS"]["prepare_threshold"] = request.param
+    _register_alias(alias, cfg)
+    try:
+        yield alias
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
+@pytest.mark.parametrize(
+    "shape", ["models", "related", "flat", "values", "count", "exists", "aggregate"]
+)
+def test_pg_direct_propagates_first_query_error(pg_direct_alias, shape):
+    query = AsyncObsLinkedView.objects.using(pg_direct_alias)
+
+    def read():
+        if shape == "count":
+            return query.count()
+        if shape == "exists":
+            return query.exists()
+        if shape == "aggregate":
+            return query.aggregate(total=Sum("id"))
+        if shape == "flat":
+            return list(query.values_list("id", flat=True))
+        if shape == "values":
+            return list(query.values("id"))
+        if shape == "related":
+            return list(query.select_related("group"))
+        return list(query)
+
+    with connections[pg_direct_alias].cursor() as cur:
+        cur.execute("CREATE SEQUENCE aobs_direct_calls")
+        try:
+            cur.execute(
+                "CREATE VIEW stochelo_aobs_view AS SELECT 1 AS id, 1 AS group_id "
+                "WHERE 10 / (nextval('aobs_direct_calls') - 1) > 0"
+            )
+            with stochelo.patch_django(), stochelo.direct_driver():
+                with pytest.raises(DataError) as raised:
+                    read()
+                assert raised.value.__cause__.sqlstate == "22012"
+                cur.execute("SELECT last_value FROM aobs_direct_calls")
+                assert cur.fetchone() == (1,)
+                assert query.count() == 1
+        finally:
+            cur.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
+            cur.execute("DROP SEQUENCE aobs_direct_calls")
+
+
+def test_pg_direct_refreshes_stale_plan_on_the_same_connection(pg_seeded):
+    alias = pg_seeded["std"]
+
+    def read():
+        return list(AsyncObsView.objects.using(alias).values_list("id", "code"))
+
+    with connections[alias].cursor() as cur, stochelo.patch_django(), stochelo.direct_driver():
+        cur.execute("CREATE VIEW stochelo_aobs_view AS SELECT pg_backend_pid() AS id, 'a'::text AS code")
+        try:
+            [(pid, code)] = read()
+            assert code == "a"
+            cur.execute("SELECT pg_backend_pid()")
+            assert cur.fetchone() != (pid,)
+            cur.execute("DROP VIEW stochelo_aobs_view")
+            cur.execute(
+                "CREATE VIEW stochelo_aobs_view AS SELECT pg_backend_pid() AS id, 'b'::varchar(4) AS code"
+            )
+            assert read() == [(pid, "b")]
+        finally:
+            cur.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
+            stochelo.close_direct_connections()
 
 
 def test_pg_pool_refreshes_stale_plan_on_the_same_connection(pg_seeded):
