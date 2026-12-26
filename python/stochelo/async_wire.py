@@ -48,6 +48,7 @@ from django.db.models.query import (
     ValuesIterable,
     ValuesListIterable,
     aprefetch_related_objects,
+    get_related_populators,
 )
 from django.db.models.signals import post_save, pre_save
 from django.db.models.sql.subqueries import InsertQuery, UpdateQuery
@@ -191,6 +192,7 @@ from stochelo.schema import (
     get_native_schema,
     get_reverse_rels_by_accessor,
     has_standard_save_internals,
+    hydrate_models_from_db,
     is_standard_base_manager,
     is_standard_insert_base_manager,
     logical_parent_join_key,
@@ -6248,14 +6250,28 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         and not query.extra
         and not query.select_for_update
         and not query.distinct_fields
-        and qs._iterable_class in (
-            ValuesIterable, ValuesListIterable, FlatValuesListIterable, NamedValuesListIterable
-        )
+    ):
+        return False
+    reason = getattr(query, "_stochelo_fallback_reason", None)
+    grouped_window = (
+        reason == "has_annotations_or_expressions"
+        and not query.combinator
+        and bool(query.group_by)
+        and any(expr.contains_over_clause for expr in query.annotations.values())
+    )
+    if qs._iterable_class is ModelIterable:
+        if not grouped_window:
+            return False
+        schema = get_native_schema(qs.model)
+        return schema is not None and can_hydrate_model_natively(schema)
+    if qs._iterable_class not in (
+        ValuesIterable, ValuesListIterable, FlatValuesListIterable, NamedValuesListIterable
     ):
         return False
     if query.combinator:
-        return getattr(query, "_stochelo_fallback_reason", None) == "combined_projection"
-    reason = getattr(query, "_stochelo_fallback_reason", None)
+        return reason == "combined_projection"
+    if grouped_window:
+        return True
     if reason == "has_annotations_or_expressions":
         return any(
             type(node) is sql.Query and node.where.contains_aggregate
@@ -6308,6 +6324,25 @@ async def _execute_compiled_projection(
         if qs._iterable_class is NamedValuesListIterable and qs._fields:
             names = qs._fields
     rows = compiler.results_iter(results=(result,), tuple_expected=True)
+    if qs._iterable_class is ModelIterable:
+        fields = compiler.klass_info["select_fields"]
+        attnames = tuple(compiler.select[i][0].target.attname for i in fields)
+        converted = list(rows)
+        mode = getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE)
+        objects = hydrate_models_from_db(
+            qs.model, qs.db, attnames, [False] * compiler.col_count, converted,
+            ann_aliases=tuple(compiler.annotation_col_map or ()),
+            fetch_mode=mode,
+        )
+        if query.select_related:
+            args = (mode,) if HAS_FETCH_MODES else ()
+            populators = get_related_populators(compiler.klass_info, compiler.select, qs.db, *args)
+            for row, obj in zip(converted, objects, strict=True):
+                for populator in populators:
+                    populator.populate(row, obj)
+        if objects and qs._known_related_objects:
+            _apply_known_related_objects(qs, objects)
+        return True, objects
     if qs._iterable_class is FlatValuesListIterable:
         return True, [row[0] for row in rows]
     if qs._iterable_class is ValuesIterable:
@@ -6672,7 +6707,21 @@ async def try_async_wire_select(
     if plan is None or schema is None:
         target = await _compiled_aggregate_target(qs)
         if target is not None:
-            return await _execute_compiled_projection(qs, target, qs._query.clone())
+            prefetch = qs._iterable_class is ModelIterable and qs._prefetch_related_lookups
+            if prefetch:
+                supported, reason = _preflight_async_prefetch_lookups(
+                    qs.model, get_native_schema(qs.model), qs._prefetch_related_lookups
+                )
+                if not supported:
+                    _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "prefetch_related")
+                    return False, None
+            ok, rows = await _execute_compiled_projection(qs, target, qs._query.clone())
+            if ok and rows and prefetch:
+                if not await _prefetch_first_async_batch(
+                    qs, rows, target, prefetch_chunk_size, iterator_peers
+                ):
+                    return False, None
+            return ok, rows
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
         return False, None
 
