@@ -2781,7 +2781,10 @@ async def _target_exec_values_list(
             return []
         if status == "cursor":
             _convert_cursor_json(res, coercions_b)
-            return [r[0] for r in res] if flat else list(res)
+            if flat:
+                return [r[0] for r in res]
+            width = len(coercions_b)
+            return [row[:width] for row in res]
         return None
 
     async def _raw() -> list[Any] | None:

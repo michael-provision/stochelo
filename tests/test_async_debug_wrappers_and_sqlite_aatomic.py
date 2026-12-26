@@ -988,6 +988,39 @@ def test_pg_negative_raw_sql_keeps_wrapper_params_and_transaction(pg_seeded, bac
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
+def test_distinct_cursor_keeps_only_requested_tuple_columns(pg_seeded, wrapped):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_seeded["uni"]
+
+    def observe(execute, sql, params, many, context):
+        return execute(sql, params, many, context)
+
+    def queries(using):
+        rows = (
+            AsyncObsGroup.objects.using(using)
+            .annotate(size=RawSQL("length(name)", [], output_field=models.IntegerField()))
+            .order_by("-name", "pk")
+            .distinct()
+        )
+        return rows.values_list("size"), rows.values_list("code", "size")[:1]
+
+    expected = [list(qs) for qs in queries(pg_seeded["std"])]
+    assert [len(rows[0]) for rows in expected] == [1, 2]
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for qs, rows in zip(queries(alias), expected, strict=True):
+                assert await stochelo.alist(qs) == rows
+                assert [row async for row in qs.all().aiterator(chunk_size=1)] == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver(), ExitStack() as stack:
+        if wrapped:
+            stack.enter_context(connections[alias].execute_wrapper(observe))
+        async_to_sync(read)()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
 def test_pg_negative_raw_sql_keeps_async_output_types(pg_seeded, wrapped):
     from django.db.models.expressions import RawSQL
 
