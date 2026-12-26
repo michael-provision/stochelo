@@ -10078,7 +10078,9 @@ async def _insert_for_upsert(
 
 def _can_delegate_upsert(target: _AsyncExecTarget) -> bool:
     return not target.in_transaction or (
-        target.kind == "rust_session" and _get_active_current_thread_executor() is not None
+        target.kind == "rust_session"
+        and _get_same_thread_sync_conn(target.conn.alias) is not target.conn
+        and _get_active_current_thread_executor() is not None
     )
 
 
@@ -10185,10 +10187,9 @@ async def patched_aget_or_create_impl(
     compiled = _needs_compiled_upsert(self, plan)
     if compiled and type(self) is not QuerySet:
         return await _fb("unsupported_upsert_plan")
-    if compiled or getattr(self, "_native_for_update", None) is not None:
+    requires_transaction = compiled or getattr(self, "_native_for_update", None) is not None
+    if requires_transaction:
         self._for_write = True
-        if _get_active_async_tx(self.db) is None:
-            return await _fb("unsupported_upsert_plan")
 
     ok_create, create_reason = can_native_create(schema)
     if not ok_create:
@@ -10209,6 +10210,8 @@ async def patched_aget_or_create_impl(
     )
     if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
+    if requires_transaction and not target.in_transaction:
+        return await _fb("unsupported_upsert_plan")
     conn = target.conn
 
     query = None
@@ -10484,10 +10487,9 @@ async def patched_aupdate_or_create_impl(
     compiled = _needs_compiled_upsert(self, plan)
     if compiled and type(self) is not QuerySet:
         return await _fb("unsupported_upsert_plan")
-    if compiled or getattr(self, "_native_for_update", None) is not None:
+    requires_transaction = compiled or getattr(self, "_native_for_update", None) is not None
+    if requires_transaction:
         self._for_write = True
-        if _get_active_async_tx(self.db) is None:
-            return await _fb("unsupported_upsert_plan")
 
     ok_create, create_reason = can_native_create(schema)
     if not ok_create:
@@ -10522,6 +10524,8 @@ async def patched_aupdate_or_create_impl(
     )
     if reason is not None or target is None:
         return await _fb(reason or "guard_rejected")
+    if requires_transaction and not target.in_transaction:
+        return await _fb("unsupported_upsert_plan")
     has_update_callables = any(callable(v) for v in update_defaults.values())
     if _can_delegate_upsert(target):
         if full_save:
