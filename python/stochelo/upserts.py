@@ -3410,23 +3410,13 @@ def native_model_save(
                     else None
                 )
                 uf_arg = uf_post_set if uf_post_set is not None else update_fields
-                if schema.auto_now_fields:
-                    now_dt = timezone.now() if fast_save_meta.has_auto_now_dt else None
-                    now_date = datetime.date.today() if fast_save_meta.has_auto_now_date else None
-                    now_time = (
-                        datetime.datetime.now().time()
-                        if fast_save_meta.has_auto_now_time
-                        else None
-                    )
-                else:
-                    now_dt = now_date = now_time = None
                 fast_upd = fast_save_meta.extract_save_update_params_fast(
                     instance,
                     uf_arg,
                     vendor,
-                    now_dt,
-                    now_date,
-                    now_time,
+                    timezone.now if schema.auto_now_fields else None,
+                    datetime.date.today if schema.auto_now_fields else None,
+                    _current_time if schema.auto_now_fields else None,
                     use_tz,
                     conn,
                 )
@@ -3472,25 +3462,13 @@ def native_model_save(
         if (not pk_set or effective_force_insert) and not force_update and update_fields is None:
             include_pk = pk_set or (not schema.pk_is_auto)
             returning_pk = (not include_pk) and schema.pk_is_auto
-            if schema.auto_now_or_add_fields:
-                now_dt_i = timezone.now() if fast_save_meta.has_auto_now_or_add_dt else None
-                now_date_i = (
-                    datetime.date.today() if fast_save_meta.has_auto_now_or_add_date else None
-                )
-                now_time_i = (
-                    datetime.datetime.now().time()
-                    if fast_save_meta.has_auto_now_or_add_time
-                    else None
-                )
-            else:
-                now_dt_i = now_date_i = now_time_i = None
             fast_ins = fast_save_meta.extract_save_insert_params_fast(
                 instance,
                 include_pk,
                 vendor,
-                now_dt_i,
-                now_date_i,
-                now_time_i,
+                timezone.now if schema.auto_now_or_add_fields else None,
+                datetime.date.today if schema.auto_now_or_add_fields else None,
+                _current_time if schema.auto_now_or_add_fields else None,
                 use_tz,
                 conn,
             )
