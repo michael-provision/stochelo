@@ -119,6 +119,7 @@ from stochelo.bridge import (
     prepare_count_plan,
     prepare_distinct_model_projection,
     prepare_exists_plan,
+    validate_distinct_projection,
     projected_model_groups,
     build_native_agg,
     build_native_distinct_fields,
@@ -6647,6 +6648,7 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
         iterable_cls = self._iterable_class
         schema: ModelNativeSchema = self._native_schema
         if plan_check.has_distinct_on():
+            validate_distinct_projection(self, exists=False)
             if plan_check.is_known_empty():
                 validate_deferred_fields(self, include_related=True)
                 record_native_execution(empty_short_circuit=True)
@@ -6956,6 +6958,7 @@ def _patched_count_impl(self: QuerySet) -> int:
     plan: NativeQueryPlan = self._native_plan
     validate_deferred_fields(self)
     if plan.has_distinct_on():
+        validate_distinct_projection(self, exists=False)
         if plan.is_known_empty():
             record_native_execution(empty_short_circuit=True)
             if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
@@ -7165,6 +7168,7 @@ def _patched_exists_impl(self: QuerySet) -> bool:
     plan: NativeQueryPlan = self._native_plan
     validate_deferred_fields(self)
     if plan.has_distinct_on():
+        validate_distinct_projection(self, exists=True)
         if plan.is_known_empty():
             if plan.is_sliced():
                 validate_deferred_fields(self, include_related=True)
@@ -7183,36 +7187,14 @@ def _patched_exists_impl(self: QuerySet) -> bool:
 
     for_update = self._native_for_update
     exec_plan = prepare_exists_plan(self, plan)
-    distinct_aliases = exec_plan.distinct_on_aliases()
-    if distinct_aliases and self._fields is None:
-        ann_select_items_ex: list[tuple[str, Any]] = []
-        for alias in distinct_aliases:
-            ann = self._native_annotations.get(alias)
-            if ann is not None and ann.scalar is not None:
-                ann_select_items_ex.append(("expr", (alias, ann.scalar)))
-        if ann_select_items_ex:
-            exec_plan = exec_plan.with_select_items(
-                _to_rust_select_items(tuple(ann_select_items_ex))
-            )
-    elif plan.is_distinct() and not plan.has_distinct_on() and plan.is_sliced() and self._fields is None:
-        projected = prepare_distinct_model_projection(self, exec_plan, exists=True)
-        if projected is None:
-            record_fallback_execution("has_unsupported_lookup")
-            return _ORIG_METHODS["exists"](self)
-        exec_plan = projected
+    if exec_plan is None:
+        record_fallback_execution("has_unsupported_lookup")
+        return _ORIG_METHODS["exists"](self)
     if self._native_annotations and _needs_sqlite_annotation_fallback(
         self, exec_plan, conn, count=False
     ):
         record_fallback_execution("has_annotations_or_expressions")
         return _ORIG_METHODS["exists"](self)
-    if plan.has_distinct_on():
-        exec_plan, _ = attach_default_ordering_joins(
-            exec_plan,
-            self._native_schema,
-            self._native_joins,
-            self._native_order_explicit,
-            self._native_order_joins,
-        )
     if for_update is not None and conn.features.has_select_for_update:
         ok_fu, fu_args, fu_reason = _resolve_for_update_exec(
             for_update,
@@ -7649,6 +7631,7 @@ def _try_direct_first_or_last(
     deferred: tuple[frozenset[str], bool] = self._native_deferred
 
     if plan.has_distinct_on():
+        validate_distinct_projection(self, exists=False)
         if plan.is_known_empty():
             validate_deferred_fields(self, include_related=True)
             record_native_execution(empty_short_circuit=True)
@@ -8295,6 +8278,7 @@ def _patched_explain_impl(
         iterable_cls = self._iterable_class
         schema: ModelNativeSchema = self._native_schema
         if plan_check.has_distinct_on():
+            validate_distinct_projection(self, exists=False)
             if plan_check.is_known_empty():
                 validate_deferred_fields(self, include_related=True)
                 record_native_execution(empty_short_circuit=True)

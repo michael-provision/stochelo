@@ -111,6 +111,7 @@ from stochelo.bridge import (
     prepare_count_plan,
     prepare_distinct_model_projection,
     prepare_exists_plan,
+    validate_distinct_projection,
     coerce_output_value,
     kwargs_has_uncommitted_file,
     prepare_bulk_create_rich_params,
@@ -7044,6 +7045,7 @@ async def try_async_wire_select(
         return False, None
 
     if plan.has_distinct_on():
+        validate_distinct_projection(qs, exists=False)
         if plan.is_known_empty():
             validate_deferred_fields(qs, include_related=True)
             record_native_execution(empty_short_circuit=True)
@@ -7256,6 +7258,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
     conn = target.conn
 
     if plan.has_distinct_on():
+        validate_distinct_projection(qs, exists=False)
         if plan.is_known_empty():
             record_native_execution(empty_short_circuit=True)
             _ASYNC_WIRE_TELEMETRY.record_execution()
@@ -7381,6 +7384,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         return False, False
 
     if plan.has_distinct_on():
+        validate_distinct_projection(qs, exists=True)
         if plan.is_known_empty():
             if plan.is_sliced():
                 validate_deferred_fields(qs, include_related=True)
@@ -7396,37 +7400,9 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
             raise NotImplementedError("annotate() + distinct(fields) is not implemented.")
 
     exec_plan = prepare_exists_plan(qs, plan)
-    distinct_aliases_ex = exec_plan.distinct_on_aliases()
-    if distinct_aliases_ex and qs._fields is None:
-        ann_select_items_ex: list[tuple[str, Any]] = []
-        annotations_ex = getattr(qs, "_native_annotations", {})
-        for alias in distinct_aliases_ex:
-            ann = annotations_ex.get(alias)
-            if ann is not None and ann.scalar is not None:
-                ann_select_items_ex.append(("expr", (alias, ann.scalar)))
-        if ann_select_items_ex:
-            exec_plan = exec_plan.with_select_items(
-                _to_rust_select_items(tuple(ann_select_items_ex))
-            )
-    elif (
-        plan.is_distinct()
-        and not plan.has_distinct_on()
-        and plan.is_sliced()
-        and qs._fields is None
-    ):
-        projected = prepare_distinct_model_projection(qs, exec_plan, exists=True)
-        if projected is None:
-            _ASYNC_WIRE_TELEMETRY.record_fallback("has_unsupported_lookup")
-            return False, False
-        exec_plan = projected
-    if plan.has_distinct_on():
-        exec_plan, _ = attach_default_ordering_joins(
-            exec_plan,
-            schema,
-            getattr(qs, "_native_joins", {}),
-            order_explicit,
-            getattr(qs, "_native_order_joins", None),
-        )
+    if exec_plan is None:
+        _ASYNC_WIRE_TELEMETRY.record_fallback("has_unsupported_lookup")
+        return False, False
 
     if for_update_args is not None:
         fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
@@ -7611,6 +7587,7 @@ async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
             if self._native_plan is None:
                 preserves_order = _ungrouped_first_last_preserves_ordering(self, "last")
             elif self._native_plan.is_force_empty() and not self._native_plan.is_sliced():
+                validate_distinct_projection(self, exists=False)
                 return None
             elif not preserves_order and self._native_plan.has_group_by():
                 _validate_group_ordering(self, "last")
