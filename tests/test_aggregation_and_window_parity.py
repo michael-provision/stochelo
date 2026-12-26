@@ -1138,6 +1138,73 @@ def test_async_raw_aggregate_column_visibility(pg_env, shape):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("shape", ["slice", "distinct", "group", "values", "empty"])
+def test_async_joined_aggregate_subquery(pg_env, shape):
+    stock, unified, _ = pg_env
+
+    def books(alias):
+        qs = AwpBook.objects.using(alias)
+        if shape == "slice":
+            return qs.order_by("pk", "reviews__pk")[1:4]
+        if shape == "distinct":
+            return qs.filter(reviews__score__gte=3).distinct()
+        if shape == "group":
+            return qs.annotate(n=Count("reviews")).filter(n__gt=0)
+        if shape == "values":
+            return qs.values("publisher__name").distinct()
+        return qs.none().distinct()
+
+    def metrics():
+        return {
+            "total": Sum("publisher__base_offset"),
+            "verified": Count("reviews", filter=Q(reviews__verified=True)),
+            "high": Max("reviews__score"),
+        }
+
+    expected = books(stock).aggregate(**metrics())
+    with transaction.atomic(using=stock):
+        AwpPublisher.objects.using(stock).update(base_offset=99)
+        pending = books(stock).aggregate(**metrics())
+        transaction.set_rollback(True, using=stock)
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert await books(unified).aaggregate(**metrics()) == expected
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    await AwpPublisher.objects.using(unified).aupdate(base_offset=99)
+                    assert await books(unified).aaggregate(**metrics()) == pending
+                    raise RuntimeError("undo")
+            assert await books(unified).aaggregate(**metrics()) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+def test_async_joined_aggregate_validation(pg_env):
+    stock, unified, _ = pg_env
+
+    def books(alias):
+        return AwpBook.objects.using(alias).annotate(n=Count("reviews")).order_by("n", "pk")[:2]
+
+    with pytest.raises(FieldError) as expected:
+        books(stock).aggregate(n=Max("reviews__score"))
+    with pytest.raises(NotImplementedError) as distinct:
+        AwpBook.objects.using(stock).distinct("pk").aggregate(n=Count("reviews"))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            with pytest.raises(FieldError) as actual:
+                await books(unified).aaggregate(n=Max("reviews__score"))
+            assert str(actual.value) == str(expected.value)
+            with pytest.raises(NotImplementedError) as unsupported:
+                await AwpBook.objects.using(unified).distinct("pk").aaggregate(n=Count("reviews"))
+            assert str(unsupported.value) == str(distinct.value)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_aggregation_and_window_parity_postgres(pg_env):
     stock_alias, uni_alias, _ = pg_env
     for native_alias in (stock_alias, uni_alias):

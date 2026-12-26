@@ -3954,7 +3954,7 @@ def _aggregate_subquery_plan(
     aggregates: list[AggregateItemMeta],
 ) -> NativeQueryPlan | None:
     schema = qs._native_schema
-    if plan.has_distinct_on() or schema.is_mti:
+    if schema.is_mti:
         return None
     if schema.is_composite_pk and (plan.has_group_by() or plan.has_qualify()):
         return None
@@ -4049,7 +4049,7 @@ def _aggregate_subquery_plan(
     return plan if plan.is_sliced() else plan.with_order_by([])
 
 
-def _raw_aggregate_query(qs: QuerySet, expressions: dict[str, Any]) -> sql.Query:
+def _django_aggregate_subquery(qs: QuerySet, expressions: dict[str, Any]) -> sql.Query:
     from django.db.models.expressions import Ref
     from django.db.models.sql.subqueries import AggregateQuery
 
@@ -4058,6 +4058,9 @@ def _raw_aggregate_query(qs: QuerySet, expressions: dict[str, Any]) -> sql.Query
         name: expr.resolve_expression(inner, summarize=True)
         for name, expr in expressions.items()
     }
+    for name in aggregates:
+        inner.annotations.pop(name, None)
+    inner.set_annotation_mask([name for name in inner.annotation_select if name not in aggregates])
     inner.subquery = True
     inner.select_for_update = False
     inner.select_related = False
@@ -4132,6 +4135,8 @@ def prepare_aggregate_for_async(
         or qs._native_has_agg_annotations
     )
 
+    if plan.has_distinct_on():
+        raise NotImplementedError("aggregate() + distinct(fields) not implemented.")
     if not args and not kwargs:
         return ("empty", plan, [], (), (), (), True, 0, None)
 
@@ -4344,20 +4349,22 @@ def prepare_aggregate_for_async(
 
     if agg_subquery_dbs and any(sdb != db_alias for sdb in agg_subquery_dbs):
         return None
+    projected_plan = None
     if over_select:
-        if required_joins:
-            return None
-        plan = _aggregate_subquery_plan(qs, plan, agg_metas)
-        if plan is None:
-            return None
-
-    exec_plan, _, _ = _attach_joins_to_plan(plan, qs._native_joins, required_joins)
+        if not required_joins:
+            projected_plan = _aggregate_subquery_plan(qs, plan, agg_metas)
+        exec_plan = plan if projected_plan is None else projected_plan
+    else:
+        exec_plan, _, _ = _attach_joins_to_plan(plan, qs._native_joins, required_joins)
     function_flags = exec_plan.function_flags()
     for m in agg_metas:
         if m.kind == "agg" and m.native_agg is not None:
             function_flags |= m.native_agg.function_flags()
         elif m.native_expr is not None:
             function_flags |= m.native_expr.function_flags()
+    compiler_query = None
+    if over_select and (projected_plan is None or function_flags & FUNCTION_RAW_SQL):
+        compiler_query = _django_aggregate_subquery(qs, agg_kwargs)
     elide_empty = all(m.elidable for m in agg_metas)
     rust_items = [
         ("agg", m.native_agg) if m.kind == "agg" else ("expr", (m.alias, m.native_expr))
@@ -4375,7 +4382,7 @@ def prepare_aggregate_for_async(
         empty_defaults,
         elide_empty,
         function_flags,
-        _raw_aggregate_query(qs, agg_kwargs) if over_select and function_flags & FUNCTION_RAW_SQL else None,
+        compiler_query,
     )
 
 
