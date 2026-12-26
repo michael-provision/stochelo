@@ -9355,6 +9355,8 @@ def _try_native_mti_model_save(
 ) -> bool:
     if _is_nested_fallback():
         return False
+    if update_fields is not None and type(update_fields) not in (list, tuple, set, frozenset):
+        return False
     origin = instance.__class__
     concrete_cls = schema._concrete_model
     if (
