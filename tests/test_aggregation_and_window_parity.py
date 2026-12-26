@@ -1785,6 +1785,45 @@ def test_grouped_projection_inside_transaction(pg_env):
         asyncio.run(verify())
 
 
+def test_annotated_delete_inside_transaction(pg_env):
+    stock, unified, _ = pg_env
+
+    def books(alias):
+        return AwpBook.objects.using(alias).annotate(n=Count("reviews")).filter(n__gte=2)
+
+    def reviews(alias):
+        return AwpReview.objects.using(alias).alias(adjusted=F("score") + 1).filter(adjusted__lt=5)
+
+    def remaining(alias):
+        return [
+            model.objects.using(alias).order_by("pk").values_list("pk", flat=True)
+            for model in (AwpBook, AwpReview)
+        ]
+
+    before = [list(qs) for qs in remaining(stock)]
+    with transaction.atomic(using=stock):
+        deleted_reviews = reviews(stock).delete()
+        deleted_books = books(stock).delete()
+        after = [list(qs) for qs in remaining(stock)]
+        transaction.set_rollback(True, using=stock)
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                assert await reviews(unified).none().adelete() == (0, {})
+                assert await reviews(unified).adelete() == deleted_reviews
+                selected = books(unified).prefetch_related("reviews")
+                assert await stochelo.alist(selected)
+                assert await selected.adelete() == deleted_books
+                assert selected._result_cache is None
+                assert [await stochelo.alist(qs) for qs in remaining(unified)] == after
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert [list(qs) for qs in remaining(stock)] == before
+
+
 def test_grouped_subquery_ordering_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
