@@ -2432,7 +2432,17 @@ fn push_order_by_ctx(
             OrderTarget::Expr(expr) => {
                 if let Some(pos) = select_items.and_then(|items| {
                     items.iter().position(|si| match si {
-                        SelectItem::Expr { expr: sel_expr, .. } => sel_expr == expr,
+                        SelectItem::Expr {
+                            alias,
+                            expr: sel_expr,
+                        } => {
+                            sel_expr == expr
+                                && !(alias.is_empty()
+                                    && matches!(
+                                        expr,
+                                        ScalarExpr::Lit(SqlParam::OrderLiteral(_) | SqlParam::Null)
+                                    ))
+                        }
                         SelectItem::Col(cref) => matches!(expr, ScalarExpr::Col(c) if c == cref),
                         _ => false,
                     })

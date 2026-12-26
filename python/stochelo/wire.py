@@ -1974,7 +1974,7 @@ def pg_client_numeric_params(
     for index, value in enumerate(params):
         if sources is not None:
             source = sources[index]
-            if type(source) is DeferredDbPrep and source.lookup_name == "client_raw_sql":
+            if type(source) is DeferredDbPrep and source.lookup_name in ("client_raw_sql", "order_by"):
                 return _PgClientParams(params)
             if type(value) is float and math.isfinite(value):
                 if adjusted is None:

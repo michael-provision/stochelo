@@ -1079,6 +1079,7 @@ class AnnotationMeta:
     agg: AggMeta | None = None
     selected: bool = True
     uses_joins: bool = False
+    literal: Value | None = None
 
 
 def mask_unselected_annotations(
@@ -3211,6 +3212,7 @@ def _replay_inner_ops_with_outer(
                         scalar=sc_m,
                         selected=is_selected,
                         uses_joins=bool(expr_joins) or prior_joined,
+                        literal=a_expr if type(a_expr) is Value else None,
                     )
                     if is_expr_agg:
                         added_agg = True
@@ -10349,6 +10351,30 @@ def _append_fk_ordering(
     return True
 
 
+def _literal_order_target(
+    inner: Any, annotations: dict[str, AnnotationMeta]
+) -> tuple[str, Any] | None:
+    if type(inner) is Value:
+        literal = inner
+        selected = next(
+            (ann for ann in annotations.values() if ann.selected and ann.literal == literal),
+            None,
+        )
+    elif type(inner) is F and inner.name in annotations:
+        ann = annotations[inner.name]
+        literal = ann.literal
+        selected = ann if ann.selected else None
+    else:
+        return None
+    if literal is None:
+        return None
+    if selected is not None and selected.scalar is not None:
+        return "expr", selected.scalar.native_expr
+    if literal.value is None:
+        return "literal", None
+    return "literal", DeferredDbPrep(literal.output_field, literal.value, "order_by")
+
+
 def build_native_order_by(
     schema: ModelNativeSchema,
     field_names: tuple[Any, ...],
@@ -10394,6 +10420,8 @@ def build_native_order_by(
     has_non_col = False
 
     for item in field_names:
+        if type(item) is F and item.name in ann_map and ann_map[item.name].literal is not None:
+            item = item.asc()
         if isinstance(item, OrderBy):
             if item.nulls_first is True:
                 nulls_first: bool | None = True
@@ -10455,6 +10483,12 @@ def build_native_order_by(
                 item, expr_meta, grouped_columns
             ):
                 return None, {}, "has_annotations_or_expressions", False
+            if expr_meta.is_literal:
+                target = _literal_order_target(inner, ann_map)
+                if target is not None:
+                    items.append((*target, desc, nulls_first))
+                    has_non_col = True
+                    continue
             if expr_meta.col_ref is not None:
                 if nulls_first is None:
                     items.append(("col", expr_meta.col_ref, desc))
