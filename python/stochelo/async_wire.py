@@ -6254,6 +6254,13 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
     ):
         return False
     reason = getattr(query, "_stochelo_fallback_reason", None)
+    if reason == "has_annotations_or_expressions":
+        return any(
+            type(node) is sql.Query and node.where.contains_aggregate
+            for expr in (*query.annotation_select.values(), *query.where.leaves())
+            if isinstance(expr, BaseExpression)
+            for node in expr.flatten()
+        )
     if reason == "masked_subquery_ordering":
         return isinstance(query.group_by, tuple) and bool(query.group_by)
     return (

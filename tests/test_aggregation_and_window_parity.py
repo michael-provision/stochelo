@@ -1526,6 +1526,52 @@ def test_order_by_projected_out_aggregate(request, env):
             asyncio.run(verify())
 
 
+def test_conditional_having_subquery_in_async_transaction(pg_env):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        books = (
+            AwpBook.objects.using(alias).filter(publisher_id=OuterRef("pk"))
+            .annotate(score=F("reviews__score") + 1, n=Count("reviews"))
+        )
+        totals = books.values("n").filter(Q(score__gte=5) | Q(n__gt=1)).order_by("-n")
+        publishers = AwpPublisher.objects.using(alias).order_by("pk")
+        return (
+            publishers.annotate(total=Subquery(totals[:1])).values("pk", "total"),
+            publishers.annotate(found=Exists(totals[1:])).values_list("found", flat=True),
+            publishers.filter(pk__in=totals[:1]).values_list("pk", named=True),
+        )
+
+    def results():
+        return [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+
+    expected = results()
+    with transaction.atomic(using=stock):
+        AwpReview.objects.using(stock).update(score=0)
+        pending = results()
+        transaction.set_rollback(True, using=stock)
+    assert all(before != after for before, after in zip(expected, pending, strict=True))
+
+    async def compare(reference):
+        for qs, (count, exists, rows) in zip(queries(unified), reference, strict=True):
+            assert await qs.acount() == count
+            assert await qs.aexists() == exists
+            assert [item async for item in qs.aiterator(chunk_size=2)] == rows
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            await compare(expected)
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    await AwpReview.objects.using(unified).aupdate(score=0)
+                    await compare(pending)
+                    raise RuntimeError("undo")
+            await compare(expected)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_hidden_subquery_ordering_in_async_transaction(pg_env):
     stock, unified, data = pg_env
     book_id = data["books"][2].pk
