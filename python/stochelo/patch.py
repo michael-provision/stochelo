@@ -118,6 +118,7 @@ from stochelo.bridge import (
     attach_select_related_joins,
     prepare_count_plan,
     prepare_exists_plan,
+    projected_model_groups,
     build_native_agg,
     build_native_distinct_fields,
     build_native_filter,
@@ -2866,26 +2867,12 @@ def _project_model_groups(source: QuerySet, qs: QuerySet) -> None:
     if source._fields is not None or not groups or len(groups) <= len(qs._native_schema.select_refs):
         return
 
-    columns = set(qs._native_schema.select_refs)
-    for ann in qs._native_annotations.values():
-        if not ann.selected or ann.scalar is None:
-            continue
-        if ann.is_agg:
-            columns.update(ann.scalar.ungrouped_col_refs)
-        elif ann.scalar.col_ref is not None:
-            columns.add(ann.scalar.col_ref)
+    required = ()
     if _has_op_kind(source._native_ops, ("filter", "filter_sticky", "combine")):
         required = _having_group_columns(source)
         if required is None:
             return
-        columns.update(required)
-
-    def selected(kind, payload):
-        if kind == "col":
-            return payload in columns
-        return qs._native_annotations[payload[0]].selected
-
-    projected = tuple(item for item in groups if selected(*item))
+    projected = projected_model_groups(qs._native_schema, groups, qs._native_annotations, required)
     if projected != groups:
         qs._native_group_by = projected
         qs._native_plan = qs._native_plan.with_group_by_items(_group_by_items_to_rust(projected))
