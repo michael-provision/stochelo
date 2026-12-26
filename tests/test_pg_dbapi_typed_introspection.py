@@ -631,6 +631,55 @@ def test_pg_closed_connection_rejects_cached_metadata(pg_pair, key):
             getattr(info, key)
 
 
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("transactional", [False, True])
+def test_pg_unnamed_text_only_output_runs_once(pg_pair, bound, transactional):
+    stock, unified, _ = pg_pair
+
+    def insert(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                prepare_threshold=None, server_side_binding=True
+            )
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE once_only (id serial primary key, v int)")
+                if transactional:
+                    cur.execute("BEGIN")
+                cur.execute(
+                    "INSERT INTO once_only (v) VALUES "
+                    + ("(%s)" if bound else "(7)")
+                    + " RETURNING id, makeaclitem(10, 10, 'SELECT', false)",
+                    [7] if bound else None,
+                )
+                inserted = cur.fetchall()
+                if transactional:
+                    cur.execute("COMMIT")
+                cur.execute("SELECT * FROM once_only")
+                return inserted, cur.fetchall()
+
+    expected = insert(stock)
+    assert expected[1] == [(1, 7)]
+    assert insert(unified) == expected
+
+
+@pytest.mark.parametrize("threshold", [None, 0])
+def test_pg_named_cursor_reads_text_only_arrays(pg_pair, threshold):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["prepare_threshold"] = threshold
+            conn.ensure_connection()
+            with conn.connection.cursor(name="access_rows", withhold=True) as cur:
+                cur.execute(
+                    "SELECT i, ARRAY[makeaclitem(10, 10, 'SELECT', false)] AS grants "
+                    "FROM generate_series(1, 3) t(i)"
+                )
+                return cur.fetchone(), cur.fetchall(), cur.rownumber
+
+    assert read(unified) == read(stock)
+
+
 def test_pg_parameter_status_follows_transaction_scope(pg_pair):
     stock, unified, _ = pg_pair
 

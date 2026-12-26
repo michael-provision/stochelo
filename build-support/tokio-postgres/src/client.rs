@@ -664,6 +664,22 @@ impl Client {
         self.simple_query_raw(query).await?.try_collect().await
     }
 
+    /// Executes an unnamed typed statement with bound parameters and text results.
+    pub async fn query_typed_text<P, I>(
+        &self,
+        sql: &str,
+        params: I,
+    ) -> Result<(Statement, SimpleQueryStream), Error>
+    where
+        P: BorrowToSql,
+        I: IntoIterator<Item = (P, Type)>,
+    {
+        let (stmt, responses) =
+            query::start_typed(&self.inner, sql, params, crate::types::Format::Text).await?;
+        let rows = SimpleQueryStream::from_statement(responses, &stmt);
+        Ok((stmt, rows))
+    }
+
     /// Executes a prepared statement with bound parameters and text results.
     pub async fn query_text(
         &self,

@@ -68,13 +68,31 @@ where
     P: BorrowToSql,
     I: IntoIterator<Item = (P, Type)>,
 {
+    let (statement, responses) = start_typed(client, query, params, Format::Binary).await?;
+    Ok(RowStream {
+        statement,
+        responses,
+        rows_affected: None,
+    })
+}
+
+pub async fn start_typed<P, I>(
+    client: &Arc<InnerClient>,
+    query: &str,
+    params: I,
+    result_format: Format,
+) -> Result<(Statement, Responses), Error>
+where
+    P: BorrowToSql,
+    I: IntoIterator<Item = (P, Type)>,
+{
     let buf = {
         let params = params.into_iter().collect::<Vec<_>>();
         let param_oids = params.iter().map(|(_, t)| t.oid()).collect::<Vec<_>>();
 
         client.with_buf(|buf| {
             frontend::parse("", query, param_oids, buf).map_err(Error::parse)?;
-            encode_bind_raw("", params, "", Format::Binary, buf)?;
+            encode_bind_raw("", params, "", result_format, buf)?;
             frontend::describe(b'S', "", buf).map_err(Error::encode)?;
             frontend::execute("", 0, buf).map_err(Error::encode)?;
             frontend::sync(buf);
@@ -89,11 +107,7 @@ where
         match responses.next().await? {
             Message::ParseComplete | Message::BindComplete | Message::ParameterDescription(_) => {}
             Message::NoData => {
-                return Ok(RowStream {
-                    statement: Statement::unnamed(vec![], None),
-                    responses,
-                    rows_affected: None,
-                });
+                return Ok((Statement::unnamed(vec![], None), responses));
             }
             Message::RowDescription(row_description) => {
                 let mut columns: Vec<Column> = vec![];
@@ -109,11 +123,7 @@ where
                     };
                     columns.push(column);
                 }
-                return Ok(RowStream {
-                    statement: Statement::unnamed(vec![], Some(columns)),
-                    responses,
-                    rows_affected: None,
-                });
+                return Ok((Statement::unnamed(vec![], Some(columns)), responses));
             }
             _ => return Err(Error::unexpected_message()),
         }
