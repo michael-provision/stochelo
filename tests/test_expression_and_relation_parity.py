@@ -1327,6 +1327,72 @@ def test_postgres_raw_sql_reads_pending_changes(pg_env, backend, wrapped, shape)
     assert ErpItem.objects.using(stock).get(pk=item.pk).name == item.name
 
 
+@pytest.mark.parametrize("shape", ["aggregate", "annotation", "wrapper"])
+@pytest.mark.parametrize("mode", ["sync", "async_tx"])
+@pytest.mark.parametrize(
+    "sql,expected",
+    [
+        ("CASE WHEN nextval('erp_nested_calls') = 1 THEN 'invalid' ELSE '42' END", ValueError),
+        ("CASE WHEN nextval('erp_nested_calls') = 1 THEN 'Infinity'::float8 ELSE 42 END", OverflowError),
+        ("nextval('erp_nested_calls')::text || '_123'", 1123),
+    ],
+)
+def test_pg_nested_raw_sql_runs_once(pg_env, shape, mode, sql, expected):
+    from asgiref.sync import async_to_sync
+
+    stock, unified, seed = pg_env
+    raw = RawSQL(sql, [], output_field=IntegerField())
+    expr = ExpressionWrapper(raw, output_field=IntegerField()) if shape == "wrapper" else models.Max(raw)
+
+    def read():
+        if shape == "aggregate":
+            return qs.aggregate(n=expr)["n"]
+        return qs.annotate(n=expr).get().n
+
+    async def read_async():
+        async with stochelo.aatomic(using=unified):
+            if shape == "aggregate":
+                return (await qs.aaggregate(n=expr))["n"]
+            return (await qs.annotate(n=expr).aget()).n
+
+    with connections[stock].cursor() as cur:
+        cur.execute("CREATE SEQUENCE erp_nested_calls")
+        try:
+            with stochelo.patch_django(), stochelo.direct_driver():
+                qs = ErpItem.objects.using(unified).filter(pk=seed["items"][0].pk)
+                execute = read if mode == "sync" else async_to_sync(read_async)
+                if isinstance(expected, type):
+                    with pytest.raises(expected):
+                        execute()
+                else:
+                    assert execute() == expected
+            cur.execute("SELECT last_value, is_called FROM erp_nested_calls")
+            assert cur.fetchone() == (1, True)
+        finally:
+            cur.execute("DROP SEQUENCE erp_nested_calls")
+
+
+def test_sqlite_raw_sql_aggregate_does_not_retry_invalid_value(sqlite_env):
+    _, unified, seed = sqlite_env
+    conn = connections[unified]
+    conn.ensure_connection()
+    calls = []
+
+    def next_value():
+        calls.append(1)
+        return "invalid" if len(calls) == 1 else "42"
+
+    conn.connection.create_function("erp_raw_max", 0, next_value)
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            qs = ErpItem.objects.using(unified).filter(pk=seed["items"][0].pk)
+            with pytest.raises(ValueError, match="invalid"):
+                qs.aggregate(n=models.Max(RawSQL("erp_raw_max()", [], output_field=IntegerField())))
+        assert len(calls) == 1
+    finally:
+        conn.close()
+
+
 def test_postgres_raw_sql_preserves_naive_timestamp(pg_env):
     from django.test import override_settings
 
