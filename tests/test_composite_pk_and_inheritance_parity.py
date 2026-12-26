@@ -2377,6 +2377,35 @@ def test_async_database_default_primary_key(pg_read_env, operation):
             asyncio.run(write(alias))
 
 
+def test_async_save_primary_key_only(pg_read_env):
+    stock, native, _ = pg_read_env
+
+    class Rollback(Exception):
+        pass
+
+    async def save(alias):
+        objects = CpiTextKey.objects.using(alias)
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=alias):
+                row = CpiTextKey(pk="key-only")
+                await row.asave(using=alias)
+                assert row._state.db == alias and not row._state.adding
+                existing = CpiTextKey(pk=row.pk)
+                await existing.asave(using=alias, force_update=True)
+                assert existing._state.db == alias and not existing._state.adding
+                assert await objects.filter(pk=row.pk).acount() == 1
+                with pytest.raises(CpiTextKey.NotUpdated):
+                    async with stochelo.aatomic(using=alias):
+                        await CpiTextKey(pk="missing").asave(using=alias, force_update=True)
+                assert not await objects.filter(pk="missing").aexists()
+                raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, native):
+            asyncio.run(save(alias))
+            assert not CpiTextKey.objects.using(stock).filter(pk="key-only").exists()
+
+
 @pytest.mark.parametrize("mode", ["full", "partial", "deferred"])
 def test_composite_instance_save_transaction(pg_read_env, mode):
     stock, native, _ = pg_read_env

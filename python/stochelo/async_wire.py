@@ -10971,9 +10971,34 @@ async def patched_model_asave_impl(
 
     updated = False
 
-    if pk_set and not effective_force_insert:
-        if not std_update_base_mgr:
-            return await _fb("custom_save_or_init")
+    try_update = pk_set and not effective_force_insert
+    if try_update and not std_update_base_mgr:
+        return await _fb("custom_save_or_init")
+    if try_update and update_fields_set is None and not write_meta.non_pk_fields:
+        try:
+            query = sql.Query(concrete_cls)
+            query.add_q(models.Q(pk=self.pk))
+            statement, params = query.exists().get_compiler(connection=conn).as_sql()
+            found = await _target_exec_exists(target, statement, _PgCursorParams(params))
+        except EmptyResultSet:
+            found = False
+        except Exception as exc:
+            target.mark_for_rollback(exc)
+            raise
+        if found is None:
+            return await _fb("async_wire_exec_fallback")
+        if target.last_short_circuited:
+            return
+        if found:
+            self._state.db = db_alias
+            self._state.adding = False
+            _record_target_wire_execution(target)
+            return
+        if force_update:
+            error = self.NotUpdated("Forced update did not affect any rows.")
+            target.mark_for_rollback(error)
+            raise error
+    elif try_update:
         if update_fields_set is not None:
             plan_cache = write_meta.update_fields_plan_cache
             cached_plan = plan_cache.get(update_fields_set)
@@ -10986,7 +11011,12 @@ async def patched_model_asave_impl(
                     if s.name in update_fields_set or s.attname in update_fields_set
                 ]
                 if not target_specs:
-                    return await _fb("unsupported_write_option")
+                    if not update_fields_set or not schema.generated_fields:
+                        return await _fb("unsupported_write_option")
+                    self._state.db = db_alias
+                    self._state.adding = False
+                    record_native_execution(empty_short_circuit=True)
+                    return
                 upd_specs = tuple(target_specs) + schema.pk_specs
                 upd_attnames = tuple(s.attname for s in upd_specs)
                 upd_tags = [s.fast_type_tag for s in upd_specs]
@@ -11015,8 +11045,6 @@ async def patched_model_asave_impl(
                     if spec.name in update_fields_set or spec.attname in update_fields_set:
                         setattr(self, spec.attname, compute_auto_now_value(spec))
         else:
-            if not write_meta.non_pk_fields:
-                return await _fb("unsupported_write_option")
             if schema.auto_now_fields:
                 for spec in schema.auto_now_fields:
                     setattr(self, spec.attname, compute_auto_now_value(spec))
