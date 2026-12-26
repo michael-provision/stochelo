@@ -3012,7 +3012,7 @@ def _make_trunc_datetime_converter(tzinfo: Any) -> Any:
     return _conv
 
 
-def _coerce_raw_sql_number(value: Any, kind: str, conn: Any) -> Any:
+def _coerce_cursor_value(value: Any, kind: Any, conn: Any) -> Any:
     return coerce_output_value(value, kind, conn.vendor == "sqlite", conn)
 
 
@@ -3071,7 +3071,7 @@ def _resolve_wire_items_coercions_hybrid(
                     coercions.append(_PG_CURSOR_COLUMN)
                 else:
                     coercions.append(COERCE_NONE)
-                converters.append((idx, scalar_meta.coerce_kind, [_coerce_raw_sql_number]))
+                converters.append((idx, scalar_meta.coerce_kind, [_coerce_cursor_value]))
             else:
                 if (
                     isinstance(scalar_meta.coerce_kind, tuple)
@@ -3326,6 +3326,15 @@ def _get_items_wire_coercions_hybrid(
     allow_cursor: bool = False,
 ) -> tuple[bool, bytes, tuple[tuple[int, Any, list[Any]], ...]]:
     entry = _get_items_column_plan(schema, exec_items, joins_by_key, conn, tz_key)
+    if not entry[0] and allow_cursor and conn.vendor == "postgresql" and any(
+        kind == "expr" and payload[1].is_raw_sql for kind, payload in exec_items
+    ):
+        from stochelo.patch import _resolve_items_converters
+
+        mask, converters, coercions = _resolve_items_converters(schema, exec_items, joins_by_key, conn)
+        converters.extend((idx, kind, [_coerce_cursor_value]) for idx, kind in coercions)
+        converters.extend((idx, "bool", [_coerce_cursor_value]) for idx, flag in enumerate(mask) if flag)
+        return True, bytes([_PG_CURSOR_COLUMN]) * len(exec_items), tuple(converters)
     if not allow_cursor and _PG_CURSOR_COLUMN in entry[1]:
         if not _can_describe_pg_columns(conn) or any(
             kind == "expr" and payload[1].raw_sql_needs_cursor for kind, payload in exec_items
