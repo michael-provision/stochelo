@@ -570,6 +570,27 @@ def test_deferred_subquery_dict_in_and_sticky_parity(db_env):
     )
 
 
+@pytest.mark.parametrize("operand", ["column", "expression"])
+def test_empty_count_skips_output_conversion(db_env, operand):
+    _mode, alias, stock_alias, _data = db_env
+
+    def counts(using):
+        rows = W13Entry.objects.using(using)
+        source = "qty" if operand == "column" else F("qty") + 1
+        result = []
+        for qs in (rows.none(), rows.filter(pk__in=[]), rows.filter(pk=-1)):
+            values = qs.aggregate(
+                floating=Count(source, output_field=models.FloatField()),
+                decimal=Count(source, output_field=models.DecimalField()),
+            )
+            result.append(tuple((type(value), value) for value in values.values()))
+        return result
+
+    result = _assert_parity(lambda: counts(alias), stock_fn=lambda: counts(stock_alias))
+    assert result[:2] == [((int, 0), (int, 0))] * 2
+    assert result[2] == ((float, 0.0), (Decimal, Decimal(0)))
+
+
 def test_fast_agg_parity(db_env):
     _mode, alias, stock_alias, data = db_env
     u1, u3 = data["accounts"][0], data["accounts"][2]

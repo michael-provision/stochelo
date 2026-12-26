@@ -6122,11 +6122,11 @@ def build_native_agg(
                 alias, "count", src_meta.native_expr, is_distinct, None, native_agg_filter
             )
         if explicit_kind is None or explicit_kind == "int":
-            cnt_coerce, cnt_empty, cnt_vk = "count", 0, "int"
+            cnt_coerce, cnt_vk = "count", "int"
         elif explicit_kind == "float":
-            cnt_coerce, cnt_empty, cnt_vk = "avg_float", 0.0, "float"
+            cnt_coerce, cnt_vk = "avg_float", "float"
         elif explicit_kind == "decimal":
-            cnt_coerce, cnt_empty, cnt_vk = "decimal", Decimal(0), "decimal"
+            cnt_coerce, cnt_vk = "decimal", "decimal"
         else:
             return None, "has_annotations_or_expressions"
         return (
@@ -6134,7 +6134,7 @@ def build_native_agg(
                 alias=alias,
                 native_agg=native_agg,
                 coerce_kind=cnt_coerce,
-                empty_default=cnt_empty,
+                empty_default=agg_obj.empty_result_set_value,
                 nullable=False,
                 value_kind=cnt_vk,
                 output_type=type(explicit_out) if explicit_out is not None else models.IntegerField,

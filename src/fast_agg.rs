@@ -584,28 +584,12 @@ pub mod py_fast_agg {
                 return Ok(None);
             };
 
-            let (coerce_kind, value_kind, empty_default): (&'static str, u8, Bound<'py, PyAny>) =
-                match explicit_kind {
-                    None | Some(VAL_KIND_INT) => (
-                        "count",
-                        VAL_KIND_INT,
-                        0i64.into_pyobject(py)?.into_any(),
-                    ),
-                    Some(VAL_KIND_FLOAT) => {
-                        if for_coalesce {
-                            return Ok(None);
-                        }
-                        ("avg_float", VAL_KIND_FLOAT, 0.0f64.into_pyobject(py)?.into_any())
-                    }
-                    Some(VAL_KIND_DECIMAL) => {
-                        if for_coalesce {
-                            return Ok(None);
-                        }
-                        let d0 = agg_types.decimal_cls.bind(py).call1((0i64,))?;
-                        ("decimal", VAL_KIND_DECIMAL, d0)
-                    }
-                    _ => return Ok(None),
-                };
+            let (coerce_kind, value_kind) = match explicit_kind {
+                None | Some(VAL_KIND_INT) => ("count", VAL_KIND_INT),
+                Some(VAL_KIND_FLOAT) if !for_coalesce => ("avg_float", VAL_KIND_FLOAT),
+                Some(VAL_KIND_DECIMAL) if !for_coalesce => ("decimal", VAL_KIND_DECIMAL),
+                _ => return Ok(None),
+            };
             let raw_empty = 0i64.into_pyobject(py)?.into_any();
             return Ok(Some(CompiledAggItem {
                 spec: AggSpec {
@@ -619,7 +603,7 @@ pub mod py_fast_agg {
                 field_type: Some(
                     output_field.as_ref().map_or(agg_types.integer_field, |of| of.get_type_ptr() as usize),
                 ),
-                empty_default,
+                empty_default: raw_empty.clone(),
                 raw_empty_for_coalesce: raw_empty,
             }));
         }
