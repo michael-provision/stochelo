@@ -296,7 +296,7 @@ def _get_branch_plan(qs: QuerySet) -> NativeQueryPlan | NativeCombinatorPlan | N
         if ann_items:
             from stochelo.bridge import _select_items_to_rust
 
-            model_items = tuple(("col", ref) for ref in schema.select_refs) + ann_items
+            model_items = tuple(("col", ref) for ref in qs._native_select_refs) + ann_items
             next_plan = next_plan.with_select_items(_select_items_to_rust(model_items))
     return next_plan
 
@@ -347,7 +347,7 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
             or qs._known_related_objects
             or qs._prefetch_related_lookups
             or qs._native_filtered_relations
-            or qs._native_annotations
+            or plan.has_group_by()
             or plan.is_distinct()
         ):
             return False
@@ -613,7 +613,7 @@ def _init_combinator_queryset(
         _, p_ann_items = _selected_model_ann_items(primary)
         if p_ann_items:
             qs._native_select_items = (
-                tuple(("col", ref) for ref in primary._native_schema.select_refs) + p_ann_items
+                tuple(("col", ref) for ref in primary._native_select_refs) + p_ann_items
             )
             qs._native_annotations = dict(getattr(primary, "_native_annotations", {}))
         else:
@@ -968,7 +968,7 @@ def _resolve_combinator_order_index(
     if qs._fields is None:
         ann_aliases, _ = _selected_model_ann_items(qs)
         if raw_name in ann_aliases:
-            return len(schema.columns) + ann_aliases.index(raw_name)
+            return len(qs._native_select_refs) + ann_aliases.index(raw_name)
         spec = _combined_order_field(schema, raw_name)
         if spec is None:
             return None
