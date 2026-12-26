@@ -2404,6 +2404,109 @@ def test_prefetch_alias_order(request, env):
                 list(rows(unified, True).only("score").fetch_mode(models.FETCH_RAISE))
 
 
+def test_locked_window_rejects_autocommit(pg_env):
+    stock, unified, _ = pg_env
+
+    def locked(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .annotate(pos=Window(RowNumber(), order_by="pk"))
+            .filter(pos__lte=3)
+            .select_for_update()
+        )
+
+    with pytest.raises(transaction.TransactionManagementError) as expected:
+        locked(stock).get(pages=200)
+
+    async def verify():
+        with pytest.raises(transaction.TransactionManagementError) as got:
+            await locked(unified).aget(pages=200)
+        assert got.value.args == expected.value.args
+        with pytest.raises(transaction.TransactionManagementError) as streamed:
+            _ = [row async for row in locked(unified).aiterator(chunk_size=1)]
+        assert streamed.value.args == expected.value.args
+        assert await AwpBook.objects.using(unified).filter(pages=200).aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+def test_sliced_group_iterator_on_parent_session(pg_env):
+    from asgiref.sync import async_to_sync
+
+    stock, unified, _ = pg_env
+
+    def groups(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .values("pages")
+            .annotate(n=Count("pk"))
+            .filter(n__gte=1)
+            .order_by("pages")
+            .values_list("n", "pages", "n")[1:]
+        )
+
+    before = list(groups(stock))
+    with transaction.atomic(using=stock):
+        AwpBook.objects.using(stock).filter(pages=400).update(pages=401)
+        expected = list(groups(stock))
+        transaction.set_rollback(True, using=stock)
+    assert before != expected
+
+    async def read():
+        return [row async for row in groups(unified).aiterator(chunk_size=2)]
+
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=unified):
+        AwpBook.objects.using(unified).filter(pages=400).update(pages=401)
+        assert async_to_sync(read)() == expected
+        transaction.set_rollback(True, using=unified)
+    assert list(groups(stock)) == before
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_compiled_reads_on_sync_session(pg_env, locked):
+    stock, unified, _ = pg_env
+
+    def rows(alias):
+        books = AwpBook.objects.using(alias)
+        if locked:
+            return (
+                books.annotate(pos=Window(RowNumber(), order_by="pk"))
+                .filter(pos__lte=3)
+                .select_for_update()
+            )
+        return (
+            books.values("publisher_id")
+            .annotate(total=Sum("pages"))
+            .order_by("publisher_id")
+            .values("total", publisher_key=F("publisher_id"))
+        )
+
+    def snapshot():
+        qs = rows(stock)
+        return qs.count(), qs.aggregate(total=Sum("pages")) if locked else list(qs)
+
+    with transaction.atomic(using=stock):
+        before = snapshot()
+        AwpBook.objects.using(stock).filter(pages=200).update(pages=201)
+        pending = snapshot()
+        transaction.set_rollback(True, using=stock)
+    assert before != pending
+
+    async def verify():
+        qs = rows(unified)
+        assert await qs.acount() == pending[0]
+        result = await qs.aaggregate(total=Sum("pages")) if locked else await stochelo.alist(qs)
+        assert result == pending[1]
+
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=unified):
+        AwpBook.objects.using(unified).filter(pages=200).update(pages=201)
+        asyncio.run(verify())
+        transaction.set_rollback(True, using=unified)
+    with transaction.atomic(using=stock):
+        assert snapshot() == before
+
+
 def test_grouped_projection_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
