@@ -296,6 +296,7 @@ from stochelo._native import (
     hydrate_named_values_list,
     hydrate_values,
     hydrate_values_list,
+    pg_needs_client_side_binding,
 )
 from stochelo.schema import (
     HAS_FETCH_MODES,
@@ -934,7 +935,7 @@ def _prep_raw_sql_param(bridge: Any, val: Any, *, check_sign: bool = False) -> t
         or (isinstance(val, Decimal) and val.is_finite())
     ):
         if check_sign and is_negative_number(val):
-            return True, bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, val, "signed_raw_sql")
+            return True, bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, val, "client_raw_sql")
         field = bridge._SYNTH_DECIMAL_FIELD if isinstance(val, Decimal) else _SYNTH_RAW_FIELD
         return True, bridge.DeferredDbPrep(field, val, "lit")
     if type(val) is bytearray:
@@ -1275,9 +1276,14 @@ def build_ext_scalar_expr(
             return None, "has_annotations_or_expressions"
         param_exprs: list[NativeExpr] = []
         check_sign = "::" in raw_sql or "-" in raw_sql
+        bind_untyped = any(p is None or type(p) is str for p in raw_params) and pg_needs_client_side_binding(
+            raw_sql, True
+        )
         for p in raw_params:
             if type(p) is list:
                 prepped = bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, p, "raw_sql_array")
+            elif bind_untyped and (p is None or type(p) is str):
+                prepped = bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, p, "client_raw_sql")
             else:
                 ok_p, prepped = _prep_raw_sql_param(bridge, p, check_sign=check_sign)
                 if not ok_p:

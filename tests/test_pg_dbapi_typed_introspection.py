@@ -512,6 +512,25 @@ def test_pg_rollback_releases_transaction_after_unbound_parameter(
     assert read(unified) == expected
 
 
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("cast", ["%s::integer", "CAST(%s AS integer)"])
+def test_pg_cast_error_order(pg_pair, server_binding, cast):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["server_side_binding"] = server_binding
+            with conn.cursor() as cur:
+                with pytest.raises(DatabaseError) as exc:
+                    cur.execute(f"SELECT 'text'::text = {cast}", ["invalid"])
+                cur.execute("SELECT 1")
+                return exc.value.__cause__.sqlstate, cur.fetchone()
+
+    expected = read(stock)
+    assert expected == ("42883" if server_binding else "22P02", (1,))
+    assert read(unified) == expected
+
+
 @pytest.mark.parametrize("bound", [False, True])
 def test_pg_text_results_execute_the_prepared_statement_once(pg_pair, bound):
     stock, unified, _ = pg_pair
