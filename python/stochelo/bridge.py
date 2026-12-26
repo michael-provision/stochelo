@@ -11946,6 +11946,7 @@ def prepare_create_payload(
     all_values: list[Any] = []
     omitted_entries: list[tuple[int, FieldSpec]] = []
     omitted_non_gen_count = 0
+    pending_timestamps: list[tuple[int, int, FieldSpec]] = []
 
     for col_idx, spec in enumerate(schema.concrete_fields):
         if spec.is_generated:
@@ -11953,10 +11954,8 @@ def prepare_create_payload(
             all_values.append(None)
             continue
         if spec.auto_now or spec.auto_now_add:
-            auto_val = compute_auto_now_value(spec)
-            ok, db_val, py_val = _prep_write_scalar(spec, auto_val)
-            if not ok:
-                return False, None, None, None, False, (), "custom_field_presave_or_default"
+            pending_timestamps.append((col_idx, len(db_params), spec))
+            py_val = db_val = None
         elif spec.attname in explicit_db_default_attnames:
             omitted_entries.append((col_idx, spec))
             omitted_non_gen_count += 1
@@ -11994,6 +11993,13 @@ def prepare_create_payload(
         all_values.append(py_val)
         if include_pk or spec.attname != pk_attname:
             db_params.append(db_val)
+
+    for col_idx, param_idx, spec in pending_timestamps:
+        ok, db_val, py_val = _prep_write_scalar(spec, compute_auto_now_value(spec))
+        if not ok:
+            return False, None, None, None, False, (), "custom_field_presave_or_default"
+        all_values[col_idx] = py_val
+        db_params[param_idx] = db_val
 
     if len(db_params) != len(insert_fields) - omitted_non_gen_count:
         return False, None, None, None, False, (), "unsupported_filter_or_value"

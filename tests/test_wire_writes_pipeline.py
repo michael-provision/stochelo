@@ -250,6 +250,22 @@ class W11Defaults(models.Model):
         db_table = "stochelo_w11_defaults"
 
 
+class W11TimedEntry(models.Model):
+    code = models.CharField(max_length=32, unique=True)
+    created = models.DateTimeField(auto_now_add=True)
+    modified = models.DateTimeField(auto_now=True)
+    opened = models.DateTimeField(default=lambda: timezone.now())
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w11_timed_entry"
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(modified__gte=F("opened")), name="w11_modified_after_open"
+            )
+        ]
+
+
 class W11Temporal(models.Model):
     code = models.CharField(max_length=32, unique=True)
     day = models.DateField(db_default=Now(), null=True)
@@ -308,6 +324,7 @@ _ALL_MODELS = [
     W11UuidRecord,
     W11NowRecord,
     W11Defaults,
+    W11TimedEntry,
     W11Temporal,
     W11SimpleAccount,
     W11NumberedItem,
@@ -657,6 +674,30 @@ def test_create_evaluates_callable_defaults_once(unified_alias, operation, use_a
     assert _CALLABLE_COUNTER[0] == before + 2
     assert (item.serial, item.reference) == (before + 1, before + 2)
     assert rows.values_list("serial", "reference").get(pk=item.pk) == (before + 1, before + 2)
+
+
+@pytest.mark.parametrize("method", ["create", "get_or_create", "update_or_create"])
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("code", ["new", 42])
+def test_create_reads_auto_timestamps_after_defaults(unified_alias, monkeypatch, method, use_async, code):
+    alias, vendor = unified_alias
+    rows = W11TimedEntry.objects.using(alias)
+    start = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    clock = iter(start + datetime.timedelta(seconds=i) for i in range(10))
+    monkeypatch.setattr(timezone, "now", lambda: next(clock))
+
+    async def insert():
+        scope = stochelo.aatomic(using=alias) if vendor == "postgresql" else nullcontext()
+        async with scope:
+            return await getattr(rows, "a" + method)(code=code)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        result = asyncio.run(insert()) if use_async else getattr(rows, method)(code=code)
+    entry = result if method == "create" else result[0]
+    assert entry.opened < entry.created < entry.modified
+    assert rows.values_list("opened", "created", "modified").get(pk=entry.pk) == (
+        entry.opened, entry.created, entry.modified
+    )
 
 
 def test_save_missing_key_returns_defaults_before_post_save(unified_alias):
