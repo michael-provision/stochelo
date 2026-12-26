@@ -1457,6 +1457,58 @@ def test_order_by_projected_out_aggregate(request, env):
             asyncio.run(verify())
 
 
+def test_hidden_subquery_ordering_in_async_transaction(pg_env):
+    stock, unified, data = pg_env
+    book_id = data["books"][2].pk
+
+    def queries(alias):
+        reviews = AwpReview.objects.using(alias).filter(book_id=OuterRef("pk"))
+        books = AwpBook.objects.using(alias)
+        return (
+            books.annotate(key=Exists(reviews)).values("key")
+            .annotate(n=Count("reviews")).order_by("-key", "n")
+            .values_list("n", flat=True),
+            books.annotate(key=Subquery(reviews.order_by("-score").values("score")[:1]))
+            .values("key").annotate(n=Count("reviews")).order_by("-key", "n")
+            .values("n"),
+        )
+
+    def results():
+        return [
+            (qs.count(), qs.exists(), qs.aggregate(total=Sum("n")), list(qs))
+            for qs in queries(stock)
+        ]
+
+    expected = results()
+    with transaction.atomic(using=stock):
+        AwpReview.objects.using(stock).create(book_id=book_id, score=3.0)
+        pending = results()
+        transaction.set_rollback(True, using=stock)
+    assert expected[0][-1] != pending[0][-1]
+
+    async def compare(reference):
+        for qs, (count, exists, totals, rows) in zip(queries(unified), reference, strict=True):
+            assert await qs.acount() == count
+            assert await qs.aexists() == exists
+            assert await qs.aaggregate(total=Sum("n")) == totals
+            assert await qs.afirst() == rows[0]
+            assert [row async for row in qs.aiterator(chunk_size=2)] == rows
+            assert await stochelo.alist(qs) == rows
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            await compare(expected)
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    await AwpReview.objects.using(unified).acreate(book_id=book_id, score=3.0)
+                    await compare(pending)
+                    raise RuntimeError("undo")
+            await compare(expected)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_async_terminal_aggregate_conversion_errors(pg_env):
     stock, unified, _ = pg_env
     books = AwpBook.objects.using(stock)
