@@ -1050,7 +1050,8 @@ def _resolve_default_ordering(
         if leaf_spec is None:
             return _fail()
         if (
-            leaf_spec.parent_join_key is None
+            fk is not None
+            and leaf_spec.parent_join_key is None
             and not hop_edges[-1].is_mti_parent
             and leaf_spec.column == hop_edges[-1].right_col
         ):

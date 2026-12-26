@@ -2381,13 +2381,13 @@ def test_grouped_subquery_hidden_ordering(request, env):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
-@pytest.mark.parametrize("chained", [False, True])
-def test_reverse_default_ordering(request, env, chained, monkeypatch):
+@pytest.mark.parametrize("path", ["reviews__score", "reviews__book_id", "publisher"])
+def test_reverse_default_ordering(request, env, path, monkeypatch):
     stock, unified, _ = request.getfixturevalue(env)
+    chained = path == "publisher"
     if chained:
         monkeypatch.setattr(AwpPublisher._meta, "ordering", ["books__title", "pk"])
-    ordering = ["publisher", "id"] if chained else ["reviews__score", "id"]
-    monkeypatch.setattr(AwpBook._meta, "ordering", ordering)
+    monkeypatch.setattr(AwpBook._meta, "ordering", [path, "id"])
 
     def queries(alias):
         books = AwpBook.objects.using(alias)
