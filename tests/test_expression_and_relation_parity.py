@@ -1273,6 +1273,60 @@ def test_sqlite_raw_numeric_conversion_calls_function_once(sqlite_env, value):
         conn.close()
 
 
+@pytest.mark.parametrize("backend", ["stock", "unified"])
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("shape", ["models", "values", "flat"])
+def test_postgres_raw_sql_reads_pending_changes(pg_env, backend, wrapped, shape):
+    from asgiref.sync import async_to_sync
+    from contextlib import ExitStack
+
+    stock, unified, seed = pg_env
+    alias = stock if backend == "stock" else unified
+    item = seed["items"][0]
+    seen = []
+
+    def observe(execute, sql, params, many, context):
+        if "jsonb_build_object" in sql:
+            seen.append(params)
+        return execute(sql, params, many, context)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            query = ErpItem.objects.using(alias).filter(pk=item.pk)
+            assert await query.aupdate(name="pending") == 1
+            rows = query.annotate(
+                data=RawSQL(
+                    "jsonb_build_object('name', name, 'label', %s::text)",
+                    ["O'Reilly %"],
+                    output_field=models.JSONField(),
+                ),
+                payload=RawSQL("convert_to(name, 'UTF8')", [], output_field=models.BinaryField()),
+                number=RawSQL("2.75::numeric", [], output_field=IntegerField()),
+                label=RawSQL("name", []),
+            )
+            expected = {"name": "pending", "label": "O'Reilly %"}
+            if shape == "flat":
+                assert await stochelo.alist(rows.values_list("data", flat=True)) == [expected]
+            elif shape == "values":
+                assert await stochelo.alist(rows.values_list("data", "payload", "number", "label")) == [
+                    (expected, b"pending", 2, "pending")
+                ]
+            else:
+                [row] = await stochelo.alist(rows)
+                assert (row.data, row.payload, row.number, row.label) == (expected, b"pending", 2, "pending")
+            raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver(), ExitStack() as stack:
+        if wrapped:
+            stack.enter_context(connections[alias].execute_wrapper(observe))
+        with pytest.raises(RuntimeError, match="roll back"):
+            async_to_sync(read)()
+    if wrapped:
+        [params] = seen
+        assert "O'Reilly %" in params
+    assert ErpItem.objects.using(stock).get(pk=item.pk).name == item.name
+
+
 def test_postgres_raw_sql_preserves_naive_timestamp(pg_env):
     from django.test import override_settings
 
