@@ -604,7 +604,8 @@ fn render_subquery_body(
     if wrapped {
         push_visible_columns(out, subq.select_items.len(), false);
     }
-    if exists_mode {
+    let constant_only = exists_mode && !(subq.distinct && subq.slice.is_sliced());
+    if constant_only {
         out.push_str("SELECT 1 AS \"a\"");
     } else {
         out.push_str(if subq.distinct { "SELECT DISTINCT " } else { "SELECT " });
@@ -655,6 +656,12 @@ fn render_subquery_body(
                 let _ = write!(out, " AS \"col{}\"", index + 1);
             }
         }
+        if exists_mode {
+            if !items.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str("1 AS \"a\"");
+        }
     }
 
     push_from_and_joins_aliased(
@@ -693,7 +700,7 @@ fn render_subquery_body(
         &resolved_joins,
         Some(outer_ctx),
         subq_counter,
-        if exists_mode { None } else { Some(&items) },
+        if constant_only { None } else { Some(&items) },
         &subq.group_by,
         if exists_mode { &[] } else { &subq.order_by },
     );
@@ -6409,11 +6416,18 @@ mod tests {
             },
             force_empty: false,
         };
+        let distinct = SubqueryPlan {
+            distinct: true,
+            ..subq.clone()
+        };
         let result = compile_select(
             &schema,
             &[],
             Dialect::Postgres,
-            &[SelectItem::Col(ColRef::base("id"))],
+            &[SelectItem::Expr {
+                alias: "second".into(),
+                expr: ScalarExpr::Exists(Box::new(distinct)),
+            }],
             &FilterNode::Exists(Box::new(subq)),
             &[],
             &FilterNode::AlwaysTrue,
@@ -6423,10 +6437,11 @@ mod tests {
             SliceSpec::default(),
             false,
         );
+        assert!(result.sql.contains(r#"EXISTS(SELECT DISTINCT "u0"."author_id", 1 AS "a" FROM "items" AS "u0" GROUP BY "u0"."author_id" LIMIT 1 OFFSET 1)"#));
         assert!(
             result
                 .sql
-                .ends_with(r#"GROUP BY "u0"."author_id" LIMIT 1 OFFSET 1)"#)
+                .ends_with(r#"GROUP BY "u1"."author_id" LIMIT 1 OFFSET 1)"#)
         );
         assert!(result.params.is_empty());
     }
