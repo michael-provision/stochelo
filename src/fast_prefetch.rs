@@ -1780,6 +1780,22 @@ pub mod py_fast_prefetch {
                 }
             };
 
+            if target_ptr != py_none_ptr
+                && let Some(ref rc_key) = rev_cache_key
+            {
+                unsafe {
+                    set_fields_cache_entry(
+                        py,
+                        target_ptr,
+                        key_state.as_ptr(),
+                        key_fc.as_ptr(),
+                        rc_key.as_ptr(),
+                        parent_ptr,
+                        true,
+                    )?;
+                }
+            }
+
             if let Some(ref ta) = to_attr_key {
                 unsafe {
                     set_to_attr_val(py, parent_ptr, ta.as_ptr(), target_ptr, can_direct_to_attr)?;
@@ -1795,19 +1811,6 @@ pub mod py_fast_prefetch {
                         target_ptr,
                         true,
                     )?;
-                    if target_ptr != py_none_ptr
-                        && let Some(ref rc_key) = rev_cache_key
-                    {
-                        set_fields_cache_entry(
-                            py,
-                            target_ptr,
-                            key_state.as_ptr(),
-                            key_fc.as_ptr(),
-                            rc_key.as_ptr(),
-                            parent_ptr,
-                            true,
-                        )?;
-                    }
                 }
             }
         }

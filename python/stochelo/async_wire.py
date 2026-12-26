@@ -5766,7 +5766,7 @@ def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[M
             fk.target_attname,
             fk.fk_name,
             to_attr,
-            reverse_cache_name=fk.reverse_cache_name if to_attr is None else None,
+            reverse_cache_name=fk.reverse_cache_name,
         )
         return hydrated_objs
 
@@ -5780,7 +5780,7 @@ def _attach_async_prefetch_task(task: dict[str, Any], raw_result: Any) -> list[M
             rev.target_fk_attname,
             rev.cache_name,
             to_attr,
-            child_back_link_name=rev.target_fk_name if to_attr is None else None,
+            child_back_link_name=rev.target_fk_name,
         )
         return hydrated_objs
 

@@ -1268,7 +1268,7 @@ def _prefetch_forward_fk(
         fk.target_attname,
         fk.fk_name,
         to_attr,
-        reverse_cache_name=fk.reverse_cache_name if to_attr is None else None,
+        reverse_cache_name=fk.reverse_cache_name,
     )
 
     return True, hydrated_objs, extra_lookups
@@ -1456,7 +1456,7 @@ def _prefetch_reverse_o2o(
         rev.target_fk_attname,
         rev.cache_name,
         to_attr,
-        child_back_link_name=rev.target_fk_name if to_attr is None else None,
+        child_back_link_name=rev.target_fk_name,
     )
 
     return True, hydrated_objs, extra_lookups
@@ -3437,7 +3437,7 @@ def _try_run_pipelined_top_level_prefetch(
                 fk.target_attname,
                 fk.fk_name,
                 to_attr,
-                reverse_cache_name=fk.reverse_cache_name if to_attr is None else None,
+                reverse_cache_name=fk.reverse_cache_name,
             )
             next_objs = hydrated_objs
             record_native_execution(
@@ -3480,7 +3480,7 @@ def _try_run_pipelined_top_level_prefetch(
                 rev.target_fk_attname,
                 rev.cache_name,
                 to_attr,
-                child_back_link_name=rev.target_fk_name if to_attr is None else None,
+                child_back_link_name=rev.target_fk_name,
             )
             next_objs = hydrated_objs
             record_native_execution(
@@ -3854,7 +3854,7 @@ def _prefetch_heterogeneous_merged_forward_fk(
             fk.target_attname,
             fk.fk_name,
             to_attr,
-            reverse_cache_name=fk.reverse_cache_name if to_attr is None else None,
+            reverse_cache_name=fk.reverse_cache_name,
         )
 
     return True, hydrated_objs, extra_lookups
