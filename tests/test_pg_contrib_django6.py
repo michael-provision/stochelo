@@ -1308,6 +1308,40 @@ def test_pg_range_fields(pg_env, mode):
         assert wire_snap.direct_wire_fallbacks == 0, wire_snap.fallback_reasons
 
 
+@pytest.mark.parametrize("use_tz", [False, True])
+def test_async_datetime_range_bounds_follow_database_timezone(pg_env, monkeypatch, use_tz):
+    alias = pg_env["uni"]
+    stock = W16RangeRow.objects.using(pg_env["stock"])
+    zone = "America/Toronto"
+    if use_tz:
+        monkeypatch.setitem(connections.databases[alias], "TIME_ZONE", zone)
+    start = datetime.datetime(2026, 1, 15, 17, tzinfo=datetime.timezone.utc)
+    end = datetime.datetime(2026, 7, 15, 16, tzinfo=datetime.timezone.utc)
+    rows = stock.bulk_create([
+        W16RangeRow(label=str(index), dt_range=span)
+        for index, span in enumerate((Range(start, end, "(]"), (None, end), (start, None), Range(empty=True), None))
+    ])
+    winter = "2026-01-15T12:00:00" + ("-05:00" if use_tz else "")
+    summer = "2026-07-15T12:00:00" + ("-04:00" if use_tz else "")
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            selected = W16RangeRow.objects.using(alias).filter(pk__in=[row.pk for row in rows]).order_by("pk")
+            first = await selected.aget(pk=rows[0].pk)
+            assert first.dt_range.lower.isoformat() == winter
+            assert first.dt_range.upper.isoformat() == summer
+            assert first.dt_range.bounds == "(]"
+            spans = [span async for span in selected.values_list("dt_range", flat=True)]
+            assert spans[0] == first.dt_range
+            assert spans[1].lower is None and spans[1].upper.isoformat() == summer
+            assert spans[2].lower.isoformat() == winter and spans[2].upper is None
+            assert spans[3].isempty and spans[4] is None
+
+    with override_settings(USE_TZ=use_tz, TIME_ZONE="UTC" if use_tz else zone):
+        with stochelo.patch_django(), stochelo.direct_driver():
+            asyncio.run(read())
+
+
 @pytest.mark.parametrize("lookup", ["startswith", "endswith", "startswith__in"])
 def test_excluded_range_bounds_check_the_range_column(pg_env, lookup):
     rows = W16RangeRow.objects.using(pg_env["stock"])
