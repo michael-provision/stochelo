@@ -4798,7 +4798,7 @@ def _preflight_async_prefetch_lookups(
 ) -> tuple[bool, str | None]:
     if sql.Query.add_q is not _ORIG_QUERY_ADD_Q:
         return False, "prefetch_monkeypatched_query"
-    if _has_conflicting_or_duplicate_lookups(lookups):
+    if not _ACTIVE_ASYNC_TX.get() and _has_conflicting_or_duplicate_lookups(lookups):
         return False, "prefetch_conflicting_lookups"
 
     declared_to_attrs: dict[tuple[type[models.Model], str], type[models.Model]] = {}
@@ -5952,7 +5952,7 @@ async def _run_async_prefetch_related(
     if sql.Query.add_q is not _ORIG_QUERY_ADD_Q:
         return False, "prefetch_monkeypatched_query"
 
-    if _has_conflicting_or_duplicate_lookups(lookups):
+    if not target.in_transaction and _has_conflicting_or_duplicate_lookups(lookups):
         return False, "prefetch_conflicting_lookups"
 
     ensure_prefetched_caches(instances)
@@ -5973,6 +5973,11 @@ async def _run_async_prefetch_related(
                 is_leaf = cursor.level == len(cursor.through_parts) - 1
                 if cur_full_to in done_queries:
                     if is_leaf and cursor.custom_qs is not None:
+                        if target.in_transaction:
+                            raise ValueError(
+                                f"'{cur_full_to}' lookup was already seen with a different queryset. "
+                                "You may need to adjust the ordering of your lookups."
+                            )
                         return False, "prefetch_conflicting_lookups"
                     cursor.instances = done_queries[cur_full_to]
                     cursor.level += 1
@@ -6028,7 +6033,7 @@ async def _run_async_prefetch_related(
             cur_custom_qs = cursor.custom_qs if is_leaf else None
 
             if cur_full_to in wave_scheduled_full_to:
-                if is_leaf and cur_custom_qs is not None:
+                if is_leaf and cur_custom_qs is not None and not target.in_transaction:
                     return False, "prefetch_conflicting_lookups"
                 deferred_for_next_wave.append(cursor)
                 continue
@@ -6218,7 +6223,8 @@ async def _run_async_prefetch_related(
         next_wave_cursors: list[_AsyncPrefetchCursor] = []
         for idx, (cursor, task, cur_full_to, edge_key) in enumerate(scheduled):
             next_objs = _attach_async_prefetch_task(task, raw_results.get(idx))
-            done_queries[cur_full_to] = next_objs
+            if not target.in_transaction or not task["no_attach"]:
+                done_queries[cur_full_to] = next_objs
             extra_lookups = task["extra_lookups"]
             exp_qs = task.get("explicit_qs")
             can_follow_extra = (
