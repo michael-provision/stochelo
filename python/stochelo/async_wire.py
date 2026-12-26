@@ -6265,7 +6265,6 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         and type(qs) is QuerySet
         and type(query) is sql.Query
         and not query.extra
-        and not query.select_for_update
     ):
         return False
     reason = getattr(query, "_stochelo_fallback_reason", None)
@@ -6282,7 +6281,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         and not qs.model._meta.parents
         and not qs.model._meta.proxy
     )
-    if query.distinct_fields and not joined:
+    if (query.distinct_fields or query.select_for_update) and not joined:
         return False
     grouped_window = (
         reason == "has_annotations_or_expressions"
@@ -6334,10 +6333,23 @@ async def _compiled_aggregate_target(qs: QuerySet) -> _AsyncExecTarget | None:
     return target if target is not None and target.in_transaction else None
 
 
+def _async_compiler_connection(query: sql.Query, target: _AsyncExecTarget) -> Any:
+    if not query.select_for_update or not target.in_transaction:
+        return target.conn
+    from copy import copy
+
+    conn = copy(target.conn)
+    conn.get_autocommit = lambda: False
+    return conn
+
+
 async def _execute_compiled_projection(
-    qs: QuerySet, target: _AsyncExecTarget, query: sql.Query
+    qs: QuerySet,
+    target: _AsyncExecTarget,
+    query: sql.Query,
+    iterator_cursor: "_AsyncLockingCursor | None" = None,
 ) -> tuple[bool, list[Any] | None]:
-    compiler = query.get_compiler(connection=target.conn)
+    compiler = query.get_compiler(connection=_async_compiler_connection(query, target))
     try:
         statement, params = compiler.as_sql()
     except EmptyResultSet:
@@ -6346,6 +6358,10 @@ async def _execute_compiled_projection(
         record_external_wire_execution()
         return True, []
 
+    if iterator_cursor is not None and query.select_for_update:
+        statement, params = await iterator_cursor.fetch_sql(
+            target, statement, _PgCursorParams(params)
+        )
     result = await _target_exec_values_list(
         target, statement, tuple(params), bytes([_PG_CURSOR_COLUMN]) * compiler.col_count, flat=False
     )
@@ -6752,10 +6768,13 @@ async def try_async_wire_select(
                 if not supported:
                     _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "prefetch_related")
                     return False, None
-            ok, rows = await _execute_compiled_projection(qs, target, qs._query.clone())
+            ok, rows = await _execute_compiled_projection(
+                qs, target, qs._query.clone(), iterator_cursor
+            )
             if ok and rows and prefetch:
                 if not await _prefetch_first_async_batch(
-                    qs, rows, target, prefetch_chunk_size, iterator_peers
+                    qs, rows, target, prefetch_chunk_size, iterator_peers,
+                    cursor_open=iterator_cursor is not None and iterator_cursor.target is not None,
                 ):
                     return False, None
             return ok, rows
@@ -7114,7 +7133,8 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         if target is not None:
             query = qs._query.exists()
             try:
-                statement, params = query.get_compiler(connection=target.conn).as_sql()
+                conn = _async_compiler_connection(query, target)
+                statement, params = query.get_compiler(connection=conn).as_sql()
             except EmptyResultSet:
                 record_native_execution(empty_short_circuit=True)
                 _ASYNC_WIRE_TELEMETRY.record_execution()
@@ -7461,7 +7481,13 @@ async def patched_aiterator_impl(
             peers = _AsyncIteratorPeers(mode)
         cursor = None
         if (
-            getattr(self, "_native_for_update", None) is not None
+            (
+                getattr(self, "_native_for_update", None) is not None
+                or (
+                    getattr(self._query, "select_for_update", False)
+                    and _is_compiled_aggregate_projection(self)
+                )
+            )
             and not connections[self.db].settings_dict.get("DISABLE_SERVER_SIDE_CURSORS")
         ):
             cursor = _AsyncLockingCursor(operator.index(chunk_size))
@@ -8219,12 +8245,7 @@ def _compile_update_statement(
         if getattr(annotation, "contains_aggregate", False):
             raise FieldError(f"Cannot update when ordering by an aggregate: {annotation}")
     query.clear_select_clause()
-    conn = target.conn
-    if query.select_for_update:
-        from copy import copy
-
-        conn = copy(conn)
-        conn.get_autocommit = lambda: False
+    conn = _async_compiler_connection(query, target)
     try:
         sql_str, params = query.get_compiler(connection=conn).as_sql()
     except EmptyResultSet:
