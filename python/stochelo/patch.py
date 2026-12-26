@@ -5280,7 +5280,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
     has_agg = bool(self._native_has_agg_annotations)
     if has_agg and expressions:
         clone = self._chain()
-        _materialize_django_query(clone, "has_annotations_or_expressions")
+        _materialize_django_query(clone, "grouped_projection")
         return _ORIG_METHODS["values"](clone, *fields, **expressions)
 
     target_qs = self
@@ -5437,7 +5437,8 @@ def _patched_values_list(
         and (has_agg or named or any(f not in self._native_schema._local_single_col_proj for f in fields))
     ):
         clone = self._chain()
-        _materialize_django_query(clone, "has_annotations_or_expressions")
+        reason = "grouped_projection" if has_agg else "has_annotations_or_expressions"
+        _materialize_django_query(clone, reason)
         return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
 
     target_qs = self
