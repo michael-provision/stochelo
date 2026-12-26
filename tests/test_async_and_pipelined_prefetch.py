@@ -328,6 +328,45 @@ def sqlite_aliases(tmp_path_factory):
         _unregister_db_alias(std_alias)
 
 
+@pytest.mark.skipif(django.VERSION < (6, 1), reason="Django 6.1+ only")
+@pytest.mark.parametrize("block", [True, False])
+def test_async_m2m_select_related_fetch_mode(pg_unified_alias, pg_standard_alias, block):
+    from django.core.exceptions import FieldFetchBlocked
+    from django.db.models.fetch_modes import FETCH_PEERS, FETCH_RAISE
+    from django.test.utils import CaptureQueriesContext
+
+    unified, _ = pg_unified_alias
+
+    async def publishers(alias):
+        authors = (
+            W15Author.objects.using(alias)
+            .fetch_mode(FETCH_RAISE if block else FETCH_PEERS)
+            .select_related("home_pub")
+            .defer("home_pub__country")
+        )
+        tags = W15Tag.objects.using(alias).order_by("pk").prefetch_related(
+            Prefetch("authors", queryset=authors.order_by("pk"), to_attr="picked")
+        )
+        return [author.home_pub async for tag in tags for author in tag.picked]
+
+    def countries(alias):
+        rows = asyncio.run(publishers(alias))
+        assert rows
+        with CaptureQueriesContext(connections[alias]) as queries:
+            if block:
+                with pytest.raises(FieldFetchBlocked):
+                    rows[0].country
+                values = []
+            else:
+                values = [publisher.country for publisher in rows]
+        assert len(queries) == (0 if block else 1)
+        return values
+
+    expected = countries(pg_standard_alias)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert countries(unified) == expected
+
+
 def test_install_uninstall_async_methods_and_route_predicate():
     qs_methods = (
         "aget",
