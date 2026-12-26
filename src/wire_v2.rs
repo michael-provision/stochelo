@@ -1962,12 +1962,10 @@ pub(crate) fn parse_max_prepared_statements(raw: Option<i64>) -> Result<usize, &
     }
 }
 
-#[cfg(any(feature = "python", test))]
 pub(crate) fn is_pg_fatal_sqlstate(code: &str) -> bool {
     matches!(code, "57P01" | "57P02" | "57P03" | "25P03") || code.starts_with("08")
 }
 
-#[cfg(feature = "python")]
 #[inline]
 pub(crate) fn is_pg_fatal_or_transport_err(e: &postgres::Error) -> bool {
     if e.is_closed() {
@@ -1994,7 +1992,6 @@ pub(crate) fn is_pg_stale_plan_or_prepare_err(e: &postgres::Error) -> bool {
     is_pg_prepare_type_mismatch(e) || is_pg_stale_plan_err(e)
 }
 
-#[cfg(feature = "python")]
 fn is_pg_stale_plan_err(e: &postgres::Error) -> bool {
     if is_pg_fatal_or_transport_err(e) {
         return false;
@@ -2687,13 +2684,11 @@ pub(crate) fn try_local_savepoint_rollback(
     false
 }
 
-#[cfg(feature = "python")]
 enum PgWireQueryErr {
     Fallback(#[allow(dead_code)] WireError),
     Pg(postgres::Error),
 }
 
-#[cfg(feature = "python")]
 impl From<WireError> for PgWireQueryErr {
     fn from(err: WireError) -> Self {
         PgWireQueryErr::Fallback(err)
@@ -3667,21 +3662,56 @@ impl AsyncPgClientEntry {
         }
     }
 
+    async fn query_wire(
+        &mut self,
+        django_sql: &str,
+        params: &[WireParam],
+        param_oids: &[u32],
+    ) -> Result<Vec<PgRow>, PgWireQueryErr> {
+        if !self.should_prepare(django_sql, param_oids) {
+            let rows = self.query_unnamed(django_sql, params).await?;
+            self.record_hit(django_sql, param_oids);
+            return Ok(rows);
+        }
+        let (stmt, expected_params) = self.get_or_prepare(django_sql, param_oids).await?;
+        if expected_params != params.len() {
+            return Err(WireError::ParamCountMismatch.into());
+        }
+        if params.is_empty() {
+            self.client.query(&stmt, &[]).await
+        } else {
+            let bound = bind_pg_params(params, stmt.params())?;
+            if bound.len() <= PG_STACK_PARAM_CAP {
+                let mut refs: [&(dyn ToSql + Sync); PG_STACK_PARAM_CAP] =
+                    [&bound[0]; PG_STACK_PARAM_CAP];
+                for (dst, src) in refs.iter_mut().zip(bound.iter()) {
+                    *dst = src;
+                }
+                self.client.query(&stmt, &refs[..bound.len()]).await
+            } else {
+                let param_refs: Vec<&(dyn ToSql + Sync)> =
+                    bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
+                self.client.query(&stmt, &param_refs).await
+            }
+        }
+        .map_err(PgWireQueryErr::Pg)
+    }
+
     async fn query_unnamed(
         &self,
         django_sql: &str,
         params: &[WireParam],
-    ) -> Result<Vec<PgRow>, WireError> {
+    ) -> Result<Vec<PgRow>, PgWireQueryErr> {
         let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
         if count != params.len() {
-            return Err(WireError::ParamCountMismatch);
+            return Err(WireError::ParamCountMismatch.into());
         }
         if params.is_empty() {
             return self
                 .client
                 .query_typed(&pg_sql, &[])
                 .await
-                .map_err(|e| WireError::QueryFailed(e.to_string()));
+                .map_err(PgWireQueryErr::Pg);
         }
         let encoded = encode_wire_params_unnamed(params)?;
         let typed_refs: Vec<(&(dyn ToSql + Sync), postgres::types::Type)> = encoded
@@ -3699,9 +3729,9 @@ impl AsyncPgClientEntry {
                 self.client
                     .query_typed(&pg_sql, &fb_refs)
                     .await
-                    .map_err(|err| WireError::QueryFailed(err.to_string()))
+                    .map_err(PgWireQueryErr::Pg)
             }
-            Err(e) => Err(WireError::QueryFailed(e.to_string())),
+            Err(e) => Err(PgWireQueryErr::Pg(e)),
         }
     }
 
@@ -3709,13 +3739,13 @@ impl AsyncPgClientEntry {
         &mut self,
         django_sql: &str,
         param_oids: &[u32],
-    ) -> Result<(AsyncPgStatement, usize), WireError> {
+    ) -> Result<(AsyncPgStatement, usize), PgWireQueryErr> {
         if let Some((stmt, cnt)) = self.stmts.get_mut(django_sql, PgSqlMode::Django, param_oids) {
             return Ok((stmt.clone(), *cnt));
         }
         let (pg_sql, count) = rewrite_django_sql(django_sql, WireDialect::Postgres);
         if count != param_oids.len() {
-            return Err(WireError::ParamCountMismatch);
+            return Err(WireError::ParamCountMismatch.into());
         }
         let prep_types = build_pg_prepare_types(param_oids);
         let stmt = if prep_types.is_empty() {
@@ -3730,7 +3760,7 @@ impl AsyncPgClientEntry {
                 Err(e) => Err(e),
             }
         }
-        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        .map_err(PgWireQueryErr::Pg)?;
         let (_, evicted) = self.stmts.insert_value(
             django_sql,
             PgSqlMode::Django,
@@ -4008,88 +4038,35 @@ impl AsyncPgDsnPool {
         django_sql: &str,
         params: &[WireParam],
     ) -> Result<Vec<PgRow>, WireError> {
+        self.query_rows_detailed(django_sql, params)
+            .await
+            .map_err(|err| match err {
+                PgWireQueryErr::Pg(err) => WireError::QueryFailed(err.to_string()),
+                PgWireQueryErr::Fallback(err) => err,
+            })
+    }
+
+    async fn query_rows_detailed(
+        &self,
+        django_sql: &str,
+        params: &[WireParam],
+    ) -> Result<Vec<PgRow>, PgWireQueryErr> {
         let _permit = self.acquire_permit().await?;
         let _in_use = AsyncPoolInUseGuard::new(&self.counters);
-
+        let mut entry = self.checkout().await?;
         let param_oids = infer_wire_param_oids_inline(params);
-        let oids_slice = param_oids.as_slice();
-        for attempt in 0..2 {
-            let mut entry = self.checkout().await?;
-            if !entry.should_prepare(django_sql, oids_slice) {
-                match entry.query_unnamed(django_sql, params).await {
-                    Ok(rows) => {
-                        entry.record_hit(django_sql, oids_slice);
-                        self.checkin(entry).await;
-                        return Ok(rows);
-                    }
-                    Err(WireError::ParamCountMismatch) => {
-                        self.checkin(entry).await;
-                        return Err(WireError::ParamCountMismatch);
-                    }
-                    Err(WireError::UnsupportedParam) => {
-                        self.checkin(entry).await;
-                        return Err(WireError::UnsupportedParam);
-                    }
-                    Err(_) if attempt == 0 => {
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            let (stmt, expected_params) = match entry.get_or_prepare(django_sql, oids_slice).await {
-                Ok(pair) => pair,
-                Err(WireError::ParamCountMismatch) => {
-                    self.checkin(entry).await;
-                    return Err(WireError::ParamCountMismatch);
-                }
-                Err(_) if attempt == 0 => {
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            if expected_params != params.len() {
-                self.checkin(entry).await;
-                return Err(WireError::ParamCountMismatch);
-            }
-            let query_res = if params.is_empty() {
-                entry.client.query(&stmt, &[]).await
-            } else {
-                let bound = match bind_pg_params(params, stmt.params()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        self.checkin(entry).await;
-                        return Err(e);
-                    }
-                };
-                if bound.len() <= PG_STACK_PARAM_CAP {
-                    let mut refs: [&(dyn ToSql + Sync); PG_STACK_PARAM_CAP] =
-                        [&bound[0]; PG_STACK_PARAM_CAP];
-                    for (dst, src) in refs.iter_mut().zip(bound.iter()) {
-                        *dst = src;
-                    }
-                    entry.client.query(&stmt, &refs[..bound.len()]).await
-                } else {
-                    let param_refs: Vec<&(dyn ToSql + Sync)> =
-                        bound.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-                    entry.client.query(&stmt, &param_refs).await
-                }
-            };
-            match query_res {
-                Ok(rows) => {
-                    self.checkin(entry).await;
-                    return Ok(rows);
-                }
-                Err(_) if attempt == 0 => {
-                    continue;
-                }
-                Err(e) => {
-                    return Err(WireError::QueryFailed(e.to_string()));
-                }
-            }
+        let oids = param_oids.as_slice();
+        let mut result = entry.query_wire(django_sql, params, oids).await;
+        if matches!(&result, Err(PgWireQueryErr::Pg(e)) if is_pg_stale_plan_err(e))
+            && entry.stmts.contains(django_sql, PgSqlMode::Django, oids)
+        {
+            entry.stmts.clear();
+            result = entry.query_wire(django_sql, params, oids).await;
         }
-        Err(WireError::QueryFailed(
-            "async postgres retry exhausted".to_string(),
-        ))
+        if !matches!(&result, Err(PgWireQueryErr::Pg(e)) if is_pg_fatal_or_transport_err(e)) {
+            self.checkin(entry).await;
+        }
+        result
     }
 }
 
@@ -4611,7 +4588,7 @@ mod py_wire_v2 {
         pg_interval_to_dsu, pg_micros_to_ymdhmsu, pg_range_subtype, pg_transaction_command,
         pg_type_from_hint_oid, pg_type_has_native_binary_decoder, pipeline_all, pipeline_ordered,
         push_pg_array_text_str, quote_pg_savepoint_ident, rewrite_django_sql,
-        run_async_pg_query_with_threshold, scalar_oid_to_array_oid, stmt_keyword_may_change_ddl,
+        scalar_oid_to_array_oid, stmt_keyword_may_change_ddl,
         try_elide_pending_savepoint_commit, try_local_savepoint_rollback, widen_pg_int_oid,
         ymdhmsu_to_pg_micros, Limit, OpenCursorEntry, ParamOids,
         PendingControlOp, PgColDesc, PgCoreConnectErr, PgDbapiBoundParam, PgRawBytes,
@@ -16819,6 +16796,28 @@ mod py_wire_v2 {
         .map_err(|e| pg_exec_err_to_py(py, e))
     }
 
+    fn pooled_pg_rows(
+        py: Python<'_>,
+        dsn: &str,
+        prepare_threshold: Option<usize>,
+        sql: &str,
+        params: &[WireParam],
+    ) -> PyResult<Option<Vec<PgRow>>> {
+        let result = py.detach(|| {
+            let pool = super::get_async_pg_pool_with_threshold(dsn, prepare_threshold)?;
+            let rt = super::get_async_pg_runtime()?;
+            rt.block_on(pool.query_rows_detailed(sql, params))
+        });
+        match result {
+            Ok(rows) => Ok(Some(rows)),
+            Err(PgWireQueryErr::Fallback(WireError::AcquireTimeout(msg))) => {
+                Err(PyTimeoutError::new_err(msg))
+            }
+            Err(PgWireQueryErr::Pg(e)) if super::is_pg_prepare_type_mismatch(&e) => Ok(None),
+            Err(e) => pg_wire_err_to_py_opt(py, e),
+        }
+    }
+
     #[pyfunction]
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (dsn, sql, params, model_cls, state_cls, db_alias, attnames, col_coercions, use_inline_setattr, prepare_threshold=Some(0)))]
@@ -16839,14 +16838,8 @@ mod py_wire_v2 {
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
-        let dsn_owned = dsn.to_owned();
-        let sql_owned = sql.to_owned();
-        let pg_rows = match py.detach(move || {
-            run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
-        }) {
-            Ok(r) => r,
-            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
-            Err(_) => return Ok(None),
+        let Some(pg_rows) = pooled_pg_rows(py, dsn, prep_thresh, sql, &wire_params)? else {
+            return Ok(None);
         };
         hydrate_pg_rows_to_models(
             py,
@@ -16881,14 +16874,8 @@ mod py_wire_v2 {
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
-        let dsn_owned = dsn.to_owned();
-        let sql_owned = sql.to_owned();
-        let pg_rows = match py.detach(move || {
-            run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
-        }) {
-            Ok(r) => r,
-            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
-            Err(_) => return Ok(None),
+        let Some(pg_rows) = pooled_pg_rows(py, dsn, prep_thresh, sql, &wire_params)? else {
+            return Ok(None);
         };
         hydrate_pg_rows_to_models_with_relations(
             py,
@@ -16916,14 +16903,8 @@ mod py_wire_v2 {
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
-        let dsn_owned = dsn.to_owned();
-        let sql_owned = sql.to_owned();
-        let pg_rows = match py.detach(move || {
-            run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
-        }) {
-            Ok(r) => r,
-            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
-            Err(_) => return Ok(None),
+        let Some(pg_rows) = pooled_pg_rows(py, dsn, prep_thresh, sql, &wire_params)? else {
+            return Ok(None);
         };
         Ok(decode_pg_count(&pg_rows))
     }
@@ -16941,14 +16922,8 @@ mod py_wire_v2 {
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
-        let dsn_owned = dsn.to_owned();
-        let sql_owned = sql.to_owned();
-        let pg_rows = match py.detach(move || {
-            run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
-        }) {
-            Ok(r) => r,
-            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
-            Err(_) => return Ok(None),
+        let Some(pg_rows) = pooled_pg_rows(py, dsn, prep_thresh, sql, &wire_params)? else {
+            return Ok(None);
         };
         Ok(Some(!pg_rows.is_empty()))
     }
@@ -16969,14 +16944,8 @@ mod py_wire_v2 {
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
-        let dsn_owned = dsn.to_owned();
-        let sql_owned = sql.to_owned();
-        let pg_rows = match py.detach(move || {
-            run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
-        }) {
-            Ok(r) => r,
-            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
-            Err(_) => return Ok(None),
+        let Some(pg_rows) = pooled_pg_rows(py, dsn, prep_thresh, sql, &wire_params)? else {
+            return Ok(None);
         };
         hydrate_pg_rows_to_values(py, &pg_rows, field_names, col_coercions)
     }
@@ -16997,14 +16966,8 @@ mod py_wire_v2 {
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
-        let dsn_owned = dsn.to_owned();
-        let sql_owned = sql.to_owned();
-        let pg_rows = match py.detach(move || {
-            run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
-        }) {
-            Ok(r) => r,
-            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
-            Err(_) => return Ok(None),
+        let Some(pg_rows) = pooled_pg_rows(py, dsn, prep_thresh, sql, &wire_params)? else {
+            return Ok(None);
         };
         hydrate_pg_rows_to_values_list(py, &pg_rows, col_coercions, flat)
     }
@@ -17132,14 +17095,8 @@ mod py_wire_v2 {
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
-        let dsn_owned = dsn.to_owned();
-        let sql_owned = sql.to_owned();
-        let pg_rows = match py.detach(move || {
-            run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
-        }) {
-            Ok(r) => r,
-            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
-            Err(_) => return Ok(None),
+        let Some(pg_rows) = pooled_pg_rows(py, dsn, prep_thresh, sql, &wire_params)? else {
+            return Ok(None);
         };
         hydrate_pg_rows_to_models_with_key(
             py,
@@ -17170,14 +17127,8 @@ mod py_wire_v2 {
         let Ok(wire_params) = extract_wire_params(params) else {
             return Ok(None);
         };
-        let dsn_owned = dsn.to_owned();
-        let sql_owned = sql.to_owned();
-        let pg_rows = match py.detach(move || {
-            run_async_pg_query_with_threshold(&dsn_owned, prep_thresh, &sql_owned, &wire_params)
-        }) {
-            Ok(r) => r,
-            Err(WireError::AcquireTimeout(msg)) => return Err(PyTimeoutError::new_err(msg)),
-            Err(_) => return Ok(None),
+        let Some(pg_rows) = pooled_pg_rows(py, dsn, prep_thresh, sql, &wire_params)? else {
+            return Ok(None);
         };
         let col_count = aliases.len();
         let mut cache = WirePyCache::new(py)?;
