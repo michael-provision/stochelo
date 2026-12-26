@@ -290,7 +290,7 @@ def materialize_q_in_iterables(q_obj: Any) -> tuple[Any, bool]:
             new_child, child_changed = materialize_q_in_iterables(child)
         elif isinstance(child, tuple) and len(child) == 2:
             k, v = child
-            if isinstance(k, str) and k.endswith("__in"):
+            if isinstance(k, str) and k.endswith(("__in", "__range")):
                 mat_v, child_changed = _materialize_in_value(v)
                 if child_changed:
                     new_child = (k, mat_v)
@@ -394,7 +394,7 @@ def materialize_filter_args_kwargs(
     new_kwargs: dict[str, Any] | None = None
     if kwargs:
         for k, v in kwargs.items():
-            if isinstance(k, str) and k.endswith("__in"):
+            if isinstance(k, str) and k.endswith(("__in", "__range")):
                 mat_v, c = _materialize_in_value(v)
                 if c:
                     if new_kwargs is None:
