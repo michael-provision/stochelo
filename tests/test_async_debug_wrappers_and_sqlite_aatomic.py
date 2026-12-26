@@ -31,6 +31,7 @@ from django.db import (
     DatabaseError,
     IntegrityError,
     NotSupportedError,
+    ProgrammingError,
     connections,
     models,
     transaction,
@@ -781,6 +782,116 @@ def pg_rewrite_alias(pg_seeded):
         yield alias
     finally:
         _unregister_alias(alias)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "async_tx"])
+@pytest.mark.parametrize("operation", ["read", "update", "delete", "bulk"])
+def test_pg_negative_raw_sql_keeps_literal_precedence(pg_seeded, mode, operation):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_seeded["uni"]
+    original = pg_seeded["seeded"]["groups"]
+    expression = RawSQL("%s::text", [-1], output_field=models.TextField())
+    key = RawSQL("length(%s::text)", [Decimal("-0")], output_field=models.IntegerField())
+
+    def execute():
+        if operation == "read":
+            return list(query.annotate(value=key).values_list("value", flat=True))
+        if operation == "update":
+            return query.update(name=expression)
+        if operation == "delete":
+            return query.filter(pk=key).delete()
+        return query.bulk_update(batch, ["name"], batch_size=1)
+
+    async def execute_async():
+        if operation == "read":
+            return await stochelo.alist(query.annotate(value=key).values_list("value", flat=True))
+        if operation == "update":
+            return await query.aupdate(name=expression)
+        if operation == "delete":
+            return await query.filter(pk=key).adelete()
+        return await query.abulk_update(batch, ["name"], batch_size=1)
+
+    async def transactional():
+        async with stochelo.aatomic(using=alias):
+            return await execute_async()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        query = AsyncObsGroup.objects.using(alias)
+        batch = [
+            AsyncObsGroup(pk=original[0].pk, name="first"),
+            AsyncObsGroup(pk=original[1].pk, name=expression),
+        ]
+        with pytest.raises(ProgrammingError) as raised:
+            if mode == "sync":
+                execute()
+            else:
+                async_to_sync(transactional if mode == "async_tx" else execute_async)()
+        assert raised.value.__cause__.sqlstate == "42883"
+
+    stock = pg_seeded["std"]
+    groups = AsyncObsGroup.objects.using(stock).order_by("pk")
+    items = AsyncObsItem.objects.using(stock).order_by("pk")
+    assert list(groups.values_list("name", flat=True)) == [obj.name for obj in original]
+    assert list(items.values_list("group_id", flat=True)) == [obj.group_id for obj in pg_seeded["seeded"]["items"]]
+
+
+@pytest.mark.parametrize("backend", ["std", "uni"])
+def test_pg_negative_raw_sql_keeps_wrapper_params_and_transaction(pg_seeded, backend):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_seeded[backend]
+    calls = []
+
+    def observe(execute, sql, params, many, context):
+        if sql.startswith("UPDATE"):
+            calls.append((sql, params))
+        return execute(sql, params, many, context)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            query = AsyncObsGroup.objects.using(alias)
+            expr = RawSQL("(%s::float8)::text", [Decimal("-0")], output_field=models.TextField())
+            assert await query.aupdate(name=expr) == 2
+            assert await query.filter(name="-0").acount() == 2
+            raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver(), connections[alias].execute_wrapper(observe):
+        with pytest.raises(RuntimeError, match="roll back"):
+            async_to_sync(write)()
+    [(sql, params)] = calls
+    assert "%s::float8" in sql
+    assert str(params[0]) == "-0"
+    assert not AsyncObsGroup.objects.using(pg_seeded["std"]).filter(name="-0").exists()
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_pg_negative_raw_sql_keeps_async_output_types(pg_seeded, wrapped):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_seeded["uni"]
+
+    def observe(execute, sql, params, many, context):
+        return execute(sql, params, many, context)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            query = AsyncObsGroup.objects.using(alias).annotate(
+                number=RawSQL("%s::numeric", [-1.5], output_field=models.FloatField()),
+                size=RawSQL("%s::float8", [-1.5], output_field=models.IntegerField()),
+                sign=RawSQL("%s::float8", [-0.0], output_field=models.FloatField()),
+            )
+            return await stochelo.alist(query.values_list("number", "size", "sign"))
+
+    with stochelo.patch_django(), stochelo.direct_driver(), ExitStack() as stack:
+        if wrapped:
+            stack.enter_context(connections[alias].execute_wrapper(observe))
+        rows = async_to_sync(read)()
+    assert rows == [(-1.5, -1, -0.0)] * 2
+    for number, size, sign in rows:
+        assert type(number) is float
+        assert type(size) is int
+        assert str(sign) == "-0.0"
 
 
 @pytest.mark.parametrize("prepared", [False, True])

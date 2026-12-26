@@ -534,6 +534,28 @@ def test_aatomic_commit_persists_all_async_writes_zero_fallbacks(pg_aliases):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer", "stock"])
+def test_text_assignment_uses_database_numeric_format(pg_aliases, backend):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_aliases[backend]
+    rows = AsyncTxAccount.objects.using(alias)
+    row = rows.create(code="a", balance=-15, amount=Decimal("2.30"), created_at=_base_dt())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            assert await rows.aupdate(note=F("balance") + 1) == 1
+            assert (await rows.aget(pk=row.pk)).note == "-14"
+            row.note = F("amount")
+            await row.asave(using=alias, update_fields=["note"])
+            assert (await rows.aget(pk=row.pk)).note == "2.30"
+            assert await rows.aupdate(note=RawSQL("balance * 2", [])) == 1
+
+    asyncio.run(write())
+    assert rows.get().note == "-30"
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 @pytest.mark.parametrize("engine", ["stock", "uni"])
 def test_bulk_update_expression_failure(pg_aliases, engine):
     rows = AsyncTxAccount.objects.using(pg_aliases[engine])
