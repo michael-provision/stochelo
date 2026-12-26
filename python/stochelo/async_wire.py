@@ -4929,8 +4929,9 @@ def _preflight_async_prefetch_lookups(
                         return False, "prefetch_unsupported_queryset"
                     c_plan = getattr(custom_qs, "_native_plan", None)
                     if c_plan is None or (
-                        not _ACTIVE_ASYNC_TX.get()
-                        and (c_plan.is_sliced() or c_plan.has_distinct_on() or c_plan.has_qualify())
+                        (c_plan.is_sliced() or c_plan.has_distinct_on() or c_plan.has_qualify())
+                        and not _ACTIVE_ASYNC_TX.get()
+                        and not any(_has_sync_transaction(_get_same_thread_sync_conn(db)) for db in connections)
                     ):
                         return False, "prefetch_unsupported_queryset"
                 if cur_to_attr is not None:
@@ -4992,6 +4993,7 @@ def _resolve_async_prefetch_source_qs(
     db_alias: str,
     custom_qs: QuerySet | None,
     required_attname: str | None,
+    allow_compiled: bool,
     for_m2m: bool = False,
     m2m_source_attname: str | None = None,
 ) -> tuple[bool, QuerySet | None, type[QuerySet], Any, Any, dict[str, JoinEdge], tuple[Any, ...], bool]:
@@ -5007,7 +5009,7 @@ def _resolve_async_prefetch_source_qs(
             required_attname=required_attname,
             hints_instance=instances[0],
             for_m2m=for_m2m,
-            allow_compiled=_get_active_async_tx(db_alias) is not None,
+            allow_compiled=allow_compiled,
         ):
             return False, None, QuerySet, None, _OPS_EMPTY, {}, (), False
         return (
@@ -5024,8 +5026,6 @@ def _resolve_async_prefetch_source_qs(
     if kind in ("forward_fk", "reverse_o2o"):
         mgr = target_schema.model._base_manager
         if _is_plain_manager(mgr):
-            if router.db_for_read(target_schema.model, instance=instances[0]) != db_alias:
-                return False, None, QuerySet, None, _OPS_EMPTY, {}, (), False
             base_plan, base_joins = make_initial_plan(target_schema)
             base_qs_cls = getattr(type(mgr), "_queryset_class", QuerySet) or QuerySet
             return True, None, base_qs_cls, base_plan, _OPS_EMPTY, base_joins, (), False
@@ -5057,8 +5057,6 @@ def _resolve_async_prefetch_source_qs(
 
     mgr = target_schema.model._default_manager
     if _is_plain_manager(mgr):
-        if router.db_for_read(target_schema.model, instance=instances[0]) != db_alias:
-            return False, None, QuerySet, None, _OPS_EMPTY, {}, (), False
         base_qs_cls = getattr(type(mgr), "_queryset_class", QuerySet) or QuerySet
         base_plan, base_joins = make_initial_plan(target_schema)
         return True, None, base_qs_cls, base_plan, _OPS_EMPTY, base_joins, (), False
@@ -5099,15 +5097,36 @@ def _resolve_async_prefetch_source_qs(
     )
 
 
+async def _resolve_async_prefetch_target(
+    model: type[Model],
+    instance: Model,
+    custom_qs: QuerySet | None,
+    targets: dict[str, _AsyncExecTarget],
+) -> _AsyncExecTarget | None:
+    alias = (custom_qs._db if custom_qs is not None else None) or router.db_for_read(
+        model, instance=instance
+    )
+    if alias not in targets:
+        related, _ = await _resolve_async_pg_target_for_db(alias)
+        if related is None:
+            _guard_fallback_alias(alias, "prefetch_related")
+            return None
+        targets[alias] = related
+    return targets[alias]
+
+
 async def _load_async_prefetch_key(
-    instances: list[Model], name: str, db_alias: str, target: _AsyncExecTarget
+    instances: list[Model], name: str, targets: dict[str, _AsyncExecTarget]
 ) -> bool:
     pending = [obj for obj in instances if name not in obj.__dict__]
     if not pending:
         return True
     cls = type(pending[0])
+    db_alias = pending[0]._state.db
+    target = targets.get(db_alias)
     if (
-        not target.in_transaction
+        target is None
+        or not any(t.in_transaction for t in targets.values())
         or not is_standard_base_manager(cls)
         or cls.refresh_from_db is not models.Model.refresh_from_db
         or cls.arefresh_from_db is not models.Model.arefresh_from_db
@@ -5140,8 +5159,7 @@ async def _prepare_async_prefetch_model_task(
     cur_model: type[Model],
     cur_schema: ModelNativeSchema,
     target_schema: ModelNativeSchema,
-    db_alias: str,
-    target: _AsyncExecTarget,
+    targets: dict[str, _AsyncExecTarget],
     custom_qs: QuerySet | None,
     to_attr: str | None,
     fk: ForwardFkSpec | None = None,
@@ -5215,6 +5233,13 @@ async def _prepare_async_prefetch_model_task(
     if not src_key_ok or target_key_spec is None:
         return False, None, "prefetch_unsupported_key"
 
+    target = await _resolve_async_prefetch_target(
+        target_schema.model, instances[0], custom_qs, targets
+    )
+    if target is None:
+        return False, None, "prefetch_unsupported_database"
+    db_alias = target.conn.alias
+    allow_compiled = any(t.in_transaction for t in targets.values())
     (
         ok_src,
         source_qs,
@@ -5230,6 +5255,7 @@ async def _prepare_async_prefetch_model_task(
         desc=desc,
         target_schema=target_schema,
         db_alias=db_alias,
+        allow_compiled=allow_compiled,
         custom_qs=custom_qs,
         required_attname=required_attname,
     )
@@ -5255,7 +5281,7 @@ async def _prepare_async_prefetch_model_task(
             None,
         )
 
-    if not await _load_async_prefetch_key(uncached, parent_attr, db_alias, target):
+    if not await _load_async_prefetch_key(uncached, parent_attr, targets):
         return False, None, "prefetch_deferred_source_attr"
 
     ok_keys, unique_keys, prepped_keys, prepped_exact_by_key = _extract_and_prep_keys(
@@ -5280,7 +5306,7 @@ async def _prepare_async_prefetch_model_task(
     if custom_qs is not None and (
         base_plan.is_sliced() or base_plan.has_distinct_on() or base_plan.has_qualify()
     ):
-        if not target.in_transaction or not can_hydrate_model_natively(target_schema):
+        if not can_hydrate_model_natively(target_schema):
             return False, None, "prefetch_unsupported_queryset"
         if base_plan.is_sliced() and to_attr is None:
             raise TypeError("Cannot filter a query once a slice has been taken.")
@@ -5382,12 +5408,10 @@ async def _prepare_async_prefetch_m2m_task(
     cur_schema: ModelNativeSchema,
     m2m: M2MRelSpec,
     target_schema: ModelNativeSchema,
-    db_alias: str,
-    target: _AsyncExecTarget,
+    targets: dict[str, _AsyncExecTarget],
     custom_qs: QuerySet | None,
     to_attr: str | None,
 ) -> tuple[bool, dict[str, Any] | None, str | None]:
-    conn = target.conn
     cache_edge = _m2m_cache_edge(target_schema, m2m) if to_attr is None else None
     if to_attr is None and cache_edge is None:
         return False, None, "prefetch_unsupported_m2m"
@@ -5398,6 +5422,13 @@ async def _prepare_async_prefetch_m2m_task(
     if type(desc) is not ManyToManyDescriptor:
         return False, None, "prefetch_custom_descriptor"
 
+    target = await _resolve_async_prefetch_target(
+        target_schema.model, instances[0], custom_qs, targets
+    )
+    if target is None:
+        return False, None, "prefetch_unsupported_database"
+    db_alias = target.conn.alias
+    allow_compiled = any(t.in_transaction for t in targets.values())
     (
         ok_src,
         source_qs,
@@ -5413,6 +5444,7 @@ async def _prepare_async_prefetch_m2m_task(
         desc=desc,
         target_schema=target_schema,
         db_alias=db_alias,
+        allow_compiled=allow_compiled,
         custom_qs=custom_qs,
         required_attname=None,
         for_m2m=True,
@@ -5454,7 +5486,7 @@ async def _prepare_async_prefetch_m2m_task(
             None,
         )
 
-    if not await _load_async_prefetch_key(uncached, m2m.source_attname, db_alias, target):
+    if not await _load_async_prefetch_key(uncached, m2m.source_attname, targets):
         return False, None, "prefetch_deferred_source_attr"
 
     ok_keys, unique_keys, prepped_keys, prepped_exact_by_key = _extract_and_prep_keys(
@@ -5469,7 +5501,8 @@ async def _prepare_async_prefetch_m2m_task(
     through_join = any(
         edge.target_schema.table == m2m.through_table for edge in joins_by_key.values()
     )
-    compiled = custom_qs is not None and target.in_transaction and (
+    conn = target.conn
+    compiled = custom_qs is not None and allow_compiled and (
         base_plan.is_sliced()
         or base_plan.is_distinct()
         or base_plan.has_qualify()
@@ -6009,8 +6042,7 @@ def _build_async_prefetch_cursors(
 async def _is_scalar_prefetch_path(
     cursor: _AsyncPrefetchCursor,
     schema: ModelNativeSchema,
-    db_alias: str,
-    target: _AsyncExecTarget,
+    targets: dict[str, _AsyncExecTarget],
 ) -> bool:
     obj = cursor.instances[0]
     name = cursor.through_parts[cursor.level]
@@ -6022,7 +6054,7 @@ async def _is_scalar_prefetch_path(
         )
     field = schema.fields_by_lookup_name.get(name)
     if field is not None and field.attname == name:
-        if not await _load_async_prefetch_key(cursor.instances, name, db_alias, target):
+        if not await _load_async_prefetch_key(cursor.instances, name, targets):
             return False
     if name != "pk" and (
         name not in obj.__dict__ or hasattr(obj.__dict__[name], "get_prefetch_querysets")
@@ -6053,6 +6085,7 @@ async def _run_async_prefetch_related(
 
     ensure_prefetched_caches(instances)
     done_queries: dict[str, list[Model]] = {}
+    targets = {db_alias: target}
 
     active_cursors = _build_async_prefetch_cursors(instances, lookups, "", frozenset())
     if active_cursors is None:
@@ -6162,7 +6195,7 @@ async def _run_async_prefetch_related(
                             continue
                         if getattr(field, "attname", None) != attr_name and field.concrete:
                             if not await _load_async_prefetch_key(
-                                cursor.instances, field.attname, db_alias, target
+                                cursor.instances, field.attname, targets
                             ):
                                 return False, "prefetch_deferred_source_attr"
                         raise ValueError(
@@ -6171,7 +6204,7 @@ async def _run_async_prefetch_related(
                     if not field.concrete or field.attname != cur_to_attr:
                         return False, "prefetch_to_attr_conflict"
                     if not await _load_async_prefetch_key(
-                        cursor.instances, cur_to_attr, db_alias, target
+                        cursor.instances, cur_to_attr, targets
                     ):
                         return False, "prefetch_deferred_source_attr"
                     reverse = get_reverse_rels_by_accessor(cur_schema).get(attr_name)
@@ -6212,8 +6245,7 @@ async def _run_async_prefetch_related(
                     cur_model=cur_model,
                     cur_schema=cur_schema,
                     target_schema=target_schema,
-                    db_alias=db_alias,
-                    target=target,
+                    targets=targets,
                     custom_qs=cur_custom_qs,
                     to_attr=cur_to_attr,
                     fk=fk,
@@ -6244,8 +6276,7 @@ async def _run_async_prefetch_related(
                         cur_model=cur_model,
                         cur_schema=cur_schema,
                         target_schema=target_schema,
-                        db_alias=db_alias,
-                        target=target,
+                        targets=targets,
                         custom_qs=cur_custom_qs,
                         to_attr=cur_to_attr,
                         rev=rev,
@@ -6256,7 +6287,7 @@ async def _run_async_prefetch_related(
                     m2m = get_m2m_rels_by_accessor(cur_schema).get(attr_name)
                     if m2m is None:
                         if target.in_transaction and await _is_scalar_prefetch_path(
-                            cursor, cur_schema, db_alias, target
+                            cursor, cur_schema, targets
                         ):
                             cursor.instances = []
                             continue
@@ -6281,8 +6312,7 @@ async def _run_async_prefetch_related(
                         cur_schema=cur_schema,
                         m2m=m2m,
                         target_schema=target_schema,
-                        db_alias=db_alias,
-                        target=target,
+                        targets=targets,
                         custom_qs=cur_custom_qs,
                         to_attr=cur_to_attr,
                     )
@@ -6320,19 +6350,21 @@ async def _run_async_prefetch_related(
 
         db_indices = [idx for idx, (_, t, _, _) in enumerate(scheduled) if t["needs_db"]]
         raw_results: dict[int, Any] = {}
-        pre_wire_execs = target.wire_execs
-        if len(db_indices) >= 2 and not target.in_transaction and not target.obs.has_wrappers:
+        pre_wire_execs = sum(t.wire_execs for t in targets.values())
+        if len(db_indices) >= 2 and not any(
+            t.in_transaction or t.obs.has_wrappers for t in targets.values()
+        ):
             batch_out = await asyncio.gather(
                 *(
-                    _exec_async_prefetch_db_task(scheduled[idx][1], target)
-                    for idx in db_indices
+                    _exec_async_prefetch_db_task(task, targets[task["db_alias"]])
+                    for _, task, _, _ in scheduled if task["needs_db"]
                 )
             )
             for idx, res in zip(db_indices, batch_out):
                 if res is None:
                     return False, "async_wire_exec_fallback"
                 raw_results[idx] = res
-            wire_delta = target.wire_execs - pre_wire_execs
+            wire_delta = sum(t.wire_execs for t in targets.values()) - pre_wire_execs
             if wire_delta > 0:
                 _ASYNC_WIRE_TELEMETRY.record_prefetch_concurrent_batch()
                 _ASYNC_WIRE_TELEMETRY.record_prefetch_query(wire_delta)
@@ -6342,11 +6374,12 @@ async def _run_async_prefetch_related(
                     record_external_wire_execution()
         elif db_indices:
             for idx in db_indices:
-                res_i = await _exec_async_prefetch_db_task(scheduled[idx][1], target)
+                task = scheduled[idx][1]
+                res_i = await _exec_async_prefetch_db_task(task, targets[task["db_alias"]])
                 if res_i is None:
                     return False, "async_wire_exec_fallback"
                 raw_results[idx] = res_i
-            wire_delta = target.wire_execs - pre_wire_execs
+            wire_delta = sum(t.wire_execs for t in targets.values()) - pre_wire_execs
             if wire_delta > 0:
                 _ASYNC_WIRE_TELEMETRY.record_prefetch_query(wire_delta)
                 for _ in range(wire_delta):
