@@ -1389,6 +1389,67 @@ def test_converted_async_write_value(pg_aliases):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_aatomic_compiled_updates(pg_aliases, monkeypatch, backend, server_binding):
+    from django.core.exceptions import FieldError
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    categories = AsyncTxCategory.objects.using(alias)
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            owner = await categories.acreate(slug="a", title="before")
+            await categories.acreate(slug="b", title="untouched")
+            await accounts.acreate(code="one", category=owner, created_at=_base_dt())
+            grouped = categories.annotate(total=Count("accounts"))
+            selected = grouped.filter(total__gt=0)
+            assert (await stochelo.alist(selected))[0].title == "before"
+            expression = RawSQL("pg_typeof(%s)::text", [[True, False, None]])
+            assert await selected.aupdate(title=expression) == 1
+            assert (await stochelo.alist(selected))[0].title == "boolean[]"
+            with pytest.raises(FieldError):
+                await categories.aupdate(title=F("unknown"))
+            with pytest.raises(FieldError):
+                await grouped.order_by("-total").aupdate()
+            assert await categories.filter(accounts__code="one").distinct().aupdate(title="after") == 1
+            async with stochelo.aatomic(using=alias):
+                with pytest.raises(FieldError):
+                    await categories.aupdate(title=Sum("id"))
+                with pytest.raises(TransactionManagementError) as blocked:
+                    await categories.acount()
+                assert isinstance(blocked.value.__cause__, FieldError)
+            assert await categories.acount() == 2
+
+    asyncio.run(write())
+    assert list(categories.values_list("title", flat=True)) == ["after", "untouched"]
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+def test_distinct_update_validation(pg_aliases):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    rows.create(slug="a", title="before")
+    distinct = rows.distinct("slug")
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            if django.VERSION >= (6, 1):
+                with pytest.raises(TypeError, match="distinct"):
+                    await distinct.aupdate(pk=42)
+            else:
+                assert await distinct.aupdate(title="after") == 1
+
+    if django.VERSION >= (6, 1):
+        with pytest.raises(TypeError, match="distinct"):
+            distinct.update(pk=42)
+    asyncio.run(write())
+    assert rows.get().title == ("before" if django.VERSION >= (6, 1) else "after")
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock"])
 @pytest.mark.parametrize("key", ["category", "category_id"])
 def test_async_update_foreign_key_values(pg_aliases, backend, key):

@@ -7832,6 +7832,42 @@ async def patched_acreate_impl(
     return instance
 
 
+async def _execute_compiled_update(
+    qs: QuerySet, target: _AsyncExecTarget, values: dict[str, Any]
+) -> int | None:
+    from stochelo.patch import _build_django_query_from_native
+
+    if not target.in_transaction or any(
+        isinstance(value, QuerySet) and value._db not in (None, target.conn.alias)
+        for value in values.values()
+    ):
+        return None
+    query = _build_django_query_from_native(qs).chain(UpdateQuery)
+    query.add_update_values(values)
+    if query.related_updates:
+        return None
+    for term in query.order_by:
+        key = term.removeprefix("-") if isinstance(term, str) else term
+        annotation = query.annotations.get(key)
+        if getattr(annotation, "contains_aggregate", False):
+            raise FieldError(f"Cannot update when ordering by an aggregate: {annotation}")
+    query.clear_select_clause()
+    try:
+        sql_str, params = query.get_compiler(connection=target.conn).as_sql()
+    except EmptyResultSet:
+        return 0
+    except Exception as exc:
+        target.mark_for_rollback(exc)
+        raise
+    if not sql_str:
+        return 0
+    result = await _target_exec_write(target, sql_str, _PgCursorParams(params))
+    if result is None:
+        return None
+    _record_target_wire_execution(target)
+    return int(result[0])
+
+
 async def patched_aupdate_impl(
     self: QuerySet,
     orig_aupdate: Any,
@@ -7856,6 +7892,8 @@ async def patched_aupdate_impl(
     if plan.is_sliced():
         raise TypeError("Cannot update a query once a slice has been taken.")
 
+    if django.VERSION >= (6, 1) and getattr(self, "_native_distinct_fields", ()):
+        raise TypeError("Cannot call update() after .distinct(*fields).")
     validate_update_fields(schema, kwargs)
     update_annotations = getattr(self, "_native_annotations", {})
     has_blocking_annotations = bool(
@@ -7872,16 +7910,12 @@ async def patched_aupdate_impl(
     if (
         schema.is_mti
         or (schema.is_composite_pk and plan.has_joins())
-        or plan.is_distinct()
-        or plan.has_distinct_on()
-        or plan.has_group_by()
-        or has_blocking_annotations
         or getattr(self, "_native_has_outer_ref", False)
     ):
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_update_plan")
         return await orig_aupdate(self, **kwargs)
 
-    if not kwargs:
+    if not kwargs and not has_blocking_annotations:
         source._result_cache = None
         record_native_execution(empty_short_circuit=True)
         _ASYNC_WIRE_TELEMETRY.record_execution()
@@ -7898,6 +7932,17 @@ async def patched_aupdate_impl(
         return await orig_aupdate(self, **kwargs)
     conn = target.conn
 
+    async def compiled_update(reason: str) -> int:
+        result = await _execute_compiled_update(self, target, kwargs)
+        if result is None:
+            _ASYNC_WIRE_TELEMETRY.record_fallback(reason)
+            return await orig_aupdate(self, **kwargs)
+        source._result_cache = None
+        return result
+
+    if plan.is_distinct() or plan.has_distinct_on() or plan.has_group_by() or has_blocking_annotations:
+        return await compiled_update("unsupported_update_plan")
+
     assign_subquery_dbs: set[str] = set()
     assignments, assign_reason = prepare_update_assignments(
         schema,
@@ -7906,12 +7951,11 @@ async def patched_aupdate_impl(
         annotations=update_annotations,
         prepare_value=target.prepare_update_value,
     )
-    if assign_reason is not None or assignments is None:
-        _ASYNC_WIRE_TELEMETRY.record_fallback(assign_reason or "unsupported_filter_or_value")
-        return await orig_aupdate(self, **kwargs)
     if assign_subquery_dbs and any(db != db_alias for db in assign_subquery_dbs):
         _ASYNC_WIRE_TELEMETRY.record_fallback("cross_db_subquery")
         return await orig_aupdate(self, **kwargs)
+    if assign_reason is not None or assignments is None:
+        return await compiled_update(assign_reason or "unsupported_filter_or_value")
 
     function_flags = plan.function_flags()
     for _col, val in assignments:
