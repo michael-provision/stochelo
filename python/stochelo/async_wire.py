@@ -7762,6 +7762,32 @@ async def patched_aiterator_impl(
         yield item
 
 
+async def _load_in_bulk_relations(rows: list[Model], field: models.ForeignKey) -> None:
+    grouped: dict[str, list[tuple[Model, Any]]] = {}
+    for obj in rows:
+        if field.is_cached(obj):
+            continue
+        if field.attname not in obj.__dict__:
+            await obj.arefresh_from_db(fields=[field.attname])
+        key = getattr(obj, field.attname)
+        if key is not None:
+            alias = router.db_for_read(field.related_model, instance=obj)
+            grouped.setdefault(alias, []).append((obj, key))
+
+    for alias, pending in grouped.items():
+        source = field.related_model._base_manager.using(alias)
+        targets = await source.ain_bulk(
+            [key for _, key in pending], field_name=field.target_field.attname
+        )
+        for obj, key in pending:
+            related = targets.get(key)
+            if related is None:
+                related = await source.aget(field.get_reverse_related_filter(obj))
+            field.set_cached_value(obj, related)
+            if not field.remote_field.multiple:
+                field.remote_field.set_cached_value(related, obj)
+
+
 async def patched_ain_bulk_impl(
     self: QuerySet,
     orig_ain_bulk: Any,
@@ -7846,6 +7872,7 @@ async def patched_ain_bulk_impl(
         else getattr(self, "_native_deferred", (frozenset(), True))
     )
     base_qs = self
+    relation = None
     undefer_names: tuple[str, ...] | None = None
     clear_defer = False
     load_key = is_model and field_name != "pk"
@@ -7871,7 +7898,10 @@ async def patched_ain_bulk_impl(
         ):
             _ASYNC_WIRE_TELEMETRY.record_fallback("fk_object_in_bulk_key")
             return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
-        if (
+        if router.routers or not field_spec.field.db_constraint:
+            relation = field_spec.field
+            load_key = False
+        elif (
             getattr(self, "_native_for_update", None) is not None
             or self._prefetch_related_lookups
             or (deferred and deferred[0])
@@ -7945,6 +7975,8 @@ async def patched_ain_bulk_impl(
                 objs_acc.extend(rows)
             if not is_model:
                 return {get_key(obj): get_obj(obj) for obj in objs_acc}
+            if relation is not None:
+                await _load_in_bulk_relations(objs_acc, relation)
             return {getattr(obj, field_name): obj for obj in objs_acc}
         target_qs = base_qs.filter(**{f"{field_name}__in": id_tuple})
     else:
@@ -7954,6 +7986,8 @@ async def patched_ain_bulk_impl(
     if ok and rows is not None:
         if not is_model:
             return {get_key(obj): get_obj(obj) for obj in rows}
+        if relation is not None:
+            await _load_in_bulk_relations(rows, relation)
         return {getattr(obj, field_name): obj for obj in rows}
     return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 

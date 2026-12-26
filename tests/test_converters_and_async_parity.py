@@ -1101,6 +1101,44 @@ def test_async_in_bulk_relation_key_respects_queryset(pg_setup, shape):
     }
 
 
+@pytest.mark.parametrize("shape", ["implicit", "deferred", "joined"])
+def test_async_in_bulk_relation_key_uses_read_router(pg_setup, monkeypatch, shape):
+    from django.db import router
+
+    unified, _, reader, seeded = pg_setup
+    first, second = seeded["folders"][:2]
+
+    class FolderRouter:
+        def db_for_read(self, model, instance=None, **hints):
+            if model is W23Folder and isinstance(instance, W23Profile):
+                return reader if instance.folder_id == first.pk else unified
+
+    class Rollback(Exception):
+        pass
+
+    async def read():
+        async with stochelo.aatomic(using=unified):
+            await W23Folder.objects.using(unified).filter(pk__in=[first.pk, second.pk]).aupdate(
+                name="pending"
+            )
+            profiles = W23Profile.objects.using(unified)
+            if shape == "joined":
+                profiles = profiles.select_related("folder")
+            if shape == "deferred":
+                profiles = profiles.defer("folder")
+            result = await profiles.ain_bulk(field_name="folder")
+            assert all(key is row.folder and key.profile is row for key, row in result.items())
+            assert {key.pk: (key.name, key._state.db) for key in result} == {
+                first.pk: ("pending", unified) if shape == "joined" else (first.name, reader),
+                second.pk: ("pending", unified),
+            }
+            raise Rollback
+
+    monkeypatch.setattr(router, "routers", [FolderRouter()])
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(Rollback):
+        asyncio.run(read())
+
+
 def test_async_ain_bulk_fk_object_and_deferred_keys_pg18(pg_setup):
     pg_uni, pg_std, _, seeded = pg_setup
     orgs = seeded["orgs"]
