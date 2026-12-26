@@ -6648,13 +6648,22 @@ def _is_custom_key_lookup(lookup: Any) -> bool:
     return field.unique and not _is_standard_field_class(field) and lookup.rhs_is_direct_value()
 
 
+def _is_json_column(expr: Any) -> bool:
+    while type(expr) in (KeyTransform, KeyTextTransform):
+        expr = expr.lhs
+    return type(expr) is Col and type(expr.target) is models.JSONField
+
+
 def _is_json_lookup(lookup: Any) -> bool:
-    if not isinstance(lookup, Lookup) or not lookup.rhs_is_direct_value():
-        return False
-    lhs = lookup.lhs
-    while type(lhs) in (KeyTransform, KeyTextTransform):
-        lhs = lhs.lhs
-    return type(lhs) is Col and type(lhs.target) is models.JSONField
+    return (
+        isinstance(lookup, Lookup)
+        and _is_json_column(lookup.lhs)
+        and (
+            lookup.rhs_is_direct_value()
+            or type(lookup.rhs) is Value
+            or _is_json_column(lookup.rhs)
+        )
+    )
 
 
 def _has_compilable_filter(query: sql.Query) -> bool:
@@ -10253,9 +10262,10 @@ def _prepare_async_upsert_lookup(
             try:
                 query.add_q(models.Q(**kwargs))
                 if lookup_reason == "unsupported_filter_or_value" and any(
-                    _is_custom_key_lookup(lookup) for lookup in query.where.leaves()
+                    _is_custom_key_lookup(lookup) or _is_json_lookup(lookup)
+                    for lookup in query.where.leaves()
                 ):
-                    lookup_reason = "custom_key_lookup"
+                    lookup_reason = "compiled_lookup"
                 compiler = query.get_compiler(connection=conn)
                 compiler.as_sql()
                 if lock and lock[2]:
@@ -10532,7 +10542,7 @@ async def patched_aget_or_create_impl(
         )
         if not ok_sel:
             if type(self) is not QuerySet or sel_reason not in (
-                "has_joins_or_relations", "custom_key_lookup"
+                "has_joins_or_relations", "compiled_lookup"
             ):
                 return await _fb(sel_reason or "unsupported_filter_or_value")
             compiled = True
@@ -10869,7 +10879,7 @@ async def patched_aupdate_or_create_impl(
         )
         if not ok_sel:
             if type(self) is not QuerySet or sel_reason not in (
-                "has_joins_or_relations", "custom_key_lookup"
+                "has_joins_or_relations", "compiled_lookup"
             ):
                 return await _fb(sel_reason or "unsupported_filter_or_value")
             compiled = True
