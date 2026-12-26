@@ -165,6 +165,7 @@ from stochelo.coverage_ext import (
 from stochelo.combinators import (
     COMBINATOR_ATTRS,
     _can_use_combined_in_ordering,
+    _combinator_has_group_by,
     apply_combinator_getitem,
     apply_combinator_none,
     apply_combinator_order_by,
@@ -1911,6 +1912,12 @@ def _patched_ordered_get(self: QuerySet) -> bool:
         return _ORIG_METHODS["ordered"].fget(target)
     comb_plan = _ensure_native_combinator_plan(self)
     if comb_plan is not None:
+        if (
+            not self._native_order_explicit
+            and not comb_plan.is_force_empty()
+            and _combinator_has_group_by(self)
+        ):
+            return False
         return self._native_combinator_default_order_error or comb_plan.is_ordered()
     plan = _ensure_native_plan(self)
     schema = self._native_schema

@@ -134,7 +134,9 @@ from stochelo.cascade import (
 from stochelo.combinators import (
     _combinator_exists_plan,
     _compile_combinator_count,
+    _compile_combinator_exists,
     _has_combinator_order_error,
+    _native_first_last_preserves_ordering,
     _pack_projection_rows,
     _raise_combinator_compile_error,
     _selected_model_ann_items,
@@ -6392,8 +6394,8 @@ async def _try_async_wire_combinator_exists(
     if keep_projection is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
         return False, False
-    err_code, is_empty, sql_str, params = comb_plan.compile_exists(
-        "postgresql", keep_projection, django.VERSION >= (6, 1)
+    err_code, is_empty, sql_str, params = _compile_combinator_exists(
+        qs, comb_plan, "postgresql", keep_projection
     )
     if err_code is not None:
         _raise_combinator_compile_error(err_code)
@@ -7044,24 +7046,13 @@ async def patched_aexists_impl(self: QuerySet, orig_aexists: Any) -> bool:
     return await orig_aexists(self)
 
 
-_DJANGO_61_FIRST_LAST = django.VERSION >= (6, 1)
-
-
-def _async_first_last_preserves_ordering(qs: QuerySet) -> bool:
-    if qs.ordered:
-        return True
-    if not _DJANGO_61_FIRST_LAST:
-        return False
-    return bool(getattr(qs, "_native_order_explicit", False))
-
-
 async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
     if not _has_standard_read_methods(self, "first"):
         return await orig_afirst(self)
     cache = self._result_cache
     self = _prepare_async_queryset(self, "first")
     if _is_async_wire_active():
-        preserves_order = _async_first_last_preserves_ordering(self)
+        preserves_order = _native_first_last_preserves_ordering(self, "first")
         if getattr(self, "_native_combinator_plan", None) is not None:
             if preserves_order and self._result_cache is not None:
                 return self._result_cache[0] if self._result_cache else None
@@ -7090,7 +7081,7 @@ async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
         return await orig_alast(self)
     self = _prepare_async_queryset(self, "last")
     if _is_async_wire_active():
-        preserves_order = _async_first_last_preserves_ordering(self)
+        preserves_order = _native_first_last_preserves_ordering(self, "last")
         if getattr(self, "_native_combinator_plan", None) is not None:
             qs = self.reverse() if preserves_order else self.order_by("-pk")
             ok, rows = await try_async_wire_select(qs[:1])
