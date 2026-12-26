@@ -3392,10 +3392,8 @@ def _replay_inner_ops_with_outer(
                     for a in annotations.values()
                 ):
                     return None, None, {}, {}, False, False, False, "has_annotations_or_expressions"
-                base_col_set = set(inner_schema.select_refs)
                 grp_terms: list[tuple[str, Any]] = [("col", ref) for ref in inner_schema.select_refs]
                 seen_grp_cols = set(inner_schema.select_refs)
-                seen_grp_exprs: set[str] = set()
                 m_items: list[tuple[str, Any]] = [("col", ref) for ref in inner_schema.select_refs]
                 for a_alias, ann in annotations.items():
                     if ann.is_agg and ann.scalar is not None:
@@ -3408,12 +3406,8 @@ def _replay_inner_ops_with_outer(
                             if ann.scalar.col_ref not in seen_grp_cols:
                                 seen_grp_cols.add(ann.scalar.col_ref)
                                 grp_terms.append(("col", ann.scalar.col_ref))
-                        elif ann.uses_joins or any(
-                            u_ref not in base_col_set for u_ref in ann.scalar.ungrouped_col_refs
-                        ):
-                            if a_alias not in seen_grp_exprs:
-                                seen_grp_exprs.add(a_alias)
-                                grp_terms.append(("expr", (a_alias, ann.scalar)))
+                        else:
+                            grp_terms.append(("expr", (a_alias, ann.scalar)))
                     if not ann.selected:
                         continue
                     if ann.agg is not None:
