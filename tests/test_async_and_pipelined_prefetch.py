@@ -549,6 +549,47 @@ def test_pipelined_multi_lookup_prefetch_postgres_standard_and_unified(
         assert W15Author.objects.using(uni_alias).filter(name="TxAuthor").exists() is False
 
 
+@pytest.mark.parametrize("shape", ["dict", "flat", "tuple", "named", "locked", "union"])
+def test_prefetched_values_keep_async_transaction_visibility(pg_unified_alias, shape):
+    alias, seeded = pg_unified_alias
+    authors = W15Author.objects.using(alias)
+    keys = [author.pk for author in seeded["authors"]]
+    names = ["Uncommitted", "Grace", "Ken"]
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            assert await authors.filter(pk=keys[0]).aupdate(name=names[0]) == 1
+            qs = authors.prefetch_related("books", "tags").order_by("pk")
+            if shape == "flat":
+                values = qs.values_list("name", flat=True)
+                expected = names
+            elif shape in ("dict", "locked"):
+                if shape == "locked":
+                    qs = qs.select_for_update()
+                values = qs.values("pk", "name")
+                expected = [{"pk": pk, "name": name} for pk, name in zip(keys, names)]
+            else:
+                values = qs.values_list("pk", "name", named=shape == "named")
+                if shape == "union":
+                    rows = values.order_by()
+                    values = rows.filter(pk=keys[0]).union(rows.exclude(pk=keys[0])).order_by("pk")
+                expected = list(zip(keys, names))
+            assert [r async for r in values.aiterator(chunk_size=1)] == expected
+            assert values._result_cache is None
+            assert [r async for r in values] == expected
+            assert values._prefetch_done
+            if shape == "named":
+                assert values[0].name == names[0]
+            raise RuntimeError("roll back name")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_async_wire_telemetry()
+        with pytest.raises(RuntimeError, match="roll back name"):
+            asyncio.run(read())
+        assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
+    assert authors.get(pk=keys[0]).name == "Ada"
+
+
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 def test_pg_bulk_update_uses_the_fields_cast_type(pg_unified_alias, use_async):
     alias, _ = pg_unified_alias
