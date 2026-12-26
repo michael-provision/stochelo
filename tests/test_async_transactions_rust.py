@@ -2514,6 +2514,41 @@ def test_aatomic_nested_savepoint_true_and_false(pg_aliases):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("operation", ["read", "bulk"])
+def test_aatomic_aborted_statement(pg_aliases, backend, operation):
+    from django.db import InternalError
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="a", title="pending")
+            with pytest.raises(InternalError) as release:
+                async with stochelo.aatomic(using=alias):
+                    await rows.aupdate(title="inner")
+                    if operation == "read":
+                        with pytest.raises(DataError):
+                            await stochelo.alist(rows.annotate(bad=RawSQL("1/0", [])))
+                    else:
+                        with pytest.raises(IntegrityError):
+                            await rows.abulk_create([AsyncTxCategory(slug="a", title="duplicate")])
+                    with pytest.raises(InternalError) as follow_up:
+                        await rows.acount()
+                    assert follow_up.value.__cause__.sqlstate == "25P02"
+                    with pytest.raises(InternalError) as nested:
+                        async with stochelo.aatomic(using=alias):
+                            pytest.fail("PostgreSQL cannot open this savepoint")
+                    assert nested.value.__cause__.sqlstate == "25P02"
+            assert release.value.__cause__.sqlstate == "25P02"
+            assert (await rows.aget()).title == "pending"
+
+    asyncio.run(write())
+    assert rows.get().title == "pending"
+
+
 def test_aatomic_caught_integrity_error_preserves_outer_writes(pg_aliases):
     alias = pg_aliases["uni"]
 
