@@ -117,6 +117,7 @@ from stochelo.bridge import (
     attach_default_ordering_joins,
     attach_select_related_joins,
     prepare_count_plan,
+    prepare_distinct_model_projection,
     prepare_exists_plan,
     projected_model_groups,
     build_native_agg,
@@ -4006,6 +4007,8 @@ def _aggregate_subquery_plan(
         return None
     if schema.is_composite_pk and (plan.has_group_by() or plan.has_qualify()):
         return None
+    if qs._fields is None and plan.is_distinct() and qs._native_deferred[0]:
+        return None
     aliases = {meta.alias for meta in aggregates}
     replaced = aliases.intersection(qs._native_annotations)
     if replaced:
@@ -6973,65 +6976,11 @@ def _patched_count_impl(self: QuerySet) -> int:
         if ann_select_items:
             exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(ann_select_items)))
     elif plan.is_distinct() and not plan.has_distinct_on() and self._fields is None:
-        selected_annotations_cnt = {
-            k: v for k, v in self._native_annotations.items() if v.selected
-        }
-        deferred_cnt = self._native_deferred
-        is_def_cnt = bool(deferred_cnt[0])
-        if is_def_cnt or (selected_annotations_cnt and not plan.has_group_by()):
-            schema_cnt = self._native_schema
-            if is_def_cnt:
-                ok_def_cnt, base_specs_cnt, _ = _resolve_deferred_projection(
-                    schema_cnt,
-                    deferred_cnt,
-                    (),
-                    self._native_joins,
-                    select_related_restricted=False,
-                    filtered_relations=self._native_filtered_relations,
-                )
-                if not ok_def_cnt or base_specs_cnt is None:
-                    record_fallback_execution("has_unsupported_lookup")
-                    return _ORIG_METHODS["count"](self)
-                col_refs_cnt = [(s.parent_join_key, s.column) for s in base_specs_cnt]
-            else:
-                col_refs_cnt = list(schema_cnt.select_refs)
-            model_items_cnt: list[tuple[str, Any]] = [("col", ref) for ref in col_refs_cnt]
-            for alias, ann in selected_annotations_cnt.items():
-                if ann.is_agg and ann.agg is not None:
-                    model_items_cnt.append(("agg", ann.agg))
-                elif ann.scalar is not None:
-                    model_items_cnt.append(("expr", (alias, ann.scalar)))
-            exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(model_items_cnt)))
-            if is_def_cnt and plan.has_group_by():
-                mti_keys_cnt = frozenset(s.parent_join_key for s in schema_cnt.concrete_fields)
-                if any(k == "expr" for k, _ in self._native_group_by):
-                    full_group_items_cnt: list[tuple[str, Any]] = [
-                        ("col", ref) for ref in col_refs_cnt
-                    ]
-                    seen_cnt_cols = set(col_refs_cnt)
-                    for k_g, p_g in self._native_group_by:
-                        if k_g == "expr":
-                            full_group_items_cnt.append((k_g, p_g))
-                        elif (
-                            k_g == "col"
-                            and p_g[0] not in mti_keys_cnt
-                            and p_g not in seen_cnt_cols
-                        ):
-                            seen_cnt_cols.add(p_g)
-                            full_group_items_cnt.append(("col", p_g))
-                    exec_plan = exec_plan.with_group_by_items(
-                        _group_by_items_to_rust(full_group_items_cnt)
-                    )
-                else:
-                    full_group_cnt = list(col_refs_cnt)
-                    for k_g, p_g in self._native_group_by:
-                        if (
-                            k_g == "col"
-                            and p_g[0] not in mti_keys_cnt
-                            and p_g not in full_group_cnt
-                        ):
-                            full_group_cnt.append(p_g)
-                    exec_plan = exec_plan.with_group_by(full_group_cnt)
+        projected = prepare_distinct_model_projection(self, exec_plan, exists=False)
+        if projected is None:
+            record_fallback_execution("has_unsupported_lookup")
+            return _ORIG_METHODS["count"](self)
+        exec_plan = projected
     exec_plan = prepare_count_plan(self, exec_plan)
     if self._native_annotations and _needs_sqlite_annotation_fallback(
         self, exec_plan, conn, count=True
@@ -7238,46 +7187,11 @@ def _patched_exists_impl(self: QuerySet) -> bool:
                 _to_rust_select_items(tuple(ann_select_items_ex))
             )
     elif plan.is_distinct() and not plan.has_distinct_on() and plan.is_sliced() and self._fields is None:
-        selected_annotations_ex = {
-            k: v for k, v in self._native_annotations.items() if v.selected
-        }
-        shadowed = selected_annotations_ex.pop("a", None)
-        deferred_ex = self._native_deferred
-        is_def_ex = bool(deferred_ex[0])
-        if is_def_ex or shadowed is not None or (selected_annotations_ex and not plan.has_group_by()):
-            schema_ex = self._native_schema
-            if is_def_ex:
-                if plan.has_group_by() and any(k != "col" for k, _ in self._native_group_by):
-                    record_fallback_execution("has_unsupported_lookup")
-                    return _ORIG_METHODS["exists"](self)
-                ok_def_ex, base_specs_ex, _ = _resolve_deferred_projection(
-                    schema_ex,
-                    deferred_ex,
-                    (),
-                    self._native_joins,
-                    select_related_restricted=False,
-                    filtered_relations=self._native_filtered_relations,
-                )
-                if not ok_def_ex or base_specs_ex is None:
-                    record_fallback_execution("has_unsupported_lookup")
-                    return _ORIG_METHODS["exists"](self)
-                col_refs_ex = [(s.parent_join_key, s.column) for s in base_specs_ex]
-            else:
-                col_refs_ex = list(schema_ex.select_refs)
-            model_items_ex: list[tuple[str, Any]] = [("col", ref) for ref in col_refs_ex]
-            for alias, ann in selected_annotations_ex.items():
-                if ann.is_agg and ann.agg is not None:
-                    model_items_ex.append(("agg", ann.agg))
-                elif ann.scalar is not None:
-                    model_items_ex.append(("expr", (alias, ann.scalar)))
-            exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(model_items_ex)))
-            if is_def_ex and plan.has_group_by():
-                mti_keys_ex = frozenset(s.parent_join_key for s in schema_ex.concrete_fields)
-                full_group_ex = list(col_refs_ex)
-                for k_g, p_g in self._native_group_by:
-                    if k_g == "col" and p_g[0] not in mti_keys_ex and p_g not in full_group_ex:
-                        full_group_ex.append(p_g)
-                exec_plan = exec_plan.with_group_by(full_group_ex)
+        projected = prepare_distinct_model_projection(self, exec_plan, exists=True)
+        if projected is None:
+            record_fallback_execution("has_unsupported_lookup")
+            return _ORIG_METHODS["exists"](self)
+        exec_plan = projected
     if self._native_annotations and _needs_sqlite_annotation_fallback(
         self, exec_plan, conn, count=False
     ):

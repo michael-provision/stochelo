@@ -1277,6 +1277,43 @@ def test_pg_direct_refreshes_stale_plan_on_the_same_connection(pg_seeded):
             stochelo.close_direct_connections()
 
 
+def test_pg_deferred_distinct_row_counts(pg_seeded):
+    alias = pg_seeded["uni"]
+
+    def queries():
+        rows = AsyncObsView.objects.using(alias).order_by("id")
+        return (
+            rows.only("id").distinct(),
+            rows.defer("code").distinct()[2:],
+            rows.only("id").annotate(n=Count("pk")).distinct(),
+            rows.only("id").annotate(label=F("code")).distinct(),
+        )
+
+    def totals(qs):
+        return qs.count(), qs.exists(), qs.aggregate(total=Count("*"))
+
+    async def verify(expected):
+        async with stochelo.aatomic(using=alias):
+            for qs, (count, exists, summary) in zip(queries(), expected, strict=True):
+                assert await qs.acount() == count
+                assert await qs.aexists() == exists
+                assert await qs.aaggregate(total=Count("*")) == summary
+
+    with connections[alias].cursor() as cursor:
+        cursor.execute(
+            "CREATE VIEW stochelo_aobs_view(id, code) AS VALUES "
+            "(1, 'a'::text), (1, 'b'), (2, 'c')"
+        )
+        try:
+            expected = [totals(qs) for qs in queries()]
+            assert [count for count, _, _ in expected] == [2, 0, 2, 3]
+            with stochelo.patch_django(), stochelo.direct_driver():
+                assert [totals(qs) for qs in queries()] == expected
+                asyncio.run(verify(expected))
+        finally:
+            cursor.execute("DROP VIEW stochelo_aobs_view")
+
+
 def test_pg_pool_refreshes_stale_plan_on_the_same_connection(pg_seeded):
     alias = pg_seeded["uni"]
 
