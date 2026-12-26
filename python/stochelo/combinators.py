@@ -1519,6 +1519,13 @@ def _supports_combinator(plan: NativeCombinatorPlan, conn: Any) -> bool:
     )
 
 
+def _needs_django_combined_projection(qs: QuerySet) -> bool:
+    if qs._fields != ():
+        return False
+    primary = qs._native_combinator_branches[0]
+    return bool(primary._native_deferred[0] or primary._native_select_related)
+
+
 def _pack_projection_rows(qs: QuerySet, rows: list[Any]) -> list[Any]:
     if qs._iterable_class is FlatValuesListIterable:
         indices = qs._native_tuple_packs[0][1]
@@ -1579,6 +1586,11 @@ def execute_combinator_fetch(
         NamedValuesListIterable,
     ):
         record_fallback_execution("has_custom_init_or_signals")
+        orig_fetch_all(qs)
+        return
+
+    if _needs_django_combined_projection(qs):
+        record_fallback_execution("has_joins_or_relations")
         orig_fetch_all(qs)
         return
 
