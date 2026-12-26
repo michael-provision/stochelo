@@ -1213,6 +1213,12 @@ def _reapply_combinator_ordering(
             break
         terms.append((idx, desc))
     if needs_extra:
+        primary = projected_qs._native_combinator_branches[0]
+        if projected_qs._native_order_explicit and any(
+            raw in primary._native_annotations for raw, _ in parsed
+        ):
+            projected_qs._native_combinator_default_order_error = True
+            return projected_qs
         return _build_combinator_with_extra_order_cols(
             projected_qs,
             parsed,
