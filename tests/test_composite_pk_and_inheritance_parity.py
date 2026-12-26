@@ -7,6 +7,7 @@ unsupported lookups, and MTI/cascade deletes).
 """
 
 import asyncio
+from itertools import count
 import os
 import sqlite3
 
@@ -67,6 +68,18 @@ class CpiTextKey(models.Model):
     class Meta:
         app_label = "contenttypes"
         db_table = "stochelo_cpi_text_key"
+
+
+_key_values = count(1)
+
+
+class CpiAllocatedKey(models.Model):
+    number = models.IntegerField(primary_key=True, default=_key_values.__next__)
+    sequence = models.IntegerField(default=_key_values.__next__)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_cpi_allocated_key"
 
 
 class CpiImplicitKey(models.Model):
@@ -395,6 +408,7 @@ CONCRETE_MODELS = (
     CpiTenant,
     CpiUser,
     CpiTextKey,
+    CpiAllocatedKey,
     CpiImplicitKey,
     CpiDatabaseKey,
     CpiDefaultKey,
@@ -2235,6 +2249,33 @@ def test_impossible_integer_lookups_skip_postgres(pg_read_env):
         for alias in (stock, native):
             asyncio.run(read(alias))
             assert not statements
+
+
+@pytest.mark.parametrize("mode", ["sqlite", "postgres", "async"])
+@pytest.mark.parametrize("operation", ["create", "get_or_create", "update_or_create"])
+@pytest.mark.parametrize("field", ["pk", "number"])
+def test_create_preserves_key_default_order(request, mode, operation, field):
+    env = "sqlite_read_env" if mode == "sqlite" else "pg_read_env"
+    stock, native, _ = request.getfixturevalue(env)
+
+    def insert(alias, use_async):
+        rows = CpiAllocatedKey.objects.using(alias)
+        before = next(_key_values)
+        kwargs = {field: None}
+
+        async def create():
+            async with stochelo.aatomic(using=alias):
+                return await getattr(rows, "a" + operation)(**kwargs)
+
+        result = asyncio.run(create()) if use_async else getattr(rows, operation)(**kwargs)
+        row = result if operation == "create" else result[0]
+        saved = rows.values_list("number", "sequence").get(pk=row.pk)
+        assert saved == (row.pk, row.sequence)
+        return row.pk - before, row.sequence - before
+
+    expected = insert(stock, False)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert insert(native, mode == "async") == expected
 
 
 def test_upsert_defaults_with_key(pg_read_env):

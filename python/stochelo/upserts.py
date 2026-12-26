@@ -526,11 +526,16 @@ SUPPORTED_VENDORS = frozenset({"sqlite", "postgresql"})
 _OBJ_GETATTR = object.__getattribute__
 
 
-def requires_relation_assignment(
+def requires_model_init(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
     db_alias: str,
 ) -> bool:
+    if not schema.pk_is_auto:
+        for key in schema.pk_specs:
+            if "pk" in kwargs or kwargs.get(key.attname, models.NOT_PROVIDED) is None:
+                if key.field.has_default() and callable(key.field.default):
+                    return True
     foreign_objects = schema.forward_foreign_objects_by_name
     if foreign_objects and not foreign_objects.keys().isdisjoint(kwargs):
         return True
@@ -2601,8 +2606,8 @@ def _create_instance_for_upsert(
 ) -> Any:
     cls = qs.model
     concrete_cls = cls._meta.concrete_model if cls._meta.proxy else cls
-    assign_relations = requires_relation_assignment(schema, resolved, db_alias)
-    if not assign_relations and can_fast_direct_create(schema) and not (
+    init_required = requires_model_init(schema, resolved, db_alias)
+    if not init_required and can_fast_direct_create(schema) and not (
         schema.file_fields and kwargs_has_uncommitted_file(schema, resolved)
     ):
         fast_res = try_fast_create_instance_and_params(
@@ -2697,7 +2702,7 @@ def _create_instance_for_upsert(
             "The following fields do not exist in this model: %s" % ", ".join(reverse_o2o)
         )
     obj = None
-    if not assign_relations and can_hydrate_model_natively(schema):
+    if not init_required and can_hydrate_model_natively(schema):
         fast_inst = try_fast_create_instance_and_params(
             schema, resolved, db_alias, conn, extract_params=False, adding=True
         )
