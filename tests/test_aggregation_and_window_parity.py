@@ -1786,6 +1786,32 @@ def test_group_by_hidden_order_expression(request, env):
             asyncio.run(verify())
 
 
+def test_one_shot_range_inside_transaction(pg_env):
+    stock, unified, _ = pg_env
+
+    def lookups(alias):
+        books = AwpBook.objects.using(alias)
+        return (
+            books.filter(pages__range=iter([200, 350])),
+            books.exclude(Q(pages__range=(p for p in (300, 450))) | Q(active=False)),
+            books.annotate(
+                band=Case(When(pages__range=iter((300, 450)), then=1), default=0)
+            ).filter(band=1),
+        )
+
+    expected = [list(qs.order_by("pk").values_list("pk", flat=True)) for qs in lookups(stock)]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, ids in zip(lookups(unified), expected, strict=True):
+                assert await qs.acount() == len(ids)
+                assert await qs.aexists() == bool(ids)
+                assert await stochelo.alist(qs.order_by("pk").values_list("pk", flat=True)) == ids
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_async_terminal_aggregate_conversion_errors(pg_env):
     stock, unified, _ = pg_env
     books = AwpBook.objects.using(stock)
