@@ -602,6 +602,35 @@ def test_pg_executemany_rolls_back_returning_on_iterator_error(pg_pair):
             assert cur.fetchall() == []
 
 
+def test_pg_backend_pid_is_available_after_statement_error(pg_pair):
+    for alias in pg_pair[:2]:
+        with closing(connections[alias].copy()) as conn:
+            conn.ensure_connection()
+            raw = conn.connection
+            with raw.cursor() as cur:
+                cur.execute("BEGIN")
+                cur.execute("SELECT pg_backend_pid()")
+                pid = cur.fetchone()[0]
+                with pytest.raises(psycopg.errors.DivisionByZero):
+                    cur.execute("SELECT 1/0")
+                assert raw.info.backend_pid == pid
+                assert raw.info.transaction_status == psycopg.pq.TransactionStatus.INERROR
+                cur.execute("ROLLBACK")
+                assert raw.info.backend_pid == pid
+
+
+@pytest.mark.parametrize("key", ["backend_pid", "server_version"])
+def test_pg_closed_connection_rejects_cached_metadata(pg_pair, key):
+    for alias in pg_pair[:2]:
+        conn = connections[alias].copy()
+        with closing(conn):
+            conn.ensure_connection()
+            info = conn.connection.info
+            assert getattr(info, key) > 0
+        with pytest.raises(psycopg.OperationalError):
+            getattr(info, key)
+
+
 def test_pg_parameter_status_follows_transaction_scope(pg_pair):
     stock, unified, _ = pg_pair
 

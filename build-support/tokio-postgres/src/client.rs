@@ -707,6 +707,11 @@ impl Client {
         simple_query::batch_execute(self.inner(), query).await
     }
 
+    /// Returns the backend process ID supplied by the server at connection startup.
+    pub fn backend_pid(&self) -> i32 {
+        self.process_id
+    }
+
     /// Check that the connection is alive and wait for the confirmation.
     pub async fn check_connection(&self) -> Result<(), Error> {
         // sync is a very quick message to test the connection health.
