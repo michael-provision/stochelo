@@ -2528,6 +2528,21 @@ def _convert_pg_datetime(
     return value.astimezone(naive_zone or timezone.get_default_timezone()).replace(tzinfo=None)
 
 
+def _pg_datetime_range_converter(tz_key: tuple[Any, ...]) -> Callable:
+    convert = _pg_datetime_converter(tz_key)
+
+    def convert_range(value: Any, expr: Any, conn: Any) -> Any:
+        if value is None or value.isempty:
+            return value
+        return type(value)(
+            convert(value.lower, expr, conn),
+            convert(value.upper, expr, conn),
+            value.bounds,
+        )
+
+    return convert_range
+
+
 def _field_hybrid_wire_coercion(
     spec: FieldSpec,
     table: str,
@@ -2537,7 +2552,7 @@ def _field_hybrid_wire_coercion(
     direct_tag = _field_wire_coercion(spec, table, conn, tz_key)
     if direct_tag is not None:
         return direct_tag, None
-    if _needs_session_timezone(spec, conn, tz_key):
+    if not spec.is_pg_range and _needs_session_timezone(spec, conn, tz_key):
         return None
 
     field = spec.field
@@ -2675,7 +2690,10 @@ def _field_hybrid_wire_coercion(
                 return COERCE_RANGE, ((col_expr, combined) if combined else None)
             if dt_tag == COERCE_DATETIME_NAIVE:
                 return COERCE_RANGE_NAIVE, ((col_expr, combined) if combined else None)
-            return None
+            if not spec.is_pg_range:
+                return None
+            convert = _pg_datetime_range_converter(tz_key or _wire_tz_cache_key(conn))
+            return COERCE_RANGE, (col_expr, [convert, *combined])
         return COERCE_RANGE, ((col_expr, combined) if combined else None)
 
     combined = ops_convs + col_convs
