@@ -898,18 +898,6 @@ def _resolve_default_ordering(
                     return _fail()
                 if not target_schema.default_ordering:
                     default_ordering.append((fk_spec.parent_join_key, fk_spec.fk_col, descending))
-                elif (
-                    len(target_schema.default_ordering) == 1
-                    and target_schema.default_ordering[0][0] is None
-                    and target_schema.default_ordering[0][1] == fk_spec.target_join_col
-                ):
-                    default_ordering.append(
-                        (
-                            fk_spec.parent_join_key,
-                            fk_spec.fk_col,
-                            target_schema.default_ordering[0][2] ^ descending,
-                        )
-                    )
                 else:
                     fk_edge = JoinEdge(
                         join_key=fk_spec.fk_name,
@@ -1005,18 +993,6 @@ def _resolve_default_ordering(
             leaf_fk_parent_jk = resolve_mti_join_key(cur_key, leaf_fk.parent_join_key)
             if not leaf_target.default_ordering:
                 default_ordering.append((leaf_fk_parent_jk, leaf_fk.fk_col, descending))
-            elif (
-                len(leaf_target.default_ordering) == 1
-                and leaf_target.default_ordering[0][0] is None
-                and leaf_target.default_ordering[0][1] == leaf_fk.target_join_col
-            ):
-                default_ordering.append(
-                    (
-                        leaf_fk_parent_jk,
-                        leaf_fk.fk_col,
-                        leaf_target.default_ordering[0][2] ^ descending,
-                    )
-                )
             else:
                 leaf_key = f"{cur_key}__{leaf_fk.fk_name}"
                 leaf_edge = JoinEdge(

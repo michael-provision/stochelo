@@ -1302,6 +1302,61 @@ def test_distinct_count_hidden_ordering_async_pg_wire(pg_db):
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_projected_foreign_key_ordering(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        owners = JogDynamicOwner.objects.using(alias)
+        ordered = owners.order_by("target", "code")
+        selected = owners.values("target", "code")
+        return (
+            list(selected),
+            list(selected.order_by("target", "code")),
+            list(ordered.values_list("target", "code")),
+            list(ordered.reverse().values_list("target", "code")),
+            list(selected.order_by("target").values_list("code", flat=True)),
+            list(ordered.values_list("target_id", "code")),
+            list(owners.values("target").annotate(n=Count("pk")).order_by("target")),
+        )
+
+    expected = scenario()
+    assert [r["code"] for r in expected[0]] == ["o1", "o2"]
+    assert expected[4] == ["o2", "o1"]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+def test_projected_foreign_key_distinct_ordering(pg_db, pg_unified_db, monkeypatch):
+    from django.db import ProgrammingError
+
+    monkeypatch.setattr(JogDynamicTarget._meta, "ordering", ["-id"])
+
+    def owners(alias):
+        return JogDynamicOwner.objects.using(alias).order_by("target", "pk").distinct("target")
+
+    with pytest.raises(ProgrammingError) as expected:
+        list(owners(pg_db))
+    selected = list(owners(pg_db).values("target", "code"))
+
+    async def verify():
+        async with stochelo.aatomic(using=pg_unified_db):
+            with pytest.raises(ProgrammingError) as actual:
+                async with stochelo.aatomic(using=pg_unified_db):
+                    await owners(pg_unified_db).acount()
+            assert actual.value.__cause__.sqlstate == expected.value.__cause__.sqlstate == "42P10"
+            rows = owners(pg_unified_db).values("target", "code")
+            assert await stochelo.alist(rows) == selected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ProgrammingError) as actual:
+            list(owners(pg_unified_db))
+        assert actual.value.__cause__.sqlstate == "42P10"
+        asyncio.run(verify())
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
 def test_grouped_distinct_default_ordering_projection(request, fixture):
     alias = request.getfixturevalue(fixture)
 
