@@ -19,7 +19,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldError
-from django.db import DatabaseError, connections, models
+from django.db import DatabaseError, connections, models, transaction
 from django.db.models import Count, Exists, F, FilteredRelation, OuterRef, Q, Subquery, Sum, Value
 import pytest
 
@@ -1278,6 +1278,30 @@ def test_frj_filtered_relation_pg_unified(pg_unified_db):
     _run_filtered_relation_suite(
         alias, seeded, use_direct_wire=True, stock_alias=stock_alias
     )
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_unified_db", "pg_unified_db"])
+def test_exclude_related_range_uses_parent_bounds(request, fixture):
+    alias = request.getfixturevalue(fixture)[0]
+    with transaction.atomic(using=alias):
+        author = FrjAuthor.objects.using(alias).create(name="Bounds")
+        books = FrjBook.objects.using(alias)
+        first = books.create(pk=8101, author=author, title="First", year=2024)
+        second = books.create(pk=8102, author=author, title="Second", year=2025)
+        reviews = FrjReview.objects.using(alias)
+        reviews.create(pk=8102, book=first, rating=3)
+        reviews.create(pk=8104, book=second, rating=3)
+
+        def outside():
+            return books.filter(author=author).exclude(reviews__pk__range=(F("pk"), F("pk") + 1))
+
+        expected = list(outside().values_list("pk", flat=True))
+        assert expected == [second.pk]
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert list(outside().values_list("pk", flat=True)) == expected
+            assert outside().update(featured=True) == 1
+        assert list(books.filter(author=author, featured=True).values_list("pk", flat=True)) == expected
+        transaction.set_rollback(True, using=alias)
 
 
 def test_frj_joined_update_sqlite(sqlite_db):

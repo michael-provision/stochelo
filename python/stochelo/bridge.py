@@ -8567,11 +8567,18 @@ def _build_atom_filter(
         and not getattr(value, "_native_has_outer_ref", False)
         and parts[-1] == "in"
     )
+    has_range_expression = (
+        parts[-1] == "range"
+        and isinstance(value, (list, tuple))
+        and len(value) == 2
+        and any(isinstance(bound, (BaseExpression, Combinable)) for bound in value)
+    )
     can_antijoin = (
         not for_join_on
         and allow_antijoin
         and under_negation
         and not is_expr_rhs
+        and not has_range_expression
         and (not is_subq_rhs or is_plain_qs_in)
     )
     allow_mv = for_join_on or (not under_negation) or can_antijoin
@@ -8784,15 +8791,7 @@ def _build_atom_filter(
                 guard_lhs_null=True,
                 subquery_dbs=subquery_dbs,
             )
-        if (
-            lookup_name == "range"
-            and isinstance(value, (list, tuple))
-            and len(value) == 2
-            and (
-                isinstance(value[0], (BaseExpression, Combinable))
-                or isinstance(value[1], (BaseExpression, Combinable))
-            )
-        ):
+        if lookup_name == "range" and has_range_expression:
             return _build_col_range_expr_filter(
                 schema,
                 target_spec,
