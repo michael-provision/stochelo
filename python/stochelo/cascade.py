@@ -34,6 +34,7 @@ from stochelo.schema import (
     DELETION_SKIP_COLLECTION,
     FieldSpec,
     ModelNativeSchema,
+    _is_supported_custom_key,
     can_hydrate_model_natively,
     can_native_delete,
     get_native_schema,
@@ -144,6 +145,7 @@ def _is_supported_delete_key(spec: FieldSpec) -> bool:
         or spec.is_binary
         or spec.is_duration
         or spec.is_ip
+        or _is_supported_custom_key(spec)
     )
 
 
