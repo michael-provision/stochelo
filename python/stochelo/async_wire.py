@@ -6758,9 +6758,11 @@ def _is_compilable_field_lookup(lookup: Any) -> bool:
 
 def _has_compilable_filter(query: sql.Query) -> bool:
     reason = getattr(query, "_stochelo_fallback_reason", None)
-    if query.combinator or reason not in (
-        "has_unsupported_lookup", "has_annotations_or_expressions"
-    ):
+    if query.combinator:
+        return False
+    if reason == "distinct_on_fields":
+        return True
+    if reason not in ("has_unsupported_lookup", "has_annotations_or_expressions"):
         return False
     if reason == "has_annotations_or_expressions" and (
         query.where.contains_over_clause or query.where.contains_aggregate

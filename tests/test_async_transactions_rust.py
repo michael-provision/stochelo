@@ -757,6 +757,44 @@ def test_async_live_lookup_change_keeps_the_transaction(pg_aliases):
     assert not categories.exists()
 
 
+@pytest.mark.parametrize("shape", ["in", "nested", "exists", "annotation", "distinct"])
+def test_async_distinct_on_subquery_sees_pending_rows(pg_aliases, shape):
+    from django.db.models import Exists, OuterRef, Subquery
+
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def change():
+        async with stochelo.aatomic(using=alias):
+            for code, balance in [("a", 1), ("b", 1), ("c", 2)]:
+                await accounts.acreate(code=code, balance=balance, created_at=_base_dt())
+            latest = accounts.order_by("balance", "-pk").distinct("balance")
+            if shape in ("annotation", "distinct"):
+                codes = latest.filter(balance=OuterRef("balance")).values("code")
+                annotated = accounts.annotate(latest=Subquery(codes[:1]))
+                if shape == "distinct":
+                    annotated = annotated.distinct("pk")
+                assert [row.latest async for row in annotated.order_by("pk")] == ["b", "b", "c"]
+                return
+            if shape == "exists":
+                rows = accounts.filter(Exists(latest.filter(pk__gt=OuterRef("pk"))))
+                expected = ["a", "b"]
+            else:
+                rows = accounts.filter(pk__in=latest.values("pk"))
+                if shape == "nested":
+                    for _ in range(2):
+                        rows = accounts.filter(pk__in=rows.values("pk"))
+                expected = ["b", "c"]
+            assert [row.code async for row in rows.order_by("pk")] == expected
+            assert await rows.aupdate(note="selected") == 2
+            selected = accounts.filter(note="selected").order_by("pk")
+            assert [row.code async for row in selected] == expected
+            assert (await rows.adelete())[0] == 2
+            assert await accounts.acount() == 1
+
+    asyncio.run(change())
+
+
 @pytest.mark.parametrize("operation", ["in", "exact", "arithmetic", "not_exists"])
 def test_async_subquery_reads_pending_expression_filter(pg_aliases, operation):
     from django.db.models import Exists, OuterRef, Subquery
