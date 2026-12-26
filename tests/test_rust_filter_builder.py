@@ -548,6 +548,18 @@ def test_rust_schema_meta_direct_contract_and_fallback_boundaries():
         assert len(list(qs_kw2)) == 1
 
 
+def _books_by_hidden_count(alias, method, ordering):
+    books = W11Book.objects.using(alias).filter(author_id__gte=OuterRef("pk"))
+    ranked = getattr(books, method)(tally=models.Count("tags"))
+    chosen = ranked.order_by(ordering, "pk").values("pk")[:1]
+    return (
+        W11Author.objects.using(alias)
+        .annotate(chosen=Subquery(chosen))
+        .order_by("pk")
+        .values_list("chosen", flat=True)
+    )
+
+
 def _build_all_native_parity_cases(data: dict):
     org1, org2, _ = data["orgs"]
     dept1, _, _ = data["depts"]
@@ -677,6 +689,8 @@ def _build_all_native_parity_cases(data: dict):
         lambda a: W11Book.objects.using(a).filter(Q(id__in=[]) | Q(id__in=frozenset([b1.pk, b3.pk]))).values_list("title", flat=True),
         lambda a: W11Book.objects.using(a).filter(id__in={b1.pk, b2.pk}).values_list("title", flat=True),
         lambda a: W11Book.objects.using(a).exclude(backup_author__department__id__in=[]).values_list("title", flat=True),
+        lambda a: _books_by_hidden_count(a, "alias", "tally"),
+        lambda a: _books_by_hidden_count(a, "annotate", F("tally").asc(nulls_last=True)),
     ]
 
 

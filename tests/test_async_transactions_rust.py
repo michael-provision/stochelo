@@ -357,6 +357,29 @@ def test_abulk_update_deferred_missing_row(pg_aliases):
     asyncio.run(update())
 
 
+@pytest.mark.parametrize("method", ["alias", "annotate"])
+def test_correlated_aggregate_order_survives_projection(pg_aliases, method):
+    from django.db.models import OuterRef, Q, Subquery
+
+    alias = pg_aliases["uni"]
+    categories = AsyncTxCategory.objects.using(alias)
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            category = await categories.acreate(slug="group", title="Group")
+            for code, balance in [("first", 10), ("second", 5)]:
+                await accounts.acreate(
+                    code=code, balance=balance, category=category, created_at=_base_dt(1)
+                )
+            total = Sum("balance", filter=Q(category_id=OuterRef("pk")))
+            ranked = getattr(accounts, method)(total=total).order_by("total", "pk")
+            query = categories.annotate(best=Subquery(ranked.values("code")[:1]))
+            assert (await query.aget(pk=category.pk)).best == "second"
+
+    asyncio.run(read())
+
+
 def test_async_live_lookup_change_keeps_the_transaction(pg_aliases):
     from django.db.models.functions import Length
     from django.test.utils import register_lookup
