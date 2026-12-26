@@ -1177,6 +1177,21 @@ def _resolve_default_ordering(
     return default_ordering, list(edges_by_key.values()), False, ordering_deps
 
 
+def _is_supported_custom_key(spec: FieldSpec) -> bool:
+    if not spec.is_custom_presave_ok:
+        return False
+    field = spec.field
+    target = field.target_field if spec.is_foreign_key else field
+    in_lookup = related_lookups.RelatedIn if spec.is_foreign_key else django_lookups.In
+    exact = related_lookups.RelatedExact if spec.is_foreign_key else django_lookups.Exact
+    return (
+        isinstance(target, (models.CharField, models.BooleanField))
+        and type(target).get_db_prep_value is models.Field.get_db_prep_value
+        and field.get_lookup("in") is in_lookup
+        and field.get_lookup("exact") is exact
+    )
+
+
 def _is_standard_field_class(field: models.Field) -> bool:
     return type(field).__module__.startswith("django.db.models.fields")
 

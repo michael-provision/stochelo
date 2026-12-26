@@ -859,6 +859,56 @@ def test_async_prefetch_matches_prepared_many_to_many_keys(pg_setup):
             editor.delete_model(Team)
 
 
+@isolate_apps("django.contrib.contenttypes")
+def test_async_cascade_converts_custom_keys_at_each_level(pg_setup):
+    alias, stock, _, _ = pg_setup
+
+    class Group(models.Model):
+        code = W23PrefixedPkField(primary_key=True, max_length=32)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_w23_delete_group"
+
+    class Choice(models.Model):
+        code = W23YesNoBoolField(primary_key=True)
+        group = models.ForeignKey(Group, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_w23_delete_choice"
+
+    class Link(models.Model):
+        choice = models.ForeignKey(Choice, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_w23_delete_link"
+
+    async def remove():
+        async with stochelo.aatomic(using=alias):
+            result = await Group.objects.using(alias).filter(pk="PK:remove").adelete()
+            assert result == (3, {model._meta.label: 1 for model in (Group, Choice, Link)})
+
+    with connections[stock].schema_editor() as editor:
+        for model in (Group, Choice, Link):
+            editor.create_model(model)
+    try:
+        for code, value in (("PK:remove", False), ("PK:keep", True)):
+            group = Group.objects.using(stock).create(pk=code)
+            choice = Choice.objects.using(stock).create(pk=value, group=group)
+            Link.objects.using(stock).create(choice=choice)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            asyncio.run(remove())
+        assert Group.objects.using(stock).get().pk == "PK:keep"
+        assert Choice.objects.using(stock).get().pk is True
+        assert Link.objects.using(stock).get().choice_id is True
+    finally:
+        with connections[stock].schema_editor() as editor:
+            for model in (Link, Choice, Group):
+                editor.delete_model(model)
+
+
 def test_async_custom_converters_full_matrix_pg18(pg_setup):
     pg_uni, pg_std, _, seeded = pg_setup
     d0_pk = seeded["docs"][0].pk

@@ -127,6 +127,7 @@ from stochelo.bridge import (
 )
 from stochelo.cascade import (
     CascadeGraphPlan,
+    _convert_pk_values,
     _field_is_supported_scalar,
     _is_supported_delete_key,
     _model_has_delete_signals,
@@ -9024,6 +9025,8 @@ async def _execute_async_related_delete(
                     )
                     if rows is None:
                         return None
+                    if edge.child_schema.pk_spec.is_custom_presave_ok:
+                        rows = _convert_pk_values(edge.child_schema, rows, conn)
                     keys[edge.child_model].extend(rows)
 
     statements.extend(updates)
@@ -9185,7 +9188,9 @@ async def patched_adelete_impl(
                 _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
                 return await orig_adelete(self)
             pk_coercion = _resolve_wire_col_coercion_hybrid(schema, None, schema.pk_column, {}, conn)
-            if pk_coercion is None or pk_coercion[1] is not None:
+            if pk_coercion is None or (
+                pk_coercion[1] is not None and not schema.pk_spec.is_custom_presave_ok
+            ):
                 _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
                 return await orig_adelete(self)
             pk_vals = await _target_exec_values_list(
@@ -9194,6 +9199,8 @@ async def patched_adelete_impl(
             if pk_vals is None:
                 _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
                 return await orig_adelete(self)
+            if pk_coercion[1] is not None:
+                pk_vals = _convert_pk_values(schema, pk_vals, conn)
         if not pk_vals:
             source._result_cache = None
             _record_target_wire_execution(target)
