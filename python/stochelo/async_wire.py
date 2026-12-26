@@ -4311,7 +4311,7 @@ def _prepare_async_queryset(
 ) -> QuerySet:
     _flush_async_deferred_filter(qs)
     if getattr(qs, "_native_plan", None) is not None:
-        if not for_write and (qs._native_raw_sqls or qs._native_order_raw_sqls):
+        if qs._native_raw_sqls or qs._native_order_raw_sqls:
             from stochelo.patch import _materialize_django_query, _references_joined_table
 
             if _references_joined_table(qs):
