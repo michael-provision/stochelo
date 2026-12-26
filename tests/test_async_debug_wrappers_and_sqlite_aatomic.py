@@ -1252,6 +1252,45 @@ def test_pg_pool_refreshes_stale_plan_on_the_same_connection(pg_seeded):
             cur.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
 
 
+def test_pg_grouped_model_with_point_column(pg_seeded):
+    alias = pg_seeded["uni"]
+    conn = connections[alias]
+
+    def queries():
+        points = AsyncObsPoint.objects.using(alias).order_by("id")
+        return (
+            points.annotate(n=Count("pk")).values("id", "code", "n"),
+            points.values("id", position=F("code")).annotate(n=Count("pk")),
+            points.values("id", "code").annotate(n=Count("pk")).filter(n__gt=0)[:1],
+        )
+
+    def rows(qs):
+        return qs.count(), qs.exists(), list(qs)
+
+    async def verify(expected):
+        async with stochelo.aatomic(using=alias):
+            for qs, (count, exists, values) in zip(queries(), expected, strict=True):
+                assert await qs.acount() == count
+                assert await qs.aexists() == exists
+                assert await stochelo.alist(qs) == values
+
+    with conn.schema_editor() as editor:
+        editor.create_model(AsyncObsPoint)
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO stochelo_aobs_view (code, payload) VALUES (point(1, 2), '{}'), (point(3, 4), '{}')"
+            )
+        expected = [rows(qs) for qs in queries()]
+        assert expected[0][0] == 2
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert [rows(qs) for qs in queries()] == expected
+            asyncio.run(verify(expected))
+    finally:
+        with conn.schema_editor() as editor:
+            editor.delete_model(AsyncObsPoint)
+
+
 @pytest.mark.parametrize("path", ["sync", "pool", "sync_tx", "async_tx"])
 @pytest.mark.parametrize("observed", [False, True])
 @pytest.mark.parametrize("model", [AsyncObsPoint, AsyncObsView])

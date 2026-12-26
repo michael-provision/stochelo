@@ -5773,7 +5773,7 @@ pub fn find_sqlite_compile_error_in_plan(
         .or_else(|| find_sqlite_compile_error_in_select_items(select_items))
         .or_else(|| {
             group_by.iter().find_map(|g| match g {
-                GroupByTerm::Col(_) => None,
+                GroupByTerm::Col(_) | GroupByTerm::PrimaryKey(_) => None,
                 GroupByTerm::Expr(e) => find_sqlite_compile_error_in_scalar(e),
             })
         })

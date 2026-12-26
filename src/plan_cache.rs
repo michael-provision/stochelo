@@ -183,7 +183,7 @@ struct PlanShapeKey {
     joins: Vec<JoinShape>,
     select_items: Vec<SelectItemShape>,
     filter: FilterShape,
-    group_by: Vec<ColRef>,
+    group_by: Vec<(ColRef, bool)>,
     having: FilterShape,
     order_by: Vec<OrderTermShape>,
     reversed: bool,
@@ -755,7 +755,10 @@ fn hash_group_by(h: &mut FastHasher, group_by: &[GroupByTerm]) -> bool {
     h.write_usize(group_by.len());
     for term in group_by {
         match term {
-            GroupByTerm::Col(cref) => hash_col_ref(h, cref),
+            GroupByTerm::Col(cref) | GroupByTerm::PrimaryKey(cref) => {
+                h.write_bool(matches!(term, GroupByTerm::PrimaryKey(_)));
+                hash_col_ref(h, cref);
+            }
             GroupByTerm::Expr(_) => return false,
         }
     }
@@ -1057,14 +1060,18 @@ fn matches_select_items(
     })
 }
 
-fn matches_group_by(shapes: &[ColRef], group_by: &[GroupByTerm]) -> bool {
+fn matches_group_by(shapes: &[(ColRef, bool)], group_by: &[GroupByTerm]) -> bool {
     if shapes.len() != group_by.len() {
         return false;
     }
-    shapes.iter().zip(group_by.iter()).all(|(sc, gt)| match gt {
-        GroupByTerm::Col(gc) => sc == gc,
-        GroupByTerm::Expr(_) => false,
-    })
+    shapes
+        .iter()
+        .zip(group_by.iter())
+        .all(|((sc, pk), gt)| match gt {
+            GroupByTerm::Col(gc) => !pk && sc == gc,
+            GroupByTerm::PrimaryKey(gc) => *pk && sc == gc,
+            GroupByTerm::Expr(_) => false,
+        })
 }
 
 fn matches_order_by(shapes: &[OrderTermShape], order_by: &[OrderTerm]) -> bool {
@@ -1274,11 +1281,12 @@ fn build_select_item_shapes(
         .collect()
 }
 
-fn build_group_by_shapes(group_by: &[GroupByTerm]) -> Vec<ColRef> {
+fn build_group_by_shapes(group_by: &[GroupByTerm]) -> Vec<(ColRef, bool)> {
     group_by
         .iter()
         .map(|t| match t {
-            GroupByTerm::Col(cref) => cref.clone(),
+            GroupByTerm::Col(cref) => (cref.clone(), false),
+            GroupByTerm::PrimaryKey(cref) => (cref.clone(), true),
             GroupByTerm::Expr(_) => unreachable!("ineligible group_by filtered out"),
         })
         .collect()
@@ -2524,6 +2532,43 @@ mod tests {
                 assert_eq!(compiled.params, vec![param]);
             }
         }
+    }
+
+    #[test]
+    fn grouped_cache_distinguishes_managed_primary_keys() {
+        let schema = test_schema(true);
+        let select = |dialect, key| {
+            compile_select_cached(
+                &schema,
+                &[],
+                dialect,
+                &[
+                    SelectItem::Col(ColRef::base("id")),
+                    SelectItem::Col(ColRef::base("score")),
+                ],
+                &FilterNode::AlwaysTrue,
+                &[key, GroupByTerm::Col(ColRef::base("score"))],
+                &FilterNode::AlwaysTrue,
+                &[],
+                false,
+                false,
+                &[],
+                SliceSpec::default(),
+                false,
+                None,
+            )
+            .unwrap()
+            .sql
+        };
+        let id = ColRef::base("id");
+        let pk = GroupByTerm::PrimaryKey(id.clone());
+        let plain = GroupByTerm::Col(id);
+        let managed = select(Dialect::Postgres, pk.clone());
+        assert!(managed.ends_with(r#"GROUP BY "books"."id""#));
+        let full = r#"GROUP BY "books"."id", "books"."score""#;
+        assert!(select(Dialect::Postgres, plain).ends_with(full));
+        assert!(select(Dialect::Sqlite, pk.clone()).ends_with(full));
+        assert_eq!(select(Dialect::Postgres, pk), managed);
     }
 
     #[test]

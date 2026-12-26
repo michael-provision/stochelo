@@ -2471,6 +2471,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         local_col_pairs,
         default_ordering,
         pk_spec.column,
+        group_by_pk=meta.concrete_model._meta.managed and not schema.is_composite_pk,
     )
     concrete_model = meta.concrete_model if meta.proxy else model
     concrete_opts = concrete_model._meta

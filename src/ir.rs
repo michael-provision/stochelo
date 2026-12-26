@@ -117,6 +117,7 @@ pub enum ScalarFunc {
 #[derive(Debug, Clone, PartialEq)]
 pub enum GroupByTerm {
     Col(ColRef),
+    PrimaryKey(ColRef),
     Expr(ScalarExpr),
 }
 
@@ -222,7 +223,7 @@ impl SubqueryPlan {
                 SelectItem::Agg(agg) => agg.contains_json_object(),
             })
             || self.group_by.iter().any(|t| match t {
-                GroupByTerm::Col(_) => false,
+                GroupByTerm::Col(_) | GroupByTerm::PrimaryKey(_) => false,
                 GroupByTerm::Expr(e) => e.contains_json_object(),
             })
             || self.order_by.iter().any(|t| match &t.target {
