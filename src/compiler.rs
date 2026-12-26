@@ -4092,16 +4092,27 @@ pub fn compile_count_with_options(
     )
 }
 
+pub(crate) fn is_random_projection(expr: &ScalarExpr) -> bool {
+    use crate::coverage_ext::{CoverageExtExpr, RANDOM_FUNC_NAME};
+
+    matches!(expr, ScalarExpr::CoverageExt(inner) if matches!(
+        inner.as_ref(),
+        CoverageExtExpr::GenericFunc { function, .. } if function == RANDOM_FUNC_NAME
+    ))
+}
+
 pub(crate) fn groupable_projection(expr: &ScalarExpr) -> bool {
-    !matches!(
-        expr,
-        ScalarExpr::Lit(_)
-            | ScalarExpr::Window(_)
-            | ScalarExpr::Subquery(_)
-            | ScalarExpr::Exists(_)
-            | ScalarExpr::OuterCol { .. }
-            | ScalarExpr::OuterExpr { .. }
-    ) && !expr.contains_agg()
+    !is_random_projection(expr)
+        && !matches!(
+            expr,
+            ScalarExpr::Lit(_)
+                | ScalarExpr::Window(_)
+                | ScalarExpr::Subquery(_)
+                | ScalarExpr::Exists(_)
+                | ScalarExpr::OuterCol { .. }
+                | ScalarExpr::OuterExpr { .. }
+        )
+        && !expr.contains_agg()
 }
 
 pub(crate) fn extra_group_items(
@@ -5311,6 +5322,40 @@ mod tests {
             "SELECT \"items\".\"id\" FROM \"items\" WHERE NOT (COALESCE(\"items\".\"score\", %s) = %s)"
         );
         assert_eq!(r2.params, vec![SqlParam::Int(0), SqlParam::Int(10)]);
+    }
+
+    #[test]
+    fn random_values_do_not_split_groups() {
+        use crate::coverage_ext::{CoverageExtExpr, RANDOM_FUNC_NAME};
+
+        let random = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::GenericFunc {
+            function: RANDOM_FUNC_NAME.to_string(),
+            args: vec![],
+        }));
+        assert!(!groupable_projection(&random));
+        let item = SelectItem::Expr {
+            alias: "rnd".into(),
+            expr: random,
+        };
+        let groups = [GroupByTerm::Col(ColRef::base("author_id"))];
+        assert!(extra_group_items(std::slice::from_ref(&item), &groups).is_empty());
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            let query = compile_select(
+                &sample_schema(),
+                &[],
+                dialect,
+                std::slice::from_ref(&item),
+                &FilterNode::AlwaysTrue,
+                &groups,
+                &FilterNode::AlwaysTrue,
+                &[],
+                false,
+                false,
+                SliceSpec::default(),
+                false,
+            );
+            assert!(query.sql.ends_with(r#"GROUP BY "items"."author_id""#));
+        }
     }
 
     #[test]
