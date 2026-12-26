@@ -1423,6 +1423,43 @@ def test_grouped_distinct_default_ordering_projection(request, fixture):
             assert stochelo.get_telemetry().fallback_executions == 0
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+@pytest.mark.parametrize("path", ["tags__name", "tags__id"])
+def test_many_to_many_default_ordering(request, fixture, path, monkeypatch):
+    alias = request.getfixturevalue(fixture)
+    monkeypatch.setattr(JogOrg._meta, "ordering", [path, "id"])
+
+    def queries():
+        orgs = JogOrg.objects.using(alias)
+        return (
+            orgs.values_list("active").annotate(n=Count("id")),
+            orgs.values_list("name", flat=True),
+            orgs.reverse().values("name").distinct()[1:],
+        )
+
+    def results():
+        counts, names, projected = queries()
+        return sorted(counts), names.count(), list(names), list(projected)
+
+    expected = results()
+    assert expected[:2] == ([(False, 1), (True, 3)], 3)
+    assert expected[2].count("OrgOne") == 2
+    assert "OrgEmpty" in expected[2]
+
+    async def verify():
+        async with stochelo.aatomic(using=alias):
+            counts, names, projected = queries()
+            assert sorted(await stochelo.alist(counts)) == expected[0]
+            assert await names.acount() == expected[1]
+            assert await stochelo.alist(names) == expected[2]
+            assert await stochelo.alist(projected) == expected[3]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert results() == expected
+        if connections[alias].vendor == "postgresql":
+            asyncio.run(verify())
+
+
 def test_grouped_distinct_default_ordering_async_pg_wire(pg_db):
     def grouped():
         return _invoice_groups(pg_db).values_list("total", flat=True).distinct()

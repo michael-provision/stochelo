@@ -838,6 +838,74 @@ def _chain_target_ordering(
         out_ordering.append((eff_jk, t_col, t_desc ^ descending))
 
 
+def resolve_m2m_hop_edges(
+    cur_schema: ModelNativeSchema,
+    seg: str,
+    cur_key: str | None,
+    *,
+    allow_multi_valued: bool,
+    for_select_related: bool,
+) -> tuple[list[JoinEdge] | None, ModelNativeSchema | None, str | None, str | None]:
+    """Resolve a ManyToMany relation segment into 2-hop join edges
+    (`base -> through -> target`), plus chained MTI ancestor edges when the target
+    is a linear concrete MTI model. Returns `(None, None, None, None)` if `seg` is not an M2M."""
+    m2m = get_m2m_rels_by_query_name(cur_schema).get(seg)
+    if m2m is None:
+        return None, None, None, None
+    if for_select_related or not allow_multi_valued:
+        return None, None, None, "has_joins_or_relations"
+    building = _get_building_schemas()
+    through_schema = building.get(m2m.through_model) or get_native_schema(m2m.through_model)
+    target_schema = building.get(m2m.target_model) or get_native_schema(m2m.target_model)
+    if (
+        through_schema is None
+        or target_schema is None
+        or through_schema.is_mti
+        or not can_join_mti_target(target_schema, m2m.target_pk_col)
+    ):
+        return None, None, None, "model_inheritance_or_proxy"
+
+    next_key = seg if cur_key is None else f"{cur_key}__{seg}"
+    through_key = f"{next_key}__through"
+    if m2m.through_query_name is not None:
+        through_key = m2m.through_query_name
+        if cur_key is not None:
+            through_key = f"{cur_key}__{through_key}"
+    through_fk = through_schema.fields_by_column.get(m2m.through_to_col)
+    if through_fk is None:
+        return None, None, None, "has_joins_or_relations"
+    next_key = f"{through_key}__{through_fk.name}"
+    edge_parent_key = resolve_mti_join_key(cur_key, m2m.source_join_key)
+    edge_through = JoinEdge(
+        join_key=through_key,
+        parent_join_key=edge_parent_key,
+        left_col=m2m.source_col,
+        target_schema=through_schema,
+        right_col=m2m.through_from_col,
+        nullable=True,
+        is_multi_valued=True,
+        cache_name=f"{next_key}__through",
+        reverse_cache_name=None,
+    )
+    edge_target = JoinEdge(
+        join_key=next_key,
+        parent_join_key=through_key,
+        left_col=m2m.through_to_col,
+        target_schema=target_schema,
+        right_col=m2m.target_pk_col,
+        nullable=through_fk.nullable,
+        is_multi_valued=False,
+        cache_name=through_fk.name,
+        reverse_cache_name=None,
+    )
+    out_edges: list[JoinEdge] = [edge_through, edge_target]
+    if target_schema.is_mti:
+        out_edges.extend(
+            build_mti_target_parent_edges(target_schema, next_key, path_is_left=True)
+        )
+    return out_edges, target_schema, next_key, None
+
+
 def reverse_join_edge(
     rel: ReverseRelSpec, key: str, parent: str | None, target: ModelNativeSchema
 ) -> JoinEdge:
@@ -955,10 +1023,18 @@ def _resolve_default_ordering(
         hop_edges: list[JoinEdge] = []
         for seg in parts[:-1]:
             fk = cur_schema.forward_fks_by_name.get(seg)
+            rev = None if fk else get_reverse_rels_by_query_name(cur_schema).get(seg)
             if fk is None:
-                rev = get_reverse_rels_by_query_name(cur_schema).get(seg)
                 if rev is None:
-                    return _fail()
+                    edges, target, key, reason = resolve_m2m_hop_edges(
+                        cur_schema, seg, cur_key, allow_multi_valued=True, for_select_related=False
+                    )
+                    if reason or not edges or target is None or key is None:
+                        return _fail()
+                    hop_edges.extend(edges)
+                    cur_schema = target
+                    cur_key = key
+                    continue
                 target_schema = building.get(rev.target_model)
                 if target_schema is None:
                     target_schema = get_native_schema(rev.target_model)
@@ -1050,7 +1126,7 @@ def _resolve_default_ordering(
         if leaf_spec is None:
             return _fail()
         if (
-            fk is not None
+            rev is None
             and leaf_spec.parent_join_key is None
             and not hop_edges[-1].is_mti_parent
             and leaf_spec.column == hop_edges[-1].right_col
