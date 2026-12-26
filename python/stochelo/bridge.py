@@ -2658,6 +2658,24 @@ def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
 
 
 def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
+    if (
+        qs._fields is None
+        and qs._native_has_agg_annotations
+        and plan.has_group_by()
+        and not plan.is_distinct()
+        and not qs._native_schema.model._meta.concrete_model._meta.managed
+        and not qs._native_schema.is_composite_pk
+    ):
+        pk = (None, qs._native_schema.pk_column)
+        items: list[tuple[str, Any]] = [("col", pk)]
+        for name, ann in qs._native_annotations.items():
+            if not ann.selected:
+                continue
+            if ann.agg is not None:
+                items.append(("agg", ann.agg))
+            elif ann.scalar is not None:
+                items.append(("expr", (name, ann.scalar)))
+        plan = plan.with_group_by([pk]).with_select_items(_select_items_to_rust(tuple(items)))
     preserve_groups = (
         _DJANGO_61
         and qs._fields is not None
