@@ -2513,6 +2513,15 @@ pub(crate) fn pg_requires_text_input(ty: &Type) -> bool {
 }
 
 impl WireParam {
+    #[cfg(any(feature = "python", test))]
+    pub(crate) fn contains_nul_text(&self) -> bool {
+        match self {
+            Self::Str(s) => s.as_bytes().contains(&0),
+            Self::Array(items) => items.iter().any(Self::contains_nul_text),
+            _ => false,
+        }
+    }
+
     fn is_integer_value(&self) -> bool {
         match self {
             Self::Int(_) | Self::PgInt4(_) | Self::PgInt8(_) => true,
@@ -5165,7 +5174,11 @@ pub mod py_wire {
     pub(crate) fn extract_pg_wire_params(
         params: &Bound<'_, PyTuple>,
     ) -> Result<Vec<WireParam>, WireError> {
-        extract_wire_params(params, WireDialect::Postgres)
+        let bound = extract_wire_params(params, WireDialect::Postgres)?;
+        if bound.iter().any(WireParam::contains_nul_text) {
+            return Err(WireError::UnsupportedParam);
+        }
+        Ok(bound)
     }
 
     fn extract_wire_params(
@@ -7010,6 +7023,18 @@ mod tests {
             infer_wire_param_oid(&WireParam::Array(vec![WireParam::Int(1)])),
             0
         );
+    }
+
+    #[test]
+    fn text_nul_detection_preserves_binary_values() {
+        let text = WireParam::Str("a\0b".into());
+        assert!(text.contains_nul_text());
+        assert!(
+            WireParam::Array(vec![WireParam::Null, WireParam::Array(vec![text])])
+                .contains_nul_text()
+        );
+        let binary = WireParam::Bytes(vec![0, 1]);
+        assert!(!WireParam::Array(vec![binary, WireParam::Str("abc".into())]).contains_nul_text());
     }
 
     #[test]

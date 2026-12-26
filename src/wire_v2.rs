@@ -17254,7 +17254,11 @@ mod py_wire_v2 {
             return Ok(Some(bound));
         }
         for value in params.iter() {
-            if value.is_instance_of::<PyInt>() && pg_integer_type(&value).is_some() {
+            if let Ok(text) = value.cast::<PyString>() {
+                ensure_pg_text_has_no_nul(params.py(), text.to_str()?)?;
+            } else if value.is_instance_of::<PyList>()
+                || (value.is_instance_of::<PyInt>() && pg_integer_type(&value).is_some())
+            {
                 let adapt = params.py().import("psycopg.adapt")?;
                 let format = adapt.getattr("PyFormat")?.getattr("AUTO")?;
                 adapt
