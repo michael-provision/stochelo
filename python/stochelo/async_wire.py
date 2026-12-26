@@ -6238,10 +6238,33 @@ async def _prefetch_first_async_batch(
     return True
 
 
-async def _execute_combined_projection(
-    qs: QuerySet, target: _AsyncExecTarget
+async def _ungrouped_aggregate_target(qs: QuerySet) -> _AsyncExecTarget | None:
+    query = qs._query
+    if (
+        not _ACTIVE_ASYNC_TX.get()
+        or type(qs) is not QuerySet
+        or type(query) is not sql.Query
+        or getattr(query, "_stochelo_fallback_reason", None) != "ungrouped_aggregate"
+        or query.group_by != ()
+        or query.combinator
+        or query.extra
+        or query.select_for_update
+        or query.distinct_fields
+        or not query.annotation_select
+        or not all(expr.contains_aggregate for expr in query.annotation_select.values())
+        or qs._iterable_class not in (
+            ValuesIterable, ValuesListIterable, FlatValuesListIterable, NamedValuesListIterable
+        )
+    ):
+        return None
+    target, _ = await _resolve_async_pg_target(qs)
+    return target if target is not None and target.in_transaction else None
+
+
+async def _execute_compiled_projection(
+    qs: QuerySet, target: _AsyncExecTarget, query: sql.Query
 ) -> tuple[bool, list[Any] | None]:
-    compiler = build_combinator_django_query(qs).get_compiler(connection=target.conn)
+    compiler = query.get_compiler(connection=target.conn)
     try:
         statement, params = compiler.as_sql()
     except EmptyResultSet:
@@ -6257,8 +6280,16 @@ async def _execute_combined_projection(
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return False, None
     _record_target_wire_execution(target)
-    rows = compiler.results_iter(results=(result,), tuple_expected=True)
     names = qs._native_select_keys
+    if not query.combinator:
+        if compiler.has_extra_select:
+            result = [row[:compiler.col_count] for row in result]
+        names = tuple(query.selected or (*query.values_select, *query.annotation_select))
+        if qs._iterable_class is NamedValuesListIterable and qs._fields:
+            names = qs._fields
+    rows = compiler.results_iter(results=(result,), tuple_expected=True)
+    if qs._iterable_class is FlatValuesListIterable:
+        return True, [row[0] for row in rows]
     if qs._iterable_class is ValuesIterable:
         return True, [{name: row[i] for i, name in enumerate(names)} for row in rows]
     if qs._iterable_class is NamedValuesListIterable:
@@ -6324,7 +6355,7 @@ async def _try_async_wire_combinator_select(
         return False, None
 
     if _needs_django_combined_projection(qs):
-        return await _execute_combined_projection(qs, target)
+        return await _execute_compiled_projection(qs, target, build_combinator_django_query(qs))
 
     is_empty, sql_str, resolved_params = _compile_async_combined_read(
         qs, comb_plan, conn, extend_ordering=extend_ordering, count=False
@@ -6613,6 +6644,9 @@ async def try_async_wire_select(
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
+        target = await _ungrouped_aggregate_target(qs)
+        if target is not None:
+            return await _execute_compiled_projection(qs, target, qs._query.clone())
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
         return False, None
 
@@ -6863,6 +6897,13 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
+        target = await _ungrouped_aggregate_target(qs)
+        if target is not None:
+            from stochelo.patch import _aggregate_query
+
+            query = _aggregate_query(qs._query.clone(), {"__count": models.Count("*")})
+            result = await _execute_compiled_aggregate(target, query)
+            return True, result["__count"]
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
         return False, 0
 
@@ -6965,6 +7006,20 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
+        target = await _ungrouped_aggregate_target(qs)
+        if target is not None:
+            query = qs._query.exists()
+            try:
+                statement, params = query.get_compiler(connection=target.conn).as_sql()
+            except EmptyResultSet:
+                record_native_execution(empty_short_circuit=True)
+                _ASYNC_WIRE_TELEMETRY.record_execution()
+                record_external_wire_execution()
+                return True, False
+            result = await _target_exec_exists(target, statement, _PgCursorParams(params))
+            if result is not None:
+                _record_target_wire_execution(target)
+                return True, bool(result)
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
         return False, False
 
