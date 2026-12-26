@@ -1118,6 +1118,49 @@ def _run_fallback_safety_guards_suite(alias: str) -> None:
         assert CfuCustomQsItem.objects.using(alias).get(pk=c_item.pk).score == 19
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("operation", ["lookup", "pk", "bulk"])
+def test_invalid_postgres_text_preserves_prior_writes(pg_unified_db, mode, operation):
+    from django.db import DataError
+
+    alias = pg_unified_db
+    _clear_tables(alias)
+    rows = CfuLeafTextUuid.objects.using(alias)
+    invalid = "a\x00b"
+    batch = [CfuLeafTextUuid(label="first"), CfuLeafTextUuid(label=invalid)]
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(pk="saved", label="pending")
+            with pytest.raises(DataError) as error:
+                if operation == "lookup":
+                    await rows.filter(label=invalid).aexists()
+                elif operation == "pk":
+                    await rows.aget(pk=invalid)
+                else:
+                    await rows.abulk_create(batch)
+            assert error.value.__cause__.sqlstate is None
+            assert (await rows.aget()).label == "pending"
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if mode == "async":
+            async_to_sync(write)()
+        else:
+            with transaction.atomic(using=alias):
+                rows.create(pk="saved", label="pending")
+                with pytest.raises(DataError) as error:
+                    if operation == "lookup":
+                        rows.filter(label=invalid).exists()
+                    elif operation == "pk":
+                        rows.get(pk=invalid)
+                    else:
+                        rows.bulk_create(batch)
+                assert error.value.__cause__.sqlstate is None
+                assert rows.get().label == "pending"
+
+    assert list(rows.values_list("pk", flat=True)) == ["saved"]
+
+
 def test_cfu_cascade_pk_coercion_sqlite(sqlite_db):
     _run_cascade_pk_coercion_suite(sqlite_db)
 

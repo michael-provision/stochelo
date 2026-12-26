@@ -693,6 +693,9 @@ pub(crate) mod py_plan_exec {
                 }
             }
         }
+        if dialect == WireDialect::Postgres && out.iter().any(WireParam::contains_nul_text) {
+            return None;
+        }
         Some(out)
     }
 
@@ -705,7 +708,9 @@ pub(crate) mod py_plan_exec {
         pg_tz_is_utc: bool,
     ) -> Option<WireParam> {
         if let Ok(wp) = extract_wire_param_item(py, pk_val, false) {
-            if wire_param_has_naive_datetime(&wp) && (is_django_use_tz(py) || !pg_tz_is_utc) {
+            if wp.contains_nul_text()
+                || (wire_param_has_naive_datetime(&wp) && (is_django_use_tz(py) || !pg_tz_is_utc))
+            {
                 return None;
             }
             return Some(wp);
