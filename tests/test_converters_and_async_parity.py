@@ -751,6 +751,21 @@ def test_custom_boolean_aliases_keep_field_conversion(request, fixture):
         assert write(unified) == expected
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_setup", "pg_setup"])
+def test_related_boolean_alias_after_second_join(request, fixture):
+    unified, stock, *_ = request.getfixturevalue(fixture)
+
+    def matches(alias):
+        folders = W23Folder.objects.using(alias).alias(enabled=F("documents__flag"))
+        selected = folders.filter(documents__rank__gt=5).filter(enabled=True)
+        return list(selected.order_by("name").values_list("name", flat=True))
+
+    expected = matches(stock)
+    assert expected == ["AlphaFolder", "OrphanFolder"]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert matches(unified) == expected
+
+
 def test_foreign_key_to_custom_boolean_uses_target_converter(sqlite_setup):
     unified, stock, _ = sqlite_setup
 
