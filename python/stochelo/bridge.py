@@ -3386,6 +3386,10 @@ def _replay_inner_ops_with_outer(
             order_explicit = True
             has_expr_order = non_col
 
+    if for_exists and plan.is_distinct() and plan.is_sliced():
+        plan = _distinct_exists_subquery(
+            inner_qs, plan, annotations, select_keys, select_items
+        )
     return plan, select_items, joins, order_joins, has_values, order_explicit, has_expr_order, None
 
 
@@ -3394,6 +3398,29 @@ _SUBQUERY_WIN_TLS = threading.local()
 
 def get_subquery_window_seq() -> int:
     return getattr(_SUBQUERY_WIN_TLS, "seq", 0)
+
+
+def _distinct_exists_subquery(
+    qs: QuerySet,
+    plan: NativeQueryPlan,
+    annotations: dict[str, AnnotationMeta],
+    keys: tuple[str, ...],
+    items: tuple[tuple[str, Any], ...],
+    packs: tuple[tuple[str, int | tuple[int, ...]], ...] | None = None,
+) -> NativeQueryPlan:
+    if qs._fields is None:
+        if not annotations:
+            return plan
+        selected = {name: ann for name, ann in annotations.items() if name != "a"}
+        _, model_items, _, _ = build_native_select_fields(qs._native_schema, (), selected)
+        if model_items is None:
+            return plan
+        items = model_items
+    elif "a" in keys and (qs._fields or "a" in annotations):
+        items = _distinct_exists_items(keys, items, packs)
+    else:
+        return plan
+    return plan.with_select_items(_select_items_to_rust(items))
 
 
 def _is_uncorrelated_subquery(expr: Subquery | QuerySet) -> bool:
@@ -3517,8 +3544,19 @@ def build_native_subquery_plan(
         _SUBQUERY_WIN_TLS.seq = getattr(_SUBQUERY_WIN_TLS, "seq", 0) + 1
 
     if for_exists:
-        if inner_plan.is_distinct() and inner_plan.is_sliced():
-            return None, None, "distinct_on_fields"
+        if (
+            inner_plan.is_distinct()
+            and inner_plan.is_sliced()
+            and not getattr(inner_qs, "_native_has_outer_ref", False)
+        ):
+            inner_plan = _distinct_exists_subquery(
+                inner_qs,
+                inner_plan,
+                inner_qs._native_annotations,
+                inner_qs._native_select_keys,
+                inner_select_items,
+                inner_qs._native_tuple_packs,
+            )
         if local_sub_dbs and subquery_dbs is not None:
             subquery_dbs.update(local_sub_dbs)
         return inner_plan, _SubqueryColumn("bool", False, models.BooleanField), None

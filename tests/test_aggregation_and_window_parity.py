@@ -2117,6 +2117,44 @@ def test_sliced_exists_discards_ordering(request, env):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_sliced_distinct_exists_subquery(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        peers = books.filter(publisher_id=OuterRef("publisher_id")).order_by("-pages")
+        groups = peers.values("publisher_id").distinct()
+        scored = books.annotate(score=F("reviews__score")).distinct()
+        shadowed = books.annotate(a=F("reviews__score")).values("a").distinct()
+        outer = books.order_by("pk")
+        return (
+            outer.annotate(
+                second=Exists(groups[1:]),
+                sixth=Exists(scored[5:]),
+                displaced=Exists(shadowed[1:]),
+            ).values_list("second", "sixth", "displaced"),
+            outer.filter(Exists(groups[1:])).values_list("pk", flat=True),
+            outer.filter(~Exists(peers.values("pk").distinct()[2:])).values("pk"),
+        )
+
+    expected = [list(qs) for qs in queries(stock)]
+    if env == "pg_env":
+        assert expected[0] == [(False, True, False)] * 5
+        assert expected[1] == []
+        assert len(expected[2]) == 2
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, rows in zip(queries(unified), expected, strict=True):
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(qs) for qs in queries(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_async_joined_aggregate_validation(pg_env):
     stock, unified, _ = pg_env
 
