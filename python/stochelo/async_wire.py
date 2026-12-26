@@ -10782,20 +10782,26 @@ def _compile_expression_save(
     assignments, reason = prepare_update_assignments(
         schema, values, subquery_dbs=dbs, prepare_value=target.prepare_write_value
     )
-    if reason or not assignments:
-        if not _can_delegate_upsert(target):
-            try:
-                query = UpdateQuery(schema.model)
-                query.add_update_fields([(s.field, None, values[s.attname]) for s in expressions])
-                query.get_compiler(connection=target.conn).as_sql()
-            except Exception as exc:
-                target.mark_for_rollback(exc)
-                raise
-        return None
     if any(db != target.conn.alias for db in dbs):
         return None
-    if any(type(value) is NativeExpr and value.function_flags() & ~FUNCTION_RAW_SQL for _, value in assignments):
-        return None
+    returning = tuple(
+        spec for spec in expressions if update_fields is None or spec.name in update_fields
+    )
+    if reason or not assignments or any(
+        type(value) is NativeExpr and value.function_flags() & ~FUNCTION_RAW_SQL
+        for _, value in assignments
+    ):
+        if not target.in_transaction:
+            return None
+        try:
+            query = UpdateQuery(schema.model)
+            query.add_q(models.Q(**{s.attname: data[s.attname] for s in schema.pk_specs}))
+            query.add_update_fields([(s.field, None, values[s.attname]) for s in specs])
+            sql, params = query.get_compiler(connection=target.conn).as_sql()
+        except Exception as exc:
+            target.mark_for_rollback(exc)
+            raise
+        return sql, _PgCursorParams(params), returning
     plan = NativeQueryPlan(schema.native_schema)
     for spec in schema.pk_specs:
         ok, key = _prep_upsert_write_scalar(spec, data[spec.attname], target.conn)
@@ -10805,9 +10811,6 @@ def _compile_expression_save(
     empty, sql, params = plan.compile_update("postgresql", assignments)
     if empty:
         return None
-    returning = tuple(
-        spec for spec in expressions if update_fields is None or spec.name in update_fields
-    )
     return sql, params, returning
 
 
@@ -11038,7 +11041,9 @@ async def patched_model_asave_impl(
         elif any(p is None for p in upd_params[-pk_count:]):
             return await _fb("unsupported_filter_or_value")
 
-        resolved_upd = _resolve_wire_params(upd_params, conn)
+        resolved_upd = (
+            upd_params if type(upd_params) is _PgCursorParams else _resolve_wire_params(upd_params, conn)
+        )
         if resolved_upd is None:
             return await _fb("non_primitive_or_converter")
 
