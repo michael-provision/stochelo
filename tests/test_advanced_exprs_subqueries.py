@@ -475,6 +475,33 @@ def test_update_with_case_when_and_functions():
             pass
 
 
+@pytest.mark.parametrize("base", [Subquery, Exists])
+def test_equal_custom_subqueries_survive_uninstall(base):
+    class Custom(base):
+        def __hash__(self):
+            return 1
+
+        def __eq__(self, other):
+            return isinstance(other, Custom)
+
+    with stochelo.patch_django():
+        first = Custom(S6Entry.objects.filter(title="missing").values("title")[:1])
+        second = Custom(S6Entry.objects.filter(title="First").values("title")[:1])
+
+    row = S6Member.objects.annotate(a=first, b=second).values_list("a", "b").first()
+    assert row == ((False, True) if base is Exists else (None, "First"))
+
+
+@pytest.mark.parametrize("base", [Subquery, Exists])
+def test_unhashable_custom_subquery_can_be_constructed(base):
+    class Custom(base):
+        __hash__ = None
+
+    with stochelo.patch_django():
+        expr = Custom(S6Entry.objects.filter(title="First").values("title")[:1])
+    assert expr.query.subquery
+
+
 def test_lazy_subquery_lifecycle_errors_and_opt_in_manager():
     with stochelo.patch_django():
         # Lazy Subquery does NOT materialize sql.Query on construction
