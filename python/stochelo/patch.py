@@ -71,6 +71,7 @@ from django.db.transaction import TransactionManagementError
 
 from stochelo._native import (
     FUNCTION_ANY_VALUE,
+    FUNCTION_RAW_SQL,
     FastAggTypes,
     FastFilterTypes,
     NativeExpr,
@@ -3415,12 +3416,14 @@ def _execute_native_aggregate(
         record_native_execution(empty_short_circuit=True)
         return {m.alias: m.empty_default for m in agg_metas}
 
-    wire_ok, wire_result = try_execute_wire_plan_aggregate(
-        conn, exec_plan, rust_items, agg_metas, elide_empty
-    )
-    if wire_ok and wire_result is not None:
-        record_native_execution()
-        return wire_result
+    use_cursor = function_flags & FUNCTION_RAW_SQL
+    if not use_cursor:
+        wire_ok, wire_result = try_execute_wire_plan_aggregate(
+            conn, exec_plan, rust_items, agg_metas, elide_empty
+        )
+        if wire_ok and wire_result is not None:
+            record_native_execution()
+            return wire_result
 
     is_empty, sql_str, params = exec_plan.compile_aggregate_items(
         conn.vendor, rust_items, elide_empty
@@ -3429,10 +3432,11 @@ def _execute_native_aggregate(
         record_native_execution(empty_short_circuit=True)
         return {m.alias: m.empty_default for m in agg_metas}
 
-    wire_ok, wire_result = try_execute_wire_aggregate(conn, sql_str, params, agg_metas)
-    if wire_ok and wire_result is not None:
-        record_native_execution()
-        return wire_result
+    if not use_cursor:
+        wire_ok, wire_result = try_execute_wire_aggregate(conn, sql_str, params, agg_metas)
+        if wire_ok and wire_result is not None:
+            record_native_execution()
+            return wire_result
 
     with conn.cursor() as cursor:
         cursor.execute(sql_str, resolve_db_params(params, conn))

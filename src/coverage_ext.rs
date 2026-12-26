@@ -5795,6 +5795,7 @@ pub(crate) const FUNCTION_UUID4: u8 = 1;
 pub(crate) const FUNCTION_UUID7: u8 = 2;
 pub(crate) const FUNCTION_UUID7_SHIFT: u8 = 4;
 pub(crate) const FUNCTION_ANY_VALUE: u8 = 8;
+pub(crate) const FUNCTION_RAW_SQL: u8 = 16;
 
 pub(crate) fn uuid_flags(flags: u8) -> (bool, bool, bool) {
     (
@@ -5870,6 +5871,9 @@ pub(crate) fn function_flags_in_scalar(expr: &ScalarExpr) -> u8 {
                 acc |= function_flags_in_filter(node);
             }
             CoverageExtExpr::GenericFunc { function, args } => {
+                if function.starts_with(RAW_SQL_FUNC_PREFIX) {
+                    acc |= FUNCTION_RAW_SQL;
+                }
                 if function
                     .strip_prefix(EXT_AGG_FUNC_PREFIX)
                     .or_else(|| function.strip_prefix(EXT_AGG_FILTERED_FUNC_PREFIX))
@@ -7851,6 +7855,8 @@ mod tests {
         }));
         assert!(json_arr.contains_json_object());
         assert!(!scalar_expr_can_be_null(&schema, &[], &json_arr));
+        assert_eq!(function_flags_in_scalar(&raw_sel), FUNCTION_RAW_SQL);
+        assert_eq!(function_flags_in_scalar(&json_arr), 0);
         assert!(is_valid_sql_func_name(&format!("{RAW_SQL_FUNC_PREFIX}1 + 1")));
         assert!(!is_valid_sql_func_name(RAW_SQL_FUNC_PREFIX));
 

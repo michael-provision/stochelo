@@ -58,6 +58,7 @@ from stochelo import shadow as _shadow
 from stochelo._native import (
     async_wire_exec_cursor,
     FUNCTION_ANY_VALUE,
+    FUNCTION_RAW_SQL,
     NativeExpr,
     NativeFilter,
     NativeQueryPlan,
@@ -2982,12 +2983,13 @@ async def _target_exec_aggregate(
     coercions_b: bytes,
     empty_defaults: tuple[Any, ...],
     coerce_kinds: tuple[str, ...] | None = None,
+    use_cursor: bool = False,
 ) -> dict[str, Any] | None:
     target.last_short_circuited = False
     obs = target.obs
-    if type(params) is _PgClientParams and not obs.has_wrappers:
+    if type(params) is _PgClientParams and not obs.has_wrappers and not use_cursor:
         sql_str, params = _bind_async_pg_query(sql_str, params)
-    if obs.has_wrappers:
+    if obs.has_wrappers or use_cursor:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -3009,7 +3011,7 @@ async def _target_exec_aggregate(
             target,
             sql_str,
             params,
-            rust_fn,
+            None if use_cursor else rust_fn,
             fetch_mode="one",
             rowcount_fn=lambda _r: 1,
             cancel_state=c_state,
@@ -3930,6 +3932,8 @@ async def _ensure_async_pg_version(target: _AsyncExecTarget) -> None:
 
 
 async def _validate_async_function_features(flags: int, target: _AsyncExecTarget) -> bool:
+    if flags == FUNCTION_RAW_SQL:
+        return False
     await _ensure_async_pg_version(target)
     return validate_function_features(flags, target.conn)
 
@@ -7737,6 +7741,7 @@ async def patched_aaggregate_impl(
         coercions_b,
         empty_defaults,
         coerce_kinds=tuple(ck for ck, _vk in coerce_value_pairs),
+        use_cursor=bool(function_flags & FUNCTION_RAW_SQL),
     )
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
@@ -8796,7 +8801,7 @@ def _bulk_update_expression_statements(
         assignments, reason = prepare_update_assignments(schema, updates, subquery_dbs=dbs)
         if reason or assignments is None or any(db != conn.alias for db in dbs):
             return None
-        if any(type(val) is NativeExpr and val.function_flags() for _, val in assignments):
+        if any(type(val) is NativeExpr and val.function_flags() & ~FUNCTION_RAW_SQL for _, val in assignments):
             return None
         empty, sql_str, params = plan.compile_update("postgresql", assignments)
         if empty:
@@ -9850,7 +9855,7 @@ def _compile_expression_save(
         return None
     if any(db != target.conn.alias for db in dbs):
         return None
-    if any(type(value) is NativeExpr and value.function_flags() for _, value in assignments):
+    if any(type(value) is NativeExpr and value.function_flags() & ~FUNCTION_RAW_SQL for _, value in assignments):
         return None
     plan = NativeQueryPlan(schema.native_schema)
     for spec in schema.pk_specs:
