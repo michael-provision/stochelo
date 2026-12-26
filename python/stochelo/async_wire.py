@@ -4339,13 +4339,17 @@ def _prepare_async_queryset(
         return qs
     if (
         getattr(qs, "_query", None) is None
-        or not _ACTIVE_ASYNC_TX.get()
+        or not _is_async_wire_active()
         or not _has_standard_qs_methods(qs, (method, "_clone"))
     ):
         return qs
     alias = qs._db or (router.db_for_write(qs.model, **qs._hints) if for_write else qs.db)
     tx = _get_active_async_tx(alias)
-    if tx is None or tx.vendor != "postgresql":
+    if tx is None:
+        _, conn, session = _inspect_sync_connection_detail(alias)
+        if session is None or conn.vendor != "postgresql":
+            return qs
+    elif tx.vendor != "postgresql":
         return qs
 
     from stochelo.patch import (
