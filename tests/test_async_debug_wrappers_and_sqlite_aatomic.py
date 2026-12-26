@@ -1705,6 +1705,41 @@ def test_pg_async_wrapper_keeps_result_timezone_and_statement_order(pg_rewrite_a
     assert observed == ["t"]
 
 
+@pytest.mark.parametrize("path", ["pool", "async"])
+def test_pg_async_wrapper_uses_result_timezone_for_ranges(pg_rewrite_alias, path):
+    def rewrite(execute, sql, params, many, context):
+        if _is_tx_control_sql(sql):
+            return execute(sql, params, many, context)
+        return execute(
+            "SELECT tstzrange('2026-01-15 17:00+00', '2026-07-15 16:00+00')",
+            (),
+            many,
+            context,
+        )
+
+    [period] = _read_rewritten(pg_rewrite_alias, path, rewrite)
+    assert period.lower.isoformat() == "2026-01-15T12:00:00-05:00"
+    assert period.upper.isoformat() == "2026-07-15T12:00:00-04:00"
+
+
+@pytest.mark.parametrize("path", ["pool", "async"])
+@override_settings(USE_TZ=False, TIME_ZONE="UTC")
+def test_pg_async_wrapper_uses_result_timezone_for_naive_values(pg_seeded, path):
+    def rewrite(execute, sql, params, many, context):
+        if _is_tx_control_sql(sql):
+            return execute(sql, params, many, context)
+        return execute(
+            "SELECT timestamptz '2026-01-15 17:00+00', "
+            "set_config('TimeZone', 'Asia/Kathmandu', false)",
+            (),
+            many,
+            context,
+        )
+
+    [stamp] = _read_rewritten(pg_seeded["uni"], path, rewrite)
+    assert stamp == datetime.datetime(2026, 1, 15, 22, 45)
+
+
 @pytest.mark.parametrize("path", ["pool", "sync", "async"])
 def test_pg_async_wrapper_converts_json_after_reading(pg_rewrite_alias, path):
     alias = pg_rewrite_alias

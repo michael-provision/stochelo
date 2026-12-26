@@ -10003,6 +10003,7 @@ mod py_wire_v2 {
     struct CursorFormats {
         date_style: Option<String>,
         interval_style: Option<String>,
+        timezone: Option<String>,
     }
 
     #[pymethods]
@@ -10011,6 +10012,7 @@ mod py_wire_v2 {
             match name {
                 "DateStyle" => self.date_style.as_deref(),
                 "IntervalStyle" => self.interval_style.as_deref(),
+                "TimeZone" => self.timezone.as_deref(),
                 _ => None,
             }
         }
@@ -10051,6 +10053,7 @@ mod py_wire_v2 {
         let formats = CursorFormats {
             date_style: (entry.parameter)("DateStyle"),
             interval_style: (entry.parameter)("IntervalStyle"),
+            timezone: (entry.parameter)("TimeZone"),
         };
         Ok((result, formats))
     }
