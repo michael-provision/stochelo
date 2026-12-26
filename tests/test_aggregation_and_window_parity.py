@@ -1693,6 +1693,45 @@ def test_grouped_combined_first_last(request, env, operation):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_combined_annotated_prefetch(pg_env, operation):
+    stock, unified, _ = pg_env
+
+    def query(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        annotated = books.annotate(size=F("pages") + 1)
+        return getattr(annotated.prefetch_related("reviews"), operation)(
+            annotated.filter(pages__gte=350)
+        )
+
+    def snapshot(rows):
+        return [(book.pk, book.size, [r.score for r in book.reviews.all()]) for book in rows]
+
+    rows = query(stock).order_by("pk")
+    total = rows.count()
+    expected = snapshot(rows[:2])
+    if django.VERSION < (6, 1):
+        with pytest.raises(TypeError):
+            rows[:2].count()
+    else:
+        assert rows[:2].count() == len(expected)
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            combined = query(unified)
+            assert await combined.acount() == total
+            ordered = combined.order_by("pk")[:2]
+            if django.VERSION < (6, 1):
+                with pytest.raises(TypeError):
+                    await ordered.acount()
+            else:
+                assert await ordered.acount() == len(expected)
+            assert snapshot(await stochelo.alist(ordered)) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_aggregation_and_window_parity_postgres(pg_env):
     stock_alias, uni_alias, _ = pg_env
     for native_alias in (stock_alias, uni_alias):

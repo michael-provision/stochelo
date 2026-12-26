@@ -6166,9 +6166,10 @@ def _compile_async_combined_read(
 ) -> tuple[bool, str, tuple[Any, ...] | None]:
     if extend_ordering:
         query = build_combinator_django_query(qs)
-        if count and django.VERSION < (6, 1) and qs._native_deferred[0]:
+        if count and django.VERSION < (6, 1) and qs._fields is None and not query.distinct:
             query.default_cols = False
-            query.select = (query.model._meta.pk.get_col(query.get_initial_alias()),)
+            if not query.annotation_select:
+                query.select = (query.model._meta.pk.get_col(query.get_initial_alias()),)
         compiler = query.get_compiler(connection=conn)
         try:
             statement, params = compiler.as_sql()
