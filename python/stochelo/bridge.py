@@ -9872,6 +9872,13 @@ def _build_q_filter(
     if subquery_seen is not None and local_subquery_seen[0]:
         subquery_seen[0] = True
 
+    if (
+        q_obj.connector == Q.XOR
+        and required_joins
+        and (child_cur_negated or any(isinstance(child, Q) for child in q_obj.children))
+    ):
+        return None, None, None, "has_joins_or_relations", False
+
     if not where_children and not having_children and not qualify_children:
         return None, None, None, None, True
 

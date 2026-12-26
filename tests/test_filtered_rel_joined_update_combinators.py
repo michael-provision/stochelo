@@ -1304,6 +1304,31 @@ def test_exclude_related_range_uses_parent_bounds(request, fixture):
         transaction.set_rollback(True, using=alias)
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_unified_db", "pg_unified_db"])
+@pytest.mark.parametrize("shape", ["nested", "excluded", "outer"])
+def test_joined_xor_preserves_unlinked_members(request, fixture, shape):
+    alias = request.getfixturevalue(fixture)[0]
+
+    def selected():
+        members = FrjMember.objects.using(alias)
+        profile = Q(active_profile__label="P1")
+        others = Q(name__in=["M2", "M3"])
+        if shape == "excluded":
+            return members.exclude(Q(name="M2") ^ ~profile)
+        condition = (profile & Q(name="M1")) ^ others
+        if shape == "outer":
+            condition |= Q(name="M3")
+        return members.filter(condition)
+
+    expected = list(selected().order_by("name").values_list("name", flat=True))
+    assert expected == ["M1", "M2"]
+    with transaction.atomic(using=alias):
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert selected().delete()[0] == len(expected)
+        assert list(FrjMember.objects.using(alias).values_list("name", flat=True)) == ["M3"]
+        transaction.set_rollback(True, using=alias)
+
+
 def test_frj_joined_update_sqlite(sqlite_db):
     alias, seeded = sqlite_db
     _run_joined_update_suite(alias, seeded, use_direct_wire=False)
