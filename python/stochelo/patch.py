@@ -1543,6 +1543,21 @@ def _prepare_function_plan(
     return exec_plan
 
 
+def _references_joined_table(qs: QuerySet) -> bool:
+    base = qs._native_schema.table.lower()
+    joined_tables = {
+        edge.target_schema.table.lower()
+        for joins in (qs._native_joins, qs._native_order_joins, qs._native_related_joins)
+        for edge in joins.values()
+        if edge.target_schema.table.lower() != base
+    }
+    return any(
+        table in expression
+        for expression in qs._native_raw_sqls + qs._native_order_raw_sqls
+        for table in joined_tables
+    )
+
+
 def _can_execute_plan(
     qs: QuerySet,
     *,
@@ -1655,21 +1670,8 @@ def _can_execute_plan(
         ) and (not feats.has_json_object_function or not feats.supports_json_field):
             return False, "has_annotations_or_expressions", None
 
-    if qs._native_raw_sqls or qs._native_order_raw_sqls:
-        all_joins = qs._native_joins
-        ord_joins = qs._native_order_joins
-        if all_joins or ord_joins:
-            base_tbl = schema.table.lower()
-            joined_tables = {
-                e.target_schema.table.lower()
-                for jmap in (all_joins, ord_joins)
-                for e in jmap.values()
-                if e.target_schema.table.lower() != base_tbl
-            }
-            if joined_tables:
-                all_raw = qs._native_raw_sqls + qs._native_order_raw_sqls
-                if any(tbl in rsql for rsql in all_raw for tbl in joined_tables):
-                    return False, "has_annotations_or_expressions", None
+    if (qs._native_raw_sqls or qs._native_order_raw_sqls) and _references_joined_table(qs):
+        return False, "has_annotations_or_expressions", None
 
     return True, None, conn
 
@@ -7339,6 +7341,7 @@ def _patched_get_impl(
                     and self._native_for_update is None
                     and not self._known_related_objects
                     and not self._native_subquery_dbs
+                    and not self._native_raw_sqls
                     and not schema.is_mti
                     and not plan.is_distinct()
                     and not plan.has_distinct_on()

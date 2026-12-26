@@ -4310,9 +4310,17 @@ def _prepare_async_queryset(
     qs: QuerySet, method: str, *, for_write: bool = False
 ) -> QuerySet:
     _flush_async_deferred_filter(qs)
+    if getattr(qs, "_native_plan", None) is not None:
+        if not for_write and (qs._native_raw_sqls or qs._native_order_raw_sqls):
+            from stochelo.patch import _materialize_django_query, _references_joined_table
+
+            if _references_joined_table(qs):
+                clone = qs._clone()
+                _materialize_django_query(clone, "has_joins_or_relations")
+                return clone
+        return qs
     if (
-        getattr(qs, "_native_plan", None) is not None
-        or getattr(qs, "_query", None) is None
+        getattr(qs, "_query", None) is None
         or not _ACTIVE_ASYNC_TX.get()
         or not _has_standard_qs_methods(qs, (method, "_clone"))
     ):
@@ -8000,8 +8008,9 @@ async def patched_acontains_impl(
     if self._result_cache is not None:
         return obj in self._result_cache
     self = _prepare_async_queryset(self, "contains")
-    if getattr(self, "_native_plan", None) is not None:
-        if self._native_plan.is_sliced():
+    plan = getattr(self, "_native_plan", None)
+    if plan is not None or _is_compiled_aggregate_projection(self):
+        if plan is not None and plan.is_sliced():
             raise TypeError("Cannot filter a query once a slice has been taken.")
         filtered = self.filter(pk=obj.pk)
         ok, exists_val = await try_async_wire_exists(filtered)

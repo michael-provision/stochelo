@@ -1907,6 +1907,78 @@ def test_one_shot_range_inside_transaction(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_raw_sql_references_joined_table(request, env):
+    from django.db.models.expressions import RawSQL
+
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        score = RawSQL(
+            '"stochelo_awp_publisher"."base_offset" + %s', [7], output_field=IntegerField()
+        )
+        return (
+            books.select_related("publisher").annotate(score=score).order_by("pk"),
+            books.filter(publisher__base_offset__gt=0)
+            .order_by(score, "pk")
+            .values_list("title", flat=True),
+        )
+
+    def snapshot(rows):
+        return [(book.title, book.publisher.base_offset, book.score) for book in rows]
+
+    books, titles = queries(stock)
+    expected = snapshot(books), list(titles)
+    assert len(expected[0]) == 5
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            books, titles = queries(unified)
+            assert snapshot(await stochelo.alist(books)) == expected[0]
+            assert [title async for title in titles.aiterator(chunk_size=2)] == expected[1]
+            assert await titles.acount() == 5
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        books, titles = queries(unified)
+        assert snapshot(books) == expected[0]
+        assert list(titles) == expected[1]
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_raw_sql_joined_filter_get(request, env):
+    from django.db.models.expressions import RawSQL
+
+    stock, unified, data = request.getfixturevalue(env)
+    sample = data["books"][0]
+
+    def books(alias):
+        return AwpBook.objects.using(alias).filter(
+            RawSQL(
+                '"stochelo_awp_publisher"."base_offset" > %s',
+                [0],
+                output_field=models.BooleanField(),
+            ),
+            publisher__base_offset__gt=0,
+        )
+
+    assert books(stock).get(pk=sample.pk) == sample
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert await books(unified).acontains(sample)
+            assert await books(unified).aget(pk=sample.pk) == sample
+            with pytest.raises(TypeError, match="slice"):
+                await books(unified)[:1].acontains(sample)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert books(unified).get(pk=sample.pk) == sample
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_async_terminal_aggregate_conversion_errors(pg_env):
     stock, unified, _ = pg_env
     books = AwpBook.objects.using(stock)
