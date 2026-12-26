@@ -1857,6 +1857,32 @@ def test_pg_async_wrapper_isolates_session_settings(pg_rewrite_alias, path):
         close_async_wire_pools()
 
 
+@pytest.mark.parametrize("path", ["pool", "async"])
+def test_pg_async_pool_isolates_settings_changed_by_function(pg_rewrite_alias, path):
+    alias = pg_rewrite_alias
+
+    def change(execute, sql, params, many, context):
+        if _is_tx_control_sql(sql):
+            return execute(sql, params, many, context)
+        return execute("SELECT stochelo_aobs_set_zone()", (), many, context)
+
+    def read(execute, sql, params, many, context):
+        return execute("SELECT current_setting('TimeZone')", (), many, context)
+
+    with connections[alias].cursor() as cursor:
+        cursor.execute(
+            "CREATE FUNCTION stochelo_aobs_set_zone() RETURNS text LANGUAGE SQL AS "
+            "$$ SELECT set_config('TimeZone', 'Asia/Tokyo', false) $$"
+        )
+        try:
+            assert _read_rewritten(alias, "pool", read) == ["America/Toronto"]
+            assert _read_rewritten(alias, path, change) == ["Asia/Tokyo"]
+            assert _read_rewritten(alias, "pool", read) == ["America/Toronto"]
+        finally:
+            close_async_wire_pools()
+            cursor.execute("DROP FUNCTION stochelo_aobs_set_zone()")
+
+
 def test_pg_async_execute_wrappers_single_stacked_combined_and_edge_cases(pg_seeded):
     uni = pg_seeded["uni"]
     seeded = pg_seeded["seeded"]

@@ -2791,7 +2791,7 @@ impl PgSessionCore {
             .enable_time()
             .build()
             .map_err(|e| PgCoreConnectErr::Runtime(e.to_string()))?;
-        let mut parameter: crate::pg_tls::PgParameterReader = Box::new(|_| None);
+        let mut parameter: crate::pg_tls::PgParameterReader = Box::new(|| None);
         let (client, conn_handle) = runtime
             .block_on(crate::pg_tls::connect_with_parameters(
                 dsn,
@@ -3584,6 +3584,8 @@ struct AsyncPgClientEntry {
     #[cfg(feature = "python")]
     parameter: crate::pg_tls::PgParameterReader,
     #[cfg(feature = "python")]
+    initial_parameters: crate::pg_tls::PgParameters,
+    #[cfg(feature = "python")]
     discard_on_checkin: bool,
     conn_handle: tokio::task::JoinHandle<()>,
     stmts: PgStmtLru<(AsyncPgStatement, usize)>,
@@ -3597,7 +3599,7 @@ impl AsyncPgClientEntry {
         let (dsn, timezone) = crate::pg_tls::split_pool_dsn(dsn)
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         #[cfg(feature = "python")]
-        let mut parameter: crate::pg_tls::PgParameterReader = Box::new(|_| None);
+        let mut parameter: crate::pg_tls::PgParameterReader = Box::new(|| None);
         #[cfg(feature = "python")]
         let parameters = Some(&mut parameter);
         #[cfg(not(feature = "python"))]
@@ -3621,6 +3623,10 @@ impl AsyncPgClientEntry {
         Ok(Self {
             client,
             conn_handle,
+            #[cfg(feature = "python")]
+            initial_parameters: parameter().ok_or_else(|| {
+                WireError::ConnectionFailed("PostgreSQL session closed during setup".into())
+            })?,
             #[cfg(feature = "python")]
             parameter,
             #[cfg(feature = "python")]
@@ -4009,7 +4015,9 @@ impl AsyncPgDsnPool {
 
     async fn checkin(&self, mut entry: AsyncPgClientEntry) {
         #[cfg(feature = "python")]
-        if entry.discard_on_checkin {
+        if entry.discard_on_checkin
+            || (entry.parameter)().is_none_or(|current| current != entry.initial_parameters)
+        {
             entry.abort_connection();
             return;
         }
@@ -10001,20 +10009,13 @@ mod py_wire_v2 {
 
     #[pyclass(frozen)]
     struct CursorFormats {
-        date_style: Option<String>,
-        interval_style: Option<String>,
-        timezone: Option<String>,
+        parameters: Option<crate::pg_tls::PgParameters>,
     }
 
     #[pymethods]
     impl CursorFormats {
         fn parameter_status(&self, name: &str) -> Option<&str> {
-            match name {
-                "DateStyle" => self.date_style.as_deref(),
-                "IntervalStyle" => self.interval_style.as_deref(),
-                "TimeZone" => self.timezone.as_deref(),
-                _ => None,
-            }
+            self.parameters.as_ref()?.get(name).map(String::as_str)
         }
     }
 
@@ -10051,9 +10052,7 @@ mod py_wire_v2 {
             }
         };
         let formats = CursorFormats {
-            date_style: (entry.parameter)("DateStyle"),
-            interval_style: (entry.parameter)("IntervalStyle"),
-            timezone: (entry.parameter)("TimeZone"),
+            parameters: (entry.parameter)(),
         };
         Ok((result, formats))
     }
@@ -11214,7 +11213,7 @@ mod py_wire_v2 {
             if self.owner_pid != std::process::id() {
                 return None;
             }
-            (self.parameter)(name)
+            (self.parameter)()?.get(name).cloned()
         }
 
         fn is_closed(&self) -> PyResult<bool> {
