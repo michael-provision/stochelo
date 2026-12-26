@@ -1267,6 +1267,83 @@ def test_async_joined_aggregate_validation(pg_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("shape", ["all", "slice", "group", "empty", "none"])
+def test_async_aggregate_alias_expressions(pg_env, shape):
+    stock, unified, _ = pg_env
+
+    def books(alias):
+        qs = AwpBook.objects.using(alias)
+        if shape == "slice":
+            return qs.order_by("pk")[:2]
+        if shape == "group":
+            return qs.values("publisher").annotate(n=Count("pk"))
+        if shape == "empty":
+            return qs.filter(pages__lt=0)
+        if shape == "none":
+            return qs.none()
+        return qs
+
+    def metrics():
+        return {
+            "total": Sum("pages", default=Value("0", output_field=IntegerField())),
+            "extra": F("total") + 1,
+            "adjusted": F("extra") * 2,
+            "score": Avg("rating", filter=Q(active=True)),
+            "doubled": F("score") * 2,
+            "positive": Case(When(total__gt=0, then=F("total")), default=Value(0)),
+        }
+
+    expected = books(stock).aggregate(**metrics())
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            result = await books(unified).aaggregate(**metrics())
+            assert result == expected
+            assert all(type(result[k]) is type(v) for k, v in expected.items())
+            if shape == "all":
+                with pytest.raises(RuntimeError, match="undo"):
+                    async with stochelo.aatomic(using=unified):
+                        await books(unified).aupdate(pages=1)
+                        changed = await books(unified).aaggregate(**metrics())
+                        assert changed["extra"] == await books(unified).acount() + 1
+                        raise RuntimeError("undo")
+                assert await books(unified).aaggregate(**metrics()) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+def test_async_aggregate_alias_errors(pg_env):
+    stock, unified, _ = pg_env
+    failures = (
+        (FieldError, {"total": Sum("pages"), "nested": Max("total")}),
+        (FieldError, {"total": Sum("missing")}),
+        (TypeError, {"total": F("pages")}),
+        (TypeError, {"total": 1}),
+        (ValueError, {"bad alias": Sum("pages")}),
+        (ValueError, {"total": Sum("pages", default=Value("bad", output_field=IntegerField()))}),
+    )
+    messages = []
+    for error, metrics in failures:
+        with pytest.raises(error) as exc:
+            AwpBook.objects.using(stock).aggregate(**metrics)
+        messages.append(str(exc.value))
+
+    async def verify():
+        books = AwpBook.objects.using(unified)
+        async with stochelo.aatomic(using=unified):
+            for (error, metrics), message in zip(failures, messages):
+                with pytest.raises(error) as exc:
+                    await books.aaggregate(**metrics)
+                assert str(exc.value) == message
+            with pytest.raises(NotSupportedError):
+                await books.aaggregate(total=CustomPyAggregate("pages"))
+            assert await books.acount() > 0
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_aggregation_and_window_parity_postgres(pg_env):
     stock_alias, uni_alias, _ = pg_env
     for native_alias in (stock_alias, uni_alias):

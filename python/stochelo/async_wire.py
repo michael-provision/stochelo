@@ -7669,6 +7669,32 @@ async def _async_create_on_target(
     return True, instance, None
 
 
+async def _execute_compiled_aggregate(target: _AsyncExecTarget, query: sql.Query) -> dict[str, Any]:
+    columns = query.annotation_select
+    defaults = tuple(expr.empty_result_set_value for expr in columns.values())
+    elide_empty = all(value is not NotImplemented for value in defaults)
+    compiler = query.get_compiler(using=target.conn.alias, elide_empty=elide_empty)
+    try:
+        statement, params = compiler.as_sql()
+    except EmptyResultSet:
+        record_native_execution(empty_short_circuit=True)
+        _ASYNC_WIRE_TELEMETRY.record_execution()
+        record_external_wire_execution()
+        return dict(zip(columns, defaults))
+
+    result = await _target_exec_values_list(
+        target, statement, tuple(params), bytes([_PG_CURSOR_COLUMN]) * len(columns), flat=False,
+    )
+    _record_target_wire_execution(target)
+    if not result:
+        return dict(zip(columns, defaults))
+    converters = compiler.get_converters(columns.values())
+    rows = compiler.apply_converters(result, converters)
+    if compiler.has_composite_fields(columns.values()):
+        rows = compiler.composite_fields_to_tuples(rows, columns.values())
+    return dict(zip(columns, next(rows)))
+
+
 async def patched_aaggregate_impl(
     self: QuerySet,
     orig_aaggregate: Any,
@@ -7691,6 +7717,8 @@ async def patched_aaggregate_impl(
     from stochelo.patch import prepare_aggregate_for_async
 
     spec = prepare_aggregate_for_async(self, args, kwargs, self.db)
+    if isinstance(spec, sql.Query):
+        return await _execute_compiled_aggregate(target, spec)
     if spec is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_aggregate")
         return await orig_aaggregate(self, *args, **kwargs)
