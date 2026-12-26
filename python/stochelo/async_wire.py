@@ -6476,11 +6476,21 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
     )
     if (query.distinct_fields or query.select_for_update) and not joined:
         return False
-    grouped_window = (
+    grouped = (
         reason == "has_annotations_or_expressions"
         and not query.combinator
-        and bool(query.group_by)
-        and any(expr.contains_over_clause for expr in query.annotations.values())
+        and (
+            (
+                bool(query.group_by)
+                and any(expr.contains_over_clause for expr in query.annotations.values())
+            )
+            or any(
+                type(node) is sql.Query and (node.group_by or node.where.contains_aggregate)
+                for expr in (*query.annotation_select.values(), *query.where.leaves())
+                if isinstance(expr, BaseExpression)
+                for node in expr.flatten()
+            )
+        )
     )
     if qs._iterable_class is ModelIterable:
         if multiple_parents:
@@ -6489,7 +6499,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
                 and not models.signals.pre_init.has_listeners(qs.model)
                 and not models.signals.post_init.has_listeners(qs.model)
             )
-        if not grouped_window and not joined:
+        if not grouped and not joined:
             return False
         schema = get_native_schema(qs.model)
         return schema is not None and can_hydrate_model_natively(schema)
@@ -6499,15 +6509,8 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         return False
     if query.combinator:
         return reason == "combined_projection"
-    if grouped_window or joined:
+    if grouped or joined:
         return True
-    if reason == "has_annotations_or_expressions":
-        return any(
-            type(node) is sql.Query and node.where.contains_aggregate
-            for expr in (*query.annotation_select.values(), *query.where.leaves())
-            if isinstance(expr, BaseExpression)
-            for node in expr.flatten()
-        )
     if reason in (
         "masked_subquery_ordering", "grouped_expression_ordering", "grouped_projection"
     ):
