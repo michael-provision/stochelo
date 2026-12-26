@@ -35,6 +35,7 @@ from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query,
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
     HAS_FETCH_MODES,
+    FieldSpec,
     JoinEdge,
     ModelNativeSchema,
     apply_fetch_mode_to_models,
@@ -890,6 +891,23 @@ def all_native_combinator(primary: QuerySet, other_qs: tuple[Any, ...]) -> bool:
     return _branches_are_compatible(primary, other_qs)
 
 
+def _combined_order_field(schema: ModelNativeSchema, name: str) -> FieldSpec | None:
+    spec = schema.fields_by_lookup_name.get(name)
+    if spec is not None or "__" not in name:
+        return spec
+    relation, _, field = name.partition("__")
+    fk = schema.forward_fks_by_name.get(relation)
+    if fk is None:
+        return None
+    target = get_native_schema(fk.target_model)
+    if target is None:
+        return None
+    remote = target.fields_by_lookup_name.get(field)
+    if remote is None or remote.column != fk.target_join_col:
+        return None
+    return schema.fields_by_lookup_name.get(relation)
+
+
 def _resolve_combinator_order_index(
     qs: QuerySet,
     raw_name: str,
@@ -901,7 +919,7 @@ def _resolve_combinator_order_index(
         ann_aliases, _ = _selected_model_ann_items(qs)
         if raw_name in ann_aliases:
             return len(schema.columns) + ann_aliases.index(raw_name)
-        spec = schema.fields_by_lookup_name.get(raw_name)
+        spec = _combined_order_field(schema, raw_name)
         if spec is None:
             return None
         try:
@@ -925,7 +943,7 @@ def _resolve_combinator_order_index(
         for cand in (schema.pk_spec.name, schema.pk_spec.attname):
             if cand in keys:
                 return keys.index(cand)
-    spec = schema.fields_by_lookup_name.get(raw_name)
+    spec = _combined_order_field(schema, raw_name)
     if spec is not None:
         for cand in (spec.name, spec.attname):
             if cand in keys:
@@ -1010,7 +1028,7 @@ def _can_project_extra_order_cols(qs: QuerySet) -> bool:
 def _resolve_extra_order_column(schema: ModelNativeSchema, raw_name: str) -> str | None:
     if raw_name == "pk":
         return None if schema.is_composite_pk else schema.pk_spec.column
-    spec = schema.fields_by_lookup_name.get(raw_name)
+    spec = _combined_order_field(schema, raw_name)
     if spec is None or spec.parent_join_key is not None:
         return None
     return spec.column
@@ -1110,7 +1128,7 @@ def apply_combinator_order_by(
                 and any(branch._fields for branch in qs._native_combinator_branches)
                 and not schema.is_composite_pk
                 and not schema.has_unsupported_default_ordering
-                and all(raw in schema.fields_by_lookup_name for raw, _ in parsed)
+                and all(_combined_order_field(schema, raw) is not None for raw, _ in parsed)
             ):
                 result = clone_combinator_queryset(qs, comb_plan.with_order_by([]), next_ops)
                 result._native_combinator_default_order_error = True
