@@ -1385,6 +1385,45 @@ def test_reuse_combined_projection(pg_env, operation):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_order_by_projected_out_aggregate(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        ranked = books.annotate(
+            n=Count("reviews", filter=Q(reviews__verified=True)),
+            total=Sum("reviews__id") + 2,
+        ).order_by("-n", F("total").asc(nulls_last=True), "pk")
+        top = ranked.values_list("pk", flat=True)
+        groups = books.values("publisher_id").annotate(n=Count("reviews"))
+        return (
+            top,
+            ranked.values("pk", "total"),
+            ranked.values("pk", "n").values_list("pk").reverse()[1:4],
+            groups.order_by("-n", "publisher_id").values_list("publisher_id", flat=True),
+            books.filter(pk__in=top[:2]).order_by("pk").values_list("pk", flat=True),
+            ranked.values("pk").annotate(n=Max("pages")).values_list("pk", flat=True),
+            ranked.values_list("pk", "n", "total"),
+        )
+
+    expected = [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+    assert expected[0][2] == [row[0] for row in expected[-1][2]]
+    assert expected[0][2] != expected[-2][2]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, exists, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await qs.aexists() == exists
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [(qs.count(), qs.exists(), list(qs)) for qs in queries(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_async_terminal_aggregate_conversion_errors(pg_env):
     stock, unified, _ = pg_env
     books = AwpBook.objects.using(stock)
