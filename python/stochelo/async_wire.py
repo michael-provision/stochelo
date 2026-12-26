@@ -870,6 +870,15 @@ class _AsyncTxState:
     def requires_rollback(self) -> bool:
         return self.needs_rollback or (self.tx is not None and self.tx.tx_aborted)
 
+    @property
+    def query_tx(self) -> Any:
+        if self.needs_rollback:
+            raise TransactionManagementError(
+                "An error occurred in the current transaction. You can't "
+                "execute queries until the end of the 'atomic' block."
+            ) from self.rollback_exc
+        return self.tx
+
     def restore_scope(self, token: contextvars.Token) -> None:
         self.local_scope.reset(token)
         self.active_scope = self.local_scope.get()
@@ -1903,7 +1912,7 @@ def _execute_wrapper_cursor(
                 statement, values = query.query.decode(), ()
             if target.kind == "aatomic":
                 return _run_aatomic_sync(
-                    target.tx_state.tx, "exec_cursor_async", (statement, values, simple), cancel_state, cancel_lock
+                    target.tx_state.query_tx, "exec_cursor_async", (statement, values, simple), cancel_state, cancel_lock
                 )
             return async_wire_exec_cursor(target.dsn, statement, values, simple, target.prepare_threshold)
 
@@ -2252,7 +2261,7 @@ async def _target_exec_models(
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_models_async",
                 lambda s, p: (s, p, model_cls, ModelState, db_alias, attnames, coercions_b, use_inline),
             )
@@ -2294,7 +2303,7 @@ async def _target_exec_models(
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
                 return await _await_tx_op(
-                    target.tx_state.tx,
+                    target.tx_state.query_tx,
                     "exec_models_async",
                     sql_str,
                     params,
@@ -2369,7 +2378,7 @@ async def _target_exec_models_with_relations(
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_models_with_relations_async",
                 lambda s, p: (
                     s,
@@ -2449,7 +2458,7 @@ async def _target_exec_models_with_relations(
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
                 return await _await_tx_op(
-                    target.tx_state.tx,
+                    target.tx_state.query_tx,
                     "exec_models_with_relations_async",
                     sql_str,
                     params,
@@ -2524,7 +2533,7 @@ async def _target_exec_models_with_key(
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_models_with_key_async",
                 lambda s, p: (s, p, model_cls, ModelState, db_alias, attnames, coercions_b, use_inline),
             )
@@ -2570,7 +2579,7 @@ async def _target_exec_models_with_key(
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
                 return await _await_tx_op(
-                    target.tx_state.tx,
+                    target.tx_state.query_tx,
                     "exec_models_with_key_async",
                     sql_str,
                     params,
@@ -2639,7 +2648,7 @@ async def _target_exec_values(
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_values_async",
                 lambda s, p: (s, p, field_names, coercions_b),
             )
@@ -2677,7 +2686,7 @@ async def _target_exec_values(
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
                 return await _await_tx_op(
-                    target.tx_state.tx,
+                    target.tx_state.query_tx,
                     "exec_values_async",
                     sql_str,
                     params,
@@ -2734,7 +2743,7 @@ async def _target_exec_values_list(
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_values_list_async",
                 lambda s, p: (s, p, coercions_b, flat),
             )
@@ -2772,7 +2781,7 @@ async def _target_exec_values_list(
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
                 return await _await_tx_op(
-                    target.tx_state.tx,
+                    target.tx_state.query_tx,
                     "exec_values_list_async",
                     sql_str,
                     params,
@@ -2822,7 +2831,7 @@ async def _target_exec_count_raw(
         assert target.tx_state is not None
         with target.conn.wrap_database_errors:
             return await _await_tx_op(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_count_async",
                 sql_str,
                 params,
@@ -2861,7 +2870,7 @@ async def _target_exec_count(
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_count_async",
                 lambda s, p: (s, p),
             )
@@ -2918,7 +2927,7 @@ async def _target_exec_exists(
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_exists_async",
                 lambda s, p: (s, p),
             )
@@ -2955,7 +2964,7 @@ async def _target_exec_exists(
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
                 return await _await_tx_op(
-                    target.tx_state.tx,
+                    target.tx_state.query_tx,
                     "exec_exists_async",
                     sql_str,
                     params,
@@ -3008,7 +3017,7 @@ async def _target_exec_aggregate(
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_aggregate_async",
                 lambda s, p: (s, p, aliases, coercions_b, empty_defaults),
             )
@@ -3063,7 +3072,7 @@ async def _target_exec_aggregate(
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
                 return await _await_tx_op(
-                    target.tx_state.tx,
+                    target.tx_state.query_tx,
                     "exec_aggregate_async",
                     sql_str,
                     params,
@@ -3135,7 +3144,7 @@ async def _target_exec_write(
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_write_async",
                 lambda s, p: (s, p, returning_single),
             )
@@ -3179,7 +3188,7 @@ async def _target_exec_write(
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
                 return await _await_tx_op(
-                    target.tx_state.tx,
+                    target.tx_state.query_tx,
                     "exec_write_async",
                     sql_str,
                     params,
@@ -3237,7 +3246,7 @@ async def _target_exec_write_returning(
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_write_returning_async",
                 lambda s, p: (s, p, coercions_b),
             )
@@ -3281,7 +3290,7 @@ async def _target_exec_write_returning(
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
                 return await _await_tx_op(
-                    target.tx_state.tx,
+                    target.tx_state.query_tx,
                     "exec_write_returning_async",
                     sql_str,
                     params,
@@ -3394,7 +3403,7 @@ async def _target_exec_write_batch(
                     assert target.tx_state is not None
                     with target.conn.wrap_database_errors:
                         return await _await_tx_op(
-                            target.tx_state.tx, "exec_write_batch_async", statements
+                            target.tx_state.query_tx, "exec_write_batch_async", statements
                         )
                 loop = asyncio.get_running_loop()
                 executor = _get_async_executor()
@@ -3509,7 +3518,7 @@ async def _target_exec_write_batch(
         assert target.tx_state is not None
         with target.conn.wrap_database_errors:
             res = await _await_tx_op(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_write_batch_async",
                 statements,
             )
@@ -3687,7 +3696,7 @@ async def _target_exec_select_for_update_and_write(
         assert target.tx_state is not None
         with target.conn.wrap_database_errors:
             res = await _await_tx_op(
-                target.tx_state.tx,
+                target.tx_state.query_tx,
                 "exec_select_for_update_and_write_async",
                 select_sql,
                 select_params,
@@ -3747,7 +3756,7 @@ async def _target_exec_select_for_update_and_write(
 
 
 async def _create_async_savepoint(state: _AsyncTxState, sid: str) -> None:
-    await _await_tx_op(state.tx, "savepoint_async", sid, state.pending_upsert_release)
+    await _await_tx_op(state.query_tx, "savepoint_async", sid, state.pending_upsert_release)
     state.pending_upsert_release = None
 
 
@@ -4120,11 +4129,6 @@ async def _resolve_async_pg_target_for_db(
         related_write = active_tx.related_writer is asyncio.current_task()
         if not related_write:
             await _wait_for_transaction_write(active_tx.write_lock, db_alias)
-        if active_tx.needs_rollback:
-            raise TransactionManagementError(
-                "An error occurred in the current transaction. You can't "
-                "execute queries until the end of the 'atomic' block."
-            ) from active_tx.rollback_exc
         if active_tx.tx.is_closed:
             raise TransactionManagementError("Cannot execute queries on a closed async transaction.")
         obs, obs_err = _get_tx_obs_context(active_tx)
