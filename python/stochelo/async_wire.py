@@ -6238,32 +6238,38 @@ async def _prefetch_first_async_batch(
     return True
 
 
-def _is_ungrouped_aggregate_projection(qs: QuerySet) -> bool:
+def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
     query = qs._query
-    return (
+    if not (
         bool(_ACTIVE_ASYNC_TX.get())
         and type(qs) is QuerySet
         and type(query) is sql.Query
-        and getattr(query, "_stochelo_fallback_reason", None) == "ungrouped_aggregate"
-        and query.group_by == ()
         and not query.combinator
         and not query.extra
         and not query.select_for_update
         and not query.distinct_fields
+        and qs._iterable_class in (
+            ValuesIterable, ValuesListIterable, FlatValuesListIterable, NamedValuesListIterable
+        )
+    ):
+        return False
+    reason = getattr(query, "_stochelo_fallback_reason", None)
+    if reason == "masked_subquery_ordering":
+        return isinstance(query.group_by, tuple) and bool(query.group_by)
+    return (
+        reason == "ungrouped_aggregate"
+        and query.group_by == ()
         and bool(query.annotation_select)
         and all(
             expr.contains_aggregate
             or (type(expr) in (Value, Subquery, Exists, sql.Query) and not expr.get_group_by_cols())
             for expr in query.annotation_select.values()
         )
-        and qs._iterable_class in (
-            ValuesIterable, ValuesListIterable, FlatValuesListIterable, NamedValuesListIterable
-        )
     )
 
 
-async def _ungrouped_aggregate_target(qs: QuerySet) -> _AsyncExecTarget | None:
-    if not _is_ungrouped_aggregate_projection(qs):
+async def _compiled_aggregate_target(qs: QuerySet) -> _AsyncExecTarget | None:
+    if not _is_compiled_aggregate_projection(qs):
         return None
     target, _ = await _resolve_async_pg_target(qs)
     return target if target is not None and target.in_transaction else None
@@ -6658,7 +6664,7 @@ async def try_async_wire_select(
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
-        target = await _ungrouped_aggregate_target(qs)
+        target = await _compiled_aggregate_target(qs)
         if target is not None:
             return await _execute_compiled_projection(qs, target, qs._query.clone())
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
@@ -6911,7 +6917,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
-        target = await _ungrouped_aggregate_target(qs)
+        target = await _compiled_aggregate_target(qs)
         if target is not None:
             from stochelo.patch import _aggregate_query
 
@@ -7020,7 +7026,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
     plan = getattr(qs, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if plan is None or schema is None:
-        target = await _ungrouped_aggregate_target(qs)
+        target = await _compiled_aggregate_target(qs)
         if target is not None:
             query = qs._query.exists()
             try:
@@ -7190,11 +7196,11 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
                 )
         elif (
             getattr(self, "_native_plan", None) is not None
-            or _is_ungrouped_aggregate_projection(self)
+            or _is_compiled_aggregate_projection(self)
         ):
             clone = self.filter(*args, **kwargs)
             plan = getattr(clone, "_native_plan", None)
-            if plan is not None or _is_ungrouped_aggregate_projection(clone):
+            if plan is not None or _is_compiled_aggregate_projection(clone):
                 if plan is None:
                     if clone._query.can_filter():
                         clone = clone.order_by()
@@ -7271,7 +7277,7 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
                 return rows[0] if rows else None
         elif (
             getattr(self, "_native_plan", None) is not None
-            or _is_ungrouped_aggregate_projection(self)
+            or _is_compiled_aggregate_projection(self)
         ):
             if self._native_plan is None:
                 preserves_order = _ungrouped_first_last_preserves_ordering(self, "first")
@@ -7303,7 +7309,7 @@ async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
                 return rows[0] if rows else None
         elif (
             getattr(self, "_native_plan", None) is not None
-            or _is_ungrouped_aggregate_projection(self)
+            or _is_compiled_aggregate_projection(self)
         ):
             if self._native_plan is None:
                 preserves_order = _ungrouped_first_last_preserves_ordering(self, "last")
@@ -7621,7 +7627,7 @@ async def _patched_aearliest_or_alatest_impl(
     if (
         _is_async_wire_active()
         and _has_standard_read_methods(self, method_name)
-        and (plan is not None or _is_ungrouped_aggregate_projection(self))
+        and (plan is not None or _is_compiled_aggregate_projection(self))
     ):
         is_sliced = plan.is_sliced() if plan is not None else self._query.is_sliced
         if is_sliced:
@@ -7643,7 +7649,7 @@ async def _patched_aearliest_or_alatest_impl(
         if (
             getattr(ordered, "_native_plan", None) is not None
             or getattr(ordered, "_native_combinator_plan", None) is not None
-            or _is_ungrouped_aggregate_projection(ordered)
+            or _is_compiled_aggregate_projection(ordered)
         ):
             ok, rows = await try_async_wire_select(ordered[:1])
             if ok and rows is not None:
@@ -7936,7 +7942,7 @@ async def patched_aaggregate_impl(
 
     self = _prepare_async_queryset(self, "aggregate")
     if getattr(self, "_native_plan", None) is None:
-        target = await _ungrouped_aggregate_target(self)
+        target = await _compiled_aggregate_target(self)
         if target is not None:
             from stochelo.patch import _async_aggregate_expressions, _compiled_async_aggregate
 

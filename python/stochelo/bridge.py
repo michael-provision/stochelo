@@ -2809,7 +2809,7 @@ def projected_model_groups(
     return tuple(item for item in groups if selected(*item))
 
 
-def can_project_post_agg_values(
+def post_agg_projection_fallback(
     select_items: tuple[tuple[str, Any], ...],
     group_by_items: tuple[tuple[str, Any], ...],
     schema: ModelNativeSchema,
@@ -2817,9 +2817,9 @@ def can_project_post_agg_values(
     plan: NativeQueryPlan,
     prev_select_items: tuple[tuple[str, Any], ...],
     has_expr_order: bool,
-) -> bool:
+) -> str | None:
     if not group_by_items:
-        return False
+        return "has_annotations_or_expressions"
     group_by_col_set = {payload for kind, payload in group_by_items if kind == "col"}
     group_by_expr_aliases = {payload[0] for kind, payload in group_by_items if kind == "expr"}
     all_base_grouped = all(ref in group_by_col_set for ref in schema.select_refs)
@@ -2833,7 +2833,7 @@ def can_project_post_agg_values(
             if scalar_meta.contains_agg:
                 if all(u_ref in group_by_col_set for u_ref in scalar_meta.ungrouped_col_refs):
                     continue
-                return False
+                return "has_annotations_or_expressions"
             ann = annotations.get(alias)
             if (
                 ann is None
@@ -2851,9 +2851,9 @@ def can_project_post_agg_values(
                     )
                 )
             ):
-                return False
+                return "has_annotations_or_expressions"
         else:
-            return False
+            return "has_annotations_or_expressions"
     if has_expr_order:
         group_by_expr_aliases.update(
             p[0] for k, p in prev_select_items
@@ -2862,8 +2862,8 @@ def can_project_post_agg_values(
         if group_by_expr_aliases:
             new_expr_aliases = {p[0] for k, p in select_items if k == "expr"}
             if not group_by_expr_aliases.issubset(new_expr_aliases) and plan.has_subquery():
-                return False
-    return True
+                return "masked_subquery_ordering"
+    return None
 
 
 def _replay_inner_ops_with_outer(
@@ -3022,7 +3022,7 @@ def _replay_inner_ops_with_outer(
                 )
             if reason is not None or keys is None or items is None:
                 return None, None, {}, {}, False, False, False, reason or "has_joins_or_relations"
-            if has_agg and not can_project_post_agg_values(
+            if has_agg and post_agg_projection_fallback(
                 items,
                 group_by_items,
                 inner_schema,

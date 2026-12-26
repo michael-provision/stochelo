@@ -127,7 +127,7 @@ from stochelo.bridge import (
     build_native_scalar_expr,
     build_native_select_fields,
     build_native_select_fields_with_packs,
-    can_project_post_agg_values,
+    post_agg_projection_fallback,
     coerce_output_value,
     commit_uncommitted_file_fields,
     expr_empty_result_set_value,
@@ -5316,7 +5316,7 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         _materialize_django_query(clone, reason or "has_joins_or_relations")
         return _ORIG_METHODS["values"](clone, *fields, **expressions)
 
-    if has_agg and not can_project_post_agg_values(
+    if has_agg and (reason := post_agg_projection_fallback(
         select_items,
         target_qs._native_group_by,
         target_qs._native_schema,
@@ -5324,9 +5324,9 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         plan,
         target_qs._native_select_items,
         bool(target_qs._native_has_expr_order),
-    ):
+    )):
         clone = self._chain()
-        _materialize_django_query(clone, "has_annotations_or_expressions")
+        _materialize_django_query(clone, reason)
         return _ORIG_METHODS["values"](clone, *fields, **expressions)
 
     existing_mv: frozenset[str] = target_qs._native_multi_valued_joins
@@ -5519,7 +5519,7 @@ def _patched_values_list(
         _materialize_django_query(clone, reason or "has_joins_or_relations")
         return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
 
-    if has_agg and not can_project_post_agg_values(
+    if has_agg and (reason := post_agg_projection_fallback(
         select_items,
         target_qs._native_group_by,
         target_qs._native_schema,
@@ -5527,9 +5527,9 @@ def _patched_values_list(
         plan,
         target_qs._native_select_items,
         bool(target_qs._native_has_expr_order),
-    ):
+    )):
         clone = self._chain()
-        _materialize_django_query(clone, "has_annotations_or_expressions")
+        _materialize_django_query(clone, reason)
         return _ORIG_METHODS["values_list"](clone, *fields, flat=flat, named=named)
 
     existing_mv: frozenset[str] = target_qs._native_multi_valued_joins
