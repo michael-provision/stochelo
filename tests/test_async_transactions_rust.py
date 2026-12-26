@@ -465,6 +465,33 @@ def test_async_combined_earliest_latest(pg_aliases, operation):
     asyncio.run(read())
 
 
+@pytest.mark.parametrize("operation", ["joined_xor", "sliced_or"])
+def test_async_queryset_operators_use_pending_rows(pg_aliases, operation):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+    categories = AsyncTxCategory.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            group = await categories.acreate(slug="group", title="Group")
+            other = await categories.acreate(slug="other", title="Other")
+            for code, balance, category in [("a", 5, group), ("b", 3, other), ("c", 10, group)]:
+                await accounts.acreate(
+                    code=code, balance=balance, category=category, created_at=_base_dt()
+                )
+            if operation == "joined_xor":
+                rows = accounts.filter(category__slug="group") ^ accounts.filter(balance__lte=5)
+            else:
+                rows = accounts.filter(code="b") | accounts.order_by("-balance")[:1]
+            assert await rows.acount() == 2
+            assert await rows.aaggregate(total=Sum("balance")) == {"total": 13}
+            assert [a.code async for a in rows.order_by("code")] == ["b", "c"]
+            assert await rows.aupdate(note="matched") == 2
+
+    asyncio.run(read())
+    assert list(accounts.filter(note="matched").values_list("code", flat=True)) == ["b", "c"]
+
+
 def test_correlated_having_reads_uncommitted_outer_values(pg_aliases):
     from django.db.models import Exists, OuterRef
 

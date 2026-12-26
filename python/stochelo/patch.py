@@ -10729,6 +10729,16 @@ def _combine_native_querysets(
             return rhs if rhs_empty else lhs
         return rhs if lhs_empty else lhs
 
+    if (
+        lhs_plan.is_sliced()
+        or rhs_plan.is_sliced()
+        or (op_symbol == "^" and (lhs._native_joins or rhs._native_joins))
+    ):
+        combined = orig_fn(lhs, rhs)
+        if type(lhs) is type(rhs) is QuerySet and lhs._db == rhs._db == combined._db:
+            _materialize_django_query(combined, "has_joins_or_relations")
+        return combined
+
     schema: ModelNativeSchema | None = lhs._native_schema
     if (
         lhs.model is not rhs.model
@@ -10736,8 +10746,6 @@ def _combine_native_querysets(
         or rhs._native_schema is not schema
         or schema.is_mti
         or lhs._db != rhs._db
-        or lhs_plan.is_sliced()
-        or rhs_plan.is_sliced()
         or lhs_plan.is_distinct() != rhs_plan.is_distinct()
         or lhs._native_distinct_fields != rhs._native_distinct_fields
         or lhs_plan.has_distinct_on()
@@ -10797,7 +10805,6 @@ def _combine_native_querysets(
                 for jk, edge in rhs._native_joins.items()
             )
         )
-        or (op_symbol == "^" and (bool(lhs._native_joins) or bool(rhs._native_joins)))
     ):
         return orig_fn(lhs, rhs)
 
