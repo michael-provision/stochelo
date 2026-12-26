@@ -1959,6 +1959,10 @@ def _wire_datetime_coercion(
     return COERCE_DATETIME_UTC
 
 
+class _PgCursorParams(tuple):
+    """Parameters that require the PostgreSQL cursor's adaptation and type information."""
+
+
 class _PgClientParams(tuple):
     """Parameters that must stay together for psycopg to render the SQL literals."""
 
@@ -2036,6 +2040,8 @@ def _resolve_wire_params(
             ):
                 return None
     elif vendor == "postgresql" and resolved:
+        if any(type(p) is DeferredDbPrep and p.lookup_name == "raw_sql_array" for p in params_t):
+            return _PgCursorParams(resolved) if allow_client_binding else None
         if conn.settings_dict.get("OPTIONS", {}).get("server_side_binding") is not True:
             try:
                 resolved = pg_client_numeric_params(resolved, params_t)

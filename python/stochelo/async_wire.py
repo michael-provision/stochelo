@@ -240,6 +240,7 @@ from stochelo.wire import (
     _LOGGING_DEBUG,
     _PG_CURSOR_COLUMN,
     _PgClientParams,
+    _PgCursorParams,
     _STOCK_CURSOR_WRAPPER__EXECUTE,
     _STOCK_CURSOR_WRAPPER_EXECUTE,
     _apply_flat_converters_fast,
@@ -1954,7 +1955,10 @@ async def _run_async_wrapped_exec(
     cursor_instrumented = obs.cursor_instrumented
     debug_instrumented = obs.debug_instrumented
 
-    if type(params) is _PgClientParams:
+    if type(params) is _PgCursorParams:
+        params = tuple(params)
+        rust_sync_fn = None
+    elif type(params) is _PgClientParams:
         params = tuple(params)
         if rust_sync_fn is not None:
             execute = rust_sync_fn
@@ -2243,7 +2247,7 @@ async def _target_exec_models(
     use_cursor = _PG_CURSOR_COLUMN in coercions_b
     if type(params) is _PgClientParams and not obs.has_wrappers and not use_cursor:
         sql_str, params = _bind_async_pg_query(sql_str, params)
-    if obs.has_wrappers or use_cursor:
+    if obs.has_wrappers or use_cursor or type(params) is _PgCursorParams:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -2360,7 +2364,7 @@ async def _target_exec_models_with_relations(
     )
     if type(params) is _PgClientParams and not obs.has_wrappers and not use_cursor:
         sql_str, params = _bind_async_pg_query(sql_str, params)
-    if obs.has_wrappers or use_cursor:
+    if obs.has_wrappers or use_cursor or type(params) is _PgCursorParams:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -2515,7 +2519,7 @@ async def _target_exec_models_with_key(
     use_cursor = _PG_CURSOR_COLUMN in coercions_b
     if type(params) is _PgClientParams and not obs.has_wrappers and not use_cursor:
         sql_str, params = _bind_async_pg_query(sql_str, params)
-    if obs.has_wrappers or use_cursor:
+    if obs.has_wrappers or use_cursor or type(params) is _PgCursorParams:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -2630,7 +2634,7 @@ async def _target_exec_values(
     use_cursor = _PG_CURSOR_COLUMN in coercions_b
     if type(params) is _PgClientParams and not obs.has_wrappers and not use_cursor:
         sql_str, params = _bind_async_pg_query(sql_str, params)
-    if obs.has_wrappers or use_cursor:
+    if obs.has_wrappers or use_cursor or type(params) is _PgCursorParams:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -2725,7 +2729,7 @@ async def _target_exec_values_list(
     use_cursor = _PG_CURSOR_COLUMN in coercions_b
     if type(params) is _PgClientParams and not obs.has_wrappers and not use_cursor:
         sql_str, params = _bind_async_pg_query(sql_str, params)
-    if obs.has_wrappers or use_cursor:
+    if obs.has_wrappers or use_cursor or type(params) is _PgCursorParams:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -2852,7 +2856,7 @@ async def _target_exec_count(
     obs = target.obs
     if type(params) is _PgClientParams and not obs.has_wrappers:
         sql_str, params = _bind_async_pg_query(sql_str, params)
-    if obs.has_wrappers:
+    if obs.has_wrappers or type(params) is _PgCursorParams:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -2909,7 +2913,7 @@ async def _target_exec_exists(
     obs = target.obs
     if type(params) is _PgClientParams and not obs.has_wrappers:
         sql_str, params = _bind_async_pg_query(sql_str, params)
-    if obs.has_wrappers:
+    if obs.has_wrappers or type(params) is _PgCursorParams:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -2999,7 +3003,7 @@ async def _target_exec_aggregate(
     obs = target.obs
     if type(params) is _PgClientParams and not obs.has_wrappers and not use_cursor:
         sql_str, params = _bind_async_pg_query(sql_str, params)
-    if obs.has_wrappers or use_cursor:
+    if obs.has_wrappers or use_cursor or type(params) is _PgCursorParams:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -3126,7 +3130,7 @@ async def _target_exec_write(
     if type(params) is _PgClientParams:
         params = tuple(params)
         client_binding = True
-    if obs.has_wrappers:
+    if obs.has_wrappers or type(params) is _PgCursorParams:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -3228,7 +3232,7 @@ async def _target_exec_write_returning(
     if type(params) is _PgClientParams:
         params = tuple(params)
         client_binding = True
-    if obs.has_wrappers or use_cursor:
+    if obs.has_wrappers or use_cursor or type(params) is _PgCursorParams:
         if target.kind == "aatomic":
             assert target.tx_state is not None
             rust_fn, c_state, c_lock = _make_aatomic_sync_runner(
@@ -3379,8 +3383,9 @@ async def _target_exec_write_batch(
             (*_bind_async_pg_query(sql, p), cols) if type(p) is _PgClientParams else (sql, p, cols)
             for sql, p, cols in statements
         ]
-    if insert_groups is not None or not obs.is_plain_fast_path:
-        if not obs.has_wrappers and len(statements) == 1:
+    needs_cursor = any(type(p) is _PgCursorParams for _, p, _ in statements)
+    if insert_groups is not None or not obs.is_plain_fast_path or needs_cursor:
+        if not obs.has_wrappers and not needs_cursor and len(statements) == 1:
             stmt_sql, stmt_params, _ = statements[0]
 
             async def _raw_single() -> list[tuple[int, Any]] | None:
@@ -3554,7 +3559,7 @@ async def _target_exec_select_for_update_and_write(
         or returning_coercions is not None
         or not obs.is_plain_fast_path
         or _PG_CURSOR_COLUMN in coercions_b
-        or type(select_params) is _PgClientParams
+        or type(select_params) in (_PgClientParams, _PgCursorParams)
     ):
 
         async def _run_on_tx(exec_target: _AsyncExecTarget) -> tuple[list[Any], int, list[Any] | None] | None:

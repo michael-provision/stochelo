@@ -1276,9 +1276,12 @@ def build_ext_scalar_expr(
         param_exprs: list[NativeExpr] = []
         check_sign = "::" in raw_sql or "-" in raw_sql
         for p in raw_params:
-            ok_p, prepped = _prep_raw_sql_param(bridge, p, check_sign=check_sign)
-            if not ok_p:
-                return None, "has_annotations_or_expressions"
+            if type(p) is list:
+                prepped = bridge.DeferredDbPrep(_SYNTH_RAW_FIELD, p, "raw_sql_array")
+            else:
+                ok_p, prepped = _prep_raw_sql_param(bridge, p, check_sign=check_sign)
+                if not ok_p:
+                    return None, "has_annotations_or_expressions"
             param_exprs.append(NativeExpr.lit(prepped))
         out_field = getattr(expr, "_output_field_or_none", None)
         if out_field is None or type(out_field) in (models.Field, models.BinaryField):
