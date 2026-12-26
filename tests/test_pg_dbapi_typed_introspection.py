@@ -32,7 +32,7 @@ import stochelo
 from stochelo.backends.postgresql.base import (
     Column,
     _compose_pg_sql,
-    _convert_named_pg_params,
+    _server_params,
     _quote_pg_literal,
     _RustPgDbapiCursor,
 )
@@ -301,7 +301,7 @@ def test_column_namedtuple_and_lazy_cursor_description():
     assert tuple(col) == ("unit", 1043, 42, None, None, None, None)
 
     class _FakeSession:
-        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None, client_binding=False, nextsets=None, many=False):
+        def dbapi_execute(self, sql, params, use_tz=False, tz=None, text_loader=None, client_binding=False, nextsets=None, many=False, native_sql=False):
             if sql.startswith("SELECT"):
                 return [("ok",)], [("label", 1043, 42, None, None, None)], 1
             return [], None, 1
@@ -337,8 +337,8 @@ def test_pg_sql_composition_helpers():
     assert _quote_pg_literal(True) == "true"
     assert _quote_pg_literal(u) == f"'{u}'::uuid"
     assert _quote_pg_literal(Jsonb({"k": 1})) == '\'{"k": 1}\'::jsonb'
-    sql, ordered = _convert_named_pg_params("SELECT %(a)s, %(b)s", {"a": 1, "b": "x"})
-    assert sql == "SELECT %s, %s"
+    sql, ordered = _server_params("SELECT %(a)s, %(b)s, %(a)s", {"a": 1, "b": "x"})
+    assert sql == "SELECT $1, $2, $1"
     assert ordered == [1, "x"]
     assert _compose_pg_sql("SELECT %s, %s", (1, u)) == f"SELECT 1, '{u}'::uuid"
 
@@ -1688,6 +1688,71 @@ def test_pg_invalid_integer_string_reports_server_error(pg_pair):
             with pytest.raises(DataError) as exc:
                 cursor.execute("SELECT %s::integer", ("invalid",))
             assert exc.value.__cause__.sqlstate == "22P02"
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("method", ["execute", "list", "iterator"])
+def test_pg_percent_sign_validation_precedes_writes(pg_pair, server_binding, method):
+    stock, unified, _ = pg_pair
+
+    def write(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["server_side_binding"] = server_binding
+            conn.ensure_connection()
+            with conn.connection.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE percent_rows (v text)")
+                errors = []
+                for value, params in (
+                    ("'100%'", ()),
+                    ("'word%off'", {}),
+                    ("'missing %(value)s'", {}),
+                    ("'literal %%s'", ()),
+                    ("'literal %%(key)s'", {}),
+                    ("%(key)s::text || %(key)s::text", {"key": 7}),
+                    ("'ok' /* %s */", ("text",)),
+                    ("%s::text", ("100%",)),
+                ):
+                    sql = "INSERT INTO percent_rows VALUES (" + value + ")"
+                    try:
+                        if method == "execute":
+                            cur.execute(sql, params)
+                        else:
+                            rows = [params]
+                            cur.executemany(sql, iter(rows) if method == "iterator" else rows)
+                    except psycopg.Error as exc:
+                        errors.append((value, type(exc), exc.sqlstate))
+                cur.execute("SELECT v FROM percent_rows ORDER BY v")
+                return errors, cur.fetchall()
+
+    expected = write(stock)
+    assert expected[1].count(("100%",)) == 1
+    assert write(unified) == expected
+
+
+@pytest.mark.parametrize("threshold", [None, 0])
+@pytest.mark.parametrize("transactional", [False, True])
+def test_pg_missing_positional_value_keeps_connection_usable(pg_pair, threshold, transactional):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                server_side_binding=True, prepare_threshold=threshold
+            )
+            conn.ensure_connection()
+            raw = conn.connection
+            with raw.cursor() as cur:
+                if transactional:
+                    cur.execute("BEGIN")
+                with pytest.raises(psycopg.Error) as error:
+                    cur.execute("SELECT %s::int", {})
+                state = raw.closed, raw.broken, raw.info.transaction_status
+                if transactional:
+                    cur.execute("ROLLBACK")
+                cur.execute("SELECT 23")
+                return type(error.value), error.value.sqlstate, state, cur.fetchone()
+
+    assert read(unified) == read(stock)
 
 
 def test_pg_quoted_percent_escapes_follow_parameter_mode(pg_pair):

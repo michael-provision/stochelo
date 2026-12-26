@@ -5921,6 +5921,16 @@ pub(crate) mod py_bindings {
     }
 
     #[pyfunction]
+    fn pg_positional_count(sql: &str) -> Option<usize> {
+        if sql.contains('$') {
+            return None;
+        }
+        let (_, count) =
+            crate::wire_exec::rewrite_django_sql(sql, crate::wire_exec::WireDialect::Postgres);
+        (sql.bytes().filter(|b| *b == b'%').count() == count).then_some(count)
+    }
+
+    #[pyfunction]
     #[pyo3(signature = (sql, has_untyped=false))]
     fn pg_needs_client_side_binding(sql: &str, has_untyped: bool) -> bool {
         crate::wire_v2::pg_needs_client_binding_for_params(sql, has_untyped)
@@ -5983,6 +5993,7 @@ pub(crate) mod py_bindings {
         m.add_function(wrap_pyfunction!(get_async_pool_stats, m)?)?;
         m.add_function(wrap_pyfunction!(reset_async_pool_stats, m)?)?;
         m.add_function(wrap_pyfunction!(pg_needs_client_side_binding, m)?)?;
+        m.add_function(wrap_pyfunction!(pg_positional_count, m)?)?;
         crate::wire_v2::register_wire_v2(m)?;
         Ok(())
     }
