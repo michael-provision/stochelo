@@ -2802,6 +2802,7 @@ pub mod py_fast_filter {
                 self.has_window = true;
             }
 
+            self.commit_hops(hops);
             if subq.is_statically_empty()
                 && crate::coverage_ext::function_flags_in_subquery(&subq) == 0
             {
@@ -2814,7 +2815,6 @@ pub mod py_fast_filter {
             let offset = self.opaque_offset + self.new_opaque_values.len();
             crate::rebase_opaque_subquery(&mut subq, offset);
             self.new_opaque_values.extend(sub_opaque);
-            self.commit_hops(hops);
             Ok(AtomCompileResult::Node(
                 FilterNode::InSubquery {
                     col_ref,
@@ -2939,6 +2939,7 @@ pub mod py_fast_filter {
             if !self.collect_qs_subquery_dbs(inner_qs)? {
                 return Ok(AtomCompileResult::Fallback);
             }
+            self.commit_hops(hops);
             if subplan.is_statically_empty()
                 && crate::coverage_ext::function_flags_in_combinator(&subplan) == 0
             {
@@ -2951,7 +2952,6 @@ pub mod py_fast_filter {
             let offset = self.opaque_offset + self.new_opaque_values.len();
             crate::rebase_opaque_combinator(&mut subplan, offset);
             self.new_opaque_values.extend(sub_opaque);
-            self.commit_hops(hops);
             let node = FilterNode::CombinatorSubquery {
                 col_ref,
                 subplan: Box::new(subplan),
@@ -3272,9 +3272,9 @@ pub mod py_fast_filter {
                         && has_null
                         && (pk_field.nullable || hops.iter().any(|h| h.nullable));
 
+                    self.commit_hops(hops);
                     if !has_non_null {
                         if or_is_null {
-                            self.commit_hops(hops);
                             return Ok(AtomCompileResult::Node(
                                 FilterNode::Atom {
                                     col_ref: ColRef {
@@ -3289,7 +3289,6 @@ pub mod py_fast_filter {
                         return Ok(AtomCompileResult::Node(FilterNode::AlwaysFalse, snap_val));
                     }
 
-                    self.commit_hops(hops);
                     let col_ref = ColRef {
                         join_key: Some(join_key),
                         col: pk_field.column.clone(),
@@ -3524,9 +3523,9 @@ pub mod py_fast_filter {
                         && has_null
                         && (nullable || hops.iter().any(|h| h.nullable));
 
+                    self.commit_hops(hops);
                     if !has_non_null {
                         if or_is_null {
-                            self.commit_hops(hops);
                             return Ok(AtomCompileResult::Node(
                                 FilterNode::Atom {
                                     col_ref,
@@ -3538,7 +3537,6 @@ pub mod py_fast_filter {
                         return Ok(AtomCompileResult::Node(FilterNode::AlwaysFalse, snap_val));
                     }
 
-                    self.commit_hops(hops);
                     if or_is_null {
                         let non_nulls: Vec<SqlParam> =
                             params.into_iter().filter(|p| !p.is_null()).collect();
