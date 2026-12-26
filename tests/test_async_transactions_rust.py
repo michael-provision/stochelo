@@ -2565,6 +2565,37 @@ def test_caught_async_save_error_in_sync_transaction(pg_aliases):
     assert not categories.exists()
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+def test_aatomic_broken_transaction_allows_empty_querysets(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="a", title="pending")
+            async with stochelo.aatomic(using=alias):
+                with pytest.raises(IntegrityError) as duplicate:
+                    await rows.acreate(slug="a", title="duplicate")
+                empty = rows.filter(pk__in=[])
+                assert not await empty.aexists()
+                assert await rows.none().acount() == 0
+                assert await stochelo.alist(rows[:0]) == []
+                assert await empty.aupdate(title="unused") == 0
+                assert await rows.none().adelete() == (0, {})
+                with pytest.raises(AsyncTxCategory.DoesNotExist):
+                    await empty.aget()
+                with pytest.raises(TransactionManagementError) as blocked:
+                    await rows.aupdate(title="blocked")
+                assert blocked.value.__cause__ is duplicate.value
+                with pytest.raises(TransactionManagementError) as follow_up:
+                    await rows.acount()
+                assert follow_up.value.__cause__ is blocked.value
+            assert (await rows.aget()).title == "pending"
+
+    asyncio.run(write())
+    assert rows.get().title == "pending"
+
+
 @pytest.mark.parametrize("savepoint", [True, False])
 def test_aatomic_caught_database_error_blocks_queries_until_rollback(pg_aliases, savepoint):
     alias = pg_aliases["uni"]
