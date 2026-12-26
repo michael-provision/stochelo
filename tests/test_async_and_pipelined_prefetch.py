@@ -542,6 +542,55 @@ def test_named_one_to_one_prefetch_keeps_backlink(request, postgres, forward):
             asyncio.run(verify())
 
 
+
+
+@pytest.mark.parametrize("related_pending", [True, False])
+@pytest.mark.parametrize("sync_parent", [False, True])
+def test_prefetch_uses_transaction_for_each_alias(
+    pg_unified_alias, pg_standard_alias, related_pending, sync_parent
+):
+    unified, seeded = pg_unified_alias
+    author = seeded["authors"][0]
+    publisher = seeded["publishers"][0]
+    tag = seeded["tags"][0]
+    parent, related = (
+        (pg_standard_alias, unified) if related_pending else (unified, pg_standard_alias)
+    )
+
+    async def read():
+        await W15Author.objects.using(unified).filter(pk=author.pk).aupdate(name="pending")
+        await W15Publisher.objects.using(unified).filter(pk=publisher.pk).aupdate(name="pending")
+        await W15Tag.objects.using(unified).filter(pk=tag.pk).aupdate(label="pending")
+        authors = W15Author.objects.using(parent).filter(pk=author.pk).defer("home_pub")
+        rows = await stochelo.alist(authors.prefetch_related(
+            Prefetch("home_pub", queryset=W15Publisher.objects.using(related)),
+            Prefetch("tags", queryset=W15Tag.objects.using(related).order_by("pk")[:1], to_attr="top"),
+        ))
+        row, = rows
+        assert (row.name, row._state.db) == (author.name if related_pending else "pending", parent)
+        assert (row.home_pub.name, row.home_pub._state.db) == (
+            "pending" if related_pending else publisher.name, related
+        )
+        assert [(item.label, item._state.db) for item in row.top] == [
+            ("pending" if related_pending else tag.label, related)
+        ]
+
+    class Rollback(Exception):
+        pass
+
+    async def in_transaction():
+        async with stochelo.aatomic(using=unified):
+            await read()
+            raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if sync_parent:
+            with transaction.atomic(using=unified):
+                asyncio.run(read())
+                transaction.set_rollback(True, using=unified)
+        else:
+            with pytest.raises(Rollback):
+                asyncio.run(in_transaction())
 def test_pipelined_multi_lookup_prefetch_sqlite_standard_and_unified(sqlite_aliases):
     std_alias, uni_alias = sqlite_aliases
     stock_std = _run_prefetch_matrix(std_alias)
