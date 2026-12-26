@@ -6757,7 +6757,9 @@ def _has_compilable_filter(query: sql.Query) -> bool:
         "has_unsupported_lookup", "has_annotations_or_expressions"
     ):
         return False
-    if reason == "has_annotations_or_expressions" and query.where.contains_over_clause:
+    if reason == "has_annotations_or_expressions" and (
+        query.where.contains_over_clause or query.where.contains_aggregate
+    ):
         return True
     return any(
         _is_compilable_field_lookup(lookup)
