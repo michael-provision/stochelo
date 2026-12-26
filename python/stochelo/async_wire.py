@@ -4976,7 +4976,7 @@ def _resolve_async_prefetch_source_qs(
             required_attname=required_attname,
             hints_instance=instances[0],
             for_m2m=for_m2m,
-            allow_compiled=not for_m2m and _get_active_async_tx(db_alias) is not None,
+            allow_compiled=_get_active_async_tx(db_alias) is not None,
         ):
             return False, None, QuerySet, None, _OPS_EMPTY, {}, (), False
         return (
@@ -5433,8 +5433,21 @@ async def _prepare_async_prefetch_m2m_task(
         return False, None, "prefetch_unsupported_key"
 
     joins_by_key = dict(base_joins)
-    if source_qs is not None:
-        if any(edge.target_schema.table == m2m.through_table for edge in joins_by_key.values()):
+    from stochelo.patch import _MASK_HAS_WINDOW, _build_django_query_from_native
+
+    through_join = any(
+        edge.target_schema.table == m2m.through_table for edge in joins_by_key.values()
+    )
+    compiled = custom_qs is not None and target.in_transaction and (
+        base_plan.is_sliced()
+        or base_plan.is_distinct()
+        or base_plan.has_qualify()
+        or base_plan.has_group_by()
+        or custom_qs._native_state_mask & _MASK_HAS_WINDOW
+        or through_join
+    )
+    if source_qs is not None and not compiled:
+        if through_join:
             return False, None, "prefetch_m2m_through_conflict"
         if base_plan.has_group_by() and not m2m.through_model._meta.auto_created:
             return False, None, "prefetch_m2m_explicit_groupby"
@@ -5502,7 +5515,20 @@ async def _prepare_async_prefetch_m2m_task(
         return False, None, "deferred_fields"
 
     m2m_exec_spec: dict[str, Any] | None = None
-    if unique_keys:
+    if compiled and unique_keys:
+        if base_plan.is_sliced() and to_attr is None:
+            raise TypeError("Cannot filter a query once a slice has been taken.")
+        query = _build_django_query_from_native(custom_qs).chain()
+        source = QuerySet(model=custom_qs.model, using=db_alias, query=query)
+        manager = getattr(uncached[0], m2m.accessor_name)
+        related, get_key, *_ = manager.get_prefetch_querysets(uncached, [source])
+        m2m_exec_spec = {
+            "mode": "compiled_prefetch",
+            "qs": custom_qs.using(db_alias),
+            "query": related.query,
+            "get_key": get_key,
+        }
+    elif unique_keys:
         in_filter = NativeFilter.atom(m2m.through_from_col, "in", prepped_keys, through_join_key)
         model_items: list[tuple[str, Any]] = [
             ("col", (spec.parent_join_key, spec.column)) for spec in target_specs
@@ -5695,6 +5721,13 @@ async def _exec_async_prefetch_db_task(
 ) -> Any:
     if task["kind"] == "m2m":
         spec = task["m2m_exec_spec"]
+        if spec["mode"] == "compiled_prefetch":
+            ok, rows = await _execute_compiled_projection(
+                spec["qs"], target, spec["query"], record_execution=False
+            )
+            if not ok or rows is None:
+                return None
+            return rows, [spec["get_key"](obj)[0] for obj in rows]
         if spec["mode"] == "models_with_key":
             raw_m2m = await _target_exec_models_with_key(
                 target,
@@ -6543,9 +6576,13 @@ async def _execute_compiled_projection(
         fields = compiler.klass_info["select_fields"]
         attnames = tuple(compiler.select[i][0].target.attname for i in fields)
         converted = list(rows)
+        model_rows = converted
+        if query.extra_select:
+            positions = (*fields, *compiler.annotation_col_map.values())
+            model_rows = [tuple(row[i] for i in positions) for row in converted]
         mode = getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE)
         objects = hydrate_models_from_db(
-            qs.model, qs.db, attnames, [False] * compiler.col_count, converted,
+            qs.model, qs.db, attnames, [False] * compiler.col_count, model_rows,
             ann_aliases=tuple(compiler.annotation_col_map or ()),
             fetch_mode=mode,
         )
