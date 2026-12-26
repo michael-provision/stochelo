@@ -1356,6 +1356,38 @@ def test_async_decimal_aggregate_output(pg_env, shape):
 
 
 @pytest.mark.skipif(AnyValue is None, reason="AnyValue requires Django 6.0+")
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_deferred_combined_annotation_ordering(pg_env, operation):
+    stock, unified, _ = pg_env
+
+    def query(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        branch = books.only("title").annotate(
+            size=F("pages") + 1, imprint=F("publisher__name"), released=F("pubdate")
+        )
+        combined = getattr(branch, operation)(branch.filter(pages__gte=350))
+        return combined.order_by("-size", "imprint", "pk")
+
+    def snapshot(rows):
+        return [
+            (b.pk, b.title, b.size, b.imprint, b.released, b.get_deferred_fields())
+            for b in rows
+        ]
+
+    expected = snapshot(query(stock))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = query(unified)
+            assert await rows.acount() == len(expected)
+            assert snapshot(await stochelo.alist(rows)) == expected
+            assert snapshot([await query(unified).afirst()]) == expected[:1]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert snapshot(query(unified)) == expected
+        asyncio.run(verify())
+
+
 def test_unsupported_any_value_in_async_transaction(pg_env, monkeypatch):
     _, unified, _ = pg_env
     monkeypatch.setattr(type(connections[unified].features), "supports_any_value", False)
