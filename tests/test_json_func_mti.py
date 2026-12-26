@@ -579,6 +579,25 @@ def test_json_contains_contained_by_and_text_lookups_postgres(pg_aliases):
             _compare_pair(stock_alias, test_alias, q, expect_native=True)
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_aliases", "pg_aliases"])
+def test_json_alias_exact_distinguishes_json_null_from_sql_null(request, fixture):
+    stock, unified = request.getfixturevalue(fixture)
+    _clear_tables(stock)
+    docs = W13Doc.objects.using(stock)
+    null = models.JSONNull() if hasattr(models, "JSONNull") else Value(None, JSONField())
+    docs.create(data=None)
+    target = docs.create(data=null)
+    docs.create(data="null")
+
+    def selected(alias):
+        return W13Doc.objects.using(alias).alias(payload=F("data")).filter(payload=None)
+
+    assert selected(stock).get().pk == target.pk
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert selected(unified).update(label="changed") == 1
+    assert docs.get(label="changed").pk == target.pk
+
+
 # =============================================================================
 # 2. PostgreSQL ArrayField __contains, __contained_by, __overlap, __len
 # =============================================================================
