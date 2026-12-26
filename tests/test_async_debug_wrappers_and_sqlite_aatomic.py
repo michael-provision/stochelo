@@ -894,7 +894,7 @@ def test_pg_async_aatomic_and_rust_session_debug_logging_and_errors(pg_seeded):
 
 @pytest.mark.parametrize("server_binding", [False, True])
 @pytest.mark.parametrize("order", ["ORDER BY %s", "ORDER /* sort */ BY fixed, ((%s))"])
-def test_pg_cursor_parameter_as_sort_position(server_binding, order):
+def test_pg_cursor_parameter_as_sort_position(pg_obs_aliases, server_binding, order):
     def rows(alias, engine):
         cfg = _pg_cfg(engine)
         cfg["OPTIONS"]["server_side_binding"] = server_binding
