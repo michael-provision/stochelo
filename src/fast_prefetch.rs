@@ -793,6 +793,7 @@ pub mod py_fast_prefetch {
         let key_fetch_mode = PyString::intern(py, "_fetch_mode");
         let key_native_plan = PyString::intern(py, "_native_plan");
         let key_native_ops = PyString::intern(py, "_native_ops");
+        let key_deferred_filter = PyString::intern(py, "_deferred_filter");
         let key_filter_op = PyString::intern(py, "filter");
         let key_empty_op = PyString::intern(py, "empty");
 
@@ -882,6 +883,10 @@ pub mod py_fast_prefetch {
         let mut cached_empty_plan: Option<Py<NativeQueryPlan>> = None;
         let mut cached_empty_ops: Option<Py<PyAny>> = None;
         let base_ops_ptr = base_ops.map_or(py_none_ptr, |o| o.as_ptr());
+        let fk_name = known_related_field
+            .filter(|_| base_plan.is_some())
+            .map(|field| field.getattr(intern!(py, "name")))
+            .transpose()?;
 
         for idx in 0..n_parents {
             let parent_ptr = unsafe { ffi::PyList_GET_ITEM(parents.as_ptr(), idx as isize) };
@@ -955,6 +960,13 @@ pub mod py_fast_prefetch {
                     by_key.set_item(key.bind(py), &parent)?;
                     known.set_item(field, by_key)?;
                 }
+                let deferred = if let (Some(name), Some(_)) = (&fk_name, pk_opt) {
+                    let kwargs = PyDict::new(py);
+                    kwargs.set_item(name, &parent)?;
+                    Some((false, &empty_tuple, kwargs).into_pyobject(py)?)
+                } else {
+                    None
+                };
                 unsafe {
                     let qs_ptr = ffi::PyObject_CallOneArg(qs_new.as_ptr(), cls.as_ptr());
                     if qs_ptr.is_null() {
@@ -1026,7 +1038,24 @@ pub mod py_fast_prefetch {
                     }
 
                     if rc == 0 {
-                        if let (Some(bp), Some(fcol), Some(op_key)) = (
+                        if let (Some(plan), Some(filter)) = (&base_plan, deferred) {
+                            rc =
+                                ffi::PyDict_SetItem(d_ptr, key_native_plan.as_ptr(), plan.as_ptr());
+                            if rc == 0 {
+                                rc = ffi::PyDict_SetItem(
+                                    d_ptr,
+                                    key_native_ops.as_ptr(),
+                                    base_ops_ptr,
+                                );
+                            }
+                            if rc == 0 {
+                                rc = ffi::PyDict_SetItem(
+                                    d_ptr,
+                                    key_deferred_filter.as_ptr(),
+                                    filter.as_ptr(),
+                                );
+                            }
+                        } else if let (Some(bp), Some(fcol), Some(op_key)) = (
                             base_plan.as_deref(),
                             filter_col,
                             op_filter_key_intern.as_ref(),
