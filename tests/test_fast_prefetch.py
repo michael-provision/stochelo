@@ -424,6 +424,79 @@ def pg_aliases():
             _unregister_db_alias(uni_alias)
 
 
+def test_prefetch_partition_respects_descriptors():
+    from stochelo._native import partition_uncached_prefetch
+
+    class Parent:
+        calls = 0
+
+        @property
+        def picked(self):
+            self.calls += 1
+            return "value"
+
+        @cached_property
+        def lazy(self):
+            pytest.fail("prefetch should not evaluate cached properties")
+
+    parent = Parent()
+    assert partition_uncached_prefetch([parent], 2, "picked") == ([], ["value"])
+    assert parent.calls == 1
+    parent.__dict__["picked"] = "stale"
+    assert partition_uncached_prefetch([parent], 2, "picked") == ([], ["value"])
+    assert parent.calls == 2
+    assert partition_uncached_prefetch([parent], 2, "lazy", True) == ([parent], [])
+    parent.lazy = ["first", "second"]
+    assert partition_uncached_prefetch([parent], 2, "lazy", True, True) == ([], parent.lazy)
+
+
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+def test_prefetch_preserves_destination_error(request, aliases, monkeypatch):
+    standard, native, _ = request.getfixturevalue(aliases)
+    calls = []
+
+    def unavailable(author):
+        calls.append(author.pk)
+        raise ValueError("destination unavailable")
+
+    monkeypatch.setattr(W16Author, "selection", property(unavailable), raising=False)
+
+    def read(alias):
+        lookup = Prefetch("home_pub", to_attr="selection")
+        return list(W16Author.objects.using(alias).order_by("id").prefetch_related(lookup))
+
+    with pytest.raises(ValueError, match="destination unavailable"):
+        read(standard)
+    expected = list(calls)
+    calls.clear()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="destination unavailable"):
+            read(native)
+    assert calls == expected
+
+
+def test_pipelined_prefetch_reads_destination_once(pg_aliases, monkeypatch):
+    standard, native, _ = pg_aliases
+    calls = []
+
+    def selection(author):
+        calls.append(author.pk)
+        return None
+
+    monkeypatch.setattr(W16Author, "selection", property(selection), raising=False)
+
+    def read(alias):
+        calls.clear()
+        authors = W16Author.objects.using(alias).order_by("pk")
+        list(authors.prefetch_related("clubs", "pub_by_code", Prefetch("home_pub", to_attr="selection")))
+        return list(calls)
+
+    expected = read(standard)
+    assert len(expected) == len(set(expected)) > 0
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert read(native) == expected
+
+
 def test_rust_fast_prefetch_helpers_direct():
     class DummyState:
         def __init__(self):

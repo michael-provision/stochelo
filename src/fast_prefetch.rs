@@ -1533,56 +1533,27 @@ pub mod py_fast_prefetch {
                 }
             }
             _ => {
-                for idx in 0..n {
-                    let obj_ptr = unsafe { ffi::PyList_GET_ITEM(instances.as_ptr(), idx as isize) };
-                    let inst_dict =
-                        unsafe { ffi::PyObject_GenericGetDict(obj_ptr, ptr::null_mut()) };
-                    let mut cached_val_opt: Option<Bound<'py, PyAny>> = None;
-                    if !inst_dict.is_null() {
-                        let val_ptr =
-                            unsafe { ffi::PyDict_GetItemWithError(inst_dict, key_ptr) };
-                        if !val_ptr.is_null() {
-                            unsafe { ffi::Py_INCREF(val_ptr) };
-                            cached_val_opt = Some(unsafe { Bound::from_owned_ptr(py, val_ptr) });
-                        } else if !unsafe { ffi::PyErr_Occurred() }.is_null() {
-                            unsafe { ffi::Py_DECREF(inst_dict) };
-                            return Err(PyErr::fetch(py));
-                        }
-                        unsafe { ffi::Py_DECREF(inst_dict) };
+                for obj in instances.iter() {
+                    let value = if is_cached_property {
+                        obj.getattr(intern!(py, "__dict__"))?
+                            .cast::<PyDict>()?
+                            .get_item(&key_intern)?
                     } else {
-                        unsafe { ffi::PyErr_Clear() };
+                        obj.getattr_opt(&key_intern)?
+                    };
+                    let Some(value) = value else {
+                        uncached.append(obj)?;
+                        continue;
+                    };
+                    if value.is_none() {
+                        continue;
                     }
-                    if cached_val_opt.is_none() && !is_cached_property {
-                        let has = unsafe { ffi::PyObject_HasAttr(obj_ptr, key_ptr) };
-                        if has == 1 {
-                            let val_ptr = unsafe { ffi::PyObject_GetAttr(obj_ptr, key_ptr) };
-                            if val_ptr.is_null() {
-                                return Err(PyErr::fetch(py));
-                            }
-                            cached_val_opt = Some(unsafe { Bound::from_owned_ptr(py, val_ptr) });
+                    if is_multi && let Ok(items) = value.cast::<PyList>() {
+                        for item in items.iter() {
+                            already.append(item)?;
                         }
-                    }
-                    if let Some(cached_val) = cached_val_opt {
-                        if cached_val.as_ptr() != py_none_ptr {
-                            if is_multi {
-                                if let Ok(lst) = cached_val.cast::<PyList>() {
-                                    for j in 0..lst.len() {
-                                        let item =
-                                            unsafe { ffi::PyList_GET_ITEM(lst.as_ptr(), j as isize) };
-                                        if unsafe { ffi::PyList_Append(already.as_ptr(), item) } < 0
-                                        {
-                                            return Err(PyErr::fetch(py));
-                                        }
-                                    }
-                                } else {
-                                    already.append(cached_val)?;
-                                }
-                            } else {
-                                already.append(cached_val)?;
-                            }
-                        }
-                    } else if unsafe { ffi::PyList_Append(uncached.as_ptr(), obj_ptr) } < 0 {
-                        return Err(PyErr::fetch(py));
+                    } else {
+                        already.append(value)?;
                     }
                 }
             }
