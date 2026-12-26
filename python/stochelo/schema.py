@@ -878,8 +878,6 @@ def _resolve_default_ordering(
             return _fail()
         descending = item.startswith("-")
         raw_name = item[1:] if descending else item
-        if raw_name.startswith("+"):
-            raw_name = raw_name[1:]
         if not raw_name:
             return _fail()
 

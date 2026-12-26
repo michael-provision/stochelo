@@ -4503,8 +4503,6 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
         if type(f0) is str and f0 and f0 != "?" and "__" not in f0:
             desc = f0[0] == "-"
             raw = f0[1:] if desc else f0
-            if raw and raw[0] == "+":
-                raw = raw[1:]
             spec = self._native_schema.fields_by_lookup_name.get(raw)
             if spec is not None and not (spec.is_foreign_key and raw == spec.name):
                 next_plan = plan.with_order_by([(spec.parent_join_key, spec.column, desc)])
