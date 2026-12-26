@@ -858,7 +858,7 @@ class _RustPgConnectionInfo:
     def encoding(self) -> str:
         raw: str | None = None
         try:
-            raw = self._session.parameter_status("client_encoding")
+            raw = self.parameter_status("client_encoding")
         except Exception:
             raw = None
         enc = raw or "UTF8"
@@ -908,6 +908,8 @@ class _RustPgConnectionInfo:
         return 0
 
     def parameter_status(self, name: str) -> str | None:
+        if self._conn is not None:
+            self._conn._check_open()
         return self._session.parameter_status(name)
 
 
