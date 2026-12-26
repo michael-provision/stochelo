@@ -1030,6 +1030,36 @@ def test_combined_unselected_ordering(request, env, shape):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_project_sliced_set_operation(pg_env, operation):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        left = books.filter(pages__lte=450)
+        right = books.filter(pages__gte=350)
+        combined = getattr(left, operation)(right).order_by("pages", "pk")
+        return (
+            combined[:2].values("title", "pk"),
+            combined.reverse()[1:3].values_list("pk", flat=True),
+            combined[1:4][:1].values_list("title", "pages", named=True),
+            combined[2:2].values("pk"),
+        )
+
+    expected = [(rows.count(), rows.exists(), list(rows)) for rows in queries(stock)]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for rows, (count, exists, result) in zip(queries(unified), expected, strict=True):
+                assert await rows.acount() == count
+                assert await rows.aexists() == exists
+                assert await stochelo.alist(rows) == result
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [(rows.count(), rows.exists(), list(rows)) for rows in queries(unified)] == expected
+        asyncio.run(verify())
+
+
 def test_aggregation_and_window_parity_sqlite(sqlite_env):
     stock_alias, uni_alias, _ = sqlite_env
     for native_alias in (stock_alias, uni_alias):
