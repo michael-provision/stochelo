@@ -5250,6 +5250,17 @@ async def _load_async_prefetch_key(
     return True
 
 
+def _is_supported_model_prefetch_key(spec: FieldSpec) -> bool:
+    return (
+        _is_supported_pk_spec(spec)
+        or (spec.is_boolean and spec.fast_type_tag == 3)
+        or spec.is_fast_float
+        or spec.is_binary
+        or spec.is_duration
+        or spec.is_ip
+    )
+
+
 async def _prepare_async_prefetch_model_task(
     *,
     kind: str,
@@ -5282,7 +5293,7 @@ async def _prepare_async_prefetch_model_task(
         parent_attr = fk.fk_attname
         target_key_col = fk.target_join_col
         target_key_spec = target_schema.fields_by_column.get(fk.target_join_col)
-        src_key_ok = target_key_spec is not None and _is_supported_pk_spec(target_key_spec)
+        src_key_ok = target_key_spec is not None and _is_supported_model_prefetch_key(target_key_spec)
         clear_ordering = True
     elif kind == "reverse_o2o":
         assert rev is not None
@@ -5303,9 +5314,9 @@ async def _prepare_async_prefetch_model_task(
         target_key_spec = target_schema.fields_by_column.get(rev.target_fk_col)
         src_key_ok = (
             src_spec is not None
-            and _is_supported_pk_spec(src_spec)
+            and _is_supported_model_prefetch_key(src_spec)
             and target_key_spec is not None
-            and _is_supported_pk_spec(target_key_spec)
+            and _is_supported_model_prefetch_key(target_key_spec)
         )
         clear_ordering = True
     else:
@@ -5322,9 +5333,9 @@ async def _prepare_async_prefetch_model_task(
         target_key_spec = target_schema.fields_by_column.get(rev.target_fk_col)
         src_key_ok = (
             src_spec is not None
-            and _is_supported_pk_spec(src_spec)
+            and _is_supported_model_prefetch_key(src_spec)
             and target_key_spec is not None
-            and _is_supported_pk_spec(target_key_spec)
+            and _is_supported_model_prefetch_key(target_key_spec)
         )
         clear_ordering = False
 

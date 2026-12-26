@@ -855,6 +855,59 @@ def test_async_upsert_locked_key_types(pg_aliases, backend, field, value):
             editor.delete_model(Item)
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        (models.BooleanField(primary_key=True), False),
+        (models.FloatField(primary_key=True), 1.125),
+        (models.DurationField(primary_key=True), datetime.timedelta(days=-1, microseconds=12)),
+        (models.GenericIPAddressField(primary_key=True), "::1"),
+        (models.BinaryField(primary_key=True), b"key\x00"),
+    ],
+)
+@isolate_apps("django.contrib.contenttypes")
+def test_async_prefetch_scalar_keys(pg_aliases, field, value):
+    alias = pg_aliases["uni"]
+    suffix = field.get_internal_type().lower()
+
+    class Parent(models.Model):
+        key = field.clone()
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = f"stochelo_prefetch_parent_{suffix}"
+
+    class Child(models.Model):
+        parent = models.ForeignKey(Parent, null=True, related_name="children", on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = f"stochelo_prefetch_child_{suffix}"
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            children = Child.objects.using(alias).order_by("pk").prefetch_related("parent")
+            linked, unlinked = await stochelo.alist(children)
+            assert linked.parent.pk == value
+            assert unlinked.parent is None
+            parent = await Parent.objects.using(alias).prefetch_related("children").aget()
+            assert list(parent.children.all()) == [linked]
+
+    conn = connections[alias]
+    with conn.schema_editor() as editor:
+        editor.create_model(Parent)
+        editor.create_model(Child)
+    try:
+        parent = Parent.objects.using(alias).create(pk=value)
+        Child.objects.using(alias).create(parent=parent)
+        Child.objects.using(alias).create(parent=None)
+        asyncio.run(read())
+    finally:
+        with conn.schema_editor() as editor:
+            editor.delete_model(Child)
+            editor.delete_model(Parent)
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
 @pytest.mark.parametrize("server_binding", [True, False])
 @isolate_apps()
