@@ -951,6 +951,46 @@ def test_unsupported_any_value_in_async_transaction(pg_env, monkeypatch):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("shape", ["slice", "distinct", "group"])
+def test_async_raw_aggregate_column_visibility(pg_env, shape):
+    from django.db import ProgrammingError
+    from django.db.models.expressions import RawSQL
+
+    stock, unified, _ = pg_env
+
+    def query(alias):
+        books = AwpBook.objects.using(alias)
+        if shape == "slice":
+            return books.order_by("pk")[:2]
+        if shape == "distinct":
+            return books.distinct()
+        return books.annotate(total=Count("reviews"))
+
+    def count(column):
+        return Count(RawSQL(column, [], output_field=IntegerField()))
+
+    with pytest.raises(ProgrammingError) as expected:
+        query(stock).aggregate(result=count("pages"))
+    mixed = query(stock).aggregate(peak=Max("pages"), result=count("__col1"))
+    selected = AwpBook.objects.using(stock).values("pages").distinct().aggregate(result=count("pages"))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            with pytest.raises(ProgrammingError) as actual:
+                async with stochelo.aatomic(using=unified):
+                    await query(unified).aaggregate(result=count("pages"))
+            assert actual.value.__cause__.sqlstate == expected.value.__cause__.sqlstate == "42703"
+            assert await query(unified).aaggregate(peak=Max("pages"), result=count("__col1")) == mixed
+            values = AwpBook.objects.using(unified).values("pages").distinct()
+            assert await values.aaggregate(result=count("pages")) == selected
+            ids = await stochelo.alist(values.values_list("id", flat=True))
+            filtered = Count(RawSQL("1", []), filter=Q(pk__in=iter(ids)))
+            assert await values.aaggregate(result=filtered) == {"result": len(ids)}
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_aggregation_and_window_parity_postgres(pg_env):
     stock_alias, uni_alias, _ = pg_env
     for native_alias in (stock_alias, uni_alias):
