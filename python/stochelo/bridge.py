@@ -10383,6 +10383,7 @@ def _append_fk_ordering(
         target is None
         or not can_join_mti_target(target, fk.target_join_col)
         or target.has_unsupported_default_ordering
+        or target.order_by_expressions
     ):
         return False
     if not target.default_ordering:

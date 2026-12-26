@@ -708,6 +708,7 @@ class ModelNativeSchema:
     all_fields_without_pk_rich_ok: bool = False
     has_tz_sensitive_field: bool = False
     default_ordering_edges: tuple[JoinEdge, ...] = ()
+    order_by_expressions: dict[int, bool | None] = field(default_factory=dict)
     _ordering_deps: tuple[tuple[Any, Any], ...] = ()
     _base_native_plan: Any = None
     _base_qs_dict: dict[str, Any] | None = None
@@ -963,11 +964,18 @@ def _resolve_default_ordering(
         return [], [], True, ordering_deps
 
     for item in meta.ordering or ():
-        if type(item) is models.F and type(item.name) is str:
-            spec = base_schema.fields_by_lookup_name.get(item.name)
+        term = item.expression if type(item) is models.OrderBy else item
+        if type(term) is models.F and type(term.name) is str:
+            spec = base_schema.fields_by_lookup_name.get(term.name)
             if spec is None:
                 return _fail()
-            default_ordering.append((spec.parent_join_key, spec.column, False))
+            descending = False
+            if type(item) is models.OrderBy:
+                descending = item.descending
+                base_schema.order_by_expressions[len(default_ordering)] = (
+                    True if item.nulls_first else False if item.nulls_last else None
+                )
+            default_ordering.append((spec.parent_join_key, spec.column, descending))
             continue
         if not isinstance(item, str) or not item or item == "?":
             return _fail()
@@ -987,7 +995,7 @@ def _resolve_default_ordering(
                 ):
                     return _fail()
                 _record_ord_dep(fk_spec.target_model, target_schema)
-                if target_schema.has_unsupported_default_ordering:
+                if target_schema.has_unsupported_default_ordering or target_schema.order_by_expressions:
                     return _fail()
                 if not target_schema.default_ordering:
                     default_ordering.append((fk_spec.parent_join_key, fk_spec.fk_col, descending))
@@ -1100,7 +1108,7 @@ def _resolve_default_ordering(
             ):
                 return _fail()
             _record_ord_dep(leaf_fk.target_model, leaf_target)
-            if leaf_target.has_unsupported_default_ordering:
+            if leaf_target.has_unsupported_default_ordering or leaf_target.order_by_expressions:
                 return _fail()
             for edge in hop_edges:
                 if edge.join_key not in edges_by_key:
@@ -2476,6 +2484,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         default_ordering,
         pk_spec.column,
         group_by_pk=schema.can_group_by_pk,
+        default_nulls=schema.order_by_expressions or None,
     )
     concrete_model = meta.concrete_model if meta.proxy else model
     concrete_opts = concrete_model._meta
