@@ -1208,6 +1208,125 @@ def test_implicit_expression_field_types_before_update(env, request):
         row.delete()
 
 
+@pytest.mark.parametrize("mode", ["sync", "async", "async_tx"])
+@pytest.mark.parametrize(
+    "field,sql,match",
+    [
+        (IntegerField, "CASE WHEN nextval('erp_convert_calls') = 1 THEN 'invalid' ELSE '42' END", "invalid"),
+        (FloatField, "CASE WHEN nextval('erp_convert_calls') = 1 THEN 'invalid' ELSE '42' END", "invalid"),
+        (IntegerField, "to_jsonb(nextval('erp_convert_calls') + 0.25)", "1[.]25"),
+    ],
+)
+def test_postgres_raw_numeric_conversion_does_not_repeat_query(pg_env, mode, field, sql, match):
+    from asgiref.sync import async_to_sync
+
+    stock, unified, seed = pg_env
+    pk = seed["items"][0].pk
+    expr = RawSQL(sql, [], output_field=field())
+
+    async def read():
+        if mode == "async_tx":
+            async with stochelo.aatomic(using=unified):
+                return await stochelo.alist(rows)
+        return await stochelo.alist(rows)
+
+    with connections[stock].cursor() as cur:
+        cur.execute("CREATE SEQUENCE erp_convert_calls")
+        try:
+            with stochelo.patch_django(), stochelo.direct_driver():
+                query = ErpItem.objects.using(unified).filter(pk=pk).annotate(number=expr)
+                rows = query.values_list("number", flat=True)
+                with pytest.raises(ValueError, match=match):
+                    if mode == "sync":
+                        list(rows)
+                    else:
+                        async_to_sync(read)()
+            cur.execute("SELECT last_value, is_called FROM erp_convert_calls")
+            assert cur.fetchone() == (1, True)
+        finally:
+            cur.execute("DROP SEQUENCE erp_convert_calls")
+
+
+@pytest.mark.parametrize("value", ["invalid", b"invalid", b"52", "1_000", "9" * 50])
+def test_sqlite_raw_numeric_conversion_calls_function_once(sqlite_env, value):
+    _, unified, seed = sqlite_env
+    conn = connections[unified]
+    conn.ensure_connection()
+    calls = []
+
+    def next_value():
+        calls.append(1)
+        return value if len(calls) == 1 else "42"
+
+    conn.connection.create_function("erp_next_value", 0, next_value)
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            query = ErpItem.objects.using(unified).filter(pk=seed["items"][0].pk)
+            expr = RawSQL("erp_next_value()", [], output_field=IntegerField())
+            if value in ("invalid", b"invalid"):
+                with pytest.raises(ValueError, match="invalid"):
+                    query.annotate(number=expr).get()
+            else:
+                assert query.annotate(number=expr).get().number == int(value)
+            assert len(calls) == 1
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("backend", ["stock", "unified"])
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("shape", ["models", "values", "flat"])
+def test_postgres_raw_sql_reads_pending_changes(pg_env, backend, wrapped, shape):
+    from asgiref.sync import async_to_sync
+    from contextlib import ExitStack
+
+    stock, unified, seed = pg_env
+    alias = stock if backend == "stock" else unified
+    item = seed["items"][0]
+    seen = []
+
+    def observe(execute, sql, params, many, context):
+        if "jsonb_build_object" in sql:
+            seen.append(params)
+        return execute(sql, params, many, context)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            query = ErpItem.objects.using(alias).filter(pk=item.pk)
+            assert await query.aupdate(name="pending") == 1
+            rows = query.annotate(
+                data=RawSQL(
+                    "jsonb_build_object('name', name, 'label', %s::text)",
+                    ["O'Reilly %"],
+                    output_field=models.JSONField(),
+                ),
+                payload=RawSQL("convert_to(name, 'UTF8')", [], output_field=models.BinaryField()),
+                number=RawSQL("2.75::numeric", [], output_field=IntegerField()),
+                label=RawSQL("name", []),
+            )
+            expected = {"name": "pending", "label": "O'Reilly %"}
+            if shape == "flat":
+                assert await stochelo.alist(rows.values_list("data", flat=True)) == [expected]
+            elif shape == "values":
+                assert await stochelo.alist(rows.values_list("data", "payload", "number", "label")) == [
+                    (expected, b"pending", 2, "pending")
+                ]
+            else:
+                [row] = await stochelo.alist(rows)
+                assert (row.data, row.payload, row.number, row.label) == (expected, b"pending", 2, "pending")
+            raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver(), ExitStack() as stack:
+        if wrapped:
+            stack.enter_context(connections[alias].execute_wrapper(observe))
+        with pytest.raises(RuntimeError, match="roll back"):
+            async_to_sync(read)()
+    if wrapped:
+        [params] = seen
+        assert "O'Reilly %" in params
+    assert ErpItem.objects.using(stock).get(pk=item.pk).name == item.name
+
+
 def test_postgres_raw_sql_preserves_naive_timestamp(pg_env):
     from django.test import override_settings
 

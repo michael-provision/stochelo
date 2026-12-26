@@ -1281,7 +1281,7 @@ def build_ext_scalar_expr(
                 return None, "has_annotations_or_expressions"
             param_exprs.append(NativeExpr.lit(prepped))
         out_field = getattr(expr, "_output_field_or_none", None)
-        if out_field is None or type(out_field) is models.Field:
+        if out_field is None or type(out_field) in (models.Field, models.BinaryField):
             res_kind = "raw"
             coerce_kind = None
         else:
@@ -1311,6 +1311,10 @@ def build_ext_scalar_expr(
                 nullable=True,
                 coerce_kind=coerce_kind,
                 is_raw_sql=True,
+                raw_sql_needs_cursor=res_kind in ("int", "float") and not (
+                    all(type(p) in (int, float, Decimal) for p in raw_params)
+                    and all(ch in "0123456789.()+-*/ \t\r\n" for ch in raw_sql.replace("%s", ""))
+                ),
             ),
             None,
         )
