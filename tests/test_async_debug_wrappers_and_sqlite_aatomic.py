@@ -1277,6 +1277,44 @@ def test_pg_direct_refreshes_stale_plan_on_the_same_connection(pg_seeded):
             stochelo.close_direct_connections()
 
 
+@pytest.mark.parametrize("operation", ["count", "exists", "aggregate", "empty"])
+def test_pg_invalid_deferred_summary_fields(pg_seeded, operation):
+    from django.core.exceptions import FieldDoesNotExist
+
+    alias = pg_seeded["uni"]
+
+    def rows():
+        items = AsyncObsItem.objects.using(alias)
+        if operation == "empty":
+            return items.defer("missing").none().distinct("id")
+        return items.only("group__missing")
+
+    expected = 0 if operation == "empty" else AsyncObsItem.objects.using(alias).count()
+    args = (Count("pk"),) if operation == "aggregate" else ()
+
+    def verify():
+        with pytest.raises(FieldDoesNotExist, match="missing"):
+            if operation == "empty":
+                list(rows())
+            else:
+                getattr(rows(), operation)(*args)
+        assert rows().values("id").count() == expected
+
+    async def verify_async():
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(FieldDoesNotExist, match="missing"):
+                if operation == "empty":
+                    await stochelo.alist(rows())
+                else:
+                    await getattr(rows(), f"a{operation}")(*args)
+            assert await rows().values("id").acount() == expected
+
+    verify()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        verify()
+        asyncio.run(verify_async())
+
+
 def test_pg_deferred_distinct_row_counts(pg_seeded):
     alias = pg_seeded["uni"]
 

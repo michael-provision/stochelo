@@ -88,6 +88,22 @@ def _build_defer_select_mask(
     return select_mask
 
 
+def validate_deferred_fields(qs: Any, *, include_related: bool = False) -> None:
+    if qs._fields is not None or not qs._native_deferred[0]:
+        return
+    if include_related and qs._native_select_related:
+        resolve_deferred_projection(
+            qs._native_schema,
+            qs._native_deferred,
+            qs._native_select_related,
+            qs._native_joins | qs._native_related_joins,
+            select_related_restricted=qs._native_select_related_restricted,
+            filtered_relations=qs._native_filtered_relations,
+        )
+    else:
+        build_select_mask(qs.model, qs._native_deferred, qs._native_filtered_relations)
+
+
 def build_select_mask(
     model: type[Any],
     deferred: tuple[frozenset[str], bool],

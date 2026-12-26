@@ -239,6 +239,7 @@ from stochelo.related_defer import (
     _lookup_parent_relation_field as _lookup_defer_parent_rel,
     build_select_mask as _build_defer_select_mask_tree,
     resolve_deferred_projection as _resolve_related_deferred_projection,
+    validate_deferred_fields,
 )
 from stochelo.query_recovery import (
     can_recover_clean_queryset,
@@ -3666,6 +3667,7 @@ def _patched_aggregate_impl(
             _on_native_read_success()
         return {}
 
+    validate_deferred_fields(self)
     filtered_relations = self._native_filtered_relations
     if (
         not _shadow._SHADOW_ENABLED
@@ -4265,6 +4267,7 @@ def prepare_aggregate_for_async(
     if not args and not kwargs:
         return ("empty", plan, [], (), (), (), True, 0, None)
 
+    validate_deferred_fields(qs)
     filtered_relations = qs._native_filtered_relations
     if not over_select and not all_annotations and not filtered_relations:
         rust_meta = schema.__dict__.get("_rust_schema_meta")
@@ -6645,6 +6648,7 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
         schema: ModelNativeSchema = self._native_schema
         if plan_check.has_distinct_on():
             if plan_check.is_known_empty():
+                validate_deferred_fields(self, include_related=True)
                 record_native_execution(empty_short_circuit=True)
                 if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
                     _on_native_read_success()
@@ -6950,6 +6954,7 @@ def _patched_count_impl(self: QuerySet) -> int:
         return _ORIG_METHODS["count"](self)
 
     plan: NativeQueryPlan = self._native_plan
+    validate_deferred_fields(self)
     if plan.has_distinct_on():
         if plan.is_known_empty():
             record_native_execution(empty_short_circuit=True)
@@ -7158,8 +7163,11 @@ def _patched_exists_impl(self: QuerySet) -> bool:
         return _ORIG_METHODS["exists"](self)
 
     plan: NativeQueryPlan = self._native_plan
+    validate_deferred_fields(self)
     if plan.has_distinct_on():
         if plan.is_known_empty():
+            if plan.is_sliced():
+                validate_deferred_fields(self, include_related=True)
             record_native_execution(empty_short_circuit=True)
             if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
                 _on_native_read_success()
@@ -7642,6 +7650,7 @@ def _try_direct_first_or_last(
 
     if plan.has_distinct_on():
         if plan.is_known_empty():
+            validate_deferred_fields(self, include_related=True)
             record_native_execution(empty_short_circuit=True)
             if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
                 _on_native_read_success()
@@ -8287,6 +8296,7 @@ def _patched_explain_impl(
         schema: ModelNativeSchema = self._native_schema
         if plan_check.has_distinct_on():
             if plan_check.is_known_empty():
+                validate_deferred_fields(self, include_related=True)
                 record_native_execution(empty_short_circuit=True)
                 if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
                     _on_native_read_success()
