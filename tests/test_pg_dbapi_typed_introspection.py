@@ -435,6 +435,51 @@ def test_pg_prepared_literals_respect_transaction_scope(pg_pair, server_binding,
     assert read(unified) == expected
 
 
+@pytest.mark.parametrize("threshold", [0, None])
+@pytest.mark.parametrize("server_binding", [True, False])
+@pytest.mark.parametrize(
+    ("statement", "params"),
+    [
+        ("INSERT INTO binding_history VALUES ($1)", None),
+        ("SELECT $1::text", ()),
+        ("SELECT %s::int, $2::int", (3,)),
+        ("SELECT %(value)s::int, $2::int", {"value": 3}),
+    ],
+)
+def test_pg_rollback_releases_transaction_after_unbound_parameter(
+    pg_pair, threshold, server_binding, statement, params
+):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                prepare_threshold=threshold, server_side_binding=server_binding
+            )
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE binding_history (v int)")
+                pid = conn.connection.info.backend_pid
+                conn.set_autocommit(False)
+                cur.execute("INSERT INTO binding_history VALUES (1)")
+                with pytest.raises(DatabaseError) as exc:
+                    cur.execute(statement, params)
+                conn.rollback()
+                with connections[stock].cursor() as observer:
+                    observer.execute(
+                        "SELECT xact_start IS NULL FROM pg_stat_activity WHERE pid = %s", [pid]
+                    )
+                    released = observer.fetchone()
+                cur.execute("INSERT INTO binding_history VALUES (2)")
+                conn.commit()
+                cur.execute("SELECT v FROM binding_history ORDER BY v")
+                return exc.value.__cause__.sqlstate, released, cur.fetchall()
+
+    expected = read(stock)
+    assert expected[0] in ("42P02", "08P01")
+    assert expected[1:] == ((True,), [(2,)])
+    assert read(unified) == expected
+
+
 @pytest.mark.parametrize("bound", [False, True])
 def test_pg_text_results_execute_the_prepared_statement_once(pg_pair, bound):
     stock, unified, _ = pg_pair
@@ -1150,6 +1195,169 @@ def test_pg_values_cte_uuid_and_all_param_types(pg_pair):
                     assert bytes(u_row[1]) == bytes(s_row[1]), label
                 else:
                     assert u_row[1] == s_row[1], (label, u_row[1], s_row[1])
+
+
+@pytest.mark.parametrize("threshold", [None, 0])
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("named", [False, True])
+def test_pg_cursor_dumper_scope(pg_pair, threshold, server_binding, named):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                prepare_threshold=threshold, server_side_binding=server_binding
+            )
+            conn.ensure_connection()
+            db = conn.connection
+
+            class Offset(psycopg.adapt.Dumper):
+                oid = 23
+
+                def dump(self, obj):
+                    assert self.connection is db
+                    return str(obj + 10).encode()
+
+            class BinaryOffset(Offset):
+                format = psycopg.pq.Format.BINARY
+
+                def dump(self, obj):
+                    assert self.connection is db
+                    return (obj + 20).to_bytes(4, "big", signed=True)
+
+            def values(cur):
+                cur.execute("SELECT %s::int, %t::int, %b::int", (1, 2, 3))
+                return cur.fetchall()[0]
+
+            name = "dump_scope" if named else None
+            with conn.create_cursor(name=name) as old:
+                db.adapters.register_dumper(int, Offset)
+                before = values(old)
+            with conn.create_cursor(name=name) as inherited:
+                after = values(inherited)
+            with conn.create_cursor(name=name) as local:
+                local.adapters.register_dumper(int, BinaryOffset)
+                overridden = values(local)
+            with conn.create_cursor(name=name) as sibling:
+                return before, after, overridden, values(sibling)
+
+    expected = read(stock)
+    assert expected[0] == (1, 2, 3)
+    assert expected[1] == expected[3] == ((11, 12, 3) if server_binding else (11, 12, 13))
+    assert expected[2] == ((21, 12, 23) if server_binding else (11, 12, 13))
+    assert read(unified) == expected
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_pg_cursor_dumper_batch_state(pg_pair, server_binding):
+    stock, unified, _ = pg_pair
+
+    class Numbered(psycopg.adapt.Dumper):
+        oid = 23
+        count = 0
+
+        def dump(self, obj):
+            self.count += 1
+            if obj < 0:
+                raise ValueError("rejected input")
+            return str(obj + self.count).encode()
+
+    def write(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["server_side_binding"] = server_binding
+            conn.ensure_connection()
+            with conn.connection.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE numbered (value int)")
+                cur.adapters.register_dumper(int, Numbered)
+                insert = "INSERT INTO numbered VALUES (%s)"
+                with pytest.raises(ValueError, match="rejected input"):
+                    cur.execute(insert, (-1,))
+                cur.executemany(insert + " RETURNING value", [(3,), (3,), (3,)], returning=True)
+                values = [result.fetchone() for result in cur.results()]
+                with cur.copy("COPY numbered FROM STDIN") as copy:
+                    copy.write_row((8,))
+                with conn.connection.cursor() as observer:
+                    observer.execute("SELECT value FROM numbered ORDER BY value")
+                    return values, observer.fetchall()
+
+    assert write(stock) == write(unified) == ([(4,), (5,), (6,)], [(4,), (5,), (6,), (9,)])
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_pg_cursor_dumper_rejection_rolls_back_native_batch(pg_pair, server_binding):
+    _, alias, _ = pg_pair
+
+    class Reject(psycopg.adapt.Dumper):
+        def dump(self, value):
+            if value == "stop":
+                raise ValueError("rejected input")
+            return value.encode()
+
+    with closing(connections[alias].copy()) as conn:
+        conn.settings_dict["OPTIONS"]["server_side_binding"] = server_binding
+        conn.ensure_connection()
+        with conn.connection.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE rejected (value text)")
+            cur.adapters.register_dumper(str, Reject)
+            with pytest.raises(ValueError, match="rejected input"):
+                cur.executemany("INSERT INTO rejected VALUES (%s)", [("first",), ("stop",)])
+            cur.execute("SELECT * FROM rejected")
+            assert cur.fetchall() == []
+
+
+def test_pg_cursor_dumper_applies_to_named_fetch_count(pg_pair):
+    stock, unified, _ = pg_pair
+
+    class Extra(psycopg.adapt.Dumper):
+        def dump(self, obj):
+            return str(obj + 1).encode()
+
+        def quote(self, obj):
+            return self.dump(obj)
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.ensure_connection()
+            with conn.create_cursor(name="fetch_count") as cur:
+                conn.connection.adapters.register_dumper(int, Extra)
+                cur.execute("SELECT generate_series(1, 4)")
+                return cur.fetchmany(1), cur.fetchall()
+
+    assert read(unified) == read(stock) == ([(1,), (2,)], [(3,), (4,)])
+
+
+def test_pg_extension_array_adapters_keep_direct_reads(pg_pair):
+    _, alias, _ = pg_pair
+    conn = connections[alias]
+    conn.ensure_connection()
+    try:
+        psycopg.types.TypeInfo("citext", 0, 800001).register(conn.connection)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            stochelo.reset_wire_telemetry()
+            rows = PtiRecord.objects.using(alias).filter(unit="box").values_list("unit", flat=True)
+            assert list(rows) == ["box"]
+            assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+    finally:
+        conn.close()
+
+
+def test_pg_cursor_dumper_applies_to_direct_orm(pg_pair):
+    _, alias, _ = pg_pair
+
+    class Alias(psycopg.adapt.Dumper):
+        def dump(self, value):
+            return b"box" if value == "carton" else value.encode()
+
+    conn = connections[alias]
+    conn.ensure_connection()
+    try:
+        conn.connection.adapters.register_dumper(str, Alias)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            rows = PtiRecord.objects.using(alias).filter(unit="carton").values_list("unit", flat=True)
+            assert list(rows) == ["box"]
+            assert list(rows.iterator(chunk_size=1)) == ["box"]
+    finally:
+        conn.close()
 
 
 @pytest.mark.parametrize("threshold", [0, None])
