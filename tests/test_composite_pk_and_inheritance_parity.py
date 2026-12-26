@@ -1538,6 +1538,40 @@ def test_async_composite_projection(pg_read_env, projection):
         assert stochelo.get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("shape", ["tuple", "named", "values"])
+def test_composite_projection_on_sync_session(pg_read_env, shape):
+    from asgiref.sync import async_to_sync
+
+    stock, native, _ = pg_read_env
+
+    def rows(alias):
+        comments = CpiComment.objects.using(alias).order_by("tenant_id", "id")
+        if shape == "values":
+            return comments.values("pk", "score")
+        return comments.values_list("pk", "score", named=shape == "named")
+
+    before = list(rows(stock))
+    with transaction.atomic(using=stock):
+        CpiComment.objects.using(stock).filter(pk=(1, 1)).update(score=101)
+        pending = list(rows(stock))
+        transaction.set_rollback(True, using=stock)
+    assert pending != before
+
+    async def verify():
+        assert [row async for row in rows(native)] == pending
+        assert await rows(native).afirst() == pending[0]
+        assert await rows(native).alast() == pending[-1]
+        assert await rows(native).aget(pk=(1, 1)) == pending[0]
+        assert [row async for row in rows(native).aiterator(chunk_size=1)] == pending
+
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=native):
+        CpiComment.objects.using(native).filter(pk=(1, 1)).update(score=101)
+        asyncio.run(verify())
+        async_to_sync(verify)()
+        transaction.set_rollback(True, using=native)
+    assert list(rows(stock)) == before
+
+
 @pytest.mark.parametrize("method", ["first", "last"])
 @pytest.mark.parametrize(
     "shape", ["scalar", "composite", "components", "partial", "having", "cleared", "none", "sliced"]
