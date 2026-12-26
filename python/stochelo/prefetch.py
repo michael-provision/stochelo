@@ -13,6 +13,8 @@ from django.db.models.fields.related_descriptors import (
     ReverseManyToOneDescriptor,
     ReverseOneToOneDescriptor,
 )
+from django.db.models.fields.related_lookups import RelatedExact, RelatedIn
+from django.db.models.lookups import Exact, In
 from django.db.models.query import (
     ModelIterable,
     Prefetch,
@@ -101,6 +103,19 @@ def _is_fast_pk_spec(spec: FieldSpec) -> bool:
     return spec.is_fast_int or spec.is_fast_str
 
 
+def _is_custom_prefetch_key(spec: FieldSpec) -> bool:
+    if not spec.is_custom_presave_ok:
+        return False
+    field = spec.field
+    target = field.target_field if spec.is_foreign_key else field
+    return (
+        isinstance(target, (models.CharField, models.BooleanField))
+        and type(target).get_db_prep_value is models.Field.get_db_prep_value
+        and field.get_lookup("in") is (RelatedIn if spec.is_foreign_key else In)
+        and field.get_lookup("exact") is (RelatedExact if spec.is_foreign_key else Exact)
+    )
+
+
 def _is_supported_pk_spec(spec: FieldSpec) -> bool:
     return (
         spec.is_fast_int
@@ -110,6 +125,7 @@ def _is_supported_pk_spec(spec: FieldSpec) -> bool:
         or spec.is_date
         or spec.is_datetime
         or spec.is_time
+        or _is_custom_prefetch_key(spec)
     )
 
 
@@ -122,6 +138,9 @@ def _prep_prefetch_key(spec: FieldSpec, val: Any, lookup_name: str) -> tuple[boo
         return True, val
     if spec.is_fast_str and type(val) is str:
         return True, val
+    if _is_custom_prefetch_key(spec):
+        field = spec.field.target_field if spec.is_foreign_key else spec.field
+        return True, DeferredDbPrep(field, val, lookup_name)
     return _prep_scalar_value(spec, val, lookup_name)
 
 

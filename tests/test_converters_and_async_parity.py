@@ -385,6 +385,11 @@ def _drop_tables(alias: str) -> None:
 
 
 def _seed_dataset(alias: str) -> dict:
+    for value in (True, False):
+        W23Choice.objects.using(alias).create(code=value)
+        W23ChoiceLink.objects.using(alias).create(choice_id=value)
+    W23ChoiceLink.objects.using(alias).create(choice_id=None)
+
     org1 = W23Org.objects.using(alias).create(code="ORG1", name="Org One", meta={"tier": 1})
     org2 = W23Org.objects.using(alias).create(code="ORG2", name="Org Two", meta=None)
 
@@ -673,12 +678,40 @@ def test_foreign_key_converters_on_cursor_reads(request, fixture):
             assert read(alias) == expected
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_setup", "pg_setup"])
+def test_prefetch_uses_custom_key_converters(request, fixture):
+    unified, stock, *_ = request.getfixturevalue(fixture)
+
+    def queries(alias):
+        return (
+            W23Document.objects.using(alias).order_by("pk").prefetch_related("org"),
+            W23Org.objects.using(alias).order_by("pk").prefetch_related("documents"),
+            W23ChoiceLink.objects.using(alias).order_by("pk").prefetch_related("choice"),
+        )
+
+    def snapshot(documents, orgs, links):
+        return (
+            [doc.org.pk if doc.org else None for doc in documents],
+            [(org.pk, [doc.slug for doc in org.documents.all()]) for org in orgs],
+            [link.choice.pk if link.choice else None for link in links],
+        )
+
+    expected = snapshot(*queries(stock))
+    assert expected[0][0] == "PK:ORG1"
+    assert expected[2] == [True, False, None]
+
+    async def read():
+        async with stochelo.aatomic(using=unified):
+            return snapshot(*[await stochelo.alist(qs) for qs in queries(unified)])
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert snapshot(*queries(unified)) == expected
+        if fixture == "pg_setup":
+            assert asyncio.run(read()) == expected
+
+
 def test_foreign_key_to_custom_boolean_uses_target_converter(sqlite_setup):
     unified, stock, _ = sqlite_setup
-    for value in (True, False):
-        W23Choice.objects.using(stock).create(code=value)
-        W23ChoiceLink.objects.using(stock).create(choice_id=value)
-    W23ChoiceLink.objects.using(stock).create(choice_id=None)
 
     def read(alias):
         links = W23ChoiceLink.objects.using(alias).order_by("id")
