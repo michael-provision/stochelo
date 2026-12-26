@@ -7405,12 +7405,14 @@ async def _patched_aearliest_or_alatest_impl(
     *fields: Any,
 ) -> Any:
     self = _prepare_async_queryset(self, method_name)
+    plan = getattr(self, "_native_plan", None)
+    if plan is None:
+        plan = getattr(self, "_native_combinator_plan", None)
     if (
         _is_async_wire_active()
         and _has_standard_read_methods(self, method_name)
-        and getattr(self, "_native_plan", None) is not None
+        and plan is not None
     ):
-        plan = self._native_plan
         if plan.is_sliced():
             raise TypeError("Cannot change a query once a slice has been taken.")
         if fields:
@@ -7425,17 +7427,19 @@ async def _patched_aearliest_or_alatest_impl(
                 "arguments or 'get_latest_by' in the model's Meta."
             )
         ordered = self.order_by(*order_by)
-        if getattr(ordered, "_native_plan", None) is not None:
-            if reverse:
-                ordered = ordered.reverse()
-            if getattr(ordered, "_native_plan", None) is not None:
-                ok, rows = await try_async_wire_select(ordered[:1])
-                if ok and rows is not None:
-                    if rows:
-                        return rows[0]
-                    raise self.model.DoesNotExist(
-                        f"{self.model._meta.object_name} matching query does not exist."
-                    )
+        if reverse:
+            ordered = ordered.reverse()
+        if (
+            getattr(ordered, "_native_plan", None) is not None
+            or getattr(ordered, "_native_combinator_plan", None) is not None
+        ):
+            ok, rows = await try_async_wire_select(ordered[:1])
+            if ok and rows is not None:
+                if rows:
+                    return rows[0]
+                raise self.model.DoesNotExist(
+                    f"{self.model._meta.object_name} matching query does not exist."
+                )
     return await orig_fn(self, *fields)
 
 

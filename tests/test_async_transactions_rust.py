@@ -433,6 +433,37 @@ def test_correlated_aggregate_order_survives_projection(pg_aliases, method):
     asyncio.run(read())
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_async_combined_earliest_latest(pg_aliases, operation):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            early = await accounts.acreate(code="z", balance=20, created_at=_base_dt(1))
+            late = await accounts.acreate(code="a", balance=10, created_at=_base_dt(2))
+            rows = accounts.order_by()
+            if operation == "union":
+                combined = rows.filter(pk=early.pk).union(rows.filter(pk=late.pk))
+            elif operation == "intersection":
+                combined = rows.intersection(rows.filter(balance__gte=10))
+            else:
+                combined = rows.difference(rows.filter(balance__lt=10))
+
+            assert await combined.aearliest() == early
+            assert await combined.alatest() == late
+            assert await combined.reverse().alatest("code") == late
+            projected = combined.values_list("code", "balance")
+            assert await projected.aearliest("balance", "-code") == ("a", 10)
+            assert await projected.alatest("-balance", "code") == ("a", 10)
+            with pytest.raises(TypeError, match="once a slice has been taken"):
+                await combined[:1].aearliest()
+            with pytest.raises(AsyncTxAccount.DoesNotExist):
+                await rows.difference(rows).alatest()
+
+    asyncio.run(read())
+
+
 def test_correlated_having_reads_uncommitted_outer_values(pg_aliases):
     from django.db.models import Exists, OuterRef
 
