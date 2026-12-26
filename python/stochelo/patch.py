@@ -20,6 +20,7 @@ import uuid
 import warnings
 from weakref import WeakSet, ref as _weakref_ref
 
+from asgiref.sync import AsyncToSync, sync_to_async
 import django
 from django.apps.registry import Apps
 from django.conf import settings as _django_settings
@@ -280,6 +281,7 @@ from stochelo.upserts import (
 )
 from stochelo.async_wire import (
     _get_active_async_tx,
+    _has_sync_pg_session,
     guard_async_fallback,
     guard_related_manager_fallback,
     patched_aaggregate_impl,
@@ -11480,10 +11482,12 @@ def _get_async_read_fallback(qs: QuerySet) -> QuerySet | None:
             and not plan.is_distinct()
             and not plan.has_qualify()
         )
-        if not single_key and _get_active_async_tx(qs.db) is None:
-            if qs._query is not None and not is_tracked_query(qs._query):
-                return qs
-            return _build_stock_queryset_for_read(qs, "has_joins_or_relations")
+        if not single_key:
+            alias = qs.db
+            if _get_active_async_tx(alias) is None and not _has_sync_pg_session(alias):
+                if qs._query is not None and not is_tracked_query(qs._query):
+                    return qs
+                return _build_stock_queryset_for_read(qs, "has_joins_or_relations")
     if not _should_bypass_for_builder():
         return qs if _CIRCUIT_OPEN else None
     if qs._query is not None and not is_tracked_query(qs._query):
@@ -11549,7 +11553,10 @@ def _patched_aiter(self: QuerySet):
 
 async def _patched_aiterator(self: QuerySet, chunk_size=2000):
     if not _FAST_NATIVE_OK or self._native_tuple_packs is not None:
-        target = _get_async_read_fallback(self)
+        if self._native_tuple_packs is not None and getattr(AsyncToSync.executors, "current", None):
+            target = await sync_to_async(_get_async_read_fallback)(self)
+        else:
+            target = _get_async_read_fallback(self)
         if target is not None:
             async for item in _ASYNC_QS_FALLBACKS["aiterator"](target, chunk_size=chunk_size):
                 yield item
