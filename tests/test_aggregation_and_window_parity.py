@@ -2449,6 +2449,39 @@ def test_async_prefetch_validates_returned_rows(pg_env, lookup, error):
         asyncio.run(verify())
 
 
+def test_async_prefetch_field_destinations(pg_env):
+    stock, unified, _ = pg_env
+
+    def rows(alias, target):
+        return AwpReview.objects.using(alias).prefetch_related(models.Prefetch("book", to_attr=target))
+
+    def snapshot(obj):
+        return obj.score, obj.book.title, obj.get_deferred_fields()
+
+    expected = snapshot(rows(stock, "score").only("id").get(pk=1))
+    with pytest.raises(ValueError) as conflict:
+        rows(stock, "book").get(pk=1)
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            existing = rows(unified, "score").only("id")
+            assert snapshot(await existing.aget(pk=1)) == expected
+            same = rows(unified, "book")
+            with pytest.raises(ValueError) as error:
+                await same.aget(pk=1)
+            assert str(error.value) == str(conflict.value)
+            assert await stochelo.alist(same.filter(pk=-1)) == []
+            hit = await same.select_related("book").aget(pk=1)
+            assert hit.book.title == expected[1]
+            reverse = AwpPublisher.objects.using(unified).only("id").prefetch_related(
+                models.Prefetch("books", to_attr="name")
+            )
+            assert (await reverse.aget(pk=1)).name == "North Press"
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_grouped_subquery_ordering_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
