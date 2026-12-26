@@ -1878,32 +1878,6 @@ pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
 }
 
 #[cfg(any(feature = "python", test))]
-pub(crate) fn sql_may_change_timezone(kw: &str, sql: &str, is_multi_stmt: bool) -> bool {
-    if contains_ascii_ignore_case(sql, "set_config") {
-        return true;
-    }
-    if kw.eq_ignore_ascii_case("SET") {
-        return contains_ascii_ignore_case(sql, "TIME ZONE")
-            || contains_ascii_ignore_case(sql, "TIMEZONE");
-    }
-    if kw.eq_ignore_ascii_case("RESET") {
-        return contains_ascii_ignore_case(sql, "TIME ZONE")
-            || contains_ascii_ignore_case(sql, "TIMEZONE")
-            || contains_ascii_ignore_case(sql, "ALL");
-    }
-    if kw.eq_ignore_ascii_case("DISCARD") {
-        return contains_ascii_ignore_case(sql, "ALL");
-    }
-    if is_multi_stmt {
-        return contains_ascii_ignore_case(sql, "TIME ZONE")
-            || contains_ascii_ignore_case(sql, "TIMEZONE")
-            || contains_ascii_ignore_case(sql, "RESET ALL")
-            || contains_ascii_ignore_case(sql, "DISCARD ALL");
-    }
-    false
-}
-
-#[cfg(any(feature = "python", test))]
 pub(crate) fn scalar_oid_to_array_oid(oid: u32) -> u32 {
     match oid {
         16 => 1000,
@@ -2762,8 +2736,6 @@ struct PgSessionCore {
     savepoints_tracked: bool,
     open_cursors: HashMap<String, OpenCursorEntry>,
     server_version: i32,
-    timezone_name: String,
-    tz_changed_in_tx: bool,
     ddl_changed_in_tx: bool,
     begin_sql: String,
 }
@@ -2803,7 +2775,6 @@ impl PgSessionCore {
             self.savepoints_tracked = true;
             self.in_tx = false;
             self.tx_aborted = false;
-            self.tz_changed_in_tx = false;
             self.ddl_changed_in_tx = false;
             self.io_errored = true;
         }
@@ -2831,14 +2802,10 @@ impl PgSessionCore {
                 PgConnectError::Pg(pg_err) => PgCoreConnectErr::Pg(pg_err),
             })?;
         let meta_row = runtime
-            .block_on(client.query_typed_one(
-                "SELECT current_setting('server_version_num'), current_setting('TimeZone')",
-                &[],
-            ))
+            .block_on(client.query_typed_one("SELECT current_setting('server_version_num')", &[]))
             .map_err(PgCoreConnectErr::Pg)?;
         let ver_str: &str = meta_row.get(0);
         let server_version = ver_str.trim().parse::<i32>().unwrap_or(160000);
-        let timezone_name: String = meta_row.get(1);
         let begin_sql = match isolation_level_sql {
             Some(iso) => format!("BEGIN TRANSACTION ISOLATION LEVEL {iso}"),
             None => "BEGIN".to_string(),
@@ -2859,8 +2826,6 @@ impl PgSessionCore {
             savepoints_tracked: true,
             open_cursors: HashMap::new(),
             server_version,
-            timezone_name,
-            tz_changed_in_tx: false,
             ddl_changed_in_tx: false,
             begin_sql,
         };
@@ -2888,6 +2853,14 @@ impl PgSessionCore {
     fn record_unnamed_hit(&mut self, sql: &str, mode: PgSqlMode, param_oids: &[u32]) {
         if self.can_use_prepared_cache() {
             self.stmts.record_hit(sql, mode, param_oids);
+        }
+    }
+
+    fn sync_after_transaction_error(&mut self) {
+        if let Some(client) = self.client.as_ref()
+            && self.runtime.block_on(client.check_connection()).is_err()
+        {
+            self.io_errored = true;
         }
     }
 
@@ -10426,20 +10399,6 @@ mod py_wire_v2 {
         Ok((PgUnnamedParam::UntypedText(s), oid_zero))
     }
 
-    #[cfg(feature = "python")]
-    fn refresh_pg_timezone(
-        tz_is_utc: &AtomicBool,
-        runtime: &super::TokioRuntime,
-        client: &super::AsyncPgClient,
-        timezone_name: &mut String,
-    ) {
-        if let Ok(tz_row) = runtime.block_on(client.query_typed_one("SHOW TimeZone", &[])) {
-            let tz_s: String = tz_row.get(0);
-            tz_is_utc.store(tz_s == "UTC", Ordering::Relaxed);
-            *timezone_name = tz_s;
-        }
-    }
-
     static NEXT_PG_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
     const PG_FLUSH_SAFE_TABLES_SQL: &str = "SELECT \
@@ -10627,7 +10586,6 @@ mod py_wire_v2 {
         owner_pid: u32,
         inner: Mutex<PgSessionCore>,
         parameter: crate::pg_tls::PgParameterReader,
-        tz_is_utc: AtomicBool,
         ddl_epoch: AtomicU64,
     }
 
@@ -10660,10 +10618,8 @@ mod py_wire_v2 {
             self.record_transaction_end(core, rolled_back, chain && result.is_ok());
             if result.as_ref().is_err_and(is_pg_fatal_or_transport_err) {
                 core.io_errored = true;
-            } else if std::mem::take(&mut core.tz_changed_in_tx)
-                && let Some(client) = core.client.as_ref()
-            {
-                refresh_pg_timezone(&self.tz_is_utc, &core.runtime, client, &mut core.timezone_name);
+            } else if result.is_err() {
+                core.sync_after_transaction_error();
             }
             result.map_err(PgExecErr::Pg)
         }
@@ -11071,7 +11027,6 @@ mod py_wire_v2 {
                     PgCoreConnectErr::Tls(msg) => pg_operational_err_to_py(py, msg),
                     PgCoreConnectErr::Pg(err) => pg_err_to_py(py, err),
                 })?;
-            let tz_is_utc = AtomicBool::new(core.timezone_name == "UTC");
             Ok(Self {
                 session_id: NEXT_PG_SESSION_ID.fetch_add(1, Ordering::Relaxed),
                 backend_pid: core
@@ -11081,7 +11036,6 @@ mod py_wire_v2 {
                 owner_pid: std::process::id(),
                 inner: Mutex::new(core),
                 parameter,
-                tz_is_utc,
                 ddl_epoch: AtomicU64::new(0),
             })
         }
@@ -11241,7 +11195,7 @@ mod py_wire_v2 {
 
         #[getter]
         fn tz_is_utc(&self) -> bool {
-            self.tz_is_utc.load(Ordering::Relaxed)
+            self.parameter_status("TimeZone").as_deref() == Some("UTC")
         }
 
         #[getter]
@@ -11325,18 +11279,6 @@ mod py_wire_v2 {
                         guard.ddl_changed_in_tx = false;
                         self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
                     }
-                    if guard.tz_changed_in_tx {
-                        guard.tz_changed_in_tx = false;
-                        let PgSessionCore {
-                            runtime,
-                            client,
-                            timezone_name,
-                            ..
-                        } = &mut *guard;
-                        if let Some(client) = client.as_ref() {
-                            refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
-                        }
-                    }
                 } else if has_pending {
                     guard.tx_aborted = false;
                 }
@@ -11360,7 +11302,6 @@ mod py_wire_v2 {
                 guard.client = None;
                 guard.in_tx = false;
                 guard.tx_aborted = false;
-                guard.tz_changed_in_tx = false;
                 guard.ddl_changed_in_tx = false;
                 if let Some(handle) = guard.conn_handle.take() {
                     tokio::task::block_in_place(|| {
@@ -11596,8 +11537,6 @@ mod py_wire_v2 {
                         known_savepoints,
                         savepoints_tracked,
                         open_cursors,
-                        timezone_name,
-                        tz_changed_in_tx,
                         ddl_changed_in_tx,
                         ..
                     } = &mut *guard;
@@ -11631,14 +11570,6 @@ mod py_wire_v2 {
                                 if *ddl_changed_in_tx {
                                     self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
                                 }
-                                if *tz_changed_in_tx {
-                                    refresh_pg_timezone(
-                                        &self.tz_is_utc,
-                                        runtime,
-                                        client,
-                                        timezone_name,
-                                    );
-                                }
                                 Ok(())
                             }
                             Err(e) => Err(record_pg_query_err(e, in_tx, tx_aborted, io_errored)),
@@ -11657,14 +11588,6 @@ mod py_wire_v2 {
                                 }
                                 if *ddl_changed_in_tx {
                                     self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
-                                }
-                                if *tz_changed_in_tx {
-                                    refresh_pg_timezone(
-                                        &self.tz_is_utc,
-                                        runtime,
-                                        client,
-                                        timezone_name,
-                                    );
                                 }
                                 Ok(())
                             }
@@ -11756,8 +11679,6 @@ mod py_wire_v2 {
                     tx_aborted,
                     io_errored,
                     open_cursors,
-                    timezone_name,
-                    tz_changed_in_tx,
                     ddl_changed_in_tx,
                     ..
                 } = &mut *guard;
@@ -11787,14 +11708,6 @@ mod py_wire_v2 {
                                 if *ddl_changed_in_tx {
                                     self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
                                 }
-                                if *tz_changed_in_tx {
-                                    refresh_pg_timezone(
-                                        &self.tz_is_utc,
-                                        runtime,
-                                        client,
-                                        timezone_name,
-                                    );
-                                }
                             }
                             Ok(())
                         }
@@ -11810,14 +11723,6 @@ mod py_wire_v2 {
                                 }
                                 if *ddl_changed_in_tx {
                                     self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
-                                }
-                                if *tz_changed_in_tx {
-                                    refresh_pg_timezone(
-                                        &self.tz_is_utc,
-                                        runtime,
-                                        client,
-                                        timezone_name,
-                                    );
                                 }
                             }
                             Ok(())
@@ -12006,7 +11911,6 @@ mod py_wire_v2 {
                 return Ok((PyList::empty(py).into_any(), None, -1));
             }
 
-            let is_set_tz = super::sql_may_change_timezone(kw, sql, is_multi_stmt);
             let multi_touches_sp = is_multi_stmt && contains_ascii_ignore_case(sql, "savepoint");
 
             if no_params && !is_multi_stmt && is_pg_no_row_ddl_or_control_keyword(kw) {
@@ -12030,8 +11934,6 @@ mod py_wire_v2 {
                         runtime,
                         client,
                         stmts,
-                        timezone_name,
-                        tz_changed_in_tx,
                         ddl_changed_in_tx,
                         in_tx,
                         tx_aborted,
@@ -12068,12 +11970,6 @@ mod py_wire_v2 {
                         if *in_tx {
                             *ddl_changed_in_tx = true;
                         }
-                    }
-                    if is_set_tz {
-                        if *in_tx {
-                            *tz_changed_in_tx = true;
-                        }
-                        refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
                     }
                     Ok(())
                 })
@@ -12136,7 +12032,6 @@ mod py_wire_v2 {
                             runtime.block_on(query)
                         };
                         let mut commands = super::pg_batch_statements(sql).map(pg_transaction_command);
-                        let mut refresh_tz = false;
                         for command in commands.by_ref().take(completed).flatten() {
                             match command {
                                 PgTransactionCommand::Begin => {
@@ -12152,11 +12047,9 @@ mod py_wire_v2 {
                                     if guard.ddl_changed_in_tx {
                                         self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    refresh_tz |= guard.tz_changed_in_tx;
                                 }
                                 PgTransactionCommand::Finish { rollback, chain } => {
                                     self.record_transaction_end(&mut guard, rollback, chain);
-                                    refresh_tz |= std::mem::take(&mut guard.tz_changed_in_tx);
                                 }
                             }
                         }
@@ -12170,23 +12063,23 @@ mod py_wire_v2 {
                             && let Some(PgTransactionCommand::Finish { .. }) = commands.next().flatten()
                         {
                             self.record_transaction_end(&mut guard, true, false);
-                            refresh_tz |= std::mem::take(&mut guard.tz_changed_in_tx);
+                        }
+                        if is_multi_stmt
+                            && !guard.in_tx
+                            && result.as_ref().is_err_and(|e| {
+                                e.as_db_error().is_some() && !is_pg_fatal_or_transport_err(e)
+                            })
+                        {
+                            guard.sync_after_transaction_error();
                         }
                         let PgSessionCore {
-                            runtime, client, stmts, timezone_name, tz_changed_in_tx,
-                            ddl_changed_in_tx, in_tx, tx_aborted, io_errored, ..
+                            stmts,
+                            ddl_changed_in_tx,
+                            in_tx,
+                            tx_aborted,
+                            io_errored,
+                            ..
                         } = &mut *guard;
-                        let client = client.as_ref().ok_or(PgExecErr::Closed)?;
-                        if is_set_tz || refresh_tz {
-                            if *in_tx && (is_set_tz || result.is_err()) {
-                                *tz_changed_in_tx = true;
-                            }
-                            if result.is_ok()
-                                || (!*in_tx && !result.as_ref().is_err_and(is_pg_fatal_or_transport_err))
-                            {
-                                refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
-                            }
-                        }
                         let msgs = result.map_err(|e| {
                             record_pg_query_err(e, in_tx, tx_aborted, io_errored)
                         })?;
@@ -12260,8 +12153,6 @@ mod py_wire_v2 {
                             let PgSessionCore {
                                 runtime,
                                 client,
-                                timezone_name,
-                                tz_changed_in_tx,
                                 in_tx,
                                 tx_aborted,
                                 io_errored,
@@ -12291,17 +12182,6 @@ mod py_wire_v2 {
                             };
                             return match res {
                                 Ok(outcome) => {
-                                    if is_set_tz {
-                                        if *in_tx {
-                                            *tz_changed_in_tx = true;
-                                        }
-                                        refresh_pg_timezone(
-                                            &self.tz_is_utc,
-                                            runtime,
-                                            client,
-                                            timezone_name,
-                                        );
-                                    }
                                     guard.record_unnamed_hit(sql, PgSqlMode::RawNoParam, &[]);
                                     Ok(outcome)
                                 }
@@ -12315,8 +12195,6 @@ mod py_wire_v2 {
                             runtime,
                             client,
                             stmts,
-                            timezone_name,
-                            tz_changed_in_tx,
                             begin_sql,
                             in_tx,
                             tx_aborted,
@@ -12403,17 +12281,6 @@ mod py_wire_v2 {
                             };
                             match result {
                                 Ok(outcome) => {
-                                    if is_set_tz {
-                                        if *in_tx {
-                                            *tz_changed_in_tx = true;
-                                        }
-                                        refresh_pg_timezone(
-                                            &self.tz_is_utc,
-                                            runtime,
-                                            client,
-                                            timezone_name,
-                                        );
-                                    }
                                     return Ok(outcome);
                                 }
                                 Err(e) if attempt == 0 && !*in_tx && is_pg_stale_plan_err(&e) => {
@@ -12505,8 +12372,6 @@ mod py_wire_v2 {
                         let PgSessionCore {
                             runtime,
                             client,
-                            timezone_name,
-                            tz_changed_in_tx,
                             in_tx,
                             tx_aborted,
                             io_errored,
@@ -12540,17 +12405,6 @@ mod py_wire_v2 {
                         };
                         match res {
                             Ok(outcome) => {
-                                if is_set_tz {
-                                    if *in_tx {
-                                        *tz_changed_in_tx = true;
-                                    }
-                                    refresh_pg_timezone(
-                                        &self.tz_is_utc,
-                                        runtime,
-                                        client,
-                                        timezone_name,
-                                    );
-                                }
                                 guard.record_unnamed_hit(sql, mode, oids_slice);
                                 Ok(outcome)
                             }
@@ -12687,8 +12541,6 @@ mod py_wire_v2 {
                         tx_aborted,
                         io_errored,
                         pending_savepoint_ops,
-                        timezone_name,
-                        tz_changed_in_tx,
                         ..
                     } = &mut *guard;
                     let client = client.as_ref().ok_or(PgExecErr::Closed)?;
@@ -12736,17 +12588,6 @@ mod py_wire_v2 {
                         };
                         match result {
                             Ok(outcome) => {
-                                if is_set_tz {
-                                    if *in_tx {
-                                        *tz_changed_in_tx = true;
-                                    }
-                                    refresh_pg_timezone(
-                                        &self.tz_is_utc,
-                                        runtime,
-                                        client,
-                                        timezone_name,
-                                    );
-                                }
                                 return Ok(outcome);
                             }
                             Err(e) if attempt == 0 && !*in_tx && is_pg_stale_plan_err(&e) => {
@@ -13114,7 +12955,6 @@ mod py_wire_v2 {
             }
             let clear_stmts = multi_stmt_invalidates_prepared(&joined);
             let ddl_changed = multi_stmt_may_change_ddl(&joined);
-            let is_set_tz = super::sql_may_change_timezone("", &joined, true);
             let touches_sp = contains_ascii_ignore_case(&joined, "savepoint");
 
             py.detach(|| {
@@ -13135,7 +12975,6 @@ mod py_wire_v2 {
                         client,
                         stmts,
                         begin_sql,
-                        timezone_name,
                         io_errored,
                         ..
                     } = &mut *guard;
@@ -13168,9 +13007,6 @@ mod py_wire_v2 {
                     if ddl_changed {
                         self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
                     }
-                    if is_set_tz {
-                        refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
-                    }
                     Ok(())
                 } else {
                     let ctrl = build_pg_control_batch(
@@ -13183,8 +13019,6 @@ mod py_wire_v2 {
                         runtime,
                         client,
                         stmts,
-                        timezone_name,
-                        tz_changed_in_tx,
                         ddl_changed_in_tx,
                         in_tx,
                         tx_aborted,
@@ -13210,10 +13044,6 @@ mod py_wire_v2 {
                     if ddl_changed {
                         self.ddl_epoch.fetch_add(1, Ordering::Relaxed);
                         *ddl_changed_in_tx = true;
-                    }
-                    if is_set_tz {
-                        *tz_changed_in_tx = true;
-                        refresh_pg_timezone(&self.tz_is_utc, runtime, client, timezone_name);
                     }
                     Ok(())
                 }
@@ -15080,7 +14910,7 @@ mod py_wire_v2 {
                 compiled.params,
                 plan.opaque_values(),
                 WireDialect::Postgres,
-                self.tz_is_utc.load(Ordering::Relaxed),
+                self.tz_is_utc(),
             ) else {
                 return Ok(None);
             };
@@ -15140,7 +14970,7 @@ mod py_wire_v2 {
                 compiled.params,
                 plan.opaque_values(),
                 WireDialect::Postgres,
-                self.tz_is_utc.load(Ordering::Relaxed),
+                self.tz_is_utc(),
             ) else {
                 return Ok(None);
             };
@@ -15195,7 +15025,7 @@ mod py_wire_v2 {
                 compiled.params,
                 plan.opaque_values(),
                 WireDialect::Postgres,
-                self.tz_is_utc.load(Ordering::Relaxed),
+                self.tz_is_utc(),
             ) else {
                 return Ok(None);
             };
@@ -15240,7 +15070,7 @@ mod py_wire_v2 {
                 compiled.params,
                 plan.opaque_values(),
                 WireDialect::Postgres,
-                self.tz_is_utc.load(Ordering::Relaxed),
+                self.tz_is_utc(),
             ) else {
                 return Ok(None);
             };
@@ -15274,7 +15104,7 @@ mod py_wire_v2 {
                 compiled.params,
                 plan.opaque_values(),
                 WireDialect::Postgres,
-                self.tz_is_utc.load(Ordering::Relaxed),
+                self.tz_is_utc(),
             ) else {
                 return Ok(None);
             };
@@ -15309,7 +15139,7 @@ mod py_wire_v2 {
                 compiled.params,
                 plan.opaque_values(),
                 WireDialect::Postgres,
-                self.tz_is_utc.load(Ordering::Relaxed),
+                self.tz_is_utc(),
             ) else {
                 return Ok(None);
             };
@@ -15376,7 +15206,7 @@ mod py_wire_v2 {
                 compiled.params,
                 opaque.as_slice(),
                 WireDialect::Postgres,
-                self.tz_is_utc.load(Ordering::Relaxed),
+                self.tz_is_utc(),
             ) else {
                 return Ok(None);
             };
@@ -15466,7 +15296,7 @@ mod py_wire_v2 {
                 compiled.params,
                 plan.opaque_values(),
                 WireDialect::Postgres,
-                self.tz_is_utc.load(Ordering::Relaxed),
+                self.tz_is_utc(),
             ) else {
                 return Ok(None);
             };
@@ -15527,9 +15357,7 @@ mod py_wire_v2 {
             let single_param = if pk_is_null {
                 None
             } else {
-                let Some(wp) =
-                    py_pk_to_wire_param_pg(py, pk_val, self.tz_is_utc.load(Ordering::Relaxed))
-                else {
+                let Some(wp) = py_pk_to_wire_param_pg(py, pk_val, self.tz_is_utc()) else {
                     return Ok(None);
                 };
                 Some(wp)
@@ -15590,9 +15418,7 @@ mod py_wire_v2 {
             let single_param = if pk_is_null {
                 None
             } else {
-                let Some(wp) =
-                    py_pk_to_wire_param_pg(py, pk_val, self.tz_is_utc.load(Ordering::Relaxed))
-                else {
+                let Some(wp) = py_pk_to_wire_param_pg(py, pk_val, self.tz_is_utc()) else {
                     return Ok(None);
                 };
                 Some(wp)
@@ -15626,7 +15452,7 @@ mod py_wire_v2 {
             if total == 0 {
                 return Ok(Some((PyList::empty(py), 0)));
             }
-            let tz_utc = self.tz_is_utc.load(Ordering::Relaxed);
+            let tz_utc = self.tz_is_utc();
             let mut slot_to_wire_idx: Vec<Option<usize>> = Vec::with_capacity(total);
             let mut wire_queries: Vec<(String, Vec<super::WireParam>)> = Vec::with_capacity(total);
             let mut modes: Vec<u8> = Vec::with_capacity(total);
@@ -16415,7 +16241,7 @@ mod py_wire_v2 {
                     return Ok(false);
                 }
             }
-            let session_tz_is_utc = self.tz_is_utc.load(Ordering::Relaxed);
+            let session_tz_is_utc = self.tz_is_utc();
             let Some(payload) = encode_py_objs_to_copy_binary(
                 py,
                 objs,
@@ -16525,7 +16351,7 @@ mod py_wire_v2 {
         ) -> PyResult<bool> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
-            let session_tz_is_utc = self.tz_is_utc.load(Ordering::Relaxed);
+            let session_tz_is_utc = self.tz_is_utc();
             let pk_none_opt = if require_pk_none {
                 Some(pk_attname)
             } else {
@@ -21296,49 +21122,6 @@ mod tests {
             build_pg_control_batch(false, "BEGIN", &out_of_order),
             Some("SAVEPOINT \"s1\"; RELEASE SAVEPOINT \"s0\"".to_string())
         );
-    }
-
-    #[test]
-    fn sql_may_change_timezone_covers_set_reset_discard_and_set_config() {
-        assert!(sql_may_change_timezone(
-            "SELECT",
-            "SELECT set_config('TimeZone', %s, false)",
-            false
-        ));
-        assert!(sql_may_change_timezone(
-            "SELECT",
-            "SELECT pg_catalog.set_config('timezone', 'UTC', true)",
-            false
-        ));
-        assert!(sql_may_change_timezone("SET", "SET TIME ZONE 'UTC'", false));
-        assert!(sql_may_change_timezone(
-            "SET",
-            "SET LOCAL TIME ZONE 'America/New_York'",
-            false
-        ));
-        assert!(sql_may_change_timezone(
-            "SET",
-            "SET timezone = 'UTC'",
-            false
-        ));
-        assert!(sql_may_change_timezone("RESET", "RESET TIME ZONE", false));
-        assert!(sql_may_change_timezone("RESET", "RESET ALL", false));
-        assert!(sql_may_change_timezone("DISCARD", "DISCARD ALL", false));
-        assert!(sql_may_change_timezone(
-            "SELECT",
-            "SELECT 1; SET TIME ZONE 'UTC'",
-            true
-        ));
-        assert!(!sql_may_change_timezone(
-            "SELECT",
-            "SELECT created_at AT TIME ZONE 'UTC' FROM items",
-            false
-        ));
-        assert!(!sql_may_change_timezone(
-            "SET",
-            "SET search_path TO public",
-            false
-        ));
     }
 
     #[test]
