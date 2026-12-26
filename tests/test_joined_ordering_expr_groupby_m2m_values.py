@@ -925,6 +925,36 @@ def test_jog_feature1_schema_cycle_and_runtime_mutation(sqlite_db):
         JogDynamicOwner._meta.ordering = orig_owner_ord
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_unified_db", "pg_unified_db"])
+@pytest.mark.parametrize("shape", ["plain", "multi", "combined", "default", "annotation"])
+def test_plus_in_ordering_name(request, fixture, shape, monkeypatch):
+    alias = request.getfixturevalue(fixture)
+    if shape == "default":
+        monkeypatch.setattr(JogDynamicTarget._meta, "ordering", ["+rank"])
+
+    def scenario():
+        rows = JogDynamicTarget.objects.using(alias)
+        if shape == "annotation":
+            annotated = rows.annotate(**{"+rank": F("id")})
+            return list(annotated.order_by("+rank").values_list("rank", flat=True))
+        with pytest.raises(FieldError) as exc:
+            if shape == "default":
+                list(rows)
+            elif shape == "multi":
+                rows.order_by("-+rank", "pk")
+            elif shape == "combined":
+                rows.order_by().union(rows.order_by()).order_by("+rank")
+            else:
+                rows.order_by("+rank")
+        return str(exc.value)
+
+    expected = scenario()
+    if shape == "annotation":
+        assert expected == [20, 10]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert scenario() == expected
+
+
 def test_jog_feature1_sqlite(sqlite_db):
     _run_joined_ordering_suite(sqlite_db, use_direct_wire=False)
 

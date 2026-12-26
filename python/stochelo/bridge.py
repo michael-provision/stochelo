@@ -10411,8 +10411,6 @@ def build_native_order_by(
             return None, {}, "has_annotations_or_expressions", False
         descending = item.startswith("-")
         raw = item[1:] if descending else item
-        if raw.startswith("+"):
-            raw = raw[1:]
 
         if raw in ann_map:
             ann = ann_map[raw]

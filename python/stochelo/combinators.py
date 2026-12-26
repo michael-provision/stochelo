@@ -949,8 +949,6 @@ def _parse_combinator_order_items(
         elif isinstance(item, str) and item != "?":
             desc = item.startswith("-")
             raw = item[1:] if desc else item
-            if raw.startswith("+"):
-                raw = raw[1:]
             parsed.append((raw, desc))
         else:
             return None
