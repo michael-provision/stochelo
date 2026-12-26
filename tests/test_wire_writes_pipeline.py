@@ -700,6 +700,29 @@ def test_create_reads_auto_timestamps_after_defaults(unified_alias, monkeypatch,
     )
 
 
+def test_save_reads_clocks_only_for_fields_being_saved(unified_alias, monkeypatch):
+    alias, _ = unified_alias
+    start = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    readings = []
+
+    def clock():
+        readings.append(start + datetime.timedelta(seconds=len(readings)))
+        return readings[-1]
+
+    monkeypatch.setattr(timezone, "now", clock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        entry = W11TimedEntry(code="original")
+        entry.save(using=alias)
+        assert entry.opened < entry.created < entry.modified
+        readings.clear()
+        entry.code = "updated"
+        entry.save(using=alias, update_fields=["code"])
+        assert not readings
+    stored = W11TimedEntry.objects.using(alias).get(pk=entry.pk)
+    assert stored.code == "updated"
+    assert (stored.created, stored.modified) == (entry.created, entry.modified)
+
+
 def test_save_missing_key_returns_defaults_before_post_save(unified_alias):
     alias, _ = unified_alias
     obj = W11Defaults(pk=-23, code="new", count="18", amount=Decimal("4.219"), details={})

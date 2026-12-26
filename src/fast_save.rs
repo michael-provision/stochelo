@@ -497,16 +497,15 @@ pub mod py_fast_save {
                             return Ok(None);
                         }
                     }
-                    let Some(now_obj) = pick_auto_now_obj(field.kind, now_dt, now_date, now_time)
+                    let Some(now_obj) = pick_auto_now_obj(field.kind, now_dt, now_date, now_time)?
                     else {
                         return Ok(None);
                     };
-                    let Some(db_v) =
-                        prep_save_value(py, field, now_obj, is_sqlite, use_tz, conn)?
+                    let Some(db_v) = prep_save_value(py, field, &now_obj, is_sqlite, use_tz, conn)?
                     else {
                         return Ok(None);
                     };
-                    auto_stamps.push((idx, now_obj.clone().unbind()));
+                    auto_stamps.push((idx, now_obj.unbind()));
                     out_db_vals.push(db_v);
                 } else {
                     let v_ptr = unsafe { ffi::PyDict_GetItem(dict_ptr, field.attname.as_ptr()) };
@@ -591,16 +590,15 @@ pub mod py_fast_save {
                 }
                 let field = &self.fields[idx];
                 if field.auto_now || field.auto_now_add {
-                    let Some(now_obj) = pick_auto_now_obj(field.kind, now_dt, now_date, now_time)
+                    let Some(now_obj) = pick_auto_now_obj(field.kind, now_dt, now_date, now_time)?
                     else {
                         return Ok(None);
                     };
-                    let Some(db_v) =
-                        prep_save_value(py, field, now_obj, is_sqlite, use_tz, conn)?
+                    let Some(db_v) = prep_save_value(py, field, &now_obj, is_sqlite, use_tz, conn)?
                     else {
                         return Ok(None);
                     };
-                    auto_stamps.push((idx, now_obj.clone().unbind()));
+                    auto_stamps.push((idx, now_obj.unbind()));
                     out_db_vals.push(db_v);
                 } else {
                     let v_ptr = unsafe { ffi::PyDict_GetItem(dict_ptr, field.attname.as_ptr()) };
@@ -995,17 +993,21 @@ pub mod py_fast_save {
     }
 
     #[inline]
-    fn pick_auto_now_obj<'a, 'py>(
+    fn pick_auto_now_obj<'py>(
         kind: FastFieldKind,
-        now_dt: Option<&'a Bound<'py, PyAny>>,
-        now_date: Option<&'a Bound<'py, PyAny>>,
-        now_time: Option<&'a Bound<'py, PyAny>>,
-    ) -> Option<&'a Bound<'py, PyAny>> {
-        match kind {
+        now_dt: Option<&Bound<'py, PyAny>>,
+        now_date: Option<&Bound<'py, PyAny>>,
+        now_time: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let clock = match kind {
             FastFieldKind::DateTime => now_dt,
             FastFieldKind::Date => now_date,
             FastFieldKind::Time => now_time,
             _ => None,
+        };
+        match clock {
+            Some(value) if value.is_callable() => value.call0().map(Some),
+            _ => Ok(clock.cloned()),
         }
     }
 
