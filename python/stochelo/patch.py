@@ -4263,6 +4263,7 @@ def prepare_aggregate_for_async(
                 filter_annotations=all_annotations,
                 subquery_dbs=agg_subquery_dbs,
                 filtered_relations=filtered_relations,
+                pg_terminal=True,
             )
             if agg_reason is not None or agg_meta is None:
                 return None

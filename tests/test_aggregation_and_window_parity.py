@@ -927,6 +927,42 @@ def test_unsupported_any_value_respects_postgres_query_shape(pg_env, monkeypatch
         verify(unified)
 
 
+@pytest.mark.parametrize("shape", ["all", "slice", "empty", "none"])
+def test_async_decimal_aggregate_output(pg_env, shape):
+    stock, unified, _ = pg_env
+
+    def books(alias):
+        qs = AwpBook.objects.using(alias)
+        if shape == "slice":
+            return qs.order_by("pk")[:3]
+        if shape == "none":
+            return qs.none()
+        if shape == "empty":
+            return qs.filter(pages__lt=0)
+        return qs
+
+    def aggregates():
+        decimal = DecimalField(max_digits=12, decimal_places=2)
+        return {
+            "total": Sum("price", output_field=decimal, default=0),
+            "average": Avg("rating", output_field=decimal),
+            "minimum": Min("pages", output_field=decimal),
+            "maximum": Max("price", output_field=decimal),
+            "count": Count("pk", output_field=decimal, filter=Q(active=True)),
+        }
+
+    expected = books(stock).aggregate(**aggregates())
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            result = await books(unified).aaggregate(**aggregates())
+            assert result == expected
+            assert all(type(result[k]) is type(v) for k, v in expected.items())
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 @pytest.mark.skipif(AnyValue is None, reason="AnyValue requires Django 6.0+")
 def test_unsupported_any_value_in_async_transaction(pg_env, monkeypatch):
     _, unified, _ = pg_env
