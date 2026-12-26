@@ -3159,6 +3159,32 @@ def test_aggregation_and_window_parity_postgres(pg_env):
         )
 
 
+def test_field_expression_default_ordering(pg_env, monkeypatch):
+    stock, unified, _ = pg_env
+    monkeypatch.setattr(AwpPublisher._meta, "ordering", ["-name"])
+    monkeypatch.setattr(AwpBook._meta, "ordering", [F("publisher"), "-pk"])
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        return (
+            books.values_list("id", flat=True),
+            books.reverse().values("id", "publisher_id")[1:4],
+            books.order_by("publisher", "pk").values_list("id", flat=True),
+        )
+
+    expected = [list(qs) for qs in queries(stock)]
+    assert expected[0] != expected[-1]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, rows in zip(queries(unified), expected, strict=True):
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(qs) for qs in queries(unified)] == expected
+        asyncio.run(verify())
+
+
 @pytest.mark.parametrize("ordering", [[], ["-name"]])
 def test_async_nested_related_ordering(pg_env, monkeypatch, ordering):
     stock, unified, _ = pg_env

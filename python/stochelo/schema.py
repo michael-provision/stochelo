@@ -874,6 +874,12 @@ def _resolve_default_ordering(
         return [], [], True, ordering_deps
 
     for item in meta.ordering or ():
+        if type(item) is models.F and type(item.name) is str:
+            spec = base_schema.fields_by_lookup_name.get(item.name)
+            if spec is None:
+                return _fail()
+            default_ordering.append((spec.parent_join_key, spec.column, False))
+            continue
         if not isinstance(item, str) or not item or item == "?":
             return _fail()
         descending = item.startswith("-")
