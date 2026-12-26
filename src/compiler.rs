@@ -168,12 +168,29 @@ pub(crate) fn col_ref_effective_nullable(
     joins: &[(JoinSpec, JoinKind)],
     col_ref: &ColRef,
 ) -> bool {
+    col_ref_nullable(schema, joins, col_ref, true)
+}
+
+pub(crate) fn col_ref_target_nullable(
+    schema: &TableSchema,
+    joins: &[(JoinSpec, JoinKind)],
+    col_ref: &ColRef,
+) -> bool {
+    col_ref_nullable(schema, joins, col_ref, false)
+}
+
+fn col_ref_nullable(
+    schema: &TableSchema,
+    joins: &[(JoinSpec, JoinKind)],
+    col_ref: &ColRef,
+    include_outer_join: bool,
+) -> bool {
     match &col_ref.join_key {
         None => schema.is_nullable(&col_ref.col),
         Some(fk_name) => {
             for (spec, kind) in joins {
                 if spec.fk_name == *fk_name {
-                    return matches!(kind, JoinKind::LeftOuter)
+                    return (include_outer_join && matches!(kind, JoinKind::LeftOuter))
                         || spec.is_target_col_nullable(&col_ref.col);
                 }
             }
