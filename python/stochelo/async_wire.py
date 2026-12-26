@@ -6181,11 +6181,38 @@ def _compile_async_combined_read(
     return empty, statement, () if empty else _resolve_wire_params(params, conn)
 
 
+async def _prefetch_first_async_batch(
+    qs: QuerySet,
+    result: list[Model],
+    target: _AsyncExecTarget,
+    chunk_size: int | None,
+    peers: _AsyncIteratorPeers | None,
+    *,
+    cursor_open: bool = False,
+) -> bool:
+    batch = result
+    if chunk_size is not None and len(result) > chunk_size:
+        batch = result[:chunk_size]
+    if peers is not None:
+        peers.include(batch)
+    ok, reason = await _run_async_prefetch_related(
+        batch, qs._prefetch_related_lookups, qs.db, target
+    )
+    if ok:
+        return True
+    _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "prefetch_related")
+    if not cursor_open:
+        return False
+    await _prefetch_iterator_batch_with_django(qs, batch)
+    return True
+
+
 async def _try_async_wire_combinator_select(
     qs: QuerySet,
     comb_plan: Any,
     *,
-    defer_peers: bool = False,
+    prefetch_chunk_size: int | None,
+    iterator_peers: _AsyncIteratorPeers | None,
 ) -> tuple[bool, list[Any] | None]:
     schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
     if schema is None:
@@ -6205,8 +6232,12 @@ async def _try_async_wire_combinator_select(
 
     iterable_cls = ValuesListIterable if qs._native_tuple_packs else qs._iterable_class
     if iterable_cls is ModelIterable and qs._prefetch_related_lookups:
-        _ASYNC_WIRE_TELEMETRY.record_fallback("prefetch_related")
-        return False, None
+        ok, reason = _preflight_async_prefetch_lookups(
+            qs.model, schema, qs._prefetch_related_lookups
+        )
+        if not ok:
+            _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "prefetch_related")
+            return False, None
 
     if iterable_cls not in (
         ModelIterable,
@@ -6282,10 +6313,15 @@ async def _try_async_wire_combinator_select(
         )
         if result is not None and custom_converters:
             _apply_model_attr_converters_fast(result, base_attnames, custom_converters, conn)
-        if result and HAS_FETCH_MODES and not defer_peers:
+        if result and HAS_FETCH_MODES and iterator_peers is None:
             apply_fetch_mode_to_models(result, getattr(qs, "_fetch_mode", None))
         if result and qs._known_related_objects:
             _apply_known_related_objects(qs, result)
+        if result and qs._prefetch_related_lookups:
+            if not await _prefetch_first_async_batch(
+                qs, result, target, prefetch_chunk_size, iterator_peers
+            ):
+                return False, None
     else:
         exec_items = qs._native_select_items
         visible_cols = qs._native_combinator_visible_cols
@@ -6499,7 +6535,7 @@ async def try_async_wire_select(
     comb_plan = getattr(qs, "_native_combinator_plan", None)
     if comb_plan is not None:
         return await _try_async_wire_combinator_select(
-            qs, comb_plan, defer_peers=iterator_peers is not None
+            qs, comb_plan, prefetch_chunk_size=prefetch_chunk_size, iterator_peers=iterator_peers
         )
 
     qs = _prepare_async_queryset(qs, "_fetch_all")
@@ -6633,22 +6669,11 @@ async def try_async_wire_select(
             _apply_known_related_objects(qs, result)
 
         if prefetch_lookups and result:
-            batch = result
-            if prefetch_chunk_size is not None and len(result) > prefetch_chunk_size:
-                batch = result[:prefetch_chunk_size]
-            if iterator_peers is not None:
-                iterator_peers.include(batch)
-            ok_pf, pf_reason = await _run_async_prefetch_related(
-                batch,
-                prefetch_lookups,
-                qs.db,
-                target,
-            )
-            if not ok_pf:
-                _ASYNC_WIRE_TELEMETRY.record_fallback(pf_reason or "prefetch_related")
-                if iterator_cursor is None or iterator_cursor.target is None:
-                    return False, None
-                await _prefetch_iterator_batch_with_django(qs, batch)
+            if not await _prefetch_first_async_batch(
+                qs, result, target, prefetch_chunk_size, iterator_peers,
+                cursor_open=iterator_cursor is not None and iterator_cursor.target is not None,
+            ):
+                return False, None
 
         _record_target_wire_execution(target)
         return True, result

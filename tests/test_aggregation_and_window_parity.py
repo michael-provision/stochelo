@@ -1418,6 +1418,48 @@ def test_async_joined_aggregate_subquery(pg_env, shape):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_combined_prefetch(pg_env, operation):
+    stock, unified, _ = pg_env
+
+    def query(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        left = books.prefetch_related("publisher", "reviews")
+        right = books.filter(pages__gte=350).prefetch_related("missing")
+        return getattr(left, operation)(right).order_by("pk")
+
+    def snapshot(rows):
+        return [
+            (book.pk, book.publisher.name, tuple(review.score for review in book.reviews.all()))
+            for book in rows
+        ]
+
+    expected = snapshot(query(stock))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = query(unified)
+            assert await rows.acount() == len(expected)
+            assert await rows.aexists() == bool(expected)
+            assert snapshot([row async for row in rows.aiterator(chunk_size=1)]) == expected
+            assert snapshot(await stochelo.alist(rows)) == expected
+            assert rows._prefetch_done
+            with pytest.raises(RuntimeError, match="roll back"):
+                async with stochelo.aatomic(using=unified):
+                    await AwpReview.objects.using(unified).acreate(book_id=expected[0][0], score=9)
+                    first = await query(unified).afirst()
+                    assert snapshot([first])[0][-1] == (*expected[0][-1], 9)
+                    raise RuntimeError("roll back")
+            assert snapshot(await stochelo.alist(query(unified))) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows = query(unified)
+        fetched = list(rows)
+        assert rows._prefetch_done
+        assert snapshot(fetched) == expected
+        asyncio.run(verify())
+
+
 def test_async_joined_aggregate_validation(pg_env):
     stock, unified, _ = pg_env
 
