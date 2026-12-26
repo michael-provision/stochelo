@@ -6119,7 +6119,7 @@ def _execute_native_fetch_results(
             exec_plan = plan.with_select_items(_to_rust_select_items(exec_items))
             if plan.has_group_by() and (extra_group_cols or is_deferred_active):
                 has_expr_gb = any(k == "expr" for k, _ in self._native_group_by)
-                if has_expr_gb:
+                if extra_group_cols or has_expr_gb:
                     if is_deferred_active:
                         selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
                         mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
@@ -6159,7 +6159,7 @@ def _execute_native_fetch_results(
                             seen_g_cols.add(g_col)
                             full_group_items.append(("col", g_col))
                     exec_plan = exec_plan.with_group_by_items(
-                        _group_by_items_to_rust(full_group_items)
+                        _group_by_items_to_rust(full_group_items, joins_by_key)
                     )
                 else:
                     if is_deferred_active:
@@ -8183,7 +8183,7 @@ def _execute_native_explain(
             exec_plan = plan.with_select_items(_to_rust_select_items(tuple(model_items)))
             if plan.has_group_by() and (extra_group_cols or is_deferred_active):
                 has_expr_gb = any(k == "expr" for k, _ in self._native_group_by)
-                if has_expr_gb:
+                if extra_group_cols or has_expr_gb:
                     if is_deferred_active:
                         selected_base = [(spec.parent_join_key, spec.column) for spec in base_specs]
                         mti_keys = frozenset(s.parent_join_key for s in schema.concrete_fields)
@@ -8223,7 +8223,7 @@ def _execute_native_explain(
                             seen_g_cols.add(g_col)
                             full_group_items.append(("col", g_col))
                     exec_plan = exec_plan.with_group_by_items(
-                        _group_by_items_to_rust(full_group_items)
+                        _group_by_items_to_rust(full_group_items, joins_by_key)
                     )
                 else:
                     if is_deferred_active:

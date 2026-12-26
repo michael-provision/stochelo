@@ -108,6 +108,14 @@ class AsyncObsPoint(models.Model):
         db_table = "stochelo_aobs_view"
 
 
+class AsyncObsPointLink(models.Model):
+    point = models.ForeignKey(AsyncObsPoint, null=True, on_delete=models.CASCADE, related_name="+")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_aobs_point_link"
+
+
 class AsyncObsTag(models.Model):
     slug = models.CharField(max_length=48, unique=True)
     label = models.CharField(max_length=64)
@@ -1250,6 +1258,45 @@ def test_pg_pool_refreshes_stale_plan_on_the_same_connection(pg_seeded):
             assert get_pool_stats().in_use_connections == 0
         finally:
             cur.execute("DROP VIEW IF EXISTS stochelo_aobs_view")
+
+
+def test_pg_grouped_select_related_point(pg_seeded):
+    alias = pg_seeded["uni"]
+    conn = connections[alias]
+
+    def queries():
+        links = AsyncObsPointLink.objects.using(alias).select_related("point").order_by("id")
+        return (
+            links.annotate(n=Count("pk")),
+            links.only("id", "point__code").annotate(n=Count("point")).filter(n__gt=0),
+        )
+
+    def values(rows):
+        return [(row.pk, row.point.code if row.point else None, row.n) for row in rows]
+
+    async def verify(expected):
+        async with stochelo.aatomic(using=alias):
+            for qs, rows in zip(queries(), expected, strict=True):
+                assert values(await stochelo.alist(qs)) == rows
+
+    with conn.schema_editor() as editor:
+        editor.create_model(AsyncObsPoint)
+        editor.create_model(AsyncObsPointLink)
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("INSERT INTO stochelo_aobs_view (code, payload) VALUES (point(1, 2), '{}')")
+        links = AsyncObsPointLink.objects.using(alias)
+        links.create(point_id=1)
+        links.create(point=None)
+        expected = [values(qs) for qs in queries()]
+        assert expected[0] == [(1, "point (1,2)", 1), (2, None, 1)]
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert [values(qs) for qs in queries()] == expected
+            asyncio.run(verify(expected))
+    finally:
+        with conn.schema_editor() as editor:
+            editor.delete_model(AsyncObsPointLink)
+            editor.delete_model(AsyncObsPoint)
 
 
 def test_pg_grouped_model_with_point_column(pg_seeded):

@@ -2310,12 +2310,13 @@ fn push_group_by_with_order_cols(
         return;
     }
     out.push_str(" GROUP BY ");
-    let grouped_pk = dialect == Dialect::Postgres
-        && group_by
-            .iter()
-            .any(|term| matches!(term, GroupByTerm::PrimaryKey(_)));
-    let redundant =
-        |col: &ColRef| grouped_pk && col.join_key.is_none() && col.col != schema.pk_column;
+    let redundant = |col: &ColRef| {
+        dialect == Dialect::Postgres
+            && group_by.iter().any(|term| {
+                matches!(term, GroupByTerm::PrimaryKey(pk)
+                    if pk.join_key == col.join_key && pk.col != col.col)
+            })
+    };
     let mut group_subqueries = *subq_counter;
     let mut emitted_cols: Vec<&ColRef> = Vec::with_capacity(group_by.len() + order_by.len());
     let mut emitted_exprs: Vec<&ScalarExpr> = Vec::new();
