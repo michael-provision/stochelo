@@ -1942,6 +1942,40 @@ def test_combined_prefetch(pg_env, operation):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_projected_model_review_groups(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        scores = books.annotate(score=F("reviews__score"), n=Count("reviews"))
+        weighted = books.annotate(weight=F("reviews__score") * F("rating"), n=Count("reviews"))
+        mixed = books.annotate(metric=F("reviews__score") + Avg("rating"), n=Count("reviews"))
+        return (
+            scores.values("id", "n").order_by("id", "n"),
+            weighted.values_list("id", "n").order_by("id", "n"),
+            scores.values("id", "score", "n").values("id", "n").order_by("id", "n"),
+            scores.filter(Q(score__gte=0) | Q(n__gte=0)).values("id", "n").order_by("id", "n"),
+            mixed.filter(metric__gt=0).values("id", "n").order_by("id", "n"),
+            mixed.values("id", "n").filter(metric__gt=0).order_by("id", "n"),
+        )
+
+    expected = [(qs.count(), list(qs)) for qs in queries(stock)]
+    assert expected[0][1][0]["n"] == 2
+    assert expected[0][0] < expected[2][0]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [(qs.count(), list(qs)) for qs in queries(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_grouped_joined_projection(request, env):
     stock, unified, _ = request.getfixturevalue(env)
 

@@ -2579,7 +2579,7 @@ def _patched_filter_or_exclude(
 
 def _having_group_columns(
     qs: QuerySet, condition: Q | None = None
-) -> tuple[tuple[None, str], ...] | None:
+) -> tuple[tuple[str | None, str], ...] | None:
     query = _build_django_query_from_native(qs)
     if condition is not None:
         query.add_q(condition)
@@ -2588,9 +2588,21 @@ def _having_group_columns(
         return ()
     columns = []
     for column in having.get_group_by_cols():
-        if type(column) is not Col or column.alias != query.base_table:
+        if type(column) is not Col:
             return None
-        columns.append((None, column.target.column))
+        if column.alias == query.base_table:
+            columns.append((None, column.target.column))
+            continue
+        refs = {
+            ref for name, ann in qs._native_annotations.items()
+            if ann.scalar is not None and ann.uses_joins and name in query.annotations
+            and column in query.annotations[name].get_group_by_cols()
+            for ref in ann.scalar.ungrouped_col_refs
+            if ref[0] is not None and ref[1] == column.target.column
+        }
+        if len(refs) != 1:
+            return None
+        columns.append(refs.pop())
     return tuple(dict.fromkeys(columns))
 
 
@@ -2847,6 +2859,36 @@ def _can_group_correlated_expression(query: sql.Query, having: Any, expr: Any) -
         ):
             return False
     return True
+
+
+def _project_model_groups(source: QuerySet, qs: QuerySet) -> None:
+    groups = qs._native_group_by
+    if source._fields is not None or not groups or len(groups) <= len(qs._native_schema.select_refs):
+        return
+
+    columns = set(qs._native_schema.select_refs)
+    for ann in qs._native_annotations.values():
+        if not ann.selected or ann.scalar is None:
+            continue
+        if ann.is_agg:
+            columns.update(ann.scalar.ungrouped_col_refs)
+        elif ann.scalar.col_ref is not None:
+            columns.add(ann.scalar.col_ref)
+    if _has_op_kind(source._native_ops, ("filter", "filter_sticky", "combine")):
+        required = _having_group_columns(source)
+        if required is None:
+            return
+        columns.update(required)
+
+    def selected(kind, payload):
+        if kind == "col":
+            return payload in columns
+        return qs._native_annotations[payload[0]].selected
+
+    projected = tuple(item for item in groups if selected(*item))
+    if projected != groups:
+        qs._native_group_by = projected
+        qs._native_plan = qs._native_plan.with_group_by_items(_group_by_items_to_rust(projected))
 
 
 def _with_correlated_groups(qs: QuerySet, previous: NativeQueryPlan) -> QuerySet:
@@ -5329,6 +5371,8 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         clone._native_state_mask |= _MASK_JOINS
     clone._native_multi_valued_joins = merged_mv
     clone._native_select_related = ()
+    if has_agg:
+        _project_model_groups(target_qs, clone)
     return _project_ordering(_with_correlated_groups(clone, plan), previous_keys)
 
 
@@ -5530,6 +5574,8 @@ def _patched_values_list(
         clone._native_state_mask |= _MASK_JOINS
     clone._native_multi_valued_joins = merged_mv
     clone._native_select_related = ()
+    if has_agg:
+        _project_model_groups(target_qs, clone)
     return _project_ordering(_with_correlated_groups(clone, plan), previous_keys)
 
 
