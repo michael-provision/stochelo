@@ -2871,6 +2871,8 @@ def _replay_inner_ops_with_outer(
     inner_schema: ModelNativeSchema,
     outer_ctx: OuterRefContext,
     subquery_dbs: set[str] | None = None,
+    *,
+    for_exists: bool = False,
 ) -> tuple[
     NativeQueryPlan | None,
     tuple[tuple[str, Any], ...] | None,
@@ -2899,6 +2901,8 @@ def _replay_inner_ops_with_outer(
     has_expr_order = False
 
     for op_kind, payload in _iter_ops(getattr(inner_qs, "_native_ops", _OPS_EMPTY)):
+        if for_exists and op_kind in ("order_by", "reverse"):
+            continue
         refresh_order = False
         if op_kind in ("filter", "filter_sticky"):
             negate, f_args, f_kwargs = payload
@@ -3453,7 +3457,7 @@ def build_native_subquery_plan(
             has_expr_order,
             reason,
         ) = _replay_inner_ops_with_outer(
-            inner_qs, inner_schema, next_outer_ctx, subquery_dbs=local_sub_dbs
+            inner_qs, inner_schema, next_outer_ctx, subquery_dbs=local_sub_dbs, for_exists=for_exists
         )
         if reason is not None or inner_plan is None or inner_select_items is None:
             return None, None, reason or "has_annotations_or_expressions"
@@ -3483,6 +3487,13 @@ def build_native_subquery_plan(
     ):
         _SUBQUERY_WIN_TLS.seq = getattr(_SUBQUERY_WIN_TLS, "seq", 0) + 1
 
+    if for_exists:
+        if inner_plan.is_distinct() and inner_plan.is_sliced():
+            return None, None, "distinct_on_fields"
+        if local_sub_dbs and subquery_dbs is not None:
+            subquery_dbs.update(local_sub_dbs)
+        return inner_plan, _SubqueryColumn("bool", False, models.BooleanField), None
+
     if (
         inner_plan.is_sliced()
         and inner_schema.has_unsupported_default_ordering
@@ -3490,19 +3501,6 @@ def build_native_subquery_plan(
         and (not inner_plan.has_group_by() or inner_plan.is_distinct())
     ):
         return None, None, "has_annotations_or_expressions"
-
-    if for_exists:
-        if inner_plan.is_distinct() and inner_plan.is_sliced():
-            return None, None, "distinct_on_fields"
-        if inner_plan.is_sliced() and has_expr_order:
-            return None, None, "has_annotations_or_expressions"
-        if inner_plan.is_sliced():
-            inner_plan, inner_joins = attach_default_ordering_joins(
-                inner_plan, inner_schema, inner_joins, order_explicit, inner_order_joins
-            )
-        if local_sub_dbs and subquery_dbs is not None:
-            subquery_dbs.update(local_sub_dbs)
-        return inner_plan, _SubqueryColumn("bool", False, models.BooleanField), None
 
     if for_in:
         if not inner_plan.is_sliced():
