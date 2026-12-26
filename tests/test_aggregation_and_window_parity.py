@@ -2181,6 +2181,58 @@ def test_window_delete_inside_transaction(pg_env):
     assert list(ids(stock)) == before
 
 
+def test_retained_upsert_lookups_inside_transaction(pg_env):
+    stock, unified, seed = pg_env
+    book = seed["books"][0].pk
+
+    def ranked(alias):
+        return (
+            AwpReview.objects.using(alias)
+            .annotate(n=Count("book"))
+            .annotate(pos=Window(RowNumber(), order_by=F("score").desc()))
+            .filter(pos=1)
+            .prefetch_related("book")
+        )
+
+    def snapshot(result):
+        obj, created = result
+        return created, obj.score, obj.n, obj.pos, obj.book.title
+
+    with transaction.atomic(using=stock):
+        AwpReview.objects.using(stock).filter(score=5).update(score=8)
+        expected = snapshot(ranked(stock).get_or_create())
+        transaction.set_rollback(True, using=stock)
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                reviews = AwpReview.objects.using(unified)
+                filtered = reviews.annotate(
+                    known=models.FilteredRelation("book", condition=Q(book__pages__gt=10))
+                ).filter(known__pages__gt=30)
+                obj, created = await filtered.aupdate_or_create(score=5, defaults={"score": 8})
+                assert not created and obj.book_id == book
+                assert snapshot(await ranked(unified).aget_or_create()) == expected
+                with pytest.raises(NotSupportedError) as error:
+                    await ranked(unified).aupdate_or_create(defaults={"score": 9})
+                assert error.value.__cause__.sqlstate == "0A000"
+                combined = reviews.filter(score=8).order_by().union(reviews.filter(score=99).order_by())
+                hit, created = await combined.aget_or_create()
+                assert not created and hit.pk == obj.pk
+                with pytest.raises(NotSupportedError, match="after union"):
+                    await combined.aget_or_create(score=8)
+                with pytest.raises(FieldError):
+                    await reviews.select_related("missing").aget_or_create(score=8)
+                with pytest.raises(NotSupportedError, match="separate connection"):
+                    await reviews.extra(where=["1=1"]).aget_or_create(score=8)
+                assert (await reviews.aget(pk=obj.pk)).score == 8
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert not AwpReview.objects.using(stock).filter(score=8).exists()
+
+
 def test_projected_get_or_create_inside_transaction(pg_env):
     stock, unified, seed = pg_env
 

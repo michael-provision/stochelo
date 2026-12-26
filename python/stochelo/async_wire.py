@@ -9963,10 +9963,36 @@ def _can_delegate_upsert(target: _AsyncExecTarget) -> bool:
     )
 
 
+def _upsert_lookup_schema(qs: QuerySet, plan: Any) -> ModelNativeSchema | None:
+    combined = getattr(qs, "_native_combinator_plan", None) is not None
+    if plan is None and not combined:
+        if not _is_compiled_aggregate_projection(qs):
+            return None
+        schema = get_native_schema(qs.model)
+    else:
+        if has_non_shadow_query(qs):
+            return None
+        schema = getattr(qs, "_native_schema", None)
+    if (
+        schema is None
+        or schema.is_mti
+        or getattr(qs, "_deferred_filter", None) is not None
+        or getattr(qs, "_native_has_outer_ref", False)
+        or qs._iterable_class not in (
+            ModelIterable, ValuesIterable, ValuesListIterable,
+            FlatValuesListIterable, NamedValuesListIterable,
+        )
+    ):
+        return None
+    return schema
+
+
 def _needs_compiled_upsert(qs: QuerySet, plan: Any) -> bool:
     return bool(
-        plan.has_group_by()
+        plan is None
+        or plan.has_group_by()
         or plan.is_sliced()
+        or qs._native_filtered_relations
         or plan.is_distinct()
         or plan.has_distinct_on()
         or qs._native_annotations
@@ -9979,8 +10005,15 @@ def _needs_compiled_upsert(qs: QuerySet, plan: Any) -> bool:
 def _upsert_lookup_query(qs: QuerySet, kwargs: dict[str, Any]) -> sql.Query:
     from stochelo.patch import _build_django_query_from_native
 
-    query = _build_django_query_from_native(qs).chain()
+    if getattr(qs, "_native_plan", None) is None and getattr(qs, "_native_combinator_plan", None) is None:
+        query = qs._query.chain()
+    else:
+        query = _build_django_query_from_native(qs).chain()
     if kwargs:
+        if query.combinator:
+            raise NotSupportedError(
+                f"Calling QuerySet.get(...) with filters after {query.combinator}() is not supported."
+            )
         if query.is_sliced:
             raise TypeError("Cannot filter a query once a slice has been taken.")
         query.add_q(models.Q(**kwargs))
@@ -9998,7 +10031,7 @@ async def _fetch_compiled_upsert_rows(
     if not ok or rows is None:
         raise _UpsertFallback("async_wire_exec_fallback")
     if rows and lookups:
-        supported, reason = _preflight_async_prefetch_lookups(qs.model, qs._native_schema, lookups)
+        supported, reason = _preflight_async_prefetch_lookups(qs.model, get_native_schema(qs.model), lookups)
         if not supported:
             raise _UpsertFallback(reason or "prefetch_related")
         ok, reason = await _run_async_prefetch_related(rows, lookups, qs.db, target)
@@ -10026,21 +10059,8 @@ async def patched_aget_or_create_impl(
     source = self
     self = _prepare_async_queryset(self, "get_or_create", for_write=True)
     plan = getattr(self, "_native_plan", None)
-    schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
-    if (
-        plan is None
-        or schema is None
-        or schema.is_mti
-        or has_non_shadow_query(self)
-        or getattr(self, "_native_combinator_plan", None) is not None
-        or getattr(self, "_deferred_filter", None) is not None
-        or getattr(self, "_native_filtered_relations", None)
-        or getattr(self, "_native_has_outer_ref", False)
-        or self._iterable_class not in (
-            ModelIterable, ValuesIterable, ValuesListIterable,
-            FlatValuesListIterable, NamedValuesListIterable,
-        )
-    ):
+    schema = _upsert_lookup_schema(self, plan)
+    if schema is None:
         return await _fb("unsupported_upsert_plan")
 
     compiled = _needs_compiled_upsert(self, plan)
@@ -10330,21 +10350,8 @@ async def patched_aupdate_or_create_impl(
     source = self
     self = _prepare_async_queryset(self, "update_or_create", for_write=True)
     plan = getattr(self, "_native_plan", None)
-    schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
-    if (
-        plan is None
-        or schema is None
-        or schema.is_mti
-        or has_non_shadow_query(self)
-        or getattr(self, "_native_combinator_plan", None) is not None
-        or getattr(self, "_deferred_filter", None) is not None
-        or getattr(self, "_native_filtered_relations", None)
-        or getattr(self, "_native_has_outer_ref", False)
-        or self._iterable_class not in (
-            ModelIterable, ValuesIterable, ValuesListIterable,
-            FlatValuesListIterable, NamedValuesListIterable,
-        )
-    ):
+    schema = _upsert_lookup_schema(self, plan)
+    if schema is None:
         return await _fb("unsupported_upsert_plan")
 
     compiled = _needs_compiled_upsert(self, plan)
