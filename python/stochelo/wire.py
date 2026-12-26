@@ -1871,7 +1871,16 @@ def _wire_tz_cache_key(conn: Any) -> tuple[Any, ...]:
                     return _PG_NO_TZ_UTC_KEY
                 sess_tz = "UTC" if session.tz_is_utc else session.parameter_status("TimeZone")
                 return ("postgresql", False, (conn_tz_name, sess_tz), None)
+            from stochelo.async_wire import _ACTIVE_ASYNC_TX
+
             tz_name = conn.timezone_name
+            active = _ACTIVE_ASYNC_TX.get()
+            if active:
+                state = active.get(conn.alias)
+                if state is not None and state.conn is conn and state.tx is not None:
+                    session_zone = state.tx.time_zone
+                    if session_zone and session_zone != tz_name:
+                        return ("postgresql", False, (tz_name, session_zone), None)
             if tz_name == "UTC":
                 return _PG_NO_TZ_UTC_KEY
             return ("postgresql", False, tz_name, None)

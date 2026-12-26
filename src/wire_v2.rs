@@ -2791,7 +2791,7 @@ impl PgSessionCore {
             .enable_time()
             .build()
             .map_err(|e| PgCoreConnectErr::Runtime(e.to_string()))?;
-        let mut parameter: crate::pg_tls::PgParameterReader = Box::new(|| None);
+        let mut parameter: crate::pg_tls::PgParameterReader = Arc::new(|| None);
         let (client, conn_handle) = runtime
             .block_on(crate::pg_tls::connect_with_parameters(
                 dsn,
@@ -3599,7 +3599,7 @@ impl AsyncPgClientEntry {
         let (dsn, timezone) = crate::pg_tls::split_pool_dsn(dsn)
             .map_err(|e| WireError::ConnectionFailed(e.to_string()))?;
         #[cfg(feature = "python")]
-        let mut parameter: crate::pg_tls::PgParameterReader = Box::new(|| None);
+        let mut parameter: crate::pg_tls::PgParameterReader = Arc::new(|| None);
         #[cfg(feature = "python")]
         let parameters = Some(&mut parameter);
         #[cfg(not(feature = "python"))]
@@ -17577,6 +17577,7 @@ mod py_wire_v2 {
     #[pyclass]
     pub struct RustAsyncPgTx {
         shared: Arc<AsyncPgTxShared>,
+        parameter: crate::pg_tls::PgParameterReader,
     }
 
     impl RustAsyncPgTx {
@@ -17778,6 +17779,7 @@ mod py_wire_v2 {
                     });
                     return;
                 }
+                let parameter = Arc::clone(&entry.parameter);
                 let shared = Arc::new(AsyncPgTxShared {
                     owner_pid,
                     state: super::TokioMutex::new(AsyncPgTxState {
@@ -17801,7 +17803,7 @@ mod py_wire_v2 {
                     in_flight_ops: Mutex::new(HashMap::new()),
                 });
                 Python::attach(|py| {
-                    match Py::new(py, RustAsyncPgTx { shared }) {
+                    match Py::new(py, RustAsyncPgTx { shared, parameter }) {
                         Ok(py_tx) => {
                             let _ = py_loop.bind(py).call_method1(
                                 "call_soon_threadsafe",
@@ -17838,6 +17840,14 @@ mod py_wire_v2 {
         #[getter]
         fn is_closed(&self) -> bool {
             self.shared.closed_atomic.load(Ordering::Acquire)
+        }
+
+        #[getter]
+        fn time_zone(&self) -> Option<String> {
+            if self.ensure_owner_pid().is_err() || !self.in_tx() || self.is_closed() {
+                return None;
+            }
+            (self.parameter)()?.get("TimeZone").cloned()
         }
 
         #[getter]

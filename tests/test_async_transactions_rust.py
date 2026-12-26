@@ -732,6 +732,43 @@ def test_async_filtered_window_reads_pending_rows(pg_aliases, distinct):
     asyncio.run(read())
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+def test_async_reads_follow_transaction_timezone(pg_aliases, backend):
+    from django.db.models import Min
+    from django.db.models.expressions import RawSQL
+    from django.test import override_settings
+
+    alias = pg_aliases[backend]
+    rows = AsyncTxAccount.objects.using(alias)
+    rows.create(code="sample", created_at=_base_dt())
+    noon = datetime.datetime(2026, 6, 1, 12)
+
+    async def set_zone(zone):
+        expr = RawSQL("set_config('TimeZone', %s, true)", [zone], output_field=models.TextField())
+        assert await rows.annotate(zone=expr).values_list("zone", flat=True).aget() == zone
+
+    async def read(zone, expected):
+        async with stochelo.aatomic(using=alias):
+            await set_zone(zone)
+            assert (await rows.aget()).created_at == expected
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=alias):
+                    await set_zone("UTC")
+                    assert await rows.values_list("created_at", flat=True).aget() == noon
+                    raise RuntimeError("undo")
+            assert await rows.aaggregate(first=Min("created_at")) == {"first": expected}
+
+    async def concurrent_reads():
+        await asyncio.gather(
+            read("America/Toronto", noon.replace(hour=8)),
+            read("Asia/Kathmandu", noon.replace(hour=17, minute=45)),
+        )
+        assert (await rows.aget()).created_at == noon
+
+    with override_settings(USE_TZ=False, TIME_ZONE="UTC"):
+        asyncio.run(concurrent_reads())
+
+
 def test_async_live_lookup_change_keeps_the_transaction(pg_aliases):
     from django.db.models.functions import Length
     from django.test.utils import register_lookup
