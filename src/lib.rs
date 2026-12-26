@@ -5853,9 +5853,12 @@ pub(crate) mod py_bindings {
         fn has_distinct_order_columns(&self) -> bool {
             let mut expanded = false;
             self.plan.visit_subqueries(&mut |leaf| {
-                if !expanded && leaf.distinct && !leaf.order_by.is_empty() {
-                    expanded = !collect_distinct_extra_select(&leaf.select_items, &leaf.order_by)
-                        .is_empty();
+                if !expanded && leaf.distinct {
+                    expanded = !collect_distinct_extra_select(
+                        &leaf.select_items,
+                        leaf.combinator_projection_ordering(),
+                    )
+                    .is_empty();
                 }
             });
             expanded

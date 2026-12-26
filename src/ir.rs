@@ -162,6 +162,14 @@ pub struct SubqueryPlan {
 }
 
 impl SubqueryPlan {
+    pub(crate) fn combinator_projection_ordering(&self) -> &[OrderTerm] {
+        if self.distinct && !self.group_by.is_empty() && self.order_by.is_empty() {
+            &self.schema.default_ordering
+        } else {
+            &self.order_by
+        }
+    }
+
     pub fn is_statically_empty(&self) -> bool {
         self.force_empty
             || self.slice.is_empty()

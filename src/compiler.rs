@@ -3673,7 +3673,12 @@ pub(crate) fn compile_combinator_leaf(
 
     let constant_only = matches!(projection, Projection::Exists { .. })
         && !(subq.distinct && subq.slice.is_sliced());
-    let items = subquery_projection(subq, exists_mode && !subq.slice.is_sliced());
+    let ordering = if exists_mode && !subq.slice.is_sliced() {
+        &[][..]
+    } else {
+        subq.combinator_projection_ordering()
+    };
+    let items = ordered_projection(&subq.select_items, &subq.group_by, ordering, subq.distinct);
     let wrapped = !subq.distinct && items.len() > subq.select_items.len();
     if wrapped {
         let width = if constant_only {
@@ -3772,11 +3777,7 @@ pub(crate) fn compile_combinator_leaf(
         &mut subq_counter,
         if constant_only { None } else { Some(&items) },
         &subq.group_by,
-        if !exists_mode || subq.slice.is_sliced() {
-            &subq.order_by
-        } else {
-            &[]
-        },
+        ordering,
     );
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {

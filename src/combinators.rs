@@ -631,6 +631,31 @@ mod tests {
     }
 
     #[test]
+    fn grouped_distinct_branch_projects_default_sort_without_ordering_the_rows() {
+        let mut grouped = make_leaf(FilterNode::AlwaysTrue, vec![], SliceSpec::default());
+        let CombinatorBranch::Leaf(leaf) = &mut grouped else {
+            unreachable!()
+        };
+        leaf.distinct = true;
+        leaf.select_items.remove(0);
+        leaf.group_by
+            .push(crate::ir::GroupByTerm::Col(ColRef::base("num")));
+        leaf.schema.default_ordering.push(OrderTerm {
+            target: OrderTarget::Col(ColRef::base("id")),
+            descending: false,
+            nulls_first: None,
+        });
+        let query = compile_combinator_leaf(leaf, Dialect::Postgres, Projection::Rows);
+        assert!(query.sql.contains("\"numbers\".\"id\" AS \"col2\""));
+        assert!(
+            query
+                .sql
+                .contains("GROUP BY \"numbers\".\"num\", \"numbers\".\"id\"")
+        );
+        assert!(!query.sql.contains("ORDER BY"));
+    }
+
+    #[test]
     fn validate_grouped_ordering_before_empty_compound_shortcut() {
         let mut grouped = make_leaf(FilterNode::AlwaysTrue, vec![], SliceSpec::default());
         let CombinatorBranch::Leaf(leaf) = &mut grouped else {
