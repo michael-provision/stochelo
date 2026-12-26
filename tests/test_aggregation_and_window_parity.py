@@ -2618,6 +2618,50 @@ def test_retained_upsert_lookups_inside_transaction(pg_env):
     assert not AwpReview.objects.using(stock).filter(score=8).exists()
 
 
+@pytest.mark.parametrize("atomic", [False, True])
+@pytest.mark.parametrize("custom_router", [False, True])
+def test_async_upsert_respects_relation_routing(pg_env, monkeypatch, atomic, custom_router):
+    from django.db import router
+
+    stock, unified, data = pg_env
+    first, second = data["books"][:2]
+    reviews = AwpReview.objects.using(stock)
+    original = reviews.filter(book=first).first()
+    book = AwpBook.objects.using(unified).get(pk=second.pk) if custom_router else second
+    calls = []
+
+    class BlockChange:
+        def allow_relation(self, related, instance, **hints):
+            calls.append((related.pk, instance.pk, instance.score))
+            return False
+
+    monkeypatch.setattr(router, "routers", [BlockChange()] if custom_router else [])
+
+    async def verify():
+        rows = AwpReview.objects.using(unified)
+        with pytest.raises(ValueError, match="router prevents"):
+            await rows.aupdate_or_create(
+                pk=original.pk, defaults={"score": 6.25, "book": book}
+            )
+        saved = await rows.aget(pk=original.pk)
+        assert (saved.book_id, saved.score) == (first.pk, original.score)
+
+    async def run():
+        if atomic:
+            async with stochelo.aatomic(using=unified):
+                await verify()
+        else:
+            await verify()
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            asyncio.run(run())
+        if custom_router:
+            assert calls == [(second.pk, original.pk, 6.25)]
+    finally:
+        reviews.filter(pk=original.pk).update(book_id=first.pk, score=original.score)
+
+
 def test_projected_get_or_create_inside_transaction(pg_env):
     stock, unified, seed = pg_env
 
