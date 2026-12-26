@@ -627,6 +627,11 @@ pub(crate) mod py_bindings {
                 "/" => ArithOp::Div,
                 "%%" => ArithOp::Mod,
                 "^" => ArithOp::Pow,
+                "&" => ArithOp::BitAnd,
+                "|" => ArithOp::BitOr,
+                "#" => ArithOp::BitXor,
+                "<<" => ArithOp::ShiftLeft,
+                ">>" => ArithOp::ShiftRight,
                 other => return Err(PyValueError::new_err(format!("unsupported op: {other}"))),
             };
             let mut l = left.clone_with_py(py);

@@ -209,7 +209,8 @@ COMPARABLE_NUMERIC_KINDS = NUMERIC_KINDS | {"decimal"}
 TEXT_ASSIGNMENT_KINDS = COMPARABLE_NUMERIC_KINDS | {"raw"}
 RICH_VALUE_KINDS = frozenset({"decimal", "date", "datetime", "time", "uuid", "duration"})
 CONCAT_SCALAR_KINDS = frozenset({"str", "int", "float", "decimal", "uuid", "bool"})
-ARITH_OPS = frozenset({"+", "-", "*", "/", "%%", "^"})
+BITWISE_OPS = frozenset({"&", "|", "#", "<<", ">>"})
+ARITH_OPS = frozenset({"+", "-", "*", "/", "%%", "^"}) | BITWISE_OPS
 _STRING_AGG_TYPES: tuple[type, ...] = tuple(
     t for t in (DbStringAgg, PgStringAgg) if t is not None
 )
@@ -4954,6 +4955,8 @@ def build_native_scalar_expr(
         lk = left_meta.value_kind
         rk = right_meta.value_kind
         needs_out = left_meta.needs_output_field or right_meta.needs_output_field
+        if op in BITWISE_OPS and (lk != "int" or rk != "int"):
+            return None, "has_annotations_or_expressions"
         if op == "^" and lk != rk:
             return None, "has_annotations_or_expressions"
         if op in ("+", "-") and lk == "duration" and rk == "duration":

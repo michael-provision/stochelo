@@ -418,6 +418,11 @@ fn hash_arith_op(h: &mut FastHasher, op: ArithOp) {
         ArithOp::Div => 4,
         ArithOp::Mod => 5,
         ArithOp::Pow => 6,
+        ArithOp::BitAnd => 7,
+        ArithOp::BitOr => 8,
+        ArithOp::BitXor => 9,
+        ArithOp::ShiftLeft => 10,
+        ArithOp::ShiftRight => 11,
     });
 }
 
@@ -2190,6 +2195,55 @@ mod tests {
             SelectItem::Col(ColRef::base("name")),
             SelectItem::Col(ColRef::base("score")),
         ]
+    }
+
+    #[test]
+    fn cached_bitwise_operations_keep_the_operator_and_bind_new_values() {
+        let schema = test_schema(true);
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            for operand in [2, 7] {
+                for (op, symbol) in [
+                    (ArithOp::BitAnd, "&"),
+                    (ArithOp::BitOr, "|"),
+                    (ArithOp::BitXor, "#"),
+                    (ArithOp::ShiftLeft, "<<"),
+                    (ArithOp::ShiftRight, ">>"),
+                ] {
+                    let item = SelectItem::Expr {
+                        alias: "bits".into(),
+                        expr: ScalarExpr::BinOp {
+                            op,
+                            left: Box::new(ScalarExpr::Col(ColRef::base("score"))),
+                            right: Box::new(ScalarExpr::Lit(SqlParam::Int(operand))),
+                        },
+                    };
+                    let query = compile_select_cached(
+                        &schema,
+                        &[],
+                        dialect,
+                        &[item],
+                        &FilterNode::AlwaysTrue,
+                        &[],
+                        &FilterNode::AlwaysTrue,
+                        &[],
+                        false,
+                        false,
+                        &[],
+                        SliceSpec::default(),
+                        false,
+                        None,
+                    )
+                    .expect("bitwise expression should be cacheable");
+                    let expected = if dialect == Dialect::Sqlite && op == ArithOp::BitXor {
+                        "BITXOR(\"books\".\"score\", %s)".to_string()
+                    } else {
+                        format!("\"books\".\"score\" {symbol} %s")
+                    };
+                    assert!(query.sql.contains(&expected), "{}", query.sql);
+                    assert_eq!(query.params, vec![SqlParam::Int(operand)]);
+                }
+            }
+        }
     }
 
     #[test]
