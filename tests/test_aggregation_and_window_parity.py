@@ -2172,6 +2172,34 @@ def test_annotated_delete_inside_transaction(pg_env):
     assert [list(qs) for qs in remaining(stock)] == before
 
 
+@pytest.mark.parametrize(
+    "lookup, error",
+    [("missing", AttributeError), ("book__missing", AttributeError), ("score", ValueError), ("pk", ValueError)],
+)
+def test_async_prefetch_validates_returned_rows(pg_env, lookup, error):
+    stock, unified, _ = pg_env
+
+    def rows(alias):
+        return AwpReview.objects.using(alias).only("score").prefetch_related(lookup)
+
+    with pytest.raises(error) as expected:
+        list(rows(stock))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            qs = rows(unified)
+            assert await stochelo.alist(qs.filter(score=-1)) == []
+            with pytest.raises(AwpReview.DoesNotExist):
+                await qs.aget(score=-1)
+            with pytest.raises(error) as actual:
+                await stochelo.alist(qs)
+            assert str(actual.value) == str(expected.value)
+            assert await qs.acount() == 5
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_grouped_subquery_ordering_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 

@@ -4872,6 +4872,8 @@ def _preflight_async_prefetch_lookups(
                         next_model = m2m.target_model
                     elif not is_leaf and (cur_model, attr_name) in declared_to_attrs:
                         next_model = declared_to_attrs[(cur_model, attr_name)]
+                    elif _ACTIVE_ASYNC_TX.get():
+                        break
                     else:
                         return False, "prefetch_unsupported_relation"
 
@@ -5891,6 +5893,36 @@ def _build_async_prefetch_cursors(
     return cursors
 
 
+async def _is_scalar_prefetch_path(
+    cursor: _AsyncPrefetchCursor,
+    schema: ModelNativeSchema,
+    db_alias: str,
+    target: _AsyncExecTarget,
+) -> bool:
+    obj = cursor.instances[0]
+    name = cursor.through_parts[cursor.level]
+    through = "__".join(cursor.through_parts)
+    if not hasattr(type(obj), name) and not hasattr(obj, name):
+        raise AttributeError(
+            f"Cannot find '{name}' on {type(obj).__name__} object, "
+            f"'{through}' is an invalid parameter to prefetch_related()"
+        )
+    field = schema.fields_by_lookup_name.get(name)
+    if field is not None and field.attname == name:
+        if not await _load_async_prefetch_key(cursor.instances, name, db_alias, target):
+            return False
+    if name != "pk" and (
+        name not in obj.__dict__ or hasattr(obj.__dict__[name], "get_prefetch_querysets")
+    ):
+        return False
+    if cursor.level == len(cursor.through_parts) - 1:
+        raise ValueError(
+            f"'{through}' does not resolve to an item that supports "
+            "prefetching - this is an invalid parameter to prefetch_related()."
+        )
+    return all(not isinstance(o.__dict__.get(name), (Model, list)) for o in cursor.instances)
+
+
 async def _run_async_prefetch_related(
     instances: list[Model],
     lookups: tuple[Any, ...],
@@ -6074,6 +6106,11 @@ async def _run_async_prefetch_related(
                 else:
                     m2m = get_m2m_rels_by_accessor(cur_schema).get(attr_name)
                     if m2m is None:
+                        if target.in_transaction and await _is_scalar_prefetch_path(
+                            cursor, cur_schema, db_alias, target
+                        ):
+                            cursor.instances = []
+                            continue
                         return False, "prefetch_unsupported_relation"
                     through_schema = get_native_schema(m2m.through_model)
                     target_schema = get_native_schema(m2m.target_model)
@@ -6128,6 +6165,8 @@ async def _run_async_prefetch_related(
             scheduled.append((cursor, task, cur_full_to, edge_key))
 
         if not scheduled:
+            if not any(c.instances for c in progressed_cursors):
+                break
             return False, "prefetch_stalled"
 
         db_indices = [idx for idx, (_, t, _, _) in enumerate(scheduled) if t["needs_db"]]
