@@ -12117,7 +12117,18 @@ mod py_wire_v2 {
                 return Ok((PyList::empty(py), None, -1));
             }
 
-            if no_params && is_multi_stmt {
+            let prepare_batch = is_multi_stmt
+                && !client_binding
+                && super::pg_batch_statements(sql).nth(1).is_some()
+                && py
+                    .detach(|| {
+                        self.inner
+                            .lock()
+                            .map(|core| core.prepare_threshold == Some(0))
+                            .map_err(|_| PgExecErr::LockPoisoned)
+                    })
+                    .map_err(|e| pg_exec_err_to_py(py, e))?;
+            if is_multi_stmt && !prepare_batch {
                 let clear_stmts = multi_stmt_invalidates_prepared(sql);
                 let ddl_changed = multi_stmt_may_change_ddl(sql);
                 let msgs = py
