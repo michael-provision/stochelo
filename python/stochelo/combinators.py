@@ -325,8 +325,6 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
         return False
     if getattr(qs, "_native_has_outer_ref", False):
         return False
-    if getattr(qs, "_prefetch_related_lookups", ()) and qs._iterable_class is ModelIterable:
-        return False
     if getattr(qs, "_deferred_filter", None) is not None or getattr(qs, "_defer_next_filter", False):
         return False
 
@@ -350,6 +348,8 @@ def _is_native_combinator_eligible_branch(qs: QuerySet) -> bool:
     anns = getattr(qs, "_native_annotations", None)
     if qs._iterable_class is ModelIterable and anns and any(a.selected for a in anns.values()):
         if plan.has_group_by() or getattr(qs, "_native_has_agg_annotations", False):
+            return False
+        if not _DJANGO_61 and qs._prefetch_related_lookups:
             return False
         joins = getattr(qs, "_native_joins", {})
         for a in anns.values():
@@ -1449,6 +1449,12 @@ def _pack_projection_rows(qs: QuerySet, rows: list[Any]) -> list[Any]:
     return [tuple(get(row) for get in getters) for row in rows]
 
 
+def _finish_combinator_fetch(qs: QuerySet, *, empty_short_circuit: bool = False) -> None:
+    if qs._prefetch_related_lookups and not qs._prefetch_done:
+        qs._prefetch_related_objects()
+    record_native_execution(empty_short_circuit=empty_short_circuit)
+
+
 def execute_combinator_fetch(
     qs: QuerySet,
     orig_fetch_all: Any,
@@ -1501,8 +1507,8 @@ def execute_combinator_fetch(
         _raise_combinator_compile_error(err_code)
 
     if is_empty:
-        record_native_execution(empty_short_circuit=True)
         qs._result_cache = []
+        _finish_combinator_fetch(qs, empty_short_circuit=True)
         return
 
     from stochelo.bridge import resolve_db_params
@@ -1542,7 +1548,7 @@ def execute_combinator_fetch(
             if qs._native_tuple_packs:
                 wire_rows = _pack_projection_rows(qs, wire_rows)
             qs._result_cache = wire_rows
-            record_native_execution(empty_short_circuit=False)
+            _finish_combinator_fetch(qs)
             return
 
     with conn.cursor() as cursor:
@@ -1609,7 +1615,7 @@ def execute_combinator_fetch(
     else:
         qs._result_cache = hydrate_values_list(bool_mask, False, rows)
 
-    record_native_execution(empty_short_circuit=False)
+    _finish_combinator_fetch(qs)
 
 
 def _clear_count_branch_ordering(qs: QuerySet, plan: NativeCombinatorPlan) -> bool:
