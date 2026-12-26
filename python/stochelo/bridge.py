@@ -1103,6 +1103,20 @@ class AnnotationMeta:
     selected: bool = True
     uses_joins: bool = False
     literal: Value | None = None
+    order_source: BaseExpression | None = None
+
+
+def joined_order_source(
+    expr: Any, annotations: dict[str, AnnotationMeta], joins: dict[str, JoinEdge]
+) -> BaseExpression | None:
+    if type(expr) is F:
+        ref = annotations.get(expr.name)
+        return ref.order_source if ref else None
+    if joins and isinstance(expr, BaseExpression) and any(
+        edge.is_multi_valued for edge in joins.values()
+    ):
+        return expr
+    return None
 
 
 def mask_unselected_annotations(
@@ -2492,9 +2506,8 @@ def retire_overlapping_mv_joins(
         for alias, ann in annotations.items():
             if ann.uses_joins or ann.is_agg:
                 annotations_changed = True
-                renamed_annotations[alias] = AnnotationMeta(
-                    alias=ann.alias,
-                    is_agg=ann.is_agg,
+                renamed_annotations[alias] = replace(
+                    ann,
                     scalar=(
                         _rename_scalar_meta(ann.scalar, remap)
                         if ann.scalar is not None
@@ -2505,8 +2518,6 @@ def retire_overlapping_mv_joins(
                         if ann.agg is not None
                         else None
                     ),
-                    selected=ann.selected,
-                    uses_joins=ann.uses_joins,
                 )
             else:
                 renamed_annotations[alias] = ann
@@ -3196,7 +3207,10 @@ def _replay_inner_ops_with_outer(
                     return None, None, {}, {}, False, False, False, "has_annotations_or_expressions"
                 incoming[alias] = a_arg
             incoming.update(a_kwargs)
-            refresh_order = order_explicit and not incoming.keys().isdisjoint(annotations)
+            refresh_order = order_explicit and (
+                not incoming.keys().isdisjoint(annotations)
+                or (is_selected and has_expr_order and bool(mv_joins))
+            )
             req_joins = {}
             added_agg = False
             added_fr_aliases: set[str] = set()
@@ -3239,14 +3253,7 @@ def _replay_inner_ops_with_outer(
                         )
                     ):
                         return None, None, {}, {}, False, False, False, "has_annotations_or_expressions"
-                    annotations[alias] = AnnotationMeta(
-                        alias=alias,
-                        is_agg=existing_ann.is_agg,
-                        scalar=existing_ann.scalar,
-                        agg=existing_ann.agg,
-                        selected=True,
-                        uses_joins=existing_ann.uses_joins,
-                    )
+                    annotations[alias] = replace(existing_ann, selected=True)
                     if existing_ann.is_agg:
                         added_agg = True
                     continue
@@ -3309,6 +3316,7 @@ def _replay_inner_ops_with_outer(
                         selected=is_selected,
                         uses_joins=bool(expr_joins) or prior_joined,
                         literal=a_expr if type(a_expr) is Value else None,
+                        order_source=joined_order_source(a_expr, annotations, expr_joins),
                     )
                     if is_expr_agg:
                         added_agg = True
@@ -10461,6 +10469,23 @@ def _append_fk_ordering(
     return True
 
 
+def _selected_order_expression(
+    expr: Any,
+    annotations: dict[str, AnnotationMeta],
+    selected_fields: tuple[str, ...],
+    distinct_on: bool,
+) -> Any:
+    if not annotations or not isinstance(expr, BaseExpression):
+        return expr
+    names = selected_fields or annotations
+    ordered_names = names if _DJANGO_61 and distinct_on else reversed(names)
+    for name in ordered_names:
+        ann = annotations.get(name)
+        if ann and ann.selected and ann.order_source is not None and ann.order_source == expr:
+            return F(name)
+    return expr
+
+
 def _literal_order_target(
     inner: Any, annotations: dict[str, AnnotationMeta]
 ) -> tuple[str, Any] | None:
@@ -10509,6 +10534,7 @@ def build_native_order_by(
     grouped_columns: set[tuple[str | None, str]] | None = None,
     selected_fields: tuple[str, ...] = (),
     selected_columns: dict[str, tuple[str, str]] | None = None,
+    distinct_on: bool = False,
 ) -> tuple[
     list[tuple[str, Any, bool]] | None,
     dict[str, JoinEdge],
@@ -10532,6 +10558,7 @@ def build_native_order_by(
                 grouped_columns=grouped_columns,
                 selected_fields=selected_fields,
                 selected_columns=selected_columns,
+                distinct_on=distinct_on,
             )
         finally:
             _FR_TLS.current = prev_fr
@@ -10544,6 +10571,8 @@ def build_native_order_by(
     has_non_col = False
 
     for item in field_names:
+        if ann_map and isinstance(item, BaseExpression) and not isinstance(item, OrderBy):
+            item = _selected_order_expression(item, ann_map, selected_fields, distinct_on)
         if type(item) is F and item.name in ann_map and ann_map[item.name].literal is not None:
             item = item.asc()
         if isinstance(item, OrderBy):
@@ -10555,7 +10584,7 @@ def build_native_order_by(
                 nulls_first = None
             else:
                 return None, {}, "has_annotations_or_expressions", False
-            inner = item.expression
+            inner = _selected_order_expression(item.expression, ann_map, selected_fields, distinct_on)
             desc = bool(item.descending)
             if selected_columns and type(inner) is F and inner.name in selected_columns:
                 if nulls_first is None:
