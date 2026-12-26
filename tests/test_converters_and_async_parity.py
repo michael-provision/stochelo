@@ -1285,6 +1285,15 @@ def test_async_custom_key_lookups_see_pending_rows(pg_setup, entry):
         await orgs.acreate(code="PK:pending", name="pending")
         await documents.acreate(slug="new", group="pending", org_id="PK:pending")
         await read()
+        assert await orgs.filter(pk="PK:pending").aupdate(name="updated") == 1
+        assert (await orgs.aget(pk="PK:pending")).name == "updated"
+        await documents.acreate(slug="other", group="untouched")
+        pending = documents.filter(org_id__in=["PK:pending"])
+        assert await pending.aupdate(group="updated") == 1
+        assert (await pending.aget()).group == "updated"
+        assert await pending.adelete() == (1, {"contenttypes.W23Document": 1})
+        assert not await documents.filter(slug="new").aexists()
+        assert (await documents.aget(slug="other")).group == "untouched"
         raise Rollback
 
     async def native():
@@ -1301,7 +1310,7 @@ def test_async_custom_key_lookups_see_pending_rows(pg_setup, entry):
                 else:
                     asyncio.run(write())
     assert not orgs.filter(pk="PK:pending").exists()
-    assert not documents.filter(slug="new").exists()
+    assert not documents.filter(slug__in=["new", "other"]).exists()
 
 
 def test_async_ain_bulk_fk_object_and_deferred_keys_pg18(pg_setup):
