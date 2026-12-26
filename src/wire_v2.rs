@@ -4731,7 +4731,8 @@ mod py_wire_v2 {
             }
             return Ok((PgType::FLOAT8.oid(), false));
         }
-        if obj.is_instance_of::<PyString>() {
+        if let Ok(text) = obj.cast::<PyString>() {
+            ensure_pg_text_has_no_nul(obj.py(), text.to_str()?)?;
             return Ok((0, false));
         }
         if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
