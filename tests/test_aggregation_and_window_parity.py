@@ -2686,6 +2686,39 @@ def test_implicit_flat_field_after_combination(request, env):
             asyncio.run(verify())
 
 
+def test_ordered_distinct_subquery_projects_one_column(pg_env):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias)
+        outer = books.order_by("pk")
+        publishers = books.values("publisher_id").order_by("-pages", "pk").distinct()
+        peers = (
+            books.filter(publisher_id=OuterRef("publisher_id"))
+            .values("pk").order_by("-reviews__score", "pk").distinct()
+        )
+        by_count = books.annotate(n=Count("reviews")).order_by("-n", "pk").distinct()
+        return (
+            outer.filter(pk__in=publishers[1:3]).values_list("pk", flat=True),
+            outer.annotate(peer=Subquery(peers[1:2])).values_list("pk", "peer"),
+            outer.filter(pk__in=by_count[1:3]).values_list("pk", flat=True),
+            outer.filter(pk__in=books.order_by(F("pages") + 1, "pk")[1:3]).values("pk"),
+        )
+
+    expected = [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, exists, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await qs.aexists() == exists
+                assert await stochelo.alist(qs) == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(qs) for qs in queries(unified)] == [rows for _, _, rows in expected]
+        asyncio.run(verify())
+
+
 def test_aggregation_and_window_parity_postgres(pg_env):
     stock_alias, uni_alias, _ = pg_env
     for native_alias in (stock_alias, uni_alias):
