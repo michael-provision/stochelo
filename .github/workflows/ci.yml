@@ -169,6 +169,7 @@ jobs:
             tests/test_fail_open_and_toggles.py \
             tests/test_apm_observability.py \
             tests/test_official_django_parity.py \
+            tests/test_full_django_suite.py \
             tests/test_django61_orm_parity.py \
             tests/test_debug_queries_direct_wire.py \
             tests/test_expression_and_relation_parity.py \
