@@ -464,6 +464,45 @@ def _run_prefetch_matrix(alias: str) -> dict:
     }
 
 
+@pytest.mark.parametrize("postgres", [False, True])
+@pytest.mark.parametrize("forward", [False, True])
+def test_named_one_to_one_prefetch_keeps_backlink(request, postgres, forward):
+    if postgres:
+        unified, _ = request.getfixturevalue("pg_unified_alias")
+        stock = request.getfixturevalue("pg_standard_alias")
+    else:
+        stock, unified = request.getfixturevalue("sqlite_aliases")
+
+    model = W15Profile if forward else W15Author
+    relation, backlink = ("author", "profile") if forward else ("profile", "author")
+
+    def rows(alias):
+        qs = model.objects.using(alias).order_by("pk")
+        if not forward:
+            qs = qs.prefetch_related("home_pub", "tags")
+        return qs.prefetch_related(Prefetch(relation, to_attr="picked"))
+
+    def snapshot(objects):
+        result = []
+        for obj in objects:
+            assert relation not in obj._state.fields_cache
+            if obj.picked is not None:
+                assert getattr(obj.picked, backlink) is obj
+            result.append((obj.pk, obj.picked.pk if obj.picked else None))
+        return result
+
+    expected = snapshot(rows(stock))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert snapshot(await stochelo.alist(rows(unified))) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert snapshot(rows(unified)) == expected
+        if postgres:
+            asyncio.run(verify())
+
+
 def test_pipelined_multi_lookup_prefetch_sqlite_standard_and_unified(sqlite_aliases):
     std_alias, uni_alias = sqlite_aliases
     stock_std = _run_prefetch_matrix(std_alias)
