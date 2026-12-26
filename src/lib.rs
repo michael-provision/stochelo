@@ -5064,6 +5064,23 @@ pub(crate) mod py_bindings {
                     }
                 } else {
                     retain_ordering = true;
+                    if let OrderTarget::Expr(expr) = &term.target {
+                        if crate::compiler::groupable_projection(expr) {
+                            let group = GroupByTerm::Expr(expr.clone());
+                            if !next.group_by.contains(&group) {
+                                next.group_by.push(group);
+                            }
+                        } else if expr.contains_agg() {
+                            let mut columns = Vec::new();
+                            expr.collect_ungrouped_col_refs(&mut columns);
+                            for col in columns {
+                                let group = GroupByTerm::Col(col);
+                                if !next.group_by.contains(&group) {
+                                    next.group_by.push(group);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if next.distinct && retain_ordering && !next.slice.is_sliced() {

@@ -6880,7 +6880,7 @@ async def try_async_wire_select(
             coercions_b,
             False,
         )
-        if result and plan.is_distinct() and len(result[0]) > len(exec_items):
+        if result and len(result[0]) > len(exec_items):
             result = [row[:len(exec_items)] for row in result]
         if result is not None and custom_converters:
             result = _apply_row_converters_fast(result, custom_converters, conn)

@@ -1386,6 +1386,39 @@ def test_reuse_combined_projection(pg_env, operation):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_hidden_ordering_across_review_groups(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        ranked = (
+            books.alias(rank=F("reviews__score") * F("rating"))
+            .annotate(n=Count("reviews"))
+            .values_list("id", "n")
+            .order_by("rank", "id", "n")
+        )
+        return ranked, ranked[2:6], ranked.values_list("id", named=True)
+
+    expected = [(qs.count(), list(qs)) for qs in queries(stock)]
+    assert all(len(row) == 2 for row in expected[0][1])
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for qs, (count, rows) in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == count
+                assert await stochelo.alist(qs) == rows
+                assert [item async for item in qs.aiterator(chunk_size=2)] == rows
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for qs, (count, rows) in zip(queries(unified), expected, strict=True):
+            assert qs.count() == count
+            assert list(qs.iterator(chunk_size=2)) == rows
+            assert list(qs) == rows
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_order_by_projected_out_aggregate(request, env):
     stock, unified, _ = request.getfixturevalue(env)
 
