@@ -912,6 +912,25 @@ def test_combined_target_key_ordering(pg_aliases, key):
         asyncio.run(verify())
 
 
+def test_async_in_bulk_missing_relation_key(pg_aliases):
+    standard, native, _ = pg_aliases
+
+    def contracts(alias):
+        rows = W16Contract.objects.using(alias).filter(publisher_id="legacy")
+        return rows.order_by("publisher_id").distinct("publisher")
+
+    with transaction.atomic(using=standard):
+        W16Contract.objects.using(standard).create(author_id=12345, publisher_id="legacy")
+        with pytest.raises(W16Publisher.DoesNotExist):
+            contracts(standard).in_bulk(field_name="publisher")
+        transaction.set_rollback(True, using=standard)
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=native):
+        W16Contract.objects.using(native).create(author_id=12345, publisher_id="legacy")
+        with pytest.raises(W16Publisher.DoesNotExist):
+            asyncio.run(contracts(native).ain_bulk(field_name="publisher"))
+        transaction.set_rollback(True, using=native)
+
+
 def test_combined_target_key_respects_to_field(pg_aliases):
     from django.db import DatabaseError
 
