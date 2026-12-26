@@ -16125,9 +16125,9 @@ mod py_wire_v2 {
                 let col_meta = py
                     .detach(|| {
                         let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
-                        let use_prep = guard.can_use_prepared_cache();
+                        let needs_begin = !guard.autocommit && !guard.in_tx;
                         let ctrl = build_pg_control_batch(
-                            false,
+                            needs_begin,
                             &guard.begin_sql,
                             &guard.pending_savepoint_ops,
                         );
@@ -16145,28 +16145,16 @@ mod py_wire_v2 {
                             if let Err(e) = runtime.block_on(client.batch_execute(&ctrl_sql)) {
                                 return Err(record_pg_query_err(e, in_tx, tx_aborted, io_errored));
                             }
+                            if needs_begin {
+                                *in_tx = true;
+                            }
                         }
-                        if use_prep {
-                            match runtime.block_on(client.prepare(&fetch_sql)) {
-                                Ok(stmt) => {
-                                    let meta = super::extract_pg_col_desc(stmt.columns());
-                                    drop(stmt);
-                                    Ok(if meta.is_empty() { None } else { Some(meta) })
-                                }
-                                Err(e) => {
-                                    Err(record_pg_query_err(e, in_tx, tx_aborted, io_errored))
-                                }
+                        match runtime.block_on(client.describe_portal(name)) {
+                            Ok(Some(cols)) if !cols.is_empty() => {
+                                Ok(Some(super::extract_pg_col_desc(&cols)))
                             }
-                        } else {
-                            match runtime.block_on(run_dbapi_query_typed(client, &fetch_sql, &[])) {
-                                Ok(DbapiOutcome::TextRows(meta, _, _)) if !meta.is_empty() => {
-                                    Ok(Some(Arc::unwrap_or_clone(meta)))
-                                }
-                                Ok(_) => Ok(None),
-                                Err(e) => {
-                                    Err(record_pg_query_err(e, in_tx, tx_aborted, io_errored))
-                                }
-                            }
+                            Ok(_) => Ok(None),
+                            Err(e) => Err(record_pg_query_err(e, in_tx, tx_aborted, io_errored)),
                         }
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -16332,26 +16320,25 @@ mod py_wire_v2 {
                         return Err(record_pg_query_err(e, in_tx, tx_aborted, io_errored));
                     }
                 }
-                if *in_tx {
-                    let check_exists = entry.is_none_or(|e| e.needs_existence_check);
-                    if check_exists {
-                        let probe_param = PgUnnamedParam::UntypedText(cursor_name);
-                        let probe_refs: [(&(dyn ToSql + Sync), PgType); 1] =
-                            [(&probe_param as &(dyn ToSql + Sync), pg_type_from_hint_oid(0))];
-                        match runtime.block_on(client.query_typed(
-                            "SELECT 1 FROM pg_catalog.pg_cursors WHERE name = $1",
-                            &probe_refs,
-                        )) {
-                            Ok(rows) if rows.is_empty() => return Ok(()),
-                            Ok(_) => {}
-                            Err(e) => {
-                                if is_pg_fatal_or_transport_err(&e) {
-                                    *io_errored = true;
-                                    *in_tx = false;
-                                    *tx_aborted = false;
-                                }
-                                return Ok(());
+                if entry.is_none_or(|e| *in_tx && e.needs_existence_check) {
+                    let probe_param = PgUnnamedParam::UntypedText(cursor_name);
+                    let probe_refs: [(&(dyn ToSql + Sync), PgType); 1] = [(
+                        &probe_param as &(dyn ToSql + Sync),
+                        pg_type_from_hint_oid(0),
+                    )];
+                    match runtime.block_on(client.query_typed(
+                        "SELECT 1 FROM pg_catalog.pg_cursors WHERE name = $1",
+                        &probe_refs,
+                    )) {
+                        Ok(rows) if rows.is_empty() => return Ok(()),
+                        Ok(_) => {}
+                        Err(e) => {
+                            if is_pg_fatal_or_transport_err(&e) {
+                                *io_errored = true;
+                                *in_tx = false;
+                                *tx_aborted = false;
                             }
+                            return Ok(());
                         }
                     }
                 }

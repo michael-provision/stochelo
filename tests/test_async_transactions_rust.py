@@ -587,6 +587,28 @@ def test_aatomic_commit_persists_all_async_writes_zero_fallbacks(pg_aliases):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer", "stock"])
+def test_text_assignment_uses_database_numeric_format(pg_aliases, backend):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_aliases[backend]
+    rows = AsyncTxAccount.objects.using(alias)
+    row = rows.create(code="a", balance=-15, amount=Decimal("2.30"), created_at=_base_dt())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            assert await rows.aupdate(note=F("balance") + 1) == 1
+            assert (await rows.aget(pk=row.pk)).note == "-14"
+            row.note = F("amount")
+            await row.asave(using=alias, update_fields=["note"])
+            assert (await rows.aget(pk=row.pk)).note == "2.30"
+            assert await rows.aupdate(note=RawSQL("balance * 2", [])) == 1
+
+    asyncio.run(write())
+    assert rows.get().note == "-30"
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 @pytest.mark.parametrize("engine", ["stock", "uni"])
 def test_bulk_update_expression_failure(pg_aliases, engine):
     rows = AsyncTxAccount.objects.using(pg_aliases[engine])
@@ -606,6 +628,36 @@ def test_bulk_update_expression_failure(pg_aliases, engine):
         assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
     asyncio.run(write())
+
+
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer", "stock"])
+def test_text_case_preserves_numeric_branches(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    rows = AsyncTxAccount.objects.using(alias)
+    first = rows.create(code="a", balance=12, created_at=_base_dt())
+    second = rows.create(code="b", balance=24, created_at=_base_dt())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            label = models.Case(
+                models.When(pk=first.pk, then=F("balance")),
+                default=models.Value("002"),
+                output_field=models.CharField(),
+            )
+            labels = rows.annotate(label=label).order_by("pk").values_list("label", flat=True)
+            assert await stochelo.alist(labels) == [12, 2]
+            first.note = F("balance")
+            second.note = "002"
+            assert await rows.abulk_update([first, second], ["note"]) == 2
+        with pytest.raises(DataError) as raised:
+            async with stochelo.aatomic(using=alias):
+                await rows.aupdate(note="pending")
+                second.note = "invalid"
+                await rows.abulk_update([first, second], ["note"])
+        assert raised.value.__cause__.sqlstate == "22P02"
+
+    asyncio.run(write())
+    assert list(rows.order_by("pk").values_list("note", flat=True)) == ["12", "2"]
 
 
 @pytest.mark.parametrize("backend", ["uni", "stock"])
@@ -1220,6 +1272,32 @@ def test_async_delete_allows_plain_distinct(pg_aliases):
         assert await tags.acount() == 2
 
     asyncio.run(write())
+
+
+@pytest.mark.parametrize(
+    "sql, value",
+    [
+        ("%s::boolean::text", "\u00a0true\u00a0"),
+        ("%s::oid::text", "\u00a01\u00a0"),
+        ("%s::inet::text", "192.0.2.1 "),
+        ("%s::cidr::text", "192.0.2.1 "),
+    ],
+)
+def test_aatomic_preserves_string_cast_errors(pg_aliases, sql, value):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_aliases["uni"]
+    rows = AsyncTxAccount.objects.using(alias)
+    rows.create(code="a", note="old", created_at=_base_dt())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.aupdate(note=RawSQL(sql, [value], output_field=models.TextField()))
+
+    with pytest.raises(DataError) as raised:
+        asyncio.run(write())
+    assert raised.value.__cause__.sqlstate == "22P02"
+    assert rows.get().note == "old"
 
 
 @pytest.mark.parametrize("backend", ["uni", "stock"])

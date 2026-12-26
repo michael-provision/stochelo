@@ -477,6 +477,34 @@ async def _run_async_orm_surface(alias: str, seeded: dict[str, Any], prefix: str
     }
 
 
+
+
+@pytest.mark.parametrize(
+    "sql, param, state",
+    [
+        ("%s::smallint::text", "-32769", "22003"),
+        ("%s::integer::text", "\u00a01\u00a0", "22P02"),
+        ("%s::bigint::text", "9223372036854775808", "22003"),
+        ("%s::numeric::text", "invalid", "22P02"),
+    ],
+)
+def test_pg_aatomic_preserves_numeric_text_errors(pg_seeded, sql, param, state):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_seeded["uni"]
+    group = pg_seeded["seeded"]["groups"][0]
+    query = AsyncObsGroup.objects.using(alias).filter(pk=group.pk)
+
+    async def update():
+        async with stochelo.aatomic(using=alias):
+            await query.aupdate(name="pending")
+            await query.aupdate(name=RawSQL(sql, [param], output_field=models.TextField()))
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(django.db.DataError) as raised:
+            async_to_sync(update)()
+    assert raised.value.__cause__.sqlstate == state
+    assert query.get().name == group.name
 @pytest.mark.parametrize("backend_key", ["uni", "std"])
 def test_pg_async_capture_queries_debug_true_and_assert_num_queries(pg_seeded, backend_key):
     alias = pg_seeded[backend_key]

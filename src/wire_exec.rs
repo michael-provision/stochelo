@@ -2503,13 +2503,28 @@ pub(crate) fn encode_wire_params_untyped_text(
 }
 
 pub(crate) fn pg_requires_text_input(ty: &Type) -> bool {
+    if let Kind::Domain(inner) = ty.kind() {
+        return pg_requires_text_input(inner);
+    }
     matches!(
         *ty,
-        Type::DATE
+        Type::BOOL
+            | Type::OID
+            | Type::INET
+            | Type::CIDR
+            | Type::UUID
+            | Type::BYTEA
+            | Type::BIT
+            | Type::VARBIT
+            | Type::DATE
             | Type::TIME
             | Type::TIMESTAMP
             | Type::TIMESTAMPTZ
             | Type::INTERVAL
+            | Type::INT2
+            | Type::INT4
+            | Type::INT8
+            | Type::NUMERIC
             | Type::FLOAT4
             | Type::FLOAT8
     )
@@ -2579,8 +2594,8 @@ pub(crate) fn bind_pg_params(
     }
     let mut bound = Vec::with_capacity(params.len());
     for (p, ty) in params.iter().zip(expected_types.iter()) {
-        if pg_requires_text_input(ty)
-            && let WireParam::Str(text) = p
+        if let WireParam::Str(text) = p
+            && pg_requires_text_input(ty)
             && !text.contains('\0')
         {
             bound.push(PgBoundParam::TextFmt(text.clone()));
@@ -6797,7 +6812,10 @@ mod tests {
         let bound = bind_pg_params(&params, &types).unwrap();
         assert_eq!(bound[0], PgBoundParam::Bytes(vec![0, 1, 255]));
         assert_eq!(bound[1], PgBoundParam::Uuid(u));
-        assert_eq!(bound[2], PgBoundParam::Uuid(u));
+        assert_eq!(
+            bound[2],
+            PgBoundParam::TextFmt("11111111222233334444555555555555".into())
+        );
         assert_eq!(bound[5], PgBoundParam::Date(10));
         assert_eq!(bound[6], PgBoundParam::TextFmt("2000-01-11".into()));
         assert_eq!(bound[7], PgBoundParam::Time(3_661_000_000));
@@ -6806,7 +6824,6 @@ mod tests {
         assert_eq!(bound[10], PgBoundParam::Jsonb("{\"k\":1}".to_string()));
         assert_eq!(bound[11], PgBoundParam::Json("{\"k\":2}".to_string()));
 
-        // Aware datetime must be rejected for naive TIMESTAMP; invalid numeric rejected
         assert_eq!(
             bind_pg_params(
                 &[WireParam::DateTime {
@@ -6820,13 +6837,17 @@ mod tests {
         );
         assert_eq!(
             bind_pg_params(&[WireParam::Str("not-a-number".to_string())], &[Type::NUMERIC]),
-            Err(WireError::UnsupportedParam)
+            Ok(vec![PgBoundParam::TextFmt("not-a-number".into())])
         );
     }
 
     #[test]
     fn pg_scalar_array_strings_keep_server_parsing() {
         for (ty, array_ty, text) in [
+            (Type::INT2, Type::INT2_ARRAY, "-32769"),
+            (Type::INT4, Type::INT4_ARRAY, "0x10"),
+            (Type::INT8, Type::INT8_ARRAY, "9223372036854775808"),
+            (Type::NUMERIC, Type::NUMERIC_ARRAY, "1_000.2"),
             (Type::FLOAT4, Type::FLOAT4_ARRAY, "1e50"),
             (Type::FLOAT8, Type::FLOAT8_ARRAY, "1e-999"),
             (Type::DATE, Type::DATE_ARRAY, "20250201"),
@@ -6859,6 +6880,32 @@ mod tests {
             format_pg_array_text_literal_wire(&values).unwrap(),
             r#"{"-1 days +86399999999 microseconds",NULL,"2 days +3 microseconds"}"#
         );
+    }
+
+    #[test]
+    fn pg_string_casts_preserve_whitespace_and_server_syntax() {
+        let flag = Type::new(
+            "flag".into(),
+            999_003,
+            Kind::Domain(Type::BOOL),
+            "public".into(),
+        );
+        for (ty, text) in [
+            (flag, "tr"),
+            (Type::BOOL, "\u{a0}true\u{a0}"),
+            (Type::OID, "-1"),
+            (Type::UUID, "invalid"),
+            (Type::INET, "192.0.2.1 "),
+            (Type::CIDR, "10/8"),
+            (Type::BYTEA, r"\x41"),
+            (Type::BIT, "0"),
+            (Type::VARBIT, "0101"),
+        ] {
+            assert_eq!(
+                bind_pg_params(&[WireParam::Str(text.into())], &[ty]).unwrap(),
+                vec![PgBoundParam::TextFmt(text.into())]
+            );
+        }
     }
 
     #[test]
@@ -6930,10 +6977,8 @@ mod tests {
             &[Type::INET, Type::CIDR, Type::INTERVAL],
         )
         .unwrap();
-        assert_eq!(
-            bound[0],
-            PgBoundParam::Inet(vec![2, 32, 0, 4, 192, 168, 1, 1])
-        );
+        assert_eq!(bound[0], PgBoundParam::TextFmt("192.168.1.1".into()));
+        assert_eq!(bound[1], PgBoundParam::TextFmt("2001:db8::/32".into()));
         assert_eq!(
             bound[2],
             PgBoundParam::Interval(10_000_005, -3, 0)

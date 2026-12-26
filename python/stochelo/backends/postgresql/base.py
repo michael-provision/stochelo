@@ -86,9 +86,12 @@ from stochelo.wire import (
 )
 
 if psycopg_version() < (3, 2):
+    from psycopg._queries import _validate_and_reorder_params
     from psycopg.copy import _parse_row_text, format_row_text
 else:
     from psycopg._copy_base import _parse_row_text, format_row_text
+
+    _validate_and_reorder_params = PostgresQuery.validate_and_reorder_params
 
 
 register_fork_handler()
@@ -643,7 +646,7 @@ def _server_params(sql: str, params: Any, context=None) -> tuple[str, Sequence[A
     else:
         parse = _query2pg_nocache
     statement, _, order, parts = parse(query, "utf-8")
-    return statement.decode(), PostgresQuery.validate_and_reorder_params(parts, params, order)
+    return statement.decode(), _validate_and_reorder_params(parts, params, order)
 
 
 def _batch_requires_conversion(sql: str, rows: Sequence[Any]) -> bool:
@@ -1182,6 +1185,12 @@ class _RustPgCursorMixin(DjangoPgCursorMixin):
             self._private_adapters = True
         return self._adapters
 
+    @staticmethod
+    def _is_absolute_scroll(mode: str) -> bool:
+        if mode not in ("relative", "absolute"):
+            raise ValueError(f"bad mode: {mode}. It should be 'relative' or 'absolute'")
+        return mode == "absolute"
+
     def _parameter_context(self):
         return self._dump_transformer or self._adapters
 
@@ -1325,6 +1334,13 @@ class _RustPgDbapiCursor(_RustPgCursorMixin):
             raise psycopg.ProgrammingError("no result available")
         if self._result_loaders is not self._adapters.custom_loaders:
             self._set_row_maker()
+
+    def scroll(self, value: int, mode: str = "relative") -> None:
+        self._check_result()
+        position = value if self._is_absolute_scroll(mode) else self._idx + value
+        if not 0 <= position < len(self._rows):
+            raise IndexError("position out of bound")
+        self._idx = position
 
     def _bind_on_client(self) -> bool:
         return not _uses_server_side_binding(self._wrapper)
@@ -1587,8 +1603,10 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         row_factory: Any = None,
         scrollable: bool | None = None,
         withhold: bool = False,
+        client_binding: bool = False,
     ) -> None:
         self.connection = conn
+        self._client_binding = client_binding
         self._adapters = conn.adapters.snapshot()
         self._row_factory = row_factory or getattr(conn, "row_factory", tuple_row)
         self._session: RustPgSession = conn._session
@@ -1677,7 +1695,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
 
         sql_str = self._to_query_text(query)
         exec_params = params
-        if params is not None and not _uses_server_side_binding(self._wrapper):
+        if params is not None and self._client_binding:
             sql_str = _compose_client_sql(sql_str, params, self._parameter_context())
             exec_params = None
         self._last_sql = sql_str
@@ -1714,10 +1732,24 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
     def rownumber(self) -> int | None:
         return self._pos if self._declared else None
 
+    def scroll(self, value: int, mode: str = "relative") -> None:
+        absolute = self._is_absolute_scroll(mode)
+        self.connection._check_open()
+        query = psycopg_sql.SQL("MOVE{} {} FROM {}").format(
+            psycopg_sql.SQL(" ABSOLUTE" if absolute else ""),
+            psycopg_sql.Literal(value),
+            psycopg_sql.Identifier(self.name),
+        )
+        context = self.connection.adapters.for_parameters(self.connection)
+        self._session.dbapi_execute(_render_pg_composable(query, context))
+        self._pos = value if absolute else self._pos + value
+
     def _fetch(self, size: int | None) -> list[Any]:
         self._check_open()
         if not self._declared:
-            return []
+            _, self._col_meta = self._session.fetch_server_cursor(self.name, 0)
+            self._declared = True
+            self._pos = 0
         if not self._has_result or self._result_loaders is not self._adapters.custom_loaders:
             self._describe_rows()
         use_tz, tz = self._resolve_tz()
@@ -1777,10 +1809,11 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         self._make_row = tuple
         self._iter_buf = []
         self._iter_idx = 0
-        if self._declared:
-            self._declared = False
-            if not self.connection._closed:
-                self._session.close_server_cursor(self.name, with_hold=self.withhold)
+        self._declared = False
+        self._col_meta = None
+        self._description_cache = None
+        if not self.connection._closed:
+            self._session.close_server_cursor(self.name, with_hold=self.withhold)
 
     def __del__(self) -> None:
         if not self._closed and self._declared:
@@ -2326,10 +2359,13 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             with self.wrap_database_errors:
                 self._stochelo_rust_session.flush_pending_control()
         if name and not self.settings_dict.get("DISABLE_SERVER_SIDE_CURSORS"):
-            return self.connection.cursor(
+            return _RustPgServerSideCursor(
+                self.connection,
+                self,
                 name=name,
                 scrollable=False,
                 withhold=self.connection.autocommit,
+                client_binding=not _uses_server_side_binding(self),
             )
         return self.connection.cursor()
 

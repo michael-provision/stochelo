@@ -664,6 +664,11 @@ impl Client {
         self.simple_query_raw(query).await?.try_collect().await
     }
 
+    /// Returns a named portal's column metadata without executing or moving it.
+    pub async fn describe_portal(&self, name: &str) -> Result<Option<Vec<crate::Column>>, Error> {
+        query::describe_portal(&self.inner, name).await
+    }
+
     /// Executes an unnamed typed statement with bound parameters and text results.
     pub async fn query_typed_text<P, I>(
         &self,

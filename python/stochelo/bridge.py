@@ -204,6 +204,7 @@ TEXT_LOOKUPS = frozenset(
 EXPR_CMP_LOOKUPS = frozenset({"exact", "gt", "gte", "lt", "lte"})
 NUMERIC_KINDS = frozenset({"int", "float"})
 COMPARABLE_NUMERIC_KINDS = NUMERIC_KINDS | {"decimal"}
+TEXT_ASSIGNMENT_KINDS = COMPARABLE_NUMERIC_KINDS | {"raw"}
 RICH_VALUE_KINDS = frozenset({"decimal", "date", "datetime", "time", "uuid", "duration"})
 CONCAT_SCALAR_KINDS = frozenset({"str", "int", "float", "decimal", "uuid", "bool"})
 ARITH_OPS = frozenset({"+", "-", "*", "/", "%%", "^"})
@@ -1307,8 +1308,6 @@ def coerce_output_value(val: Any, coerce_kind: Any, is_sqlite: bool, conn: Any =
         return int(val)
     if coerce_kind in ("sum_float", "float"):
         return float(val)
-    if coerce_kind == "str":
-        return str(val)
     if coerce_kind == "bool":
         return bool(val)
     if coerce_kind in ("bool_cast", "bool_sqlite"):
@@ -5441,7 +5440,10 @@ def build_native_scalar_expr(
                         and "decimal" in non_null_kinds
                     ):
                         return None, "has_annotations_or_expressions"
-                elif non_null_kinds != {explicit_kind}:
+                elif non_null_kinds != {explicit_kind} and not (
+                    type(explicit_out) in (models.CharField, models.TextField)
+                    and non_null_kinds <= TEXT_ASSIGNMENT_KINDS | {"str"}
+                ):
                     return None, "has_annotations_or_expressions"
             res_kind = explicit_kind
         else:
@@ -11943,6 +11945,10 @@ def prepare_update_assignments(
                 if (
                     lhs_kind in ("str", "bool", "decimal", "datetime", "time", "uuid", "duration", "json")
                     and expr_meta.value_kind != lhs_kind
+                    and not (
+                        type(spec.field) in (models.CharField, models.TextField)
+                        and expr_meta.value_kind in TEXT_ASSIGNMENT_KINDS
+                    )
                 ):
                     return None, "has_annotations_or_expressions"
             assignments.append((spec.column, expr_meta.native_expr))
