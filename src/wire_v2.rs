@@ -11933,7 +11933,7 @@ mod py_wire_v2 {
                             .map_err(|_| PgExecErr::LockPoisoned)
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
-            let unbound = no_params && (native_sql || introspect_cursors);
+            let unbound = no_params && (native_sql || introspect_cursors || sql.contains('$'));
             let simple_unbound = unbound
                 && !many
                 && (client_binding
@@ -12250,7 +12250,13 @@ mod py_wire_v2 {
                             );
                             pending_savepoint_ops.clear();
                             let result = {
-                                let query = run_dbapi_prepared(client, entry, &[], deferred);
+                                let query = async {
+                                    if entry.stmt.params().is_empty() {
+                                        run_dbapi_prepared(client, entry, &[], deferred).await
+                                    } else {
+                                        run_dbapi_query_typed(client, sql, &[]).await
+                                    }
+                                };
                                 if let Some(ctrl_sql) = exec_ctrl {
                                     let (begin, result) = runtime.block_on(pipeline_ordered(
                                         client.batch_execute(&ctrl_sql),
@@ -12338,7 +12344,7 @@ mod py_wire_v2 {
                 (should, cached)
             };
 
-            if !use_prepared {
+            let execute_unnamed = || {
                 let (pg_sql, expected_params) = if native_sql {
                     (sql.to_owned(), oids_slice.len())
                 } else {
@@ -12424,7 +12430,7 @@ mod py_wire_v2 {
                         }
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
-                return match outcome {
+                match outcome {
                     DbapiOutcome::NonQuery(affected) => {
                         Ok((PyList::empty(py).into_any(), None, affected as i64))
                     }
@@ -12441,7 +12447,10 @@ mod py_wire_v2 {
                         text_loader,
                         deferred,
                     ),
-                };
+                }
+            };
+            if !use_prepared {
+                return execute_unnamed();
             }
 
             let mut entry = match cached_stmt {
@@ -12528,6 +12537,9 @@ mod py_wire_v2 {
                 )));
             }
 
+            if plen != entry.stmt.params().len() {
+                return execute_unnamed();
+            }
             let mut bound_params: Vec<PgDbapiBoundParam> = Vec::with_capacity(expected_params);
             for (i, ptype) in entry.stmt.params().iter().enumerate() {
                 let item = seq.get_item(i)?;
