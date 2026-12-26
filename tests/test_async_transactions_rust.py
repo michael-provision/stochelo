@@ -441,6 +441,32 @@ def test_combined_query_reads_pending_expression_matches(pg_aliases, operation, 
     asyncio.run(read())
 
 
+@pytest.mark.parametrize(
+    "operation, expected",
+    [("union", ["b", "c", "d"]), ("intersection", ["b"]), ("difference", ["c"])],
+)
+def test_async_combined_distinct_branches(pg_aliases, operation, expected):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for code, balance in [("a", 1), ("b", 1), ("c", 2), ("d", 2)]:
+                await accounts.acreate(code=code, balance=balance, created_at=_base_dt())
+            latest = accounts.exclude(code="d").order_by("balance", "-pk").distinct("balance")
+            other = accounts.filter(code__in=["b", "d"])
+            combined = getattr(latest, operation)(other).order_by("code")
+            assert await combined.acount() == len(expected)
+            assert [row.code async for row in combined] == expected
+            codes = combined.values_list("code", flat=True)
+            assert [code async for code in codes.aiterator(chunk_size=1)] == expected
+            assert (await combined.afirst()).code == expected[0]
+            if len(expected) == 1:
+                assert (await combined.aget()).code == expected[0]
+
+    asyncio.run(read())
+
+
 @pytest.mark.parametrize("method", ["alias", "annotate"])
 def test_correlated_aggregate_order_survives_projection(pg_aliases, method):
     from django.db.models import OuterRef, Q, Subquery
