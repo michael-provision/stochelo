@@ -3756,7 +3756,7 @@ def build_transform_chain_filter(
             outer_ctx=outer_ctx,
             subquery_dbs=subquery_dbs,
         )
-        if reason is not None or rhs_meta is None or rhs_meta.contains_window:
+        if reason is not None or rhs_meta is None or rhs_meta.requires_lookup_fallback(terminal_lookup):
             return None, reason or "has_annotations_or_expressions"
         if rhs_meta.value_kind == "null":
             return None, "has_annotations_or_expressions"
@@ -4697,7 +4697,12 @@ def build_pg_range_filter(
                     outer_ctx=outer_ctx,
                     subquery_dbs=subquery_dbs,
                 )
-                if rhs_r is not None or rhs_meta is None or rhs_meta.value_kind != "pg_range":
+                if (
+                    rhs_r is not None
+                    or rhs_meta is None
+                    or rhs_meta.value_kind != "pg_range"
+                    or rhs_meta.requires_lookup_fallback(first)
+                ):
                     return None, rhs_r or "has_annotations_or_expressions"
                 return (
                     NativeFilter.expr_cmp(
@@ -4986,7 +4991,7 @@ def _build_expr_terminal_filter(
         if (
             rhs_r is not None
             or rhs_meta is None
-            or rhs_meta.contains_window
+            or rhs_meta.requires_lookup_fallback(terminal_lookup)
             or rhs_meta.value_kind == "null"
             or not bridge._kinds_comparable(cur_kind, rhs_meta.value_kind)
         ):
@@ -5106,7 +5111,12 @@ def build_pg_hstore_filter(
                     outer_ctx=outer_ctx,
                     subquery_dbs=subquery_dbs,
                 )
-                if rhs_r is not None or rhs_meta is None or rhs_meta.value_kind != "pg_hstore":
+                if (
+                    rhs_r is not None
+                    or rhs_meta is None
+                    or rhs_meta.value_kind != "pg_hstore"
+                    or rhs_meta.requires_lookup_fallback(first)
+                ):
                     return None, rhs_r or "has_annotations_or_expressions"
                 return (
                     NativeFilter.expr_cmp(

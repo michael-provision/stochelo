@@ -1791,6 +1791,10 @@ pub(crate) mod py_bindings {
             })
         }
 
+        fn needs_exact_lookup_validation(&self) -> bool {
+            matches!(&self.expr, ScalarExpr::Subquery(plan) if plan.slice.limit() != Some(1))
+        }
+
         fn subquery_columns(&self) -> Option<Vec<String>> {
             self.expr.aggregate_subquery_columns()
         }
