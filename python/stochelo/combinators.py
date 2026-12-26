@@ -1103,6 +1103,20 @@ def apply_combinator_order_by(
     if needs_extra:
         rebuilt = _build_combinator_with_extra_order_cols(qs, parsed, next_ops)
         if rebuilt is None:
+            schema = qs._native_schema
+            if (
+                qs._fields
+                and any(branch._fields for branch in qs._native_combinator_branches)
+                and not schema.is_composite_pk
+                and not schema.has_unsupported_default_ordering
+                and all(
+                    raw in schema.fields_by_lookup_name and raw not in schema.forward_fks_by_name
+                    for raw, _ in parsed
+                )
+            ):
+                result = clone_combinator_queryset(qs, comb_plan.with_order_by([]), next_ops)
+                result._native_combinator_default_order_error = True
+                return result
             clone = qs._chain()
             materialize_fn(clone, "has_annotations_or_expressions")
             return orig_order_by(clone, *field_names)
@@ -1324,36 +1338,40 @@ def execute_combinator_get(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str
     )
 
 
-_DJANGO_61_FIRST_LAST = django.VERSION >= (6, 1)
+def _combinator_has_group_by(qs: QuerySet) -> bool:
+    primary = qs._native_combinator_branches[0]
+    while primary._native_combinator_plan is not None:
+        primary = primary._native_combinator_branches[0]
+    return primary._native_plan.has_group_by()
 
 
-def _combinator_first_last_preserves_ordering(qs: QuerySet) -> bool:
-    if qs.ordered:
+def _native_first_last_preserves_ordering(qs: QuerySet, method: str) -> bool:
+    if qs.ordered or (_DJANGO_61 and getattr(qs, "_native_order_explicit", False)):
         return True
-    if not _DJANGO_61_FIRST_LAST:
-        return False
-    return bool(getattr(qs, "_native_order_explicit", False))
+    if getattr(qs, "_native_combinator_plan", None) is not None and _combinator_has_group_by(qs):
+        qs._chain()._check_ordering_first_last_queryset_aggregation(method=method)
+    return False
 
 
 def execute_combinator_first(qs: QuerySet) -> Any:
-    queryset = qs if _combinator_first_last_preserves_ordering(qs) else qs.order_by("pk")
+    queryset = qs if _native_first_last_preserves_ordering(qs, "first") else qs.order_by("pk")
     for obj in queryset[:1]:
         return obj
     return None
 
 
 def execute_combinator_last(qs: QuerySet) -> Any:
-    queryset = qs.reverse() if _combinator_first_last_preserves_ordering(qs) else qs.order_by("-pk")
+    queryset = qs.reverse() if _native_first_last_preserves_ordering(qs, "last") else qs.order_by("-pk")
     for obj in queryset[:1]:
         return obj
     return None
 
 
-def _has_combinator_order_error(qs: QuerySet, vendor: str) -> bool:
-    if qs._native_combinator_default_order_error:
+def _has_combinator_order_error(
+    qs: QuerySet, vendor: str, *, clear_ordering: bool = False, exists: bool = False
+) -> bool:
+    if not clear_ordering and qs._native_combinator_default_order_error:
         return True
-    if not _DJANGO_61:
-        return False
     for index, branch in enumerate(qs._native_combinator_branches):
         if branch._native_combinator_plan is None:
             continue
@@ -1361,7 +1379,16 @@ def _has_combinator_order_error(qs: QuerySet, vendor: str) -> bool:
             if vendor == "sqlite" and branch._native_combinator_default_order_error:
                 return True
             continue
-        if _has_combinator_order_error(branch, vendor):
+        branch_exists = exists and qs._native_combinator_op == "union"
+        clear_branch = clear_ordering and _DJANGO_61 and not branch._native_combinator_plan.is_sliced()
+        if _has_combinator_order_error(
+            branch, vendor, clear_ordering=branch_exists or clear_branch, exists=branch_exists
+        ):
+            if vendor == "sqlite" and branch._native_combinator_default_order_error:
+                _raise_combinator_compile_error(
+                    "limit_in_compound_subquery" if branch._native_combinator_plan.is_sliced()
+                    else "order_by_in_compound_subquery"
+                )
             return True
     return False
 
@@ -1583,16 +1610,16 @@ def _clear_count_branch_ordering(qs: QuerySet, plan: NativeCombinatorPlan) -> bo
 
 
 def _compile_combinator_count(qs: QuerySet, plan: NativeCombinatorPlan, vendor: str):
+    clear_branches = _clear_count_branch_ordering(qs, plan)
     if (
-        plan.is_sliced()
-        and _has_combinator_order_error(qs, vendor)
-        and qs._fields is not None
+        qs._fields is not None
         and not qs._native_schema.has_unsupported_default_ordering
+        and _has_combinator_order_error(
+            qs, vendor, clear_ordering=clear_branches or (not _DJANGO_61 and not plan.is_sliced())
+        )
     ):
         raise DatabaseError("ORDER BY term does not match any column in the result set.")
-    return plan.compile_count(
-        vendor, _clear_count_branch_ordering(qs, plan), qs._native_combinator_visible_cols
-    )
+    return plan.compile_count(vendor, clear_branches, qs._native_combinator_visible_cols)
 
 
 def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
@@ -1669,6 +1696,18 @@ def _combinator_exists_plan(
     )
 
 
+def _compile_combinator_exists(
+    qs: QuerySet, plan: NativeCombinatorPlan, vendor: str, keep_projection: bool
+):
+    if (
+        qs._fields is not None
+        and not qs._native_schema.has_unsupported_default_ordering
+        and _has_combinator_order_error(qs, vendor, clear_ordering=True, exists=True)
+    ):
+        raise DatabaseError("ORDER BY term does not match any column in the result set.")
+    return plan.compile_exists(vendor, keep_projection, _DJANGO_61)
+
+
 def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
     comb_plan = _combinator_exists_plan(qs, qs._native_combinator_plan)
     if comb_plan is None:
@@ -1690,8 +1729,8 @@ def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
         materialize_combinator_query(qs, "has_annotations_or_expressions")
         record_fallback_execution("has_annotations_or_expressions")
         return orig_exists(qs)
-    err_code, is_empty, sql_str, params = comb_plan.compile_exists(
-        conn.vendor, keep_projection, _DJANGO_61
+    err_code, is_empty, sql_str, params = _compile_combinator_exists(
+        qs, comb_plan, conn.vendor, keep_projection
     )
     if err_code is not None:
         _raise_combinator_compile_error(err_code)

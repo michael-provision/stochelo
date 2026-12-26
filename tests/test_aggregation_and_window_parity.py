@@ -979,6 +979,57 @@ def test_negated_out_of_range_aggregate(request, env, bound):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("shape", ["plain", "grouped", "nested", "sliced"])
+def test_combined_unselected_ordering(request, env, shape):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        left = books.values("title")
+        right = books.filter(pages__lt=400).values("title")
+        if shape == "grouped":
+            left = left.annotate(n=Count("pk"))
+            right = right.annotate(n=Count("pk"))
+        rows = left.union(right).order_by("pk")
+        if shape == "nested":
+            return rows.intersection(right)
+        if shape == "sliced":
+            return right.difference(rows[:2])
+        return rows
+
+    def outcome(call):
+        try:
+            return call()
+        except DatabaseError as exc:
+            return type(exc), str(exc)
+
+    items = queries(stock)
+    expected = [outcome(fn) for fn in (lambda: list(items), items.count, items.exists)]
+    assert expected[0][0] == DatabaseError
+    reordered = list(items.order_by("title")) if shape in ("plain", "grouped") else None
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = queries(unified)
+            for call, result in zip(
+                (lambda: stochelo.alist(rows), rows.acount, rows.aexists), expected, strict=True
+            ):
+                try:
+                    actual = await call()
+                except DatabaseError as exc:
+                    actual = type(exc), str(exc)
+                assert actual == result
+            if reordered is not None:
+                assert await stochelo.alist(rows.order_by("title")) == reordered
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows = queries(unified)
+        assert [outcome(fn) for fn in (lambda: list(rows), rows.count, rows.exists)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_aggregation_and_window_parity_sqlite(sqlite_env):
     stock_alias, uni_alias, _ = sqlite_env
     for native_alias in (stock_alias, uni_alias):
@@ -1342,6 +1393,50 @@ def test_async_aggregate_alias_errors(pg_env):
 
     with stochelo.patch_django(), stochelo.direct_driver():
         asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
+def test_grouped_combined_first_last(request, env, operation):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def totals(alias):
+        rows = AwpBook.objects.using(alias).order_by()
+        left = rows.values("publisher").annotate(n=Count("pk"))
+        right = rows.filter(pages__lt=400).values("publisher").annotate(n=Count("pk"))
+        return getattr(left, operation)(right)
+
+    expected = totals(stock)
+    assert not expected.ordered
+    with pytest.raises(TypeError) as first:
+        expected.first()
+    with pytest.raises(TypeError) as last:
+        expected.last()
+    ordered = list(expected.order_by("publisher", "n"))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = totals(unified)
+            with pytest.raises(TypeError) as actual_first:
+                await rows.afirst()
+            with pytest.raises(TypeError) as actual_last:
+                await rows.alast()
+            assert str(actual_first.value) == str(first.value)
+            assert str(actual_last.value) == str(last.value)
+            assert await stochelo.alist(rows.order_by("publisher", "n")) == ordered
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows = totals(unified)
+        assert not rows.ordered
+        with pytest.raises(TypeError) as actual_first:
+            rows.first()
+        with pytest.raises(TypeError) as actual_last:
+            rows.last()
+        assert str(actual_first.value) == str(first.value)
+        assert str(actual_last.value) == str(last.value)
+        assert list(rows.order_by("publisher", "n")) == ordered
+        if env == "pg_env":
+            asyncio.run(verify())
 
 
 def test_aggregation_and_window_parity_postgres(pg_env):
