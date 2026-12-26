@@ -825,7 +825,7 @@ def _chain_target_ordering(
                 target_schema=sub_edge.target_schema,
                 right_col=sub_edge.right_col,
                 nullable=(eff_left or sub_edge.nullable) if sub_edge.is_mti_parent else sub_edge.nullable,
-                is_multi_valued=False,
+                is_multi_valued=sub_edge.is_multi_valued,
                 cache_name=sub_edge.cache_name,
                 reverse_cache_name=sub_edge.reverse_cache_name,
                 is_mti_parent=sub_edge.is_mti_parent,
@@ -836,6 +836,23 @@ def _chain_target_ordering(
         else:
             eff_jk = f"{prefix_key}__{t_jk}"
         out_ordering.append((eff_jk, t_col, t_desc ^ descending))
+
+
+def reverse_join_edge(
+    rel: ReverseRelSpec, key: str, parent: str | None, target: ModelNativeSchema
+) -> JoinEdge:
+    return JoinEdge(
+        join_key=key,
+        parent_join_key=resolve_mti_join_key(parent, rel.source_join_key),
+        left_col=rel.source_col,
+        target_schema=target,
+        right_col=rel.target_fk_col,
+        nullable=True,
+        is_multi_valued=not rel.is_one_to_one,
+        cache_name=rel.cache_name,
+        reverse_cache_name=rel.target_fk_name if rel.is_one_to_one else None,
+        is_parent_link_reverse=rel.is_parent_link,
+    )
 
 
 def _resolve_default_ordering(
@@ -939,7 +956,21 @@ def _resolve_default_ordering(
         for seg in parts[:-1]:
             fk = cur_schema.forward_fks_by_name.get(seg)
             if fk is None:
-                return _fail()
+                rev = get_reverse_rels_by_query_name(cur_schema).get(seg)
+                if rev is None:
+                    return _fail()
+                target_schema = building.get(rev.target_model)
+                if target_schema is None:
+                    target_schema = get_native_schema(rev.target_model)
+                if target_schema is None or not can_join_mti_target(target_schema, rev.target_fk_col):
+                    return _fail()
+                next_key = seg if cur_key is None else f"{cur_key}__{seg}"
+                hop_edges.append(reverse_join_edge(rev, next_key, cur_key, target_schema))
+                if target_schema.is_mti:
+                    hop_edges.extend(build_mti_target_parent_edges(target_schema, next_key, path_is_left=True))
+                cur_schema = target_schema
+                cur_key = next_key
+                continue
             target_schema = building.get(fk.target_model)
             if target_schema is None:
                 target_schema = get_native_schema(fk.target_model)
@@ -1019,7 +1050,8 @@ def _resolve_default_ordering(
         if leaf_spec is None:
             return _fail()
         if (
-            leaf_spec.parent_join_key is None
+            fk is not None
+            and leaf_spec.parent_join_key is None
             and not hop_edges[-1].is_mti_parent
             and leaf_spec.column == hop_edges[-1].right_col
         ):

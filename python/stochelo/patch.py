@@ -7280,20 +7280,13 @@ def _patched_exists_impl(self: QuerySet) -> bool:
     ):
         record_fallback_execution("has_annotations_or_expressions")
         return _ORIG_METHODS["exists"](self)
-    order_joins_ex = self._native_order_joins if plan.has_distinct_on() else None
-    if (
-        (plan.is_sliced() or plan.has_distinct_on())
-        and (
-            (self._native_schema.default_ordering_edges and not self._native_order_explicit)
-            or order_joins_ex
-        )
-    ):
+    if plan.has_distinct_on():
         exec_plan, _ = attach_default_ordering_joins(
             exec_plan,
             self._native_schema,
             self._native_joins,
             self._native_order_explicit,
-            order_joins_ex,
+            self._native_order_joins,
         )
     if for_update is not None and conn.features.has_select_for_update:
         ok_fu, fu_args, fu_reason = _resolve_for_update_exec(

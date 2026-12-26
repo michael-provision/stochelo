@@ -7123,16 +7123,13 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
                 elif ann.scalar is not None:
                     model_items_ex.append(("expr", (alias, ann.scalar)))
             exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(model_items_ex)))
-    order_joins_ex = (
-        getattr(qs, "_native_order_joins", None) if plan.has_distinct_on() else None
-    )
-    if plan.is_sliced() or plan.has_distinct_on():
+    if plan.has_distinct_on():
         exec_plan, _ = attach_default_ordering_joins(
             exec_plan,
             schema,
             getattr(qs, "_native_joins", {}),
             order_explicit,
-            order_joins_ex,
+            getattr(qs, "_native_order_joins", None),
         )
 
     if for_update_args is not None:
