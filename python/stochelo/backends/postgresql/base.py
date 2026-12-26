@@ -840,7 +840,6 @@ class _RustPgConnectionInfo:
             self._server_version_cache: int | None = int(session.server_version)
         except Exception:
             self._server_version_cache = None
-        self._backend_pid_cache: int | None = None
 
     def _is_dead(self) -> bool:
         if self._conn is not None and (self._conn._closed or self._conn._broken):
@@ -885,6 +884,8 @@ class _RustPgConnectionInfo:
 
     @property
     def server_version(self) -> int:
+        if self._conn is not None:
+            self._conn._check_open()
         if self._server_version_cache is not None:
             return self._server_version_cache
         ver = int(self._session.server_version)
@@ -893,31 +894,9 @@ class _RustPgConnectionInfo:
 
     @property
     def backend_pid(self) -> int:
-        if self._backend_pid_cache is not None:
-            return self._backend_pid_cache
-        if self.transaction_status in (_TX_STATUS_UNKNOWN, _TX_STATUS_INERROR):
-            return 0
-        toggled = False
-        was_ac = True
-        try:
-            if not self._session.autocommit and not self._session.in_transaction:
-                was_ac = False
-                self._session.autocommit = True
-                toggled = True
-            rows, _, _ = self._session.dbapi_execute("SELECT pg_backend_pid()", None)
-            if rows and rows[0]:
-                pid = int(rows[0][0])
-                self._backend_pid_cache = pid
-                return pid
-        except Exception:
-            return 0
-        finally:
-            if toggled:
-                try:
-                    self._session.autocommit = was_ac
-                except Exception:
-                    pass
-        return 0
+        if self._conn is not None:
+            self._conn._check_open()
+        return self._session.backend_pid
 
     def parameter_status(self, name: str) -> str | None:
         if self._conn is not None:

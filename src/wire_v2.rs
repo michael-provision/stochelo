@@ -10688,6 +10688,7 @@ mod py_wire_v2 {
     #[pyclass]
     pub struct RustPgSession {
         session_id: u64,
+        backend_pid: i32,
         owner_pid: u32,
         inner: Mutex<PgSessionCore>,
         parameter: crate::pg_tls::PgParameterReader,
@@ -11138,6 +11139,10 @@ mod py_wire_v2 {
             let tz_is_utc = AtomicBool::new(core.timezone_name == "UTC");
             Ok(Self {
                 session_id: NEXT_PG_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+                backend_pid: core
+                    .client
+                    .as_ref()
+                    .map_or(0, |client| client.backend_pid()),
                 owner_pid: std::process::id(),
                 inner: Mutex::new(core),
                 parameter,
@@ -11302,6 +11307,15 @@ mod py_wire_v2 {
         #[getter]
         fn tz_is_utc(&self) -> bool {
             self.tz_is_utc.load(Ordering::Relaxed)
+        }
+
+        #[getter]
+        fn backend_pid(&self) -> i32 {
+            if self.owner_pid == std::process::id() {
+                self.backend_pid
+            } else {
+                0
+            }
         }
 
         fn parameter_status(&self, name: &str) -> Option<String> {
