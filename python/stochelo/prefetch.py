@@ -120,6 +120,11 @@ def _is_supported_pk_spec(spec: FieldSpec) -> bool:
     return (
         spec.is_fast_int
         or spec.is_fast_str
+        or (spec.is_boolean and spec.fast_type_tag == 3)
+        or spec.is_fast_float
+        or spec.is_binary
+        or spec.is_duration
+        or spec.is_ip
         or spec.is_uuid
         or spec.is_decimal
         or spec.is_date
