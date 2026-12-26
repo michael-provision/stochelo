@@ -1139,6 +1139,40 @@ def test_async_in_bulk_relation_key_uses_read_router(pg_setup, monkeypatch, shap
         asyncio.run(read())
 
 
+@pytest.mark.parametrize("custom_key", [False, True])
+def test_async_in_bulk_key_before_deferred_constraint_check(pg_setup, custom_key):
+    alias, _, _, _ = pg_setup
+
+    class Rollback(Exception):
+        pass
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            if custom_key:
+                documents = W23Document.objects.using(alias)
+                await documents.acreate(slug="import", group="import", org_id="PK:future")
+                rows = documents.filter(slug="import").order_by("org_id").distinct("org")
+                field, model = "org", W23Org
+                attrs = {"code": "PK:future"}
+            else:
+                profiles = W23Profile.objects.using(alias)
+                await profiles.acreate(handle="import", folder_id=901)
+                rows = profiles.filter(handle="import")
+                field, model = "folder", W23Folder
+                attrs = {"id": 901}
+            with pytest.raises(model.DoesNotExist):
+                await rows.ain_bulk(field_name=field)
+            await model.objects.using(alias).acreate(name="future", **attrs)
+            result = await rows.ain_bulk(field_name=field)
+            (key, obj), = result.items()
+            assert key.name == "future"
+            assert getattr(obj, field) is key
+            raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(Rollback):
+        asyncio.run(read())
+
+
 def test_async_ain_bulk_fk_object_and_deferred_keys_pg18(pg_setup):
     pg_uni, pg_std, _, seeded = pg_setup
     orgs = seeded["orgs"]
