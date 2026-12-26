@@ -19,7 +19,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldError
-from django.db import DatabaseError, connections, models
+from django.db import DatabaseError, connections, models, transaction
 from django.db.models import (
     BooleanField,
     Case,
@@ -747,6 +747,23 @@ def _run_chained_transforms_suite(alias: str, *, use_direct_wire: bool = False) 
     assert naive_res[1] == ["n1"]
     assert naive_res[2] == ["n2"]
     assert naive_res[3] == ["n1", "n_null"]
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_unified_db", "pg_unified_db"])
+@pytest.mark.parametrize("lookup", ["event_dt__year__in", "category__created_at__date__year__in"])
+@pytest.mark.parametrize("years", [[2025, None], [None]])
+def test_excluded_transform_membership_updates_matching_rows(request, fixture, lookup, years):
+    alias = request.getfixturevalue(fixture)
+    rows = TjkRecord.objects.using(alias)
+    condition = Q(**{lookup: years})
+    expected = list(rows.exclude(condition).values_list("pk", flat=True))
+    positive = list(rows.filter(condition).values_list("pk", flat=True))
+    with transaction.atomic(using=alias):
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert list(rows.exclude(~condition).values_list("pk", flat=True)) == positive
+            assert rows.exclude(condition).update(title="changed") == len(expected)
+        assert list(rows.filter(title="changed").values_list("pk", flat=True)) == expected
+        transaction.set_rollback(True, using=alias)
 
 
 def test_tjk_chained_transforms_sqlite(sqlite_db):

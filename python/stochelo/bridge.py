@@ -9191,6 +9191,7 @@ def _build_atom_filter(
                     under_negation,
                     outer_ctx,
                     guard_lhs_null=True,
+                    current_negated=eff_cur_neg,
                     subquery_dbs=subquery_dbs,
                 )
                 return wf, None, None, reason
@@ -9535,6 +9536,7 @@ def _build_atom_filter(
                         under_negation,
                         outer_ctx,
                         guard_lhs_null=True,
+                        current_negated=eff_cur_neg and not has_mv_j,
                         subquery_dbs=subquery_dbs,
                     ),
                 )

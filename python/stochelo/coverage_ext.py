@@ -3655,6 +3655,7 @@ def build_transform_chain_filter(
     outer_ctx: Any,
     *,
     guard_lhs_null: bool = True,
+    current_negated: bool = False,
     subquery_dbs: set[str] | None = None,
 ) -> tuple[NativeFilter | None, str | None]:
     if not segments:
@@ -3822,14 +3823,26 @@ def build_transform_chain_filter(
         if not isinstance(value, (list, tuple, set, frozenset)):
             return None, "has_unsupported_lookup"
         prepped_items: list[Any] = []
+        has_null = False
         for item in value:
             if item is None:
-                prepped_items.append(None)
+                has_null = True
                 continue
             ok, prepped = _prep_transform_scalar(cur_kind, item, "in", bridge)
             if not ok:
                 return None, "has_unsupported_lookup"
             prepped_items.append(prepped)
+        if (
+            bridge._DJANGO_61
+            and current_negated
+            and spec is not None
+            and (initial_nullable or join_key is not None)
+            and has_null
+        ):
+            return NativeFilter.combine_or(
+                NativeFilter.expr_in_list(cur_expr, prepped_items, guard_lhs_null=False),
+                NativeFilter.atom(spec.column, "isnull", True, join_key),
+            ), None
         return NativeFilter.expr_in_list(cur_expr, prepped_items, guard_lhs_null=guard_lhs_null), None
 
     if terminal_lookup == "range":
