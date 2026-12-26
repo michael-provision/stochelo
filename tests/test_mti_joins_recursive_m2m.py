@@ -1039,6 +1039,73 @@ def test_async_inherited_values_lock_only_selected_table(pg_aliases):
         asyncio.run(verify())
 
 
+def test_skip_locked_ignores_unused_parent_table(pg_aliases):
+    import psycopg
+
+    stock, unified = pg_aliases
+    venue = _seed_mti_graph(stock)["v_ams"]
+
+    def bookings(alias):
+        return (
+            W14Booking.objects.using(alias)
+            .filter(venue=venue)
+            .select_for_update(skip_locked=True)
+            .values_list("venue__capacity", flat=True)
+        )
+
+    def venues(alias):
+        return W14Venue.objects.using(alias).filter(pk=venue.pk).select_for_update(skip_locked=True)
+
+    def verify(alias):
+        with transaction.atomic(using=alias):
+            assert list(bookings(alias)) == [venue.capacity]
+            assert venues(alias).exists()
+            assert venues(alias).values("city").first() is None
+
+    async def verify_async():
+        async with stochelo.aatomic(using=unified):
+            assert await stochelo.alist(bookings(unified)) == [venue.capacity]
+            assert await venues(unified).aexists()
+            assert await venues(unified).values("city").afirst() is None
+
+    with psycopg.connect(**connections[stock].get_connection_params()) as other:
+        other.execute(
+            "SELECT id FROM stochelo_w14_base_place WHERE id = %s FOR UPDATE", [venue.pk]
+        )
+        verify(stock)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            verify(unified)
+            asyncio.run(verify_async())
+
+
+def test_lock_nullable_join_after_excluding_nulls(pg_aliases):
+    stock, unified = pg_aliases
+    _seed_mti_graph(stock)
+
+    def bookings(alias):
+        return (
+            W14Booking.objects.using(alias)
+            .select_related("opt_venue")
+            .exclude(opt_venue=None)
+            .select_for_update()
+            .order_by("pk")
+        )
+
+    with transaction.atomic(using=stock):
+        expected = [(row.code, row.opt_venue.city) for row in bookings(stock)]
+    assert len(expected) == 2
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            rows = await stochelo.alist(bookings(unified))
+            assert [(row.code, row.opt_venue.city) for row in rows] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with transaction.atomic(using=unified):
+            assert [(row.code, row.opt_venue.city) for row in bookings(unified)] == expected
+        asyncio.run(verify())
+
+
 def test_async_inherited_join_locks_each_fetched_row(pg_aliases):
     import psycopg
 

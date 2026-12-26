@@ -4319,13 +4319,16 @@ def _prepare_async_queryset(
             if _references_joined_table(qs):
                 reason = "has_joins_or_relations"
         lock = qs._native_for_update
-        if not for_write and lock is not None and _ACTIVE_ASYNC_TX.get() and (
-            plan.has_group_by()
-            or plan.is_distinct()
-            or (lock[2] and qs._fields is not None and qs._native_schema.is_mti)
-            or any(name != "self" and name not in qs._native_select_related for name in lock[2])
-        ):
-            reason = "select_for_update"
+        if not for_write and lock is not None and _ACTIVE_ASYNC_TX.get():
+            from stochelo.patch import _needs_inherited_lock_compiler
+
+            if (
+                plan.has_group_by()
+                or plan.is_distinct()
+                or any(name != "self" and name not in qs._native_select_related for name in lock[2])
+                or _needs_inherited_lock_compiler(qs, for_exists=method in ("exists", "contains"))
+            ):
+                reason = "select_for_update"
         if reason is not None:
             from stochelo.patch import _materialize_django_query
 
