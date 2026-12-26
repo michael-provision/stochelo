@@ -1280,6 +1280,34 @@ def _can_extend_combined_ordering(qs: QuerySet) -> bool:
     return bool(qs._native_schema.default_ordering_edges)
 
 
+def _can_reuse_combinator_projection(qs: QuerySet, fields: tuple[Any, ...]) -> bool:
+    return (
+        bool(fields)
+        and fields == qs._fields
+        and qs._native_combinator_visible_cols is None
+        and all(isinstance(field, str) for field in fields)
+    )
+
+
+def _can_change_combinator_projection(qs: QuerySet, fields: tuple[Any, ...]) -> bool:
+    if qs._fields is None:
+        return True
+    annotations = qs._native_combinator_branches[0]._native_annotations
+    return bool(fields) and not any(
+        isinstance(field, str) and field in annotations and field not in qs._fields
+        for field in fields
+    )
+
+
+def _repeat_combinator_projection(
+    qs: QuerySet, fields: tuple[str, ...], iterable_class: type
+) -> QuerySet:
+    ops = qs._native_combinator_ops + (("values", fields),)
+    projected = clone_combinator_queryset(qs, qs._native_combinator_plan, ops)
+    projected._iterable_class = iterable_class
+    return projected
+
+
 def apply_combinator_values(
     qs: QuerySet,
     fields: tuple[Any, ...],
@@ -1288,9 +1316,11 @@ def apply_combinator_values(
     materialize_fn: Callable[[QuerySet, str], Any],
 ) -> QuerySet:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    if not expressions and _can_reuse_combinator_projection(qs, fields):
+        return _repeat_combinator_projection(qs, fields, ValuesIterable)
     if (
         expressions
-        or qs._fields is not None
+        or not _can_change_combinator_projection(qs, fields)
         or (qs._native_combinator_default_order_error and not _can_extend_combined_ordering(qs))
     ):
         clone = qs._chain()
@@ -1346,8 +1376,15 @@ def apply_combinator_values_list(
     materialize_fn: Callable[[QuerySet, str], Any],
 ) -> QuerySet:
     comb_plan: NativeCombinatorPlan = qs._native_combinator_plan
+    if _can_reuse_combinator_projection(qs, fields):
+        iterable = ValuesListIterable
+        if named:
+            iterable = NamedValuesListIterable
+        elif flat:
+            iterable = FlatValuesListIterable
+        return _repeat_combinator_projection(qs, fields, iterable)
     if (
-        qs._fields is not None
+        not _can_change_combinator_projection(qs, fields)
         or (qs._native_combinator_default_order_error and not _can_extend_combined_ordering(qs))
         or any(not isinstance(field, str) for field in fields)
         or len(set(fields)) != len(fields)
