@@ -5439,7 +5439,10 @@ def build_native_scalar_expr(
                         and "decimal" in non_null_kinds
                     ):
                         return None, "has_annotations_or_expressions"
-                elif non_null_kinds != {explicit_kind}:
+                elif non_null_kinds != {explicit_kind} and not (
+                    type(explicit_out) in (models.CharField, models.TextField)
+                    and non_null_kinds <= TEXT_ASSIGNMENT_KINDS | {"str"}
+                ):
                     return None, "has_annotations_or_expressions"
             res_kind = explicit_kind
         else:
