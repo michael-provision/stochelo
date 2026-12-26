@@ -657,6 +657,19 @@ def test_bulk_update_preserves_database_default_expressions(unified_alias):
     assert list(rows.order_by("pk").values_list("const_db", flat=True)) == expected
 
 
+def test_create_rejects_mixed_relation_aliases(unified_alias):
+    alias, _ = unified_alias
+    publishers = W11Publisher.objects.using(alias)
+    first = publishers.create(name="First", code="first")
+    second = publishers.create(name="Second", code="second")
+    other = W11Publisher.from_db("replica", ["id", "code"], [second.pk, second.code])
+    rows = W11Review.objects.using(alias)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="router prevents"):
+            rows.create(publisher_code=first, fallback_pub=other)
+        assert not rows.exists()
+
+
 def test_direct_wire_writes_cascade_and_bulk_zero_dbapi_cursor(unified_alias, monkeypatch):
     alias, vendor = unified_alias
     conn = connections[alias]

@@ -238,6 +238,7 @@ from stochelo.upserts import (
     prepare_bulk_create_groups,
     prepare_bulk_create_returning_group,
     prepare_save_insert,
+    requires_relation_assignment,
     try_fast_create_instance_and_params,
 )
 from stochelo.wire import (
@@ -8101,6 +8102,20 @@ async def _execute_insert_returning(
     return list(zip(ret_specs, rows[0]))
 
 
+async def _async_create_from_model(
+    target: _AsyncExecTarget,
+    db_alias: str,
+    instance: models.Model,
+) -> tuple[bool, Any, str | None]:
+    try:
+        await patched_model_asave_impl(
+            instance, None, force_insert=True, using=db_alias, save_target=target
+        )
+    except _UpsertFallback as exc:
+        return False, None, str(exc)
+    return True, instance, None
+
+
 async def _async_create_on_target(
     target: _AsyncExecTarget,
     db_alias: str,
@@ -8119,6 +8134,9 @@ async def _async_create_on_target(
             "The following fields do not exist in this model: %s"
             % ", ".join(reverse_o2o_fields)
         )
+
+    if requires_relation_assignment(schema, kwargs, db_alias):
+        return await _async_create_from_model(target, db_alias, cls(**kwargs))
 
     fast_res = try_fast_create_instance_and_params(
         schema, kwargs, db_alias, conn, extract_params=True, adding=False
@@ -8172,14 +8190,7 @@ async def _async_create_on_target(
             payload_reason == "has_annotations_or_expressions"
             and any(_is_save_expression(value) for value in kwargs.values())
         ):
-            instance = cls(**kwargs)
-            try:
-                await patched_model_asave_impl(
-                    instance, None, force_insert=True, using=db_alias, save_target=target
-                )
-            except _UpsertFallback as exc:
-                return False, None, str(exc)
-            return True, instance, None
+            return await _async_create_from_model(target, db_alias, cls(**kwargs))
         return False, None, payload_reason or "unsupported_filter_or_value"
 
     returning_pk = (not include_pk) and schema.pk_is_auto
