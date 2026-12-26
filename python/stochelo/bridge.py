@@ -5898,6 +5898,7 @@ def build_native_agg(
     filter_annotations: dict[str, AnnotationMeta] | None = None,
     subquery_dbs: set[str] | None = None,
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
+    pg_terminal: bool = False,
 ) -> tuple[AggMeta | None, str | None]:
     if filtered_relations or (
         filtered_relations is not None and getattr(_FR_TLS, "current", None) is not None
@@ -5915,6 +5916,7 @@ def build_native_agg(
                 outer_ctx=outer_ctx,
                 filter_annotations=filter_annotations,
                 subquery_dbs=subquery_dbs,
+                pg_terminal=pg_terminal,
             )
         finally:
             _FR_TLS.current = prev_fr
@@ -5982,7 +5984,11 @@ def build_native_agg(
     explicit_out = _get_explicit_output_field(agg_obj)
     explicit_kind: str | None = None
     if explicit_out is not None:
-        if isinstance(explicit_out, models.DecimalField) and explicit_out.decimal_places is not None:
+        if (
+            isinstance(explicit_out, models.DecimalField)
+            and explicit_out.decimal_places is not None
+            and not pg_terminal
+        ):
             return None, "has_annotations_or_expressions"
         explicit_kind = _output_field_value_kind(explicit_out)
         if explicit_kind is None:
