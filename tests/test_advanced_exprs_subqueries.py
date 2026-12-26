@@ -215,6 +215,31 @@ def test_string_and_null_functions_lower_upper_length_nullif_concat():
     assert snap.fallback_executions == 0
 
 
+@pytest.mark.parametrize("field", [CharField, models.TextField])
+def test_text_output_field_keeps_database_values(field):
+    from django.db.models.expressions import RawSQL
+
+    def read():
+        value = RawSQL("points", [], output_field=field())
+        label = Case(When(active=True, then=value), default=Value("other"), output_field=field())
+        return list(
+            S6Member.objects.annotate(
+                label=label,
+                wrapped=ExpressionWrapper(label, output_field=field()),
+                fallback=Coalesce(value, Value("missing"), output_field=field()),
+            )
+            .order_by("id")
+            .values_list("label", "wrapped", "fallback")
+        )
+
+    expected = read()
+    assert expected == [(100, 100, 100), (50, 50, 50), ("other", "other", "missing"), (0, 0, 0)]
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        assert read() == expected
+        assert stochelo.get_telemetry().native_executions == 1
+
+
 def test_expression_wrapper_output_field_coercions():
     def run():
         vals = list(
