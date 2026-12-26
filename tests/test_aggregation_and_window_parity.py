@@ -2317,6 +2317,54 @@ def test_combined_joined_ordering(pg_env, operation):
         asyncio.run(verify())
 
 
+def test_project_fields_after_ungrouped_aggregate(pg_env):
+    stock, unified, _ = pg_env
+
+    def queries(alias):
+        totals = (
+            AwpBook.objects.using(alias)
+            .annotate(reviews_count=Count("reviews")).values("reviews_count")
+            .annotate(high=Max("rating"))
+        )
+        return (
+            totals.values("active").order_by("active"),
+            totals.filter(high__gt=0).values_list("publisher__name", flat=True)
+            .order_by("publisher__name"),
+            totals.annotate(inc=F("pages") + 1).values_list("inc", named=True)
+            .order_by("inc")[1:3],
+        )
+
+    def results():
+        return [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+
+    expected = results()
+    with transaction.atomic(using=stock):
+        AwpBook.objects.using(stock).update(active=False)
+        pending = results()
+        transaction.set_rollback(True, using=stock)
+    assert expected[0] != pending[0]
+
+    async def compare(reference):
+        for qs, (count, exists, rows) in zip(queries(unified), reference, strict=True):
+            assert await qs.acount() == count
+            assert await qs.aexists() == exists
+            assert await qs.afirst() == rows[0]
+            assert await stochelo.alist(qs) == rows
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            await compare(expected)
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    await AwpBook.objects.using(unified).aupdate(active=False)
+                    await compare(pending)
+                    raise RuntimeError("undo")
+            await compare(expected)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 def test_ungrouped_aggregate_row_methods(pg_env):
     stock, unified, _ = pg_env
 

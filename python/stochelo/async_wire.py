@@ -26,7 +26,7 @@ from django.core.exceptions import EmptyResultSet, FieldError, ValidationError
 from django.db import (
     DEFAULT_DB_ALIAS, DataError, IntegrityError, NotSupportedError, ProgrammingError, connections, models, router,
 )
-from django.db.models import Case, Exists, Model, Subquery, Value, When, sql
+from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
 from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault
@@ -6259,12 +6259,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
     return (
         reason == "ungrouped_aggregate"
         and query.group_by == ()
-        and bool(query.annotation_select)
-        and all(
-            expr.contains_aggregate
-            or (type(expr) in (Value, Subquery, Exists, sql.Query) and not expr.get_group_by_cols())
-            for expr in query.annotation_select.values()
-        )
+        and bool(query.select or query.annotation_select)
     )
 
 
