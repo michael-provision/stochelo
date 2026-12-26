@@ -1903,6 +1903,42 @@ def test_combined_annotated_prefetch(pg_env, operation):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_implicit_flat_field_after_combination(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def implicit_flat(rows):
+        if django.VERSION < (6, 1):
+            return rows.values_list(flat=True)
+        with pytest.deprecated_call() as caught:
+            result = rows.values_list(flat=True)
+        assert len(caught) == 1
+        return result
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        titles = books.only("title")
+        return (
+            implicit_flat(titles.union(titles).order_by("pages", "pk")[:3]),
+            implicit_flat(books.intersection(books).order_by("publisher__name", "pk")),
+        )
+
+    expected = [list(rows) for rows in queries(stock)]
+    fields = implicit_flat(AwpBook.objects.using(stock)).query.values_select
+    assert fields == ("id",)
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for rows, result in zip(queries(unified), expected, strict=True):
+                assert await stochelo.alist(rows) == result
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(rows) for rows in queries(unified)] == expected
+        assert implicit_flat(AwpBook.objects.using(unified)).query.values_select == fields
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
 def test_aggregation_and_window_parity_postgres(pg_env):
     stock_alias, uni_alias, _ = pg_env
     for native_alias in (stock_alias, uni_alias):
