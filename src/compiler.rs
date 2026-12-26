@@ -3636,7 +3636,6 @@ pub fn compile_qualify_exists(
         }
     };
     let pk_only = [SelectItem::Col(ColRef::base(&schema.pk_column))];
-    let eff_order: &[OrderTerm] = if slice.is_sliced() { order_by } else { &[] };
     compile_qualify_select(
         schema,
         joins,
@@ -3647,8 +3646,8 @@ pub fn compile_qualify_exists(
         &simplified_having,
         &simplified_qualify,
         qualify_exprs,
-        eff_order,
-        if slice.is_sliced() { reversed } else { false },
+        &[],
+        false,
         exists_slice,
         false,
     )
