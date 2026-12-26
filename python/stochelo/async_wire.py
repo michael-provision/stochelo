@@ -4333,6 +4333,11 @@ def _flush_async_deferred_filter(qs: QuerySet) -> None:
         has_non_shadow_query(qs)
 
 
+def _has_sync_pg_session(alias: str) -> bool:
+    _, conn, session = _inspect_sync_connection_detail(alias)
+    return session is not None and conn.vendor == "postgresql"
+
+
 def _prepare_async_queryset(
     qs: QuerySet, method: str, *, for_write: bool = False
 ) -> QuerySet:
@@ -4346,7 +4351,9 @@ def _prepare_async_queryset(
             if _references_joined_table(qs):
                 reason = "has_joins_or_relations"
         lock = qs._native_for_update
-        if not for_write and lock is not None and _ACTIVE_ASYNC_TX.get():
+        if not for_write and lock is not None and (
+            _ACTIVE_ASYNC_TX.get() or _has_sync_pg_session(qs.db)
+        ):
             from stochelo.patch import _needs_inherited_lock_compiler
 
             if (
@@ -4372,8 +4379,7 @@ def _prepare_async_queryset(
     alias = qs._db or (router.db_for_write(qs.model, **qs._hints) if for_write else qs.db)
     tx = _get_active_async_tx(alias)
     if tx is None:
-        _, conn, session = _inspect_sync_connection_detail(alias)
-        if session is None or conn.vendor != "postgresql":
+        if not _has_sync_pg_session(alias):
             return qs
     elif tx.vendor != "postgresql":
         return qs
@@ -6546,12 +6552,7 @@ async def _prefetch_first_async_batch(
 
 def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
     query = qs._query
-    if not (
-        bool(_ACTIVE_ASYNC_TX.get())
-        and type(qs) is QuerySet
-        and type(query) is sql.Query
-        and not query.extra
-    ):
+    if type(qs) is not QuerySet or type(query) is not sql.Query or query.extra:
         return False
     reason = getattr(query, "_stochelo_fallback_reason", None)
     multiple_parents = (
