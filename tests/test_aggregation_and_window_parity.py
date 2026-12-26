@@ -1957,6 +1957,47 @@ def test_grouped_windows_inside_transaction(pg_env):
         asyncio.run(verify())
 
 
+def test_prefetch_deferred_key_inside_transaction(pg_env):
+    stock, unified, seed = pg_env
+    replacement = seed["books"][1].pk
+
+    def reviews(alias):
+        return AwpReview.objects.using(alias).order_by("pk")
+
+    def rows(alias):
+        return reviews(alias).only("score").prefetch_related("book__publisher")
+
+    def snapshot(objects):
+        return [(o.book_id, o.book.title, o.book.publisher.name, o.get_deferred_fields()) for o in objects]
+
+    before = snapshot(rows(stock))
+    with transaction.atomic(using=stock):
+        reviews(stock).filter(score=5).update(book_id=replacement)
+        expected = snapshot(rows(stock))
+        transaction.set_rollback(True, using=stock)
+    assert expected != before
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                await reviews(unified).filter(score=5).aupdate(book_id=replacement)
+                qs = rows(unified)
+                assert snapshot(await stochelo.alist(qs)) == expected
+                batch = qs.aiterator(chunk_size=2)
+                assert snapshot([obj async for obj in batch]) == expected
+                if hasattr(models, "FETCH_RAISE"):
+                    from django.core.exceptions import FieldFetchBlocked
+
+                    with pytest.raises(FieldFetchBlocked):
+                        await qs.fetch_mode(models.FETCH_RAISE).aget(score=5)
+                    assert snapshot(await stochelo.alist(qs.fetch_mode(models.FETCH_PEERS))) == expected
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert snapshot(rows(stock)) == before
+
+
 def test_grouped_projection_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 

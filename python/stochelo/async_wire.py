@@ -5034,6 +5034,40 @@ def _resolve_async_prefetch_source_qs(
     )
 
 
+async def _load_async_prefetch_key(
+    instances: list[Model], name: str, db_alias: str, target: _AsyncExecTarget
+) -> bool:
+    pending = [obj for obj in instances if name not in obj.__dict__]
+    if not pending:
+        return True
+    cls = type(pending[0])
+    if (
+        not target.in_transaction
+        or not is_standard_base_manager(cls)
+        or cls.refresh_from_db is not models.Model.refresh_from_db
+        or cls.arefresh_from_db is not models.Model.arefresh_from_db
+        or not all(obj._is_pk_set() for obj in pending)
+    ):
+        return False
+    if HAS_FETCH_MODES and pending[0]._state.fetch_mode is models.FETCH_RAISE:
+        getattr(pending[0], name)
+    lookup = (
+        cls._base_manager.using(db_alias)
+        .filter(pk__in={obj.pk for obj in pending})
+        .order_by()
+        .values_list("pk", name)
+    )
+    ok, rows = await _execute_compiled_projection(lookup, target, lookup.query)
+    if not ok or rows is None:
+        return False
+    keys = dict(rows)
+    for obj in pending:
+        if obj.pk not in keys:
+            raise cls.DoesNotExist(f"{cls._meta.object_name} matching query does not exist.")
+        setattr(obj, name, keys[obj.pk])
+    return True
+
+
 async def _prepare_async_prefetch_model_task(
     *,
     kind: str,
@@ -5156,7 +5190,7 @@ async def _prepare_async_prefetch_model_task(
             None,
         )
 
-    if any(parent_attr not in o.__dict__ for o in uncached):
+    if not await _load_async_prefetch_key(uncached, parent_attr, db_alias, target):
         return False, None, "prefetch_deferred_source_attr"
 
     ok_keys, unique_keys, prepped_keys, prepped_exact_by_key = _extract_and_prep_keys(
@@ -5338,7 +5372,7 @@ async def _prepare_async_prefetch_m2m_task(
             None,
         )
 
-    if any(m2m.source_attname not in o.__dict__ for o in uncached):
+    if not await _load_async_prefetch_key(uncached, m2m.source_attname, db_alias, target):
         return False, None, "prefetch_deferred_source_attr"
 
     ok_keys, unique_keys, prepped_keys, prepped_exact_by_key = _extract_and_prep_keys(
