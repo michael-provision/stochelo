@@ -1561,8 +1561,10 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
         row_factory: Any = None,
         scrollable: bool | None = None,
         withhold: bool = False,
+        client_binding: bool = False,
     ) -> None:
         self.connection = conn
+        self._client_binding = client_binding
         self._adapters = conn.adapters.snapshot()
         self._row_factory = row_factory or getattr(conn, "row_factory", tuple_row)
         self._session: RustPgSession = conn._session
@@ -1651,7 +1653,7 @@ class _RustPgServerSideCursor(_RustPgCursorMixin):
 
         sql_str = self._to_query_text(query)
         exec_params = params
-        if params is not None and not _uses_server_side_binding(self._wrapper):
+        if params is not None and self._client_binding:
             sql_str = _compose_client_sql(sql_str, params, self._parameter_context())
             exec_params = None
         self._last_sql = sql_str
@@ -2300,10 +2302,13 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             with self.wrap_database_errors:
                 self._stochelo_rust_session.flush_pending_control()
         if name and not self.settings_dict.get("DISABLE_SERVER_SIDE_CURSORS"):
-            return self.connection.cursor(
+            return _RustPgServerSideCursor(
+                self.connection,
+                self,
                 name=name,
                 scrollable=False,
                 withhold=self.connection.autocommit,
+                client_binding=not _uses_server_side_binding(self),
             )
         return self.connection.cursor()
 

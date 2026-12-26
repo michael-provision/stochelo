@@ -439,6 +439,27 @@ def test_named_server_side_cursor_lifecycle_and_pg_cursors(pg_ready):
     assert snap.server_side_cursor_fetches >= 5
 
 
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_pg_raw_named_cursor_keeps_server_binding(pg_ready, server_binding):
+    from contextlib import closing
+
+    for alias in pg_ready:
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["server_side_binding"] = server_binding
+            conn.ensure_connection()
+            query = "SELECT pg_typeof(%s)::text"
+            with conn.create_cursor(name="w16_django") as cur:
+                cur.execute(query, (300,))
+                assert cur.fetchone() == ("smallint" if server_binding else "integer",)
+            with conn.connection.cursor(name="w16_raw", withhold=True) as cur:
+                cur.execute(query, (300,))
+                assert cur.fetchone() == ("smallint",)
+            with conn.connection.cursor(name="w16_product", withhold=True) as cur:
+                with pytest.raises(psycopg.errors.NumericValueOutOfRange):
+                    cur.execute("SELECT %(n)s * %(n)s", {"n": 300})
+                    cur.fetchall()
 def test_disable_server_side_cursors_honored(pg_ready):
     unified_alias, _ = pg_ready
     disabled_alias = "w16_pg_disabled_ssc"
