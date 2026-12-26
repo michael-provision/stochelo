@@ -261,6 +261,20 @@ class W11Temporal(models.Model):
         db_table = "stochelo_w11_temporal"
 
 
+def _next_decimal_serial():
+    return Decimal(_next_serial())
+
+
+class W11NumberedItem(models.Model):
+    code = models.CharField(max_length=32)
+    serial = models.IntegerField(default=_next_serial)
+    reference = models.IntegerField(default=_next_decimal_serial)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_w11_numbered_item"
+
+
 class W11SimpleAccount(models.Model):
     code = models.CharField(max_length=64, unique=True)
     balance = models.IntegerField(default=0)
@@ -288,6 +302,7 @@ _ALL_MODELS = [
     W11Defaults,
     W11Temporal,
     W11SimpleAccount,
+    W11NumberedItem,
 ]
 
 
@@ -609,6 +624,31 @@ def test_insert_returns_coerced_database_defaults(unified_alias, operation, use_
     assert obj.details == {"source": "db"}
     assert obj.pk == rows.get(code="new").pk
     assert not obj._state.adding and obj._state.db == alias
+
+
+@pytest.mark.parametrize("operation", ["create", "get_or_create", "update_or_create"])
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("code", ["item", 42])
+def test_create_evaluates_callable_defaults_once(unified_alias, operation, use_async, code):
+    alias, vendor = unified_alias
+    rows = W11NumberedItem.objects.using(alias)
+    before = _CALLABLE_COUNTER[0]
+
+    async def insert():
+        scope = stochelo.aatomic(using=alias) if vendor == "postgresql" else nullcontext()
+        async with scope:
+            return await getattr(rows, "a" + operation)(code=code)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        result = asyncio.run(insert()) if use_async else getattr(rows, operation)(code=code)
+    if operation == "create":
+        item = result
+    else:
+        item, created = result
+        assert created
+    assert _CALLABLE_COUNTER[0] == before + 2
+    assert (item.serial, item.reference) == (before + 1, before + 2)
+    assert rows.values_list("serial", "reference").get(pk=item.pk) == (before + 1, before + 2)
 
 
 def test_save_missing_key_returns_defaults_before_post_save(unified_alias):
