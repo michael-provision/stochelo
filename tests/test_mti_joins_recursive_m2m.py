@@ -1106,6 +1106,67 @@ def test_lock_nullable_join_after_excluding_nulls(pg_aliases):
         asyncio.run(verify())
 
 
+def test_skip_locked_get_or_create_uses_existing_booking(pg_aliases):
+    import psycopg
+
+    stock, unified = pg_aliases
+    data = _seed_mti_graph(stock)
+    booking = data["b1"]
+    lookup = {
+        "code": booking.code,
+        "venue__capacity__gt": 0,
+        "defaults": {"venue_id": booking.venue_id},
+    }
+
+    def rows(alias):
+        return W14Booking.objects.using(alias).select_for_update(skip_locked=True)
+
+    def verify(alias):
+        with transaction.atomic(using=alias):
+            assert rows(alias).get_or_create(**lookup) == (booking, False)
+            assert W14Booking.objects.using(alias).filter(code=booking.code).count() == 1
+
+    async def verify_async():
+        async with stochelo.aatomic(using=unified):
+            assert await rows(unified).aget_or_create(**lookup) == (booking, False)
+            assert await W14Booking.objects.using(unified).filter(code=booking.code).acount() == 1
+
+    with psycopg.connect(**connections[stock].get_connection_params()) as other:
+        other.execute(
+            "SELECT id FROM stochelo_w14_base_place WHERE id = %s FOR UPDATE", [booking.venue_id]
+        )
+        verify(stock)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            verify(unified)
+            asyncio.run(verify_async())
+
+
+def test_update_or_create_locks_only_required_inherited_tables(pg_aliases):
+    stock, unified = pg_aliases
+    booking = _seed_mti_graph(stock)["b1"]
+    lookup = {"pk": booking.pk, "opt_venue__capacity__gt": 0}
+
+    def verify(alias):
+        with transaction.atomic(using=alias):
+            obj, created = W14Booking.objects.using(alias).update_or_create(
+                **lookup, defaults={"code": "changed"}
+            )
+            assert (obj.pk, obj.code, created) == (booking.pk, "changed", False)
+            transaction.set_rollback(True, using=alias)
+
+    async def verify_async():
+        async with stochelo.aatomic(using=unified):
+            rows = W14Booking.objects.using(unified)
+            obj, created = await rows.aupdate_or_create(**lookup, defaults={"code": "changed"})
+            assert (obj.pk, obj.code, created) == (booking.pk, "changed", False)
+            assert (await rows.aget(pk=booking.pk)).code == "changed"
+
+    verify(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        verify(unified)
+        asyncio.run(verify_async())
+
+
 def test_async_inherited_join_locks_each_fetched_row(pg_aliases):
     import psycopg
 

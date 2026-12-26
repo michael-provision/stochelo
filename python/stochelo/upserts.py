@@ -1691,6 +1691,10 @@ def _build_upsert_lookup_plan(
         else getattr(qs, "_native_for_update", None)
     )
     if for_update_spec is not None and conn.features.has_select_for_update:
+        from stochelo.patch import _needs_inherited_lock_compiler
+
+        if _needs_inherited_lock_compiler(lookup, for_exists=False):
+            return False, False, None, "has_joins_or_relations"
         fu_nowait, fu_skip, fu_of, fu_nokey = for_update_spec
         of_join_keys: list[str | None] = []
         for name in fu_of:
