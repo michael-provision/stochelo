@@ -3807,13 +3807,8 @@ pub mod py_wire {
                 } else {
                     cache.py_false_ptr()
                 })),
-                COERCE_INT | COERCE_COUNT => {
-                    if !f.is_finite() || f < (i64::MIN as f64) || f >= (i64::MAX as f64) {
-                        return Err(WireError::CoercionFailed);
-                    }
-                    OwnedPyPtr::from_new(py, ffi::PyLong_FromLongLong(f as i64))
-                        .map_err(|_| WireError::CoercionFailed)
-                }
+                COERCE_INT | COERCE_COUNT => OwnedPyPtr::from_new(py, ffi::PyLong_FromDouble(f))
+                    .map_err(|_| WireError::CoercionFailed),
                 COERCE_STR => py_float_to_str(py, f),
                 COERCE_DECIMAL if dialect == WireDialect::Postgres => {
                     let decimal = get_cached_decimal_cls(py)?
@@ -4176,8 +4171,13 @@ pub mod py_wire {
                                     .map_err(|_| WireError::CoercionFailed)
                             }
                             COERCE_INT | COERCE_COUNT => {
-                                let n = num.to_i64_trunc().ok_or(WireError::CoercionFailed)?;
-                                OwnedPyPtr::from_new(py, ffi::PyLong_FromLongLong(n))
+                                if let Some(n) = num.to_i64_trunc() {
+                                    return OwnedPyPtr::from_new(py, ffi::PyLong_FromLongLong(n))
+                                        .map_err(|_| WireError::CoercionFailed);
+                                }
+                                let s = num.to_decimal_string().ok_or(WireError::CoercionFailed)?;
+                                let dec = cache.decimal_from_str(py, &s, None)?;
+                                OwnedPyPtr::from_new(py, ffi::PyNumber_Long(dec.as_ptr()))
                                     .map_err(|_| WireError::CoercionFailed)
                             }
                             COERCE_STR => {
