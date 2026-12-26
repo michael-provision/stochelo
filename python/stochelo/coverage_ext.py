@@ -4028,6 +4028,7 @@ def build_json_path_filter(
         ctor = NativeFilter.json_contains if last == "contains" else NativeFilter.json_contained_by
         return ctor(spec.column, path, pg_val, join_key), None
 
+    guard_col_null = value is not None
     if isinstance(value, (BaseExpression, Combinable)):
         if (
             _is_json_null(value)
@@ -4154,7 +4155,9 @@ def build_json_path_filter(
     jstr = json.dumps(value)
     is_dt = jstr in _SQLITE_JSON_DATATYPE_VALUES
     pg_val = bridge.DeferredDbPrep(target, value, "exact")
-    return NativeFilter.json_exact(spec.column, path, jstr, is_dt, pg_val, join_key), None
+    return NativeFilter.json_exact(
+        spec.column, path, jstr, is_dt, pg_val, join_key, guard_col_null=guard_col_null
+    ), None
 
 
 def _pg_array_cast_type(base_field: models.Field, _depth: int = 0) -> str | None:
