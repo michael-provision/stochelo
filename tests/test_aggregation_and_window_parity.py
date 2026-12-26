@@ -2022,6 +2022,48 @@ def test_joined_raw_sql_delete(request, env):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_upsert_lookup_adds_raw_sql_join(request, env):
+    from django.db.models.expressions import RawSQL
+
+    stock, unified, data = request.getfixturevalue(env)
+    sample = data["books"][0]
+
+    def lookup():
+        return {
+            "pk": sample.pk,
+            "publisher__base_offset__gt": 0,
+            "pages__lt": RawSQL(
+                '"stochelo_awp_publisher"."base_offset" + %s', [300], output_field=IntegerField()
+            ),
+        }
+
+    def verify(alias):
+        books = AwpBook.objects.using(alias)
+        with transaction.atomic(using=alias):
+            assert books.get_or_create(**lookup()) == (sample, False)
+            obj, created = books.update_or_create(defaults={"bonus": 84}, **lookup())
+            assert (obj.pk, obj.bonus, created) == (sample.pk, 84, False)
+            transaction.set_rollback(True, using=alias)
+
+    async def verify_async():
+        books = AwpBook.objects.using(unified)
+        async with stochelo.aatomic(using=unified):
+            with pytest.raises(RuntimeError, match="undo"):
+                async with stochelo.aatomic(using=unified):
+                    assert await books.aget_or_create(**lookup()) == (sample, False)
+                    obj, created = await books.aupdate_or_create(defaults={"bonus": 84}, **lookup())
+                    assert (obj.pk, obj.bonus, created) == (sample.pk, 84, False)
+                    raise RuntimeError("undo")
+            assert (await books.aget(pk=sample.pk)).bonus == sample.bonus
+
+    verify(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        verify(unified)
+        if env == "pg_env":
+            asyncio.run(verify_async())
+
+
 def test_joined_raw_sql_async_upsert(pg_env):
     _, unified, data = pg_env
     sample = data["books"][0]
