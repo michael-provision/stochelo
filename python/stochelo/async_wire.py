@@ -1553,6 +1553,7 @@ def _get_tx_obs_context(tx_state: _AsyncTxState) -> tuple[_AsyncObsContext | Non
 
 
 _AtomicOwner = tuple[asyncio.Task[Any], int | None]
+_AtomicFrame = tuple[bool, str | None, _AsyncTxState, contextvars.Token | None]
 
 
 def _atomic_owner() -> _AtomicOwner:
@@ -1573,9 +1574,7 @@ class AsyncAtomic:
         self.using = using
         self.savepoint = savepoint
         self.durable = durable
-        self._task_frames: dict[
-            _AtomicOwner, list[tuple[bool, str | None, _AsyncTxState, contextvars.Token | None]]
-        ] = {}
+        self._task_frames: dict[_AtomicOwner, list[_AtomicFrame]] = {}
 
     def __call__(self, func: Any) -> Any:
         @functools.wraps(func)
@@ -1900,26 +1899,49 @@ class AsyncAtomic:
         traceback: Any,
     ) -> bool:
         frames = self._task_frames[task_key]
-        is_outer, sid, tx_state, cv_token = frames.pop()
+        frame = frames.pop()
         if not frames:
             self._task_frames.pop(task_key, None)
 
+        state = frame[2]
+        invalid = state.local_scope.get() is not state.active_scope
+        unfinished = state.write_lock.locked() or (
+            bool(state.sync_atomic_stack) and state.sync_atomic_stack[-1].pending_writes > 0
+        )
+        state.active_scope = object()
+        if exc_type is None and not invalid and not unfinished:
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError as cancelled:
+                await self._finish_frame(
+                    frame, invalid, unfinished, type(cancelled), cancelled, cancelled.__traceback__
+                )
+                raise
+        return await self._finish_frame(frame, invalid, unfinished, exc_type, exc_value, traceback)
+
+    async def _finish_frame(
+        self,
+        frame: _AtomicFrame,
+        invalid: bool,
+        unfinished_write: bool,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: Any,
+    ) -> bool:
+        is_outer, sid, tx_state, cv_token = frame
         if tx_state.tx is None:
-            invalid = (
-                tx_state.local_scope.get() is not tx_state.active_scope
-                or not tx_state.sync_atomic_stack
-            )
-            unfinished_write = tx_state.write_lock.locked() or (
-                not invalid and tx_state.sync_atomic_stack[-1].pending_writes > 0
-            )
+            invalid = invalid or not tx_state.sync_atomic_stack
             error = None
             if invalid:
                 error = TransactionManagementError("Nested aatomic() blocks must exit in order.")
             elif unfinished_write and exc_type is None:
                 error = TransactionManagementError("An aatomic() block exited while a write was still in progress.")
-            tx_state.active_scope = object()
+
+            conn = tx_state.sync_connection
+            released = False
 
             def _exit_sync() -> None:
+                nonlocal released
                 try:
                     if invalid:
                         stack = ExitStack()
@@ -1930,11 +1952,13 @@ class AsyncAtomic:
                     else:
                         block = tx_state.sync_atomic_stack.pop()
                         if block.cancelled_write:
-                            tx_state.sync_connection.set_rollback(True)
+                            conn.set_rollback(True)
                         if error is not None:
                             block.__exit__(type(error), error, None)
                         else:
+                            committing = exc_type is None and not conn.needs_rollback
                             block.__exit__(exc_type, exc_value, traceback)
+                            released = committing and conn.in_atomic_block
                 finally:
                     if is_outer:
                         worker_conn = _unwrap_conn(connections[tx_state.db_alias])
@@ -1948,6 +1972,10 @@ class AsyncAtomic:
 
             try:
                 await _await_shielded(finish())
+            except asyncio.CancelledError:
+                if released:
+                    await _await_shielded(sync_to_async(conn.set_rollback)(True))
+                raise
             finally:
                 if is_outer:
                     if cv_token is not None:
@@ -1969,16 +1997,10 @@ class AsyncAtomic:
         obs, _ = _get_tx_obs_context(tx_state)
         log_tx = obs is not None and obs.queries_logged
 
-        unfinished_write = tx_state.write_lock.locked()
         if unfinished_write:
             tx_state.needs_rollback = True
-        invalid_scope = (
-            unfinished_write
-            or tx_state.local_scope.get() is not tx_state.active_scope
-            or (not is_outer and tx_state.tx.is_closed)
-        )
+        invalid_scope = unfinished_write or invalid or (not is_outer and tx_state.tx.is_closed)
         committed = False
-        tx_state.active_scope = object()
         try:
             if not is_outer and not invalid_scope:
                 return await self._exit_savepoint(tx_state, sid, exc_type, obs, log_tx)
@@ -2099,6 +2121,10 @@ class AsyncAtomic:
                 try:
                     with tx_state.conn.wrap_database_errors:
                         await _await_tx_op(tx_state.tx, "release_savepoint_async", sid)
+                except asyncio.CancelledError:
+                    del tx_state.commit_hooks[hook_count:]
+                    tx_state.needs_rollback = True
+                    raise
                 except Exception:
                     del tx_state.commit_hooks[hook_count:]
                     if log_tx and obs is not None:

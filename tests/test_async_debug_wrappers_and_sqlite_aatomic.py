@@ -2569,6 +2569,48 @@ def test_sqlite_aatomic_respects_sync_transaction(sqlite_file_alias):
         assert not rows.filter(code__in=["pending", "nested"]).exists()
 
 
+@pytest.mark.parametrize("when", ["before_exit", "released", "rolled_back"])
+def test_sqlite_cancellation_at_savepoint_exit(sqlite_file_alias, monkeypatch, when):
+    import stochelo.async_wire as wire
+
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    events = []
+
+    async def child():
+        async with stochelo.aatomic(using=alias) as state:
+            await rows.acreate(code="child", name="child")
+            await sync_to_async(transaction.on_commit)(lambda: events.append("child"), using=alias)
+            owner = asyncio.current_task()
+            if when == "before_exit":
+                owner.cancel()
+                return
+            if when == "rolled_back":
+                await sync_to_async(transaction.set_rollback)(True, using=alias)
+            loop = asyncio.get_running_loop()
+            target = state.sync_atomic_stack[-1]
+            exit_block = wire._DjangoAtomic.__exit__
+
+            def cancel(block, *args):
+                result = exit_block(block, *args)
+                if block is target:
+                    loop.call_soon_threadsafe(owner.cancel)
+                return result
+
+            monkeypatch.setattr(wire._DjangoAtomic, "__exit__", cancel)
+
+    async def scenario():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(code="kept", name="kept")
+            await sync_to_async(transaction.on_commit)(lambda: events.append("kept"), using=alias)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.create_task(child())
+
+    asyncio.run(scenario())
+    assert events == ([] if when == "released" else ["kept"])
+    assert list(rows.filter(code__in=["kept", "child"]).values_list("code", flat=True)) == events
+
+
 @pytest.mark.parametrize("save", [False, True])
 def test_sqlite_cancelled_worker_write_rolls_back_its_savepoint(sqlite_file_alias, save):
     from django.db.models.signals import post_save

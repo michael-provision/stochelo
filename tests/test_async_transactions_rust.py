@@ -2798,6 +2798,61 @@ def test_aatomic_commit_hooks_follow_savepoints(pg_aliases, backend):
     assert rows.count() == 1
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_aatomic_cancellation_before_commit(pg_aliases, nested):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    events = []
+
+    async def child():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="child", title="child")
+            transaction.on_commit(lambda: events.append("child"), using=alias)
+            asyncio.current_task().cancel()
+
+    async def scenario():
+        async with stochelo.aatomic(using=alias) if nested else nullcontext():
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.create_task(child())
+            if nested:
+                await rows.acreate(slug="kept", title="kept")
+                transaction.on_commit(lambda: events.append("kept"), using=alias)
+
+    asyncio.run(scenario())
+    assert events == (["kept"] if nested else [])
+    assert list(rows.values_list("slug", flat=True)) == events
+
+
+def test_aatomic_cancellation_during_savepoint_release(pg_aliases, monkeypatch):
+    import stochelo.async_wire as wire
+
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    events = []
+
+    async def child():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="child", title="child")
+            transaction.on_commit(lambda: events.append("child"), using=alias)
+            owner = asyncio.current_task()
+            resolve = wire._resolve_future_ok
+
+            def cancel(future, value):
+                resolve(future, value)
+                owner.cancel()
+
+            monkeypatch.setattr(wire, "_resolve_future_ok", cancel)
+
+    async def scenario():
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.create_task(child())
+
+    asyncio.run(scenario())
+    assert events == []
+    assert not rows.exists()
+
+
 @pytest.mark.parametrize("outcome", ["rollback", "deferred", "cancel_after_commit"])
 def test_aatomic_commit_hooks_require_confirmation(pg_aliases, monkeypatch, outcome):
     import stochelo.async_wire as wire
