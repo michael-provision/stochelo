@@ -1,7 +1,7 @@
 from _thread import LockType
 import asyncio
 from collections import Counter
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, aclosing, asynccontextmanager
 import contextvars
@@ -1069,15 +1069,19 @@ _RELATED_CREATE_METHODS = ("create", "get_or_create", "update_or_create")
 
 
 @asynccontextmanager
-async def _related_write_scope(state: _AsyncTxState) -> AsyncIterator[None]:
+async def _related_write_scope(
+    state: _AsyncTxState, create_target: Callable[[], Awaitable[Any]] | None = None
+) -> AsyncIterator[Any]:
     async with state.write_lock:
         _get_active_async_tx(state.db_alias)
         state.related_writer = asyncio.current_task()
         try:
-            yield
-        except BaseException:
-            state.needs_rollback = True
-            raise
+            result = await create_target() if create_target is not None else None
+            try:
+                yield result
+            except BaseException:
+                state.needs_rollback = True
+                raise
         finally:
             state.related_writer = None
 
@@ -1088,26 +1092,26 @@ async def _async_m2m_write(
     alias = state.db_alias
     if options.pop("through_defaults", None):
         _guard_fallback_alias(alias, "a" + name)
-    result = None
+    create_target = None
     if name in _RELATED_CREATE_METHODS:
-        targets = manager.using(alias)
-        result = await getattr(targets, "a" + name)(**options)
-        obj, created = (result, True) if name == "create" else result
-        if not created:
-            return result
-        name = "add"
-        items = (obj,)
+        create_target = functools.partial(getattr(manager.using(alias), "a" + name), **options)
     elif name == "set":
         objs = options["objs"]
         if isinstance(objs, QuerySet):
             objs = [obj async for obj in objs]
         items = tuple(objs)
-    manager._remove_prefetched_objects()
-    if name == "remove" and not items:
-        return
-    rows = manager.through._default_manager.using(alias)
-    field = manager.target_field
-    async with _related_write_scope(state):
+    async with _related_write_scope(state, create_target) as result:
+        if create_target is not None:
+            obj, created = (result, True) if name == "create" else result
+            if not created:
+                return result
+            name = "add"
+            items = (obj,)
+        manager._remove_prefetched_objects()
+        if name == "remove" and not items:
+            return
+        rows = manager.through._default_manager.using(alias)
+        field = manager.target_field
         if name == "clear" or (name == "set" and options.get("clear")):
             targets = manager.model._default_manager.using(alias)
             await rows.filter(manager._build_remove_filters(targets)).adelete()
