@@ -1599,6 +1599,38 @@ def test_uuid4_uuid7_parity_postgres(pg_aliases, mode):
 
 
 @pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
+def test_combined_uuid_functions_legacy_postgres(pg_aliases, monkeypatch):
+    alias, _ = pg_aliases
+    conn = connections[alias]
+    rows = W23UuidRow.objects.using(alias)
+    rows.all().delete()
+    rows.create(label="before")
+    monkeypatch.setattr(type(conn.features), "is_postgresql_18", property(lambda self: False))
+    monkeypatch.setattr(type(conn.features), "supports_uuid7_function", property(lambda self: False))
+
+    def combine(expr):
+        branch = rows.order_by().values_list(expr, flat=True)
+        return branch.union(branch, all=True)
+
+    async def verify():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(label="pending")
+            assert await combine(UUID4()).acount() == 4
+            with pytest.raises(NotSupportedError, match="UUID7 requires PostgreSQL"):
+                await stochelo.alist(combine(UUID7()))
+            assert await combine(UUID7()).aexists()
+            assert await rows.acount() == 2
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        values = list(combine(UUID4()))
+        assert [v.version for v in values] == [4, 4]
+        with pytest.raises(NotSupportedError, match="UUID7 requires PostgreSQL"):
+            combine(UUID7()).count()
+        assert combine(UUID7()).exists()
+        asyncio.run(verify())
+
+
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
 @pytest.mark.parametrize("position", ["first", "last", "lag", "lead", "default", "aggregate", "partition", "order"])
 def test_window_uuid_legacy_postgres(pg_aliases, monkeypatch, position):
     from django.db.models.functions import FirstValue, Lag, LastValue, Lead, RowNumber

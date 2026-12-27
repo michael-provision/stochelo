@@ -21,7 +21,6 @@ from django.db.models.query import (
 from django.db.models.utils import create_namedtuple_class
 
 from stochelo._native import (
-    FUNCTION_ANY_VALUE,
     NativeCombinatorPlan,
     NativeExpr,
     NativeFilter,
@@ -1490,9 +1489,20 @@ def _has_combinator_order_error(
     return False
 
 
+def _needs_django_combined_functions(flags: int, conn: Any) -> bool:
+    if not flags:
+        return False
+    from stochelo.bridge import validate_function_features
+
+    try:
+        return validate_function_features(flags, conn)
+    except NotSupportedError:
+        return True
+
+
 def _supports_combinator(plan: NativeCombinatorPlan, conn: Any) -> bool:
-    return is_supported_native_vendor(conn) and (
-        not plan.function_flags() & FUNCTION_ANY_VALUE or conn.features.supports_any_value
+    return is_supported_native_vendor(conn) and not _needs_django_combined_functions(
+        plan.function_flags(), conn
     )
 
 

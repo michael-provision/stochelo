@@ -159,6 +159,7 @@ from stochelo.combinators import (
     _has_combinator_order_error,
     _native_first_last_preserves_ordering,
     _needs_django_combined_count,
+    _needs_django_combined_functions,
     _needs_django_combined_projection,
     _pack_projection_rows,
     _raise_combinator_compile_error,
@@ -7133,11 +7134,12 @@ async def _run_async_prefetch_related(
     return True, None
 
 
-async def _supports_async_combinator(plan: Any, target: _AsyncExecTarget) -> bool:
-    if not plan.function_flags() & FUNCTION_ANY_VALUE:
-        return True
+async def _needs_async_combined_compiler(plan: Any, target: _AsyncExecTarget) -> bool:
+    flags = plan.function_flags()
+    if not flags & ~_VERSION_INDEPENDENT_FUNCTIONS:
+        return False
     await _ensure_async_pg_version(target)
-    return target.conn.features.supports_any_value
+    return _needs_django_combined_functions(flags, target.conn)
 
 
 @dataclass(slots=True)
@@ -7156,9 +7158,9 @@ class _AsyncIteratorPeers:
 
 
 def _compile_async_combined_read(
-    qs: QuerySet, plan: Any, conn: Any, *, extend_ordering: bool, count: bool
+    qs: QuerySet, plan: Any, conn: Any, *, use_compiler: bool, count: bool
 ) -> tuple[bool, str, tuple[Any, ...] | None]:
-    if extend_ordering:
+    if use_compiler:
         query = build_combinator_django_query(qs)
         if count and django.VERSION < (6, 1) and qs._fields is None and not query.distinct:
             query.default_cols = False
@@ -7506,17 +7508,6 @@ async def _try_async_wire_combinator_select(
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
         return False, None
 
-    extend_ordering = _can_extend_combined_ordering(qs)
-    if not extend_ordering and _has_combinator_order_error(qs, "postgresql"):
-        if qs._fields is not None and not schema.has_unsupported_default_ordering:
-            from django.db import DatabaseError
-
-            raise DatabaseError(
-                "ORDER BY term does not match any column in the result set."
-            )
-        _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
-        return False, None
-
     iterable_cls = ValuesListIterable if qs._native_tuple_packs else qs._iterable_class
     if iterable_cls not in (
         ModelIterable,
@@ -7546,15 +7537,23 @@ async def _try_async_wire_combinator_select(
             _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "prefetch_related")
             return False, None
 
-    if not await _supports_async_combinator(comb_plan, target):
-        _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
+    extend_ordering = _can_extend_combined_ordering(qs)
+    use_compiler = await _needs_async_combined_compiler(comb_plan, target) or extend_ordering
+    if not use_compiler and _has_combinator_order_error(qs, "postgresql"):
+        if qs._fields is not None and not schema.has_unsupported_default_ordering:
+            from django.db import DatabaseError
+
+            raise DatabaseError(
+                "ORDER BY term does not match any column in the result set."
+            )
+        _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, None
 
     if _needs_django_combined_projection(qs):
         return await _execute_compiled_projection(qs, target, build_combinator_django_query(qs))
 
     is_empty, sql_str, resolved_params = _compile_async_combined_read(
-        qs, comb_plan, conn, extend_ordering=extend_ordering, count=False
+        qs, comb_plan, conn, use_compiler=use_compiler, count=False
     )
 
     if is_empty:
@@ -7704,13 +7703,10 @@ async def _try_async_wire_combinator_count(
         return False, 0
     conn = target.conn
 
-    if not await _supports_async_combinator(comb_plan, target):
-        _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
-        return False, 0
-
+    use_compiler = await _needs_async_combined_compiler(comb_plan, target)
     is_empty, sql_str, resolved_params = _compile_async_combined_read(
         qs, comb_plan, conn,
-        extend_ordering=_needs_django_combined_count(qs, comb_plan),
+        use_compiler=use_compiler or _needs_django_combined_count(qs, comb_plan),
         count=True,
     )
 
@@ -7762,9 +7758,8 @@ async def _try_async_wire_combinator_exists(
         return False, False
     conn = target.conn
 
-    if not await _supports_async_combinator(plan if plan is not None else comb_plan, target):
-        _ASYNC_WIRE_TELEMETRY.record_fallback("has_annotations_or_expressions")
-        return False, False
+    if await _needs_async_combined_compiler(plan if plan is not None else comb_plan, target):
+        plan = None
 
     is_empty, sql_str, resolved_params = _compile_async_combined_exists(qs, plan, conn)
     if is_empty:
