@@ -3946,6 +3946,11 @@ def test_unsupported_any_value_in_async_transaction(pg_env, monkeypatch):
             with pytest.raises(NotSupportedError, match="ANY_VALUE is not supported"):
                 await titles.union(titles).acount()
             assert await titles.acount() == await books.acount() > 0
+            assert await titles.aaggregate(n=Count("*")) == {"n": await books.acount()}
+            annotated = books.annotate(sample=AnyValue("pages"))
+            assert await annotated.aaggregate(total=Sum("pages")) == await books.aaggregate(total=Sum("pages"))
+            with pytest.raises(NotSupportedError, match="ANY_VALUE is not supported"):
+                await annotated.aaggregate(total=Sum("sample"))
             assert await titles.distinct().aexists()
         async with stochelo.aatomic(using=unified):
             ids = books.values("id").annotate(sample=AnyValue("pages")).values("sample")

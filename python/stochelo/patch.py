@@ -4589,7 +4589,7 @@ def prepare_aggregate_for_async(
             function_flags |= m.native_agg.function_flags()
         elif m.native_expr is not None:
             function_flags |= m.native_expr.function_flags()
-    if over_select and function_flags & FUNCTION_UUID7:
+    if over_select and function_flags & (FUNCTION_UUID7 | FUNCTION_ANY_VALUE):
         return _django_aggregate_query(qs, agg_kwargs)
     compiler_query = None
     if over_select and (projected_plan is None or function_flags & FUNCTION_RAW_SQL):
