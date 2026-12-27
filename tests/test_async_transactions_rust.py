@@ -2378,6 +2378,29 @@ def test_async_reverse_many_to_many_delete(pg_aliases, backend, instance):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("engine", ["stock", "uni"])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_async_decimal_writes_use_integer_subclass_value(pg_aliases, monkeypatch, engine, server_binding):
+    class Price(int):
+        def __int__(self):
+            return 222
+
+    alias = pg_aliases[engine]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    rows = AsyncTxAccount.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            row = await rows.acreate(code="a", amount=Price(5), created_at=_base_dt())
+            assert (await rows.aget(pk=row.pk)).amount == Decimal("5.00")
+            row.amount = Price(-7)
+            await row.asave(using=alias, update_fields=["amount"])
+            await rows.abulk_create([AsyncTxAccount(code="b", amount=Price(8), created_at=_base_dt())])
+
+    asyncio.run(write())
+    assert list(rows.order_by("code").values_list("amount", flat=True)) == [Decimal("-7.00"), Decimal("8.00")]
+
+
 @pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
 @pytest.mark.parametrize("server_binding", [False, True])
 @isolate_apps()

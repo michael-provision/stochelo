@@ -11530,7 +11530,7 @@ def _prep_write_scalar(
     if spec.is_decimal:
         if isinstance(value, Decimal) and value.is_finite():
             return True, DeferredDbPrep(target, value, "save", for_save=True), value
-        if type(value) is int:
+        if isinstance(value, int) and not isinstance(value, bool):
             return True, DeferredDbPrep(target, Decimal(value), "save", for_save=True), value
         if type(value) is float and math.isfinite(value):
             return True, DeferredDbPrep(target, value, "save", for_save=True), value
