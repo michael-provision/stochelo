@@ -2020,7 +2020,7 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
                 _ => return Err(WireError::UnsupportedParam),
             },
             _ if matches!(ty.kind(), Kind::Enum(_)) => PgBoundParam::Text(s.clone()),
-            _ if matches!(ty.kind(), Kind::Range(_)) || ty.name() == "hstore" => {
+            _ if matches!(ty.kind(), Kind::Range(_) | Kind::Array(_)) || ty.name() == "hstore" => {
                 PgBoundParam::TextFmt(s.clone())
             }
             _ => return Err(WireError::UnsupportedParam),
@@ -6878,6 +6878,18 @@ mod tests {
             bind_pg_params(&[WireParam::Str("not-a-number".to_string())], &[Type::NUMERIC]),
             Ok(vec![PgBoundParam::TextFmt("not-a-number".into())])
         );
+    }
+
+    #[test]
+    fn pg_array_text_parameters_keep_the_driver_representation() {
+        for (ty, text) in [
+            (Type::INT4_ARRAY, "{37778931862957161709568}"),
+            (Type::FLOAT8_ARRAY, "{{1},{2,3}}"),
+            (Type::TEXT_ARRAY, r#"{"NULL",NULL,"a,b"}"#),
+        ] {
+            let bound = bind_pg_params(&[WireParam::Str(text.into())], &[ty]).unwrap();
+            assert_eq!(bound, [PgBoundParam::TextFmt(text.into())]);
+        }
     }
 
     #[test]

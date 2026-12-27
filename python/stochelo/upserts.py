@@ -776,7 +776,7 @@ def _prep_upsert_write_scalar(
     ok, db_param, _ = _prep_write_scalar(spec, value)
     if ok:
         if type(db_param) is DeferredDbPrep:
-            return True, db_param.field.get_db_prep_save(db_param.value, connection=conn)
+            return True, db_param.prepare_save(conn)
         return True, db_param
     if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
         return False, None

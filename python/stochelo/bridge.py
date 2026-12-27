@@ -596,6 +596,16 @@ class DeferredDbPrep:
     lookup_name: str
     for_save: bool = False
 
+    def prepare_save(self, conn: Any) -> Any:
+        value = self.field.get_db_prep_save(self.value, connection=conn)
+        if self.lookup_name != "array_save":
+            return value
+        from psycopg.adapt import PyFormat, Transformer
+
+        with conn.wrap_database_errors:
+            (data,) = Transformer().dump_sequence([value], [PyFormat.TEXT])
+        return bytes(data).decode()
+
 
 @dataclass(frozen=True, slots=True)
 class DeferredFloat:
@@ -703,7 +713,7 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
                     skip_file_prefixes=(*django_file_prefixes(), os.path.dirname(__file__) + os.sep),
                 )
             if p.for_save:
-                out.append(p.field.get_db_prep_save(p.value, connection=conn))
+                out.append(p.prepare_save(conn))
             else:
                 out.append(p.field.get_db_prep_value(p.value, connection=conn, prepared=False))
         elif tp is ResolvedOuterRef:
@@ -11541,7 +11551,7 @@ def _prep_write_scalar(
             return False, None, None
         ok_arr, db_elems = prep_pg_array_value(base_spec, value, uuid_as_str=False)
         if not ok_arr or db_elems is None:
-            return False, None, None
+            return True, DeferredDbPrep(target, value, "array_save", for_save=True), value
         return True, db_elems, value
     if spec.is_pg_range:
         ok_r, prepped_r = prep_pg_range_value(target, value)
@@ -11677,7 +11687,7 @@ def prepare_bulk_create_rich_params(
             if not ok:
                 return None
             if type(db_param) is DeferredDbPrep:
-                prepped = db_param.field.get_db_prep_save(db_param.value, connection=conn)
+                prepped = db_param.prepare_save(conn)
             else:
                 prepped = db_param
             if columnar:
