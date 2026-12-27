@@ -492,6 +492,29 @@ def test_only_and_defer_projection_chaining_lazy_load_and_select_related():
             list(S7Ledger.objects.defer("nonexistent_col"))
 
 
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("shape", ["only", "annotation", "related"])
+def test_in_bulk_reads_current_rows_without_changing_queryset_cache(warm, shape):
+    with transaction.atomic(), stochelo.patch_django():
+        entry = S7Ledger.objects.create(code="cache", label="original")
+        source = S7Ledger.objects.filter(pk=entry.pk)
+        if shape == "only":
+            rows = source.only("label")
+        elif shape == "annotation":
+            rows = source.annotate(current=F("label"))
+        else:
+            rows = source.select_related("category")
+
+        if warm:
+            assert [obj.label for obj in rows] == ["original"]
+        source.update(label="first")
+        assert rows.in_bulk()[entry.pk].label == "first"
+        source.update(label="second")
+        assert rows.in_bulk()[entry.pk].label == "second"
+        assert [obj.label for obj in rows] == ["original" if warm else "second"]
+        transaction.set_rollback(True)
+
+
 def test_in_bulk_fast_path_unique_field_and_zero_query_empty():
     all_ids = list(S7Ledger.objects.order_by("id").values_list("id", flat=True))
     stock_all = {k: _snap_ledger(v) for k, v in S7Ledger.objects.in_bulk().items()}

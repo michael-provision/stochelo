@@ -8866,6 +8866,8 @@ def _patched_in_bulk_impl(
                 _on_native_read_success()
             return result
 
+    if target_qs is self:
+        target_qs = self._chain()
     return {getattr(obj, field_name): obj for obj in target_qs}
 
 
