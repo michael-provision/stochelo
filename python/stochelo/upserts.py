@@ -65,6 +65,7 @@ from stochelo.bridge import (
     prepare_related_fields_for_bulk,
     resolve_db_params,
     validate_pg_integer_bindings,
+    validate_pg_write_bindings,
 )
 from stochelo.cascade import compile_joined_delete
 from stochelo.schema import (
@@ -1056,6 +1057,7 @@ def _execute_insert_returning(
 ) -> list[tuple[FieldSpec, Any]]:
     sql, ret_specs = build_insert_returning_sql(schema, conn, active_specs)
     params = resolve_db_params(db_params, conn)
+    validate_pg_write_bindings(conn, active_specs, params)
     wire_ok, wire_rows = try_execute_wire_write_returning(conn, schema, ret_specs, sql, params)
     if wire_ok and wire_rows is not None:
         if not wire_rows:
@@ -2575,6 +2577,8 @@ def _execute_native_insert(
             values_list[schema.col_index_by_column[spec.column]] = value
         final_values = tuple(values_list)
     else:
+        specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
+        validate_pg_write_bindings(conn, specs, db_params)
         sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
         wire_ok, wire_res = try_execute_wire_write(
             conn, sql_str, db_params, returning_single=returning_pk
@@ -2651,6 +2655,8 @@ def _create_instance_for_upsert(
             instance, db_params, include_pk, reverse_o2o = fast_res
             assert db_params is not None
             returning_pk = (not include_pk) and schema.pk_is_auto
+            specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
+            validate_pg_write_bindings(conn, specs, db_params)
             sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
             wire_ok, wire_res = try_execute_wire_write(
                 conn, sql_str, db_params, returning_single=returning_pk
@@ -3295,6 +3301,7 @@ def native_update_or_create(
         else:
             sql_upd = _get_pk_update_sql(schema.table, schema.pk_column, upd_cols)
 
+        validate_pg_write_bindings(conn, update_specs, upd_params)
         gen_returned_vals: list[tuple[FieldSpec, Any]] = []
         if gen_ret_specs:
             wire_ok, wire_rows = try_execute_wire_write_returning(
@@ -3515,13 +3522,12 @@ def native_model_save(
             if fast_ins is not None:
                 sql_ins, ins_params, _ = fast_ins
                 try:
+                    specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
                     if schema.allowed_db_returning_field_objs:
-                        specs = (
-                            schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
-                        )
                         for spec, value in _execute_insert_returning(schema, conn, specs, ins_params):
                             setattr(instance, spec.attname, value)
                     else:
+                        validate_pg_write_bindings(conn, specs, ins_params)
                         wire_ok, wire_res = try_execute_wire_write(
                             conn, sql_ins, ins_params, returning_single=returning_pk
                         )
@@ -3962,6 +3968,7 @@ def native_model_save(
             sql_ins = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
 
             with transaction.mark_for_rollback_on_error(using=db_alias):
+                validate_pg_write_bindings(conn, insert_specs, ins_params)
                 wire_ok, wire_res = try_execute_wire_write(
                     conn, sql_ins, ins_params, returning_single=returning_pk
                 )

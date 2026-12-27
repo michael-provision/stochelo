@@ -139,7 +139,7 @@ from stochelo.bridge import (
     prepare_update_assignments,
     validate_bit_agg_features,
     validate_function_features,
-    validate_pg_integer_bindings,
+    validate_pg_write_bindings,
     validate_update_fields,
 )
 from stochelo.cascade import (
@@ -2410,13 +2410,9 @@ class _AsyncExecTarget:
     def validate_write_bindings(
         self, specs: Sequence[FieldSpec], values: Sequence[Any], *, mark_rollback: bool = True
     ) -> None:
-        if not self.conn.settings_dict["OPTIONS"].get("server_side_binding"):
-            return
-        for spec, value in zip(specs, values):
-            if spec.is_fast_int and isinstance(value, int):
-                validate_pg_integer_bindings(
-                    self.conn, spec, (value,), async_tx=self.tx_state, mark_rollback=mark_rollback
-                )
+        validate_pg_write_bindings(
+            self.conn, specs, values, async_tx=self.tx_state, mark_rollback=mark_rollback
+        )
 
     def mark_for_rollback(self, exc: Exception | None = None) -> None:
         if self.conn.in_atomic_block:
