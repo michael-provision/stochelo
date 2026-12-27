@@ -899,6 +899,19 @@ class _WorkerAtomic(_DjangoAtomic):
     scope: object | None = None
     pending_writes = 0
     cancelled_write = False
+    registrations: list[Future[None]] | None = None
+
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_value: BaseException | None, traceback: Any
+    ) -> bool | None:
+        if exc_type is None and self.registrations:
+            try:
+                for registration in self.registrations:
+                    registration.result(timeout=0)
+            except BaseException as error:
+                super().__exit__(type(error), error, error.__traceback__)
+                raise
+        return super().__exit__(exc_type, exc_value, traceback)
 
 
 @dataclass
@@ -1042,6 +1055,32 @@ def guard_on_commit(method: Any) -> Any:
             raise TransactionManagementError(
                 "Cannot register on_commit() on a worker owned by another aatomic() block."
             )
+        if (
+            state is not None and state.tx is None
+            and state.conn is conn and state.sync_connection is not conn
+        ):
+            _get_active_async_tx(conn.alias)
+            if not callable(func):
+                raise TypeError("on_commit()'s callback must be a callable.")
+            executor = _get_active_current_thread_executor()
+            if executor is None:
+                raise TransactionManagementError("The aatomic() worker is no longer available.")
+            block = state.sync_atomic_stack[-1]
+
+            def register() -> None:
+                if (
+                    threading.current_thread() is not state.sync_worker
+                    or not state.sync_atomic_stack
+                    or state.sync_atomic_stack[-1] is not block
+                    or not state.sync_connection.in_atomic_block
+                ):
+                    raise TransactionManagementError("The aatomic() worker transaction is no longer active.")
+                method(state.sync_connection, func, robust=robust)
+
+            if block.registrations is None:
+                block.registrations = []
+            block.registrations.append(executor.submit(contextvars.copy_context().run, register))
+            return
         if state is not None and state.tx is None and (
             state.sync_connection is not conn
             or state.local_scope.get() is not state.active_scope

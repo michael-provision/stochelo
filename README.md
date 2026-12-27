@@ -139,9 +139,9 @@ When you enter `aatomic()` from a synchronous transaction on the same alias, `as
 
 If you use `asgiref.sync.ThreadSensitiveContext`, enter it before `aatomic()`. When a transaction uses a synchronous Django connection, switching to a different worker inside the block raises `TransactionManagementError` on the transaction's alias.
 
-When shadow mode is enabled, the runtime switch is off, or the circuit breaker is open, a new PostgreSQL `aatomic()` block uses Django's thread-sensitive worker. Use `await sync_to_async(transaction.on_commit)(func, using=alias)` for callbacks that must work on both transaction paths. Enabling shadow mode during a native transaction leaves that transaction on its existing connection. Shadow comparisons start with the next outer block.
+When shadow mode is enabled, the runtime switch is off, or the circuit breaker is open, a new PostgreSQL `aatomic()` block uses Django's thread-sensitive worker. Enabling shadow mode during a native transaction leaves that transaction on its existing connection. Shadow comparisons start with the next outer block.
 
-For a transaction on a Django worker, use `await sync_to_async(transaction.on_commit)(func, using=alias)` to register a callback on the owning connection. Registering it on another worker or from an unrelated task sharing the transaction's worker raises `TransactionManagementError`.
+Inside `aatomic()` you can call `transaction.on_commit(func, using=alias)` directly from the event loop on either transaction path. For a transaction on a Django worker, Stochelo queues registration on the owning connection. If registration fails, the block rolls back and raises the error on exit. Registration with `await sync_to_async(transaction.on_commit)(func, using=alias)` still works. Using another worker or an unrelated task to access the open transaction raises `TransactionManagementError`.
 
 On Django workers, cancelling an async ORM write that has started marks its `aatomic()` block for rollback. Await child writes before leaving the block. Exiting normally with a write still pending rolls back that block and raises `TransactionManagementError`.
 
