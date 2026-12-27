@@ -1153,6 +1153,9 @@ def guard_query_fallback(bridge: Any) -> Any:
     @functools.wraps(bridge)
     def guarded(method: Any = None, *args: Any, **kwargs: Any) -> Any:
         if _ACTIVE_ASYNC_TX.get() or is_direct_driver_enabled():
+            if method is models.prefetch_related_objects and (aliases := _blocked_prefetch_aliases()):
+                prefetch = bridge(method, *args, **kwargs)
+                return lambda *values, **options: _guard_routed_prefetch(prefetch(*values, **options), aliases)
             qs = getattr(method, "__self__", None)
             if isinstance(qs, RawQuerySet) and method.__name__ == "_fetch_all":
                 if qs._result_cache is None:
@@ -1265,15 +1268,20 @@ async def _guard_routed_iterator(rows: Any, aliases: frozenset[str]) -> AsyncIte
         await rows.aclose()
 
 
-def _guard_prefetch_fallback(qs: QuerySet | RawQuerySet) -> frozenset[str]:
+def _blocked_prefetch_aliases() -> frozenset[str]:
     active = _ACTIVE_ASYNC_TX.get() or {}
     aliases = {db for db, state in active.items() if state.tx is not None}
     aliases.update(
         db for db in connections
         if db not in active and _has_sync_transaction(_get_same_thread_sync_conn(db))
     )
+    return frozenset(aliases)
+
+
+def _guard_prefetch_fallback(qs: QuerySet | RawQuerySet) -> frozenset[str]:
+    aliases = _blocked_prefetch_aliases()
     if not aliases:
-        return frozenset()
+        return aliases
     pending = list(qs._prefetch_related_lookups)
     seen: set[int] = set()
     while pending:
@@ -1287,7 +1295,7 @@ def _guard_prefetch_fallback(qs: QuerySet | RawQuerySet) -> frozenset[str]:
             if source._db is not None:
                 _guard_fallback_alias(source._db, "prefetch_related")
             pending.extend(source._prefetch_related_lookups)
-    return frozenset(aliases) if router.routers else frozenset()
+    return aliases if router.routers else frozenset()
 
 
 def guard_async_fallback(method: Any) -> Any:
