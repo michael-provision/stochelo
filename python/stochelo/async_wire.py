@@ -7829,7 +7829,9 @@ async def try_async_wire_select(
     iterator_peers: _AsyncIteratorPeers | None = None,
     iterator_cursor: _AsyncLockingCursor | None = None,
 ) -> tuple[bool, list[Any] | None]:
-    if not _is_async_wire_active():
+    from stochelo.patch import _should_bypass_unprobed_read
+
+    if not _is_async_wire_active() or _should_bypass_unprobed_read():
         return False, None
 
     comb_plan = getattr(qs, "_native_combinator_plan", None)

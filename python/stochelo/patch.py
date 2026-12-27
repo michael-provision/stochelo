@@ -11778,7 +11778,9 @@ async def _patched_aaggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]
 
 
 def _patched_aiter(self: QuerySet):
-    if not _FAST_NATIVE_OK or self._native_tuple_packs is not None:
+    if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
+        return _ASYNC_QS_FALLBACKS["__aiter__"](self)
+    if self._native_tuple_packs is not None:
         target = _get_async_read_fallback(self)
         if target is not None:
             return _ASYNC_QS_FALLBACKS["__aiter__"](target)

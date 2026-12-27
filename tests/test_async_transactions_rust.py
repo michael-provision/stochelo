@@ -4355,6 +4355,49 @@ def test_afirst_uses_ordered_cache_before_preparing_query(pg_aliases, shape, emp
     asyncio.run(read())
 
 
+@pytest.mark.parametrize("bypass", ["disabled", "breaker"])
+@pytest.mark.parametrize("method", ["alist", "iter", "pending"])
+def test_async_iteration_bypass_populates_the_source_cache(pg_aliases, monkeypatch, method, bypass):
+    import stochelo.patch as patch
+
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    rows.create(slug="first", title="first")
+    query = rows.order_by("pk")
+    pending = query.__aiter__() if method == "pending" else None
+
+    async def read():
+        if method == "alist":
+            return await stochelo.alist(query)
+        return [row async for row in (pending if pending is not None else query)]
+
+    try:
+        if bypass == "disabled":
+            stochelo.set_enabled(False)
+        else:
+            def fail(*args, **kwargs):
+                raise RuntimeError("count failed")
+
+            stochelo.configure_fail_open(enabled=True, threshold=1, cooldown=0)
+            with monkeypatch.context() as scoped:
+                scoped.setattr(patch, "_execute_native_count", fail)
+                assert rows.count() == 1
+            assert stochelo.is_circuit_breaker_open()
+        reset_async_wire_telemetry()
+        saved = asyncio.run(read())
+        assert get_async_wire_telemetry().async_wire_executions == 0
+    finally:
+        stochelo.set_enabled(True)
+        stochelo.reset_circuit_breaker()
+        stochelo.configure_fail_open()
+
+    rows.create(slug="second", title="second")
+    assert [row.slug for row in saved] == ["first"]
+    assert query[0] is saved[0]
+    assert list(query) == saved
+    assert query.all().count() == 2
+
+
 def test_aatomic_uncommitted_visibility_reads_prefetch_and_isolation(pg_aliases):
     alias = pg_aliases["uni"]
 
