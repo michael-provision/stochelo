@@ -1588,7 +1588,9 @@ pub mod py_fast_filter {
             match field.fast_type_tag {
                 1 => {
                     if vt_addr != self.types.int_type_addr
-                        && (!val.is_instance_of::<PyInt>() || val.is_instance_of::<PyBool>())
+                        && (!val.is_instance_of::<PyInt>()
+                            || val.is_instance_of::<PyBool>()
+                            || !crate::py_bindings::uses_builtin_int_conversion(val)?)
                     {
                         return Ok(None);
                     }

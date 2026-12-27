@@ -1388,6 +1388,35 @@ def test_rust_filter_parity_postgres18_and_unified():
         _unregister_alias("w11_pg_unified")
 
 
+def test_integer_subclass_conversion_for_writes_and_filters():
+    class Rank(int):
+        def __int__(self):
+            calls.append(self)
+            return int.__int__(self) + 10
+
+    _clear_tables()
+    original = W11Organization.objects.create(name="original", rank=1)
+    calls = []
+    with stochelo.patch_django():
+        rows = W11Organization.objects
+        other = rows.create(name="other", rank=Rank(1))
+        assert calls == [1]
+        assert rows.get(rank=Rank(1)).pk == other.pk
+        assert calls == [1, 1]
+        assert rows.filter(rank__in=[Rank(1)]).update(rank=Rank(2)) == 1
+        assert calls == [1, 1, 1, 2]
+        other.refresh_from_db()
+        assert other.rank == 12
+        other.rank = Rank(3)
+        other.save(update_fields=["rank"])
+        assert calls == [1, 1, 1, 2, 3]
+
+    assert list(W11Organization.objects.values_list("pk", "rank")) == [
+        (original.pk, 1),
+        (other.pk, 13),
+    ]
+
+
 def test_fast_filter_text_int_choices_and_uuid_strings():
     class TitleChoice(models.TextChoices):
         ALPHA = "Alpha_Guide 100%", "Alpha"
