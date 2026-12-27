@@ -1909,8 +1909,13 @@ class AsyncAtomic:
         obs, _ = _get_tx_obs_context(tx_state)
         log_tx = obs is not None and obs.queries_logged
 
-        invalid_scope = tx_state.local_scope.get() is not tx_state.active_scope or (
-            not is_outer and tx_state.tx.is_closed
+        unfinished_write = tx_state.write_lock.locked()
+        if unfinished_write:
+            tx_state.needs_rollback = True
+        invalid_scope = (
+            unfinished_write
+            or tx_state.local_scope.get() is not tx_state.active_scope
+            or (not is_outer and tx_state.tx.is_closed)
         )
         committed = False
         tx_state.active_scope = object()
@@ -1992,6 +1997,10 @@ class AsyncAtomic:
                         )
                     if not tx_state.tx.is_closed:
                         tx_state.tx.discard_sync()
+                if exc_type is None and unfinished_write:
+                    raise TransactionManagementError(
+                        "An aatomic() block exited while a write was still in progress."
+                    )
                 if exc_type is None and invalid_scope:
                     raise TransactionManagementError(
                         "An aatomic() block exited while a nested task was still active."

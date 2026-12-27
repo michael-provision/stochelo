@@ -135,6 +135,8 @@ SQLite also supports `aatomic()` without `install()`. While a standalone block i
 
 Async ORM calls from unrelated tasks raise `TransactionManagementError` if they would use a Django worker connection reserved by an active `aatomic()` block. Tasks spawned inside the block inherit the transaction.
 
+Await child tasks that write through a native PostgreSQL transaction before exiting the block. If a write is still in progress when a block or savepoint exits, Stochelo rolls back the transaction and raises `TransactionManagementError` on normal exit.
+
 Nested `aatomic()` blocks on one connection must finish in order. Await a nested block before using its parent transaction again. A sibling task trying to use the parent while a savepoint is active gets `TransactionManagementError`. If the parent exits first, the transaction rolls back. Tasks can still run concurrent reads within the same block or open independent outer transactions. Outer blocks on separate Django workers can overlap on the same database alias. Blocks sharing a worker and alias take turns.
 
 ## Safe Production Rollout
