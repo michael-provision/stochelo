@@ -2280,7 +2280,7 @@ def _serialize_transaction_write(operation: Any) -> Any:
                     target.mark_for_rollback()
                 raise
             except Exception as exc:
-                if target.tx_state is not None and kwargs.get("mark_rollback", True):
+                if kwargs.get("mark_rollback", True):
                     target.mark_for_rollback(exc)
                 raise
 
