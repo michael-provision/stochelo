@@ -1202,6 +1202,44 @@ def _run_now_trunc_funcs_value_suite(
     assert row0[20] is True
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_unified_db", "pg_unified_db"])
+def test_value_subclasses_use_output_field_conversion(request, fixture):
+    from enum import Enum
+
+    class State(str, Enum):
+        ACTIVE = "active"
+
+    class Quantity(str):
+        def __int__(self):
+            calls.append(self)
+            return 42
+
+    class Price(int):
+        def __int__(self):
+            raise AssertionError("DecimalField should receive the original integer")
+
+    alias = request.getfixturevalue(fixture)
+    rows = TjkRecord.objects.using(alias)
+    calls = []
+    with transaction.atomic(using=alias):
+        with stochelo.patch_django(), stochelo.direct_driver():
+            expression = Value(Quantity("5"), output_field=IntegerField())
+            selected = rows.annotate(
+                state=Value(State.ACTIVE),
+                number=expression,
+                cost=Value(Price(17), output_field=DecimalField(max_digits=6, decimal_places=2)),
+            ).values_list("state", "number", "cost")
+            assert calls == []
+            assert selected.first() == ("active", 42, Decimal(17))
+            assert calls == ["5"]
+            calls.clear()
+            row = rows.first()
+            assert rows.filter(pk=row.pk).update(qty=expression, title=Value(State.ACTIVE)) == 1
+            assert calls == ["5"]
+        assert rows.values_list("qty", "title").get(pk=row.pk) == (42, "active")
+        transaction.set_rollback(True, using=alias)
+
+
 def test_tjk_now_trunc_funcs_value_sqlite(sqlite_db):
     _run_now_trunc_funcs_value_suite(sqlite_db, use_direct_wire=False)
 
