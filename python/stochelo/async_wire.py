@@ -898,6 +898,8 @@ class _AsyncTxState:
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     related_writer: asyncio.Task[Any] | None = None
     sync_lock: asyncio.Lock | None = None
+    sync_worker: threading.Thread | None = None
+    sync_executor: Any = None
     sync_atomic_stack: list[Any] = field(default_factory=list)
     sync_mirror_restore: Any = None
     patch_token: object | None = None
@@ -925,6 +927,16 @@ _ACTIVE_ASYNC_TX: contextvars.ContextVar[dict[str, _AsyncTxState] | None] = (
 )
 
 
+def _uses_sync_worker(state: _AsyncTxState) -> bool:
+    worker = state.sync_worker
+    if worker is None:
+        return True
+    executor = _get_active_current_thread_executor()
+    return executor is not None and (
+        executor is state.sync_executor or getattr(executor, "_work_thread", None) is worker
+    )
+
+
 def _get_active_async_tx(db_alias: str) -> _AsyncTxState | None:
     active = _ACTIVE_ASYNC_TX.get()
     state = active.get(db_alias) if active else None
@@ -934,6 +946,10 @@ def _get_active_async_tx(db_alias: str) -> _AsyncTxState | None:
     ):
         raise TransactionManagementError(
             "Cannot use this transaction from outside its current aatomic() block."
+        )
+    if state is not None and not _uses_sync_worker(state):
+        raise TransactionManagementError(
+            "Cannot use this transaction on a different worker from its aatomic() block."
         )
     return state
 
@@ -1322,7 +1338,10 @@ async def _guard_routed_iterator(rows: Any, aliases: frozenset[str]) -> AsyncIte
 
 def _blocked_prefetch_aliases() -> frozenset[str]:
     active = _ACTIVE_ASYNC_TX.get() or {}
-    aliases = {db for db, state in active.items() if state.tx is not None}
+    aliases = {
+        db for db, state in active.items()
+        if state.tx is not None or not state.sync_atomic_stack or not _uses_sync_worker(state)
+    }
     aliases.update(
         db for db in connections
         if db not in active and _has_sync_transaction(_get_same_thread_sync_conn(db))
@@ -1548,8 +1567,11 @@ class AsyncAtomic:
             )
             entered = [False]
             restore_box: list[Any] = [None]
+            worker = None
 
             def _enter_outer_sync() -> None:
+                nonlocal worker
+                worker = threading.current_thread()
                 worker_conn = _unwrap_conn(connections[db_alias])
                 if (
                     conn.vendor == "postgresql"
@@ -1600,6 +1622,8 @@ class AsyncAtomic:
                 vendor=conn.vendor,
                 sync_obs_conn=sync_obs_conn,
                 sync_lock=lock,
+                sync_worker=worker,
+                sync_executor=_get_active_current_thread_executor(),
                 sync_atomic_stack=[outer_atomic],
                 sync_mirror_restore=restore_box[0],
             )

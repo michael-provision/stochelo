@@ -125,6 +125,8 @@ Inside a synchronous transaction, use `asgiref.sync.async_to_sync()` to call asy
 
 When you enter `aatomic()` from a synchronous transaction on the same alias, `async_to_sync()` lets the block share the caller's connection and savepoints. Entering via `asyncio.run()` raises `NotSupportedError` because the block cannot reach that connection. An independent database alias still gets its own transaction.
 
+If you use `asgiref.sync.ThreadSensitiveContext`, enter it before `aatomic()`. When a transaction uses a synchronous Django connection, switching to a different worker inside the block raises `TransactionManagementError` on the transaction's alias.
+
 Nested `aatomic()` blocks on one connection must finish in order. Await a nested block before using its parent transaction again. A sibling task trying to use the parent while a savepoint is active gets `TransactionManagementError`. If the parent exits first, the transaction rolls back. Tasks can still run concurrent reads within the same block or open independent outer transactions.
 
 ## Safe Production Rollout
