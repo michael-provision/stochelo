@@ -9573,7 +9573,7 @@ async def patched_aupdate_impl(
     if assign_reason is not None or assignments is None:
         return await compiled_update(assign_reason or "unsupported_filter_or_value")
 
-    function_flags = plan.function_flags()
+    function_flags = plan.function_flags(False, False)
     for _col, val in assignments:
         if type(val) is NativeExpr:
             function_flags |= val.function_flags()

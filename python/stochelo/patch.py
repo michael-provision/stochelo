@@ -1564,7 +1564,7 @@ def _validate_update_functions(flags: int, conn: Any) -> bool:
 def _prepare_function_plan(
     exec_plan: NativeQueryPlan, conn: Any, *, for_update: bool = False
 ) -> NativeQueryPlan:
-    flags = exec_plan.function_flags()
+    flags = exec_plan.function_flags(not for_update, not for_update)
     if flags:
         validate = _validate_update_functions if for_update else validate_function_features
         if validate(flags, conn):
@@ -10673,7 +10673,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
             record_fallback_execution("unsupported_vendor")
         return _ORIG_METHODS["update"](self, **kwargs)
 
-    function_flags = plan.function_flags()
+    function_flags = plan.function_flags(False, False)
     for _col, val in assignments:
         if type(val) is NativeExpr:
             function_flags |= val.function_flags()
@@ -10732,7 +10732,7 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
     if not is_supported_native_vendor(conn):
         return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
 
-    function_flags = plan.function_flags()
+    function_flags = plan.function_flags(False, False)
     for _col, val in assignments:
         if type(val) is NativeExpr:
             function_flags |= val.function_flags()

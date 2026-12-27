@@ -22,7 +22,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import NotSupportedError, connections, models
+from django.db import NotSupportedError, connections, models, transaction
 from django.db.models import Count, F, Prefetch, Q, Value
 from django.db.models.signals import post_delete, pre_delete
 import pytest
@@ -1761,6 +1761,39 @@ def test_window_uuid_legacy_postgres(pg_aliases, monkeypatch, position):
             read(UUID7())
     [statement] = statements
     assert "GEN_RANDOM_UUID()" in statement
+
+
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
+@pytest.mark.parametrize("projection", [False, True])
+@pytest.mark.parametrize("use_async", [False, True])
+def test_update_ignores_discarded_uuid7(pg_aliases, monkeypatch, projection, use_async):
+    alias, _ = pg_aliases
+    features = type(connections[alias].features)
+    monkeypatch.setattr(features, "supports_uuid7_function", property(lambda self: False))
+    rows = W23UuidRow.objects.using(alias)
+    rows.all().delete()
+    commits = []
+
+    def target():
+        transaction.on_commit(lambda: commits.append("saved"), using=alias)
+        if projection:
+            return rows.values_list(UUID7(), flat=True)
+        return rows.order_by(UUID7())
+
+    async def verify():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(label="before")
+            assert await target().aupdate(label="after") == 1
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if use_async:
+            asyncio.run(verify())
+        else:
+            with transaction.atomic(using=alias):
+                rows.create(label="before")
+                assert target().update(label="after") == 1
+    assert commits == ["saved"]
+    assert rows.get().label == "after"
 
 
 @pytest.mark.skipif(not IS_DJANGO_61 or not PG_AVAILABLE, reason="Django 6.1+ and PG 18 required")
