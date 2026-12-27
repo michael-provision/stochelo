@@ -3924,6 +3924,49 @@ def test_combined_model_aggregates(request, env, operation):
             asyncio.run(verify())
 
 
+def test_async_combined_aggregate_expressions(pg_env):
+    from django.db.models.functions import Abs, JSONArray, JSONObject
+
+    stock, unified, _ = pg_env
+
+    def query(alias):
+        books = AwpBook.objects.using(alias).filter(active=True).order_by()
+        return books.filter(pages__lte=400).union(books.filter(pages__gte=400))
+
+    def expressions():
+        return {
+            "summary": JSONObject(total=Count("*"), values=JSONArray(Abs(Count("*") - 9))),
+            "adjusted": models.ExpressionWrapper(Count("*") + 1, output_field=IntegerField()),
+        }
+
+    expected = query(stock).aggregate(**expressions())
+    assert expected["summary"]["total"] > 0
+
+    class Rollback(Exception):
+        pass
+
+    class CustomAbs(Abs):
+        pass
+
+    async def verify():
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=unified):
+                rows = query(unified)
+                assert await rows.aaggregate(**expressions()) == expected
+                await AwpBook.objects.using(unified).filter(active=True).aupdate(active=False)
+                assert await rows.aaggregate(**expressions()) == {
+                    "summary": {"total": 0, "values": [9]},
+                    "adjusted": 1,
+                }
+                with pytest.raises(NotSupportedError):
+                    await rows.aaggregate(value=CustomAbs(Count("*")))
+                raise Rollback
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert query(stock).aggregate(**expressions()) == expected
+
+
 @pytest.mark.parametrize("shape", ["slice", "distinct", "group"])
 def test_async_raw_aggregate_column_visibility(pg_env, shape):
     from django.db import ProgrammingError
