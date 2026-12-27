@@ -1621,6 +1621,38 @@ def test_uuid4_uuid7_parity_sqlite(sqlite_aliases, mode):
 
 
 @pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
+@pytest.mark.parametrize("signals", [False, True])
+def test_delete_collection_uuid7_error_keeps_transaction_usable(pg_aliases, monkeypatch, signals):
+    alias, _ = pg_aliases
+    features = type(connections[alias].features)
+    monkeypatch.setattr(features, "supports_uuid7_function", property(lambda self: False))
+    authors = W23Author.objects.using(alias)
+    authors.all().delete()
+    commits = []
+    deleted = []
+
+    def observe(sender, instance, **kwargs):
+        deleted.append(instance.pk)
+
+    if signals:
+        pre_delete.connect(observe, sender=W23Author)
+    try:
+        with stochelo.patch_django(), transaction.atomic(using=alias):
+            author = authors.create(name="kept")
+            transaction.on_commit(lambda: commits.append("kept"), using=alias)
+            names = authors.values_list(models.functions.Cast(UUID7(), models.CharField()), flat=True)
+            with pytest.raises(NotSupportedError, match="UUID7"):
+                authors.filter(name__in=names).delete()
+            assert authors.filter(pk=author.pk).exists()
+    finally:
+        if signals:
+            pre_delete.disconnect(observe, sender=W23Author)
+    assert authors.get().pk == author.pk
+    assert commits == ["kept"]
+    assert deleted == []
+
+
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
 @pytest.mark.parametrize("use_async", [False, True])
 def test_uuid7_count_exists_validate_retained_expressions(pg_aliases, monkeypatch, use_async):
     alias, _ = pg_aliases
