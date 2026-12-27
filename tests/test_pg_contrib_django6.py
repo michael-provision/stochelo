@@ -1204,6 +1204,41 @@ def test_sqlite_string_agg_and_distinct_guard(sqlite_aliases, mode):
             )
 
 
+def test_jsonbagg_respects_the_default_output_field(pg_env):
+    from django.db import ProgrammingError
+
+    alias = pg_env["uni"]
+    rows = W16Entry.objects.using(alias)
+    defaults = {
+        "text": JSONBAgg("tag", default=Value("[]")),
+        "typed": JSONBAgg("tag", default=Value("[]", output_field=models.JSONField())),
+        "raw": JSONBAgg("tag", default="[]"),
+    }
+    expected = {"text": [], "typed": "[]", "raw": "[]"}
+
+    async def aggregate():
+        async with stochelo.aatomic(using=alias):
+            group = await W16Group.objects.using(alias).acreate(name="defaults")
+            row = await rows.acreate(group_id=group.pk, tag="new", num=1, flag=True)
+            selected = rows.filter(pk=row.pk)
+            assert await selected.filter(num=0).aaggregate(**defaults) == expected
+            grouped = selected.values("pk").annotate(
+                tags=JSONBAgg("tag", filter=Q(num=0), default=Value("[]"))
+            )
+            assert await grouped.aget() == {"pk": row.pk, "tags": []}
+            with pytest.raises(ProgrammingError):
+                async with stochelo.aatomic(using=alias):
+                    await selected.aaggregate(tags=JSONBAgg("tag", default=Value(1)))
+            assert await selected.aaggregate(**defaults) == {key: ["new"] for key in defaults}
+            await selected.adelete()
+            await group.adelete(using=alias)
+
+    assert W16Entry.objects.using(pg_env["stock"]).filter(pk__lt=0).aggregate(**defaults) == expected
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert rows.filter(pk__lt=0).aggregate(**defaults) == expected
+        asyncio.run(aggregate())
+
+
 @pytest.mark.skipif(not PG_AVAILABLE, reason="PostgreSQL 18 is not reachable")
 @pytest.mark.parametrize("mode", ["patch", "direct_driver", "unified_wire"])
 def test_pg_contrib_aggregates(pg_env, mode):
