@@ -999,6 +999,53 @@ def test_aatomic_naive_local_datetimes(pg_aliases, monkeypatch, backend, server_
     }
 
 
+@pytest.mark.parametrize("method", ["update", "delete", "bulk_update", "get_or_create", "update_or_create"])
+def test_async_write_fallback_uses_original_queryset(pg_aliases, monkeypatch, method):
+    from django.db import router
+    from django.db.models.expressions import RawSQL
+
+    writer, reader = pg_aliases["uni"], pg_aliases["aux"]
+    category = AsyncTxCategory.objects.using(writer).create(slug="a", title="Original")
+    accounts = AsyncTxAccount.objects.using(writer)
+    account = accounts.create(code="routed", balance=10, category=category, created_at=_base_dt())
+
+    class SplitRouter:
+        def db_for_read(self, model, **hints):
+            return reader
+
+        def db_for_write(self, model, **hints):
+            return writer
+
+    monkeypatch.setattr(router, "routers", [SplitRouter()])
+    title = RawSQL('"stochelo_async_tx_category"."title"', (), output_field=models.CharField())
+    rows = AsyncTxAccount.objects.filter(category__slug="a").annotate(category_title=title)
+    assert [row.balance for row in rows] == [10]
+    assert rows.db == reader
+
+    if method == "update":
+        assert asyncio.run(rows.aupdate(balance=20)) == 1
+        assert [row.balance for row in rows] == [20]
+    elif method == "delete":
+        assert asyncio.run(rows.adelete())[0] == 1
+        assert list(rows) == []
+    elif method == "bulk_update":
+        account.balance = 20
+        assert asyncio.run(rows.abulk_update([account], ["balance"])) == 1
+    else:
+        def receiver(**kwargs):
+            pass
+
+        pre_save.connect(receiver, sender=AsyncTxAccount)
+        try:
+            operation = getattr(rows, "a" + method)
+            obj, created = asyncio.run(operation(code="routed", defaults={"balance": 20}))
+            assert obj.pk == account.pk
+            assert not created
+        finally:
+            pre_save.disconnect(receiver, sender=AsyncTxAccount)
+    assert rows.db == (reader if method == "delete" else writer)
+
+
 def test_aatomic_commit_persists_all_async_writes_zero_fallbacks(pg_aliases):
     alias = pg_aliases["uni"]
 
