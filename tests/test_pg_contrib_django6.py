@@ -1336,6 +1336,10 @@ def test_async_datetime_range_bounds_follow_database_timezone(pg_env, monkeypatc
             assert spans[1].lower is None and spans[1].upper.isoformat() == summer
             assert spans[2].lower.isoformat() == winter and spans[2].upper is None
             assert spans[3].isempty and spans[4] is None
+            result = await selected.aaggregate(spans=ArrayAgg("dt_range", order_by="pk"))
+            assert result["spans"] == spans
+            assert result["spans"][0].lower.isoformat() == winter
+            assert result["spans"][0].upper.isoformat() == summer
 
     with override_settings(USE_TZ=use_tz, TIME_ZONE="UTC" if use_tz else zone):
         with stochelo.patch_django(), stochelo.direct_driver():
