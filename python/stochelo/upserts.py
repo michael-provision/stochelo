@@ -855,6 +855,17 @@ def _extract_instance_params_any(
     return tuple(out)
 
 
+def _defer_bulk_update_value(spec: FieldSpec, value: Any) -> bool:
+    value_type = type(value)
+    if value_type in (int, str, float, bool) or not issubclass(value_type, (int, str, float)):
+        return False
+    if spec.is_fast_str:
+        return not issubclass(value_type, str)
+    if spec.is_fast_int:
+        return getattr(value_type, "__int__", None) is not int.__int__
+    return True
+
+
 def _extract_bulk_update_batches_rich(
     objs: list[Any],
     pk_specs: tuple[FieldSpec, ...],
@@ -890,6 +901,8 @@ def _extract_bulk_update_batches_rich(
                     raw_val = getattr(obj, att)
                 else:
                     raw_val = obj.__dict__[att]
+                if _defer_bulk_update_value(spec, raw_val):
+                    return None
                 ok, val_p = _prep_upsert_write_scalar(spec, raw_val, conn)
                 if not ok and prepare_value is not None:
                     ok, val_p = prepare_value(spec, raw_val)

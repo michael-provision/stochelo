@@ -1209,6 +1209,43 @@ def test_text_assignment_uses_database_numeric_format(pg_aliases, backend):
 
 @pytest.mark.parametrize("engine", ["stock", "uni"])
 @pytest.mark.parametrize("server_binding", [False, True])
+def test_bulk_update_converts_subclass_once_in_batch_order(pg_aliases, monkeypatch, engine, server_binding):
+    calls = []
+
+    class Amount(int):
+        def __int__(self):
+            calls.append(self)
+            return int.__int__(self) + len(calls)
+
+    alias = pg_aliases[engine]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    rows = AsyncTxAccount.objects.using(alias)
+    first = rows.create(code="a", created_at=_base_dt())
+    second = rows.create(code="b", created_at=_base_dt())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            first.balance = Amount(10)
+            first.note = F("code")
+            assert await rows.abulk_update([first], ["balance", "note"]) == 1
+            assert calls == [10]
+            assert (await rows.aget(pk=first.pk)).balance == 11
+
+            first.code = "b"
+            first.balance = F("balance")
+            second.balance = Amount(20)
+            async with stochelo.aatomic(using=alias):
+                with pytest.raises(IntegrityError):
+                    await rows.abulk_update([first, second], ["code", "balance"], batch_size=1)
+            assert calls == [10]
+
+    asyncio.run(write())
+    assert list(rows.values_list("code", "balance", "note")) == [("a", 11, "a"), ("b", 0, "")]
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("engine", ["stock", "uni"])
+@pytest.mark.parametrize("server_binding", [False, True])
 def test_bulk_update_reports_first_failing_batch(pg_aliases, monkeypatch, engine, server_binding):
     alias = pg_aliases[engine]
     monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)

@@ -601,6 +601,24 @@ def test_bulk_create_uses_underlying_string_enum_value():
     assert list(RwbParent.objects.order_by("pk").values_list("name", flat=True)) == ["open", "closed"]
 
 
+def test_bulk_update_prepares_custom_integer_once_with_an_expression():
+    calls = []
+
+    class Amount(int):
+        def __int__(self):
+            calls.append(self)
+            return int.__int__(self) + len(calls)
+
+    row = RwbStandardFields.objects.create(code="original")
+    row.signed_int = Amount(10)
+    row.code = models.F("code")
+    with stochelo.patch_django():
+        assert RwbStandardFields.objects.bulk_update([row], ["signed_int", "code"]) == 1
+    assert calls == [10]
+    row.refresh_from_db()
+    assert (row.signed_int, row.code) == (11, "original")
+
+
 def test_scalar_coercion_numeric_string_and_char_int_uuid_native():
     u = uuid.UUID("d85e2076-b67c-4ee7-8c3a-2bf5a2cc2475")
     with stochelo.patch_django():
