@@ -2574,6 +2574,36 @@ def test_async_update_foreign_key_values(pg_aliases, backend, key):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["stock", "uni", "pgbouncer"])
+@pytest.mark.parametrize("value, error", [(object(), TypeError), (F("missing"), FieldError)])
+def test_async_bulk_update_compiler_errors(pg_aliases, backend, value, error):
+    alias = pg_aliases[backend]
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    class Balance:
+        def __int__(self):
+            return 12
+
+    async def update():
+        async with stochelo.aatomic(using=alias):
+            row = await accounts.acreate(code="outer", created_at=_base_dt())
+            row.balance = Balance()
+            assert await accounts.abulk_update([row], ["balance"]) == 1
+            async with stochelo.aatomic(using=alias):
+                await accounts.aupdate(note="discard")
+                row.balance = value
+                with pytest.raises(error) as rejected:
+                    await accounts.abulk_update([row], ["balance"])
+                with pytest.raises(TransactionManagementError) as blocked:
+                    await accounts.acount()
+                assert blocked.value.__cause__ is rejected.value
+            saved = await accounts.aget()
+            assert (saved.balance, saved.note) == (12, "")
+
+    asyncio.run(update())
+    assert accounts.get().balance == 12
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock"])
 @pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize("field", ["id", "balance", "amount"])

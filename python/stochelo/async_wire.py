@@ -10822,6 +10822,11 @@ async def patched_abulk_update_impl(
             expr_statements = _bulk_update_expression_statements(
                 self, schema, objs_list, field_specs, size, target, use_compiler=use_compiler
             )
+            if expr_statements is None and target.in_transaction and not use_compiler:
+                await _ensure_async_pg_version(target, compiler_connection=conn)
+                expr_statements = _bulk_update_expression_statements(
+                    self, schema, objs_list, field_specs, size, target, use_compiler=True
+                )
         except Exception as exc:
             target.mark_for_rollback(exc)
             raise
