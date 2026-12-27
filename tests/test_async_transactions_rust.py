@@ -2833,6 +2833,44 @@ def test_aatomic_commit_hooks_require_confirmation(pg_aliases, monkeypatch, outc
     assert rows.exists() == (outcome == "cancel_after_commit")
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("operation", ["related", "bulk"])
+def test_aatomic_rolls_back_a_cancelled_child_insert(pg_aliases, monkeypatch, nested, operation):
+    import stochelo.async_wire as wire
+
+    alias = pg_aliases["uni"]
+    account = AsyncTxAccount.objects.using(alias).create(code="a", created_at=_base_dt())
+    tags = AsyncTxTag.objects.using(alias)
+    committed = []
+
+    async def scenario():
+        resolve = wire._resolve_future_ok
+
+        def cancel_after_insert(future, value):
+            resolve(future, value)
+            child.cancel()
+
+        async with stochelo.aatomic(using=alias):
+            await tags.acreate(code="prior", label="prior")
+            transaction.on_commit(lambda: committed.append("prior"), using=alias)
+            async with stochelo.aatomic(using=alias) if nested else nullcontext():
+                transaction.on_commit(lambda: committed.append("child"), using=alias)
+                if operation == "related":
+                    write = account.tags.acreate(code="child", label="child")
+                else:
+                    write = tags.abulk_create([AsyncTxTag(code="child", label="child")])
+                with monkeypatch.context() as patch:
+                    patch.setattr(wire, "_resolve_future_ok", cancel_after_insert)
+                    child = asyncio.create_task(write)
+                    with pytest.raises(asyncio.CancelledError):
+                        await child
+
+    asyncio.run(scenario())
+    expected = ["prior"] if nested else []
+    assert list(tags.values_list("code", flat=True)) == expected
+    assert committed == expected
+
+
 def test_aatomic_unhandled_exception_rolls_back_all_writes(pg_aliases):
     alias = pg_aliases["uni"]
 
