@@ -2793,6 +2793,48 @@ def test_aatomic_unhandled_exception_rolls_back_all_writes(pg_aliases):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("operation", ["create", "save", "delete", "count", "iterate", "stream", "prefetch"])
+def test_aatomic_guards_work_created_before_install(pg_aliases, operation):
+    alias = pg_aliases["uni"]
+    seed = AsyncTxCategory.objects.using(alias).create(slug="a", title="original")
+    stochelo.uninstall()
+    try:
+        rows = AsyncTxCategory.objects.using(alias)
+        if operation == "create":
+            pending = rows.acreate(slug="b", title="new")
+        elif operation == "save":
+            pending = AsyncTxCategory(slug="b", title="new").asave(using=alias)
+        elif operation == "delete":
+            pending = seed.adelete()
+        elif operation == "count":
+            pending = rows.acount()
+        elif operation == "prefetch":
+            accounts = models.Prefetch("accounts", queryset=AsyncTxAccount.objects.using(alias))
+            pending = rows.using(pg_aliases["aux"]).prefetch_related(accounts).aget(pk=seed.pk)
+        elif operation == "iterate":
+            pending = rows.__aiter__()
+        else:
+            pending = rows.aiterator()
+    finally:
+        stochelo.install()
+
+    async def verify():
+        with pytest.raises(NotSupportedError, match="aatomic"):
+            async with stochelo.aatomic(using=alias):
+                await AsyncTxCategory.objects.using(alias).acreate(slug="pending", title="pending")
+                if operation == "prefetch":
+                    await AsyncTxAccount.objects.using(alias).acreate(
+                        code="a", category=seed, created_at=_base_dt()
+                    )
+                if operation in ("iterate", "stream"):
+                    await anext(pending)
+                else:
+                    await pending
+
+    asyncio.run(verify())
+    assert list(rows.values_list("slug", flat=True)) == ["a"]
+
+
 def test_aatomic_requires_patched_orm(pg_aliases):
     async def _run():
         with pytest.raises(NotSupportedError, match="install"):
