@@ -2134,6 +2134,76 @@ def test_reverse_join_predicates_in_conditional_expressions(request, env):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_empty_reads_prepare_only_retained_literals(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+    calls = []
+
+    class Pages(int):
+        def __int__(self):
+            calls.append(self)
+            raise ValueError("invalid pages")
+
+    literal = Value(Pages(7), output_field=IntegerField())
+
+    def read(alias):
+        empty = AwpBook.objects.using(alias).filter(pk__in=[])
+        selected = empty.annotate(n=literal)
+        calls.clear()
+        assert list(selected.values("pk")) == []
+        assert selected.count() == 0
+        assert not selected.exists()
+        assert calls == []
+        with pytest.raises(ValueError):
+            list(selected.values_list("n", flat=True))
+        with pytest.raises(ValueError):
+            list(selected.iterator())
+        with pytest.raises(ValueError):
+            selected.distinct().count()
+        with pytest.raises(ValueError):
+            empty.order_by(literal).first()
+        with pytest.raises(ValueError):
+            empty.aggregate(n=Max(literal))
+        assert calls == [7] * 5
+
+    read(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        read(unified)
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_union_uses_django_literal_preparation_order(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+    calls = []
+
+    class Pages(int):
+        def __int__(self):
+            calls.append(self)
+            return int.__int__(self) + len(calls)
+
+    def combined(alias):
+        books = AwpBook.objects.using(alias).order_by()
+        values = books.values_list(Value(Pages(42), output_field=IntegerField()), flat=True)
+        return values.filter(pk__in=[]).union(values).order_by()
+
+    expected = list(combined(stock))
+    expected_calls = list(calls)
+    assert set(expected) == {45}
+
+    async def read():
+        async with stochelo.aatomic(using=unified):
+            assert await stochelo.alist(combined(unified)) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        calls.clear()
+        assert list(combined(unified)) == expected
+        assert calls == expected_calls
+        if env == "pg_env":
+            calls.clear()
+            asyncio.run(read())
+            assert calls == expected_calls
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_case_prepares_only_reachable_results(request, env):
     stock, unified, _ = request.getfixturevalue(env)
     calls = []

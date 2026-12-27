@@ -4123,6 +4123,32 @@ def _is_scalar_subclass(value: Any) -> bool:
     return cls not in (str, int, float, bool, Decimal) and issubclass(cls, (str, int, float, Decimal))
 
 
+def has_typed_literal(expr: Any, *, include_strings: bool = False) -> bool:
+    pending = [expr]
+    while pending:
+        node = pending.pop()
+        if type(node) is not Value:
+            if isinstance(node, Q):
+                pending.extend(c[1] if isinstance(c, tuple) else c for c in node.children)
+            elif isinstance(node, BaseExpression) and not isinstance(node, Subquery):
+                pending.extend(node.get_source_expressions())
+            continue
+        value = node.value
+        if not _is_scalar_subclass(value) and not (include_strings and type(value) is str):
+            continue
+        field = _get_explicit_output_field(node)
+        kind = _output_field_value_kind(field) if field is not None else None
+        if isinstance(value, str) and kind in (None, "str"):
+            continue
+        if isinstance(value, int) and kind in (None, "int") and type(value).__int__ is int.__int__:
+            continue
+        if isinstance(value, Decimal) and kind in (None, "decimal"):
+            continue
+        if field is None or kind in ("int", "float", "str", "bool", "decimal", "date", "datetime", "time", "uuid"):
+            return True
+    return False
+
+
 def build_native_scalar_expr(
     schema: ModelNativeSchema,
     expr: Any,
@@ -10703,6 +10729,8 @@ def build_native_order_by(
     has_non_col = False
 
     for item in field_names:
+        if has_typed_literal(item):
+            return None, {}, "has_annotations_or_expressions", False
         if ann_map and isinstance(item, BaseExpression) and not isinstance(item, OrderBy):
             item = _selected_order_expression(item, ann_map, selected_fields, distinct_on)
         if type(item) is F and item.name in ann_map and ann_map[item.name].literal is not None:

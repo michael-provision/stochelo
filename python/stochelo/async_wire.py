@@ -124,6 +124,7 @@ from stochelo.bridge import (
     attach_select_related_joins,
     count_function_flags,
     exists_function_flags,
+    has_typed_literal,
     prepare_count_plan,
     prepare_distinct_model_projection,
     prepare_exists_plan,
@@ -7316,6 +7317,11 @@ def _has_compilable_filter(query: sql.Query) -> bool:
         return True
     if reason not in ("has_unsupported_lookup", "has_annotations_or_expressions"):
         return False
+    if any(
+        has_typed_literal(expr, include_strings=True)
+        for expr in (*query.annotations.values(), *query.order_by, *query.where.leaves())
+    ):
+        return True
     if reason == "has_annotations_or_expressions" and (
         query.where.contains_over_clause or query.where.contains_aggregate
     ):
