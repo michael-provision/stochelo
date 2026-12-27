@@ -516,6 +516,58 @@ def test_pg_rollback_releases_transaction_after_unbound_parameter(
 
 
 @pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("method", ["single", "many", "named"])
+def test_pg_json_binding_error_keeps_transaction(pg_pair, server_binding, method):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(server_side_binding=server_binding, prepare_threshold=0)
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE json_history (qty int)")
+                conn.set_autocommit(False)
+                cur.execute("INSERT INTO json_history VALUES (42)")
+                statement = "SELECT %s::text, COALESCE(ARRAY[1], %s)"
+                params = ("label", Jsonb({"amount": Decimal("1.25")}))
+                with pytest.raises(TypeError):
+                    if method == "many":
+                        cur.executemany(statement, [params, params])
+                    elif method == "named":
+                        with conn.connection.cursor(name="json_error") as named:
+                            named.execute(statement, params)
+                    else:
+                        cur.execute(statement, params)
+                cur.execute("SELECT qty FROM json_history")
+                return cur.fetchall()
+
+    assert read(stock) == read(unified) == [(42,)]
+
+
+def test_pg_prepared_json_batch_keeps_parameter_order(pg_pair):
+    stock, unified, _ = pg_pair
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(server_side_binding=True, prepare_threshold=0)
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE json_order (n int, left_doc json, tag text, right_doc jsonb)")
+                params = [
+                    (1, Json({"a": 1}), "first", Jsonb({"b": 2})),
+                    (2, None, "second", Jsonb({"b": 3})),
+                    (3, Json({"a": 4}), "third", None),
+                ]
+                cur.executemany("INSERT INTO json_order VALUES (%s, %s, %s, %s)", params)
+                cur.execute("SELECT n, left_doc ->> 'a', tag, right_doc ->> 'b' FROM json_order ORDER BY n")
+                return cur.fetchall()
+
+    assert read(stock) == read(unified) == [
+        (1, "1", "first", "2"),
+        (2, None, "second", "3"),
+        (3, "4", "third", None),
+    ]
+
+
+@pytest.mark.parametrize("server_binding", [False, True])
 @pytest.mark.parametrize("cast", ["%s::integer", "CAST(%s AS integer)"])
 def test_pg_cast_error_order(pg_pair, server_binding, cast):
     stock, unified, _ = pg_pair
