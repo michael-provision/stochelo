@@ -1027,23 +1027,22 @@ pub(crate) fn render_scalar_expr_ctx(
             out.push(')');
         }
         ScalarExpr::Case { branches, default } => {
-            if branches.is_empty() {
-                render_scalar_expr_ctx(
-                    out,
-                    params,
-                    dialect,
-                    schema,
-                    base_qualifier,
-                    joins,
-                    outer_ctx,
-                    subq_counter,
-                    default,
-                );
-                return;
-            }
-            out.push_str("CASE");
+            let mut fallback = default.as_ref();
+            let mut has_condition = false;
             for (cond, then_expr) in branches {
-                let simplified = cond.clone().simplify();
+                let simplified = cond.clone().simplify_for_aggregate(Some(dialect));
+                match simplified {
+                    FilterNode::AlwaysFalse => continue,
+                    FilterNode::AlwaysTrue => {
+                        fallback = then_expr;
+                        break;
+                    }
+                    _ => {}
+                }
+                if !has_condition {
+                    out.push_str("CASE");
+                    has_condition = true;
+                }
                 let compiled = compile_filter(schema, joins, false, &simplified);
                 out.push_str(" WHEN ");
                 render_expr_ctx(
@@ -1070,7 +1069,9 @@ pub(crate) fn render_scalar_expr_ctx(
                     then_expr,
                 );
             }
-            out.push_str(" ELSE ");
+            if has_condition {
+                out.push_str(" ELSE ");
+            }
             render_scalar_expr_ctx(
                 out,
                 params,
@@ -1080,9 +1081,11 @@ pub(crate) fn render_scalar_expr_ctx(
                 joins,
                 outer_ctx,
                 subq_counter,
-                default,
+                fallback,
             );
-            out.push_str(" END");
+            if has_condition {
+                out.push_str(" END");
+            }
         }
         ScalarExpr::Subquery(subq) => {
             if subq.is_statically_empty() {
@@ -5579,6 +5582,59 @@ mod tests {
         );
         assert_eq!(sql, "\"items\".\"score\"");
         assert!(params.is_empty());
+    }
+
+    #[test]
+    fn case_omits_parameters_from_unreachable_branches() {
+        let schema = sample_schema();
+        let empty = FilterNode::Atom {
+            col_ref: ColRef::base("score"),
+            lookup: Lookup::InList(vec![]),
+        };
+        let value = |n| ScalarExpr::Lit(SqlParam::Int(n));
+        let mut branches = vec![
+            (empty.clone(), value(1)),
+            (FilterNode::Not(Box::new(empty)), value(2)),
+            (FilterNode::AlwaysTrue, value(3)),
+        ];
+        for with_condition in [false, true] {
+            if with_condition {
+                branches.insert(
+                    0,
+                    (
+                        FilterNode::Atom {
+                            col_ref: ColRef::base("id"),
+                            lookup: Lookup::Gt(SqlParam::Int(5)),
+                        },
+                        value(6),
+                    ),
+                );
+            }
+            let expr = ScalarExpr::Case {
+                branches: branches.clone(),
+                default: Box::new(value(4)),
+            };
+            let mut sql = String::new();
+            let mut params = Vec::new();
+            render_scalar_expr_ctx(
+                &mut sql,
+                &mut params,
+                Dialect::Postgres,
+                &schema,
+                &schema.table,
+                &[],
+                None,
+                &mut 0,
+                &expr,
+            );
+            if with_condition {
+                assert_eq!(sql, "CASE WHEN \"items\".\"id\" > %s THEN %s ELSE %s END");
+                assert_eq!(params, vec![SqlParam::Int(5), SqlParam::Int(6), SqlParam::Int(2)]);
+            } else {
+                assert_eq!(sql, "%s");
+                assert_eq!(params, vec![SqlParam::Int(2)]);
+            }
+        }
     }
 
     #[test]
