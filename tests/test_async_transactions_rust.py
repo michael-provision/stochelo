@@ -5347,6 +5347,38 @@ def test_cancelling_queued_read_keeps_transaction(pg_aliases, monkeypatch, neste
     assert get_pool_stats().in_use_connections == 0
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_caught_read_cancellation_reports_broken_transaction(pg_aliases, nested):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    locked = rows.create(slug="locked", title="locked")
+    events = []
+
+    async def scenario():
+        with pytest.raises(TransactionManagementError, match="connection was lost"):
+            async with stochelo.aatomic(using=alias):
+                await rows.acreate(slug="prior", title="prior")
+                transaction.on_commit(lambda: events.append("prior"), using=alias)
+                with pytest.raises(asyncio.CancelledError):
+                    async with stochelo.aatomic(using=alias) if nested else nullcontext():
+                        active = asyncio.create_task(rows.select_for_update().aget(pk=locked.pk))
+                        try:
+                            await asyncio.wait_for(_wait_for_blocked_query(blocker), 3)
+                            assert active.cancel()
+                            await active
+                        finally:
+                            blocker.rollback()
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="next", title="next")
+
+    with _open_psycopg_conn() as blocker:
+        blocker.execute("SELECT id FROM stochelo_async_tx_category WHERE id = %s FOR UPDATE", (locked.pk,))
+        asyncio.run(scenario())
+    assert events == []
+    assert list(rows.values_list("slug", flat=True)) == ["locked", "next"]
+    assert get_pool_stats().in_use_connections == 0
+
+
 def test_discarded_transaction_wakes_blocked_queries(pg_aliases):
     alias = pg_aliases["uni"]
     rows = AsyncTxCategory.objects.using(alias)
