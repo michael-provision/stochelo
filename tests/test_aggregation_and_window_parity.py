@@ -965,6 +965,37 @@ def test_projected_distinct_combined_exists(pg_env, operation):
         asyncio.run(verify())
 
 
+def test_async_distinct_aggregate_with_parameterized_ordering(pg_env):
+    stock, unified, _ = pg_env
+
+    def query(alias):
+        publishers = AwpPublisher.objects.using(alias)
+        return publishers.order_by(F("base_offset") + 3).distinct()[:1]
+
+    def metric(alias):
+        offsets = AwpPublisher.objects.using(alias).filter(name="pending").order_by().values("base_offset")
+        return Count("base_offset", filter=Q(base_offset__in=offsets))
+
+    expected = query(stock).aggregate(n=metric(stock))
+    assert expected == {"n": 0}
+
+    class Rollback(Exception):
+        pass
+
+    async def verify():
+        assert await query(unified).aaggregate(n=metric(unified)) == expected
+        rows = AwpPublisher.objects.using(unified)
+        with pytest.raises(Rollback):
+            async with stochelo.aatomic(using=unified):
+                await rows.acreate(name="pending", base_offset=-1000)
+                assert await query(unified).aaggregate(n=metric(unified)) == {"n": 1}
+                raise Rollback
+        assert await query(unified).aaggregate(n=metric(unified)) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 @pytest.mark.parametrize("shape", ["slice", "distinct", "group"])
 def test_async_empty_aggregate_filter_in_subquery(pg_env, shape):
     stock, unified, _ = pg_env
