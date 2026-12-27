@@ -1,10 +1,11 @@
 import asyncio
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import datetime
 from decimal import Decimal
 import inspect
 import os
 import statistics
+import struct
 import time
 
 from asgiref.sync import ThreadSensitiveContext, async_to_sync, sync_to_async
@@ -167,6 +168,15 @@ def _open_psycopg_conn() -> psycopg.Connection:
     if cfg.get("PASSWORD"):
         kwargs["password"] = cfg["PASSWORD"]
     return psycopg.connect(**kwargs)
+
+
+def _integer_binding_error(pg_aliases, field, value):
+    with closing(connections[pg_aliases["stock"]].copy()) as conn:
+        conn.settings_dict["OPTIONS"]["server_side_binding"] = True
+        param = field.get_db_prep_save(value, connection=conn)
+        with conn.cursor() as cursor, pytest.raises((DataError, OverflowError, struct.error)) as failure:
+            cursor.execute("SELECT %s", [param])
+        return failure.value
 
 
 def _pg_available() -> bool:
@@ -3304,16 +3314,17 @@ def test_async_integer_expression_binding(pg_aliases, monkeypatch, backend, oper
     monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", True)
     rows = AsyncTxAccount.objects.using(alias)
     row = rows.create(code="a", note="original", created_at=_base_dt())
+    error = type(_integer_binding_error(pg_aliases, field(), value))
     label = Cast(models.Value(value, output_field=field()), models.TextField())
 
     async def write():
         async with stochelo.aatomic(using=alias):
-            with pytest.raises(DataError):
+            with pytest.raises(error):
                 await rows.annotate(label=label).values_list("label", flat=True).aget()
             assert await rows.aupdate(note="outer") == 1
             async with stochelo.aatomic(using=alias):
                 await rows.aupdate(note="pending")
-                with pytest.raises(DataError) as rejected:
+                with pytest.raises(error) as rejected:
                     if operation == "update":
                         await rows.aupdate(note=label)
                     elif operation == "save":
@@ -3339,13 +3350,17 @@ def test_async_wide_integer_lookups(pg_aliases, monkeypatch, backend, server_bin
     monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
     accounts = AsyncTxAccount.objects.using(alias)
 
+    bounds = [2**31, 2**80]
+    if server_binding:
+        errors = {n: type(_integer_binding_error(pg_aliases, models.IntegerField(), n)) for n in bounds}
+
     async def read():
         async with stochelo.aatomic(using=alias):
             await accounts.acreate(code="pending", created_at=_base_dt(), balance=1)
-            for bound, error in ((2**31, DataError), (2**80, OverflowError)):
+            for bound in bounds:
                 rows = accounts.filter(**{lookup: [1, bound]})
                 if server_binding:
-                    with pytest.raises(error):
+                    with pytest.raises(errors[bound]):
                         await rows.acount()
                 else:
                     assert await rows.acount() == 1
@@ -3358,12 +3373,15 @@ def test_async_wide_integer_lookups(pg_aliases, monkeypatch, backend, server_bin
 
 
 @pytest.mark.parametrize("backend", ["uni", "stock"])
-@pytest.mark.parametrize("shape", ["one", "last", "mixed", "conflict"])
+@pytest.mark.parametrize("shape", ["one", "last", "mixed", "conflict", "split_conflict"])
 @pytest.mark.parametrize("value", [2**31, "-2147483649", Decimal("2147483648.7")])
 def test_async_bulk_create_integer_binding(pg_aliases, monkeypatch, backend, shape, value):
     alias = pg_aliases[backend]
     monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", True)
     accounts = AsyncTxAccount.objects.using(alias)
+
+    conflict = shape in ("conflict", "split_conflict")
+    expected = None if conflict else _integer_binding_error(pg_aliases, models.IntegerField(), value)
 
     async def write():
         async with stochelo.aatomic(using=alias):
@@ -3373,6 +3391,9 @@ def test_async_bulk_create_integer_binding(pg_aliases, monkeypatch, backend, sha
             objects = [bad]
             if shape == "last":
                 objects = [first, AsyncTxAccount(code="c", created_at=_base_dt()), bad]
+            elif shape == "split_conflict":
+                first.code = "existing"
+                objects = [first, bad]
             elif shape in ("mixed", "conflict"):
                 first.pk = 90
                 if shape == "conflict":
@@ -3380,11 +3401,13 @@ def test_async_bulk_create_integer_binding(pg_aliases, monkeypatch, backend, sha
                 objects = [first, bad]
             async with stochelo.aatomic(using=alias):
                 await accounts.aupdate(note="pending")
-                error = IntegrityError if shape == "conflict" else DataError
+                error = IntegrityError if conflict else type(expected)
                 with pytest.raises(error) as failure:
-                    await accounts.abulk_create(objects, batch_size=2)
-                if shape != "conflict":
-                    assert "int out of range for int4" in str(failure.value)
+                    await accounts.abulk_create(objects, batch_size=1 if shape == "split_conflict" else 2)
+                if conflict:
+                    assert failure.value.__cause__.sqlstate == "23505"
+                else:
+                    assert str(failure.value) == str(expected)
                 if shape == "one":
                     assert await accounts.acount() == 1
                 else:
@@ -3404,7 +3427,7 @@ def test_server_bound_async_inserts_validate_before_writing(pg_aliases, monkeypa
     alias = pg_aliases[backend]
     monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", True)
     accounts = AsyncTxAccount.objects.using(alias)
-    error = DataError if value == 2**31 else (DataError, OverflowError)
+    error = type(_integer_binding_error(pg_aliases, models.IntegerField(), value))
 
     async def write():
         async with stochelo.aatomic(using=alias):

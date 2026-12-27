@@ -15,6 +15,7 @@ import logging
 import math
 import operator
 import os
+import struct
 import sys
 import threading
 import time
@@ -10319,7 +10320,8 @@ async def patched_abulk_create_impl(
                             )
                 except Exception as exc:
                     if can_roll_back and span > step and isinstance(
-                        exc, (TypeError, ValueError, OverflowError, ValidationError, DataError, ProgrammingError)
+                        exc,
+                        (TypeError, ValueError, OverflowError, ValidationError, DataError, ProgrammingError, struct.error),
                     ):
                         span = step
                         continue
@@ -10857,7 +10859,9 @@ async def patched_abulk_update_impl(
             prepare_value=target.prepare_field_value,
         )
     except Exception as exc:
-        if not split or not isinstance(exc, (TypeError, ValueError, ValidationError, DataError, OverflowError)):
+        if not split or not isinstance(
+            exc, (TypeError, ValueError, ValidationError, DataError, OverflowError, struct.error)
+        ):
             target.mark_for_rollback(exc)
             raise
         batches_params = None
@@ -11491,7 +11495,7 @@ def _prepare_async_uoc_update(
 
     try:
         target.validate_write_bindings(update_specs, upd_params, mark_rollback=False)
-    except (DataError, OverflowError):
+    except (DataError, OverflowError, struct.error):
         if prepare_value is None:
             return False, None, None, [], []
         raise
