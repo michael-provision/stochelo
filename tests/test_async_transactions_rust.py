@@ -2364,6 +2364,49 @@ def test_invalid_bulk_update_value(pg_aliases, backend, batch_size, field, expre
 
 @pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
 @pytest.mark.parametrize("server_binding", [False, True])
+@isolate_apps()
+def test_async_json_array_fields(pg_aliases, monkeypatch, backend, server_binding):
+    from django.contrib.postgres.fields import ArrayField
+
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+
+    class Report(models.Model):
+        items = ArrayField(models.JSONField(null=True))
+        grid = ArrayField(ArrayField(models.JSONField(null=True)))
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_async_json_array"
+
+    rows = Report.objects.using(alias)
+    values = [{"qty": 3}, ["red", None, False], "null", None]
+    grid = [[{"qty": 5}, None], [True, 0]]
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            row = await rows.acreate(items=values, grid=grid)
+            saved = await rows.aget(items__0__qty=3)
+            assert saved.pk == row.pk
+            assert saved.items == values
+            assert saved.grid == grid
+            assert await rows.aupdate(items=[None]) == 1
+            sql_null = django.VERSION >= (6, 1)
+            assert await rows.filter(items__0__isnull=True).aexists() is sql_null
+            assert (await rows.filter(items=[None]).adelete())[0] == (0 if sql_null else 1)
+            assert await rows.acount() == int(sql_null)
+
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Report)
+    try:
+        asyncio.run(write())
+    finally:
+        with connections[alias].schema_editor() as editor:
+            editor.delete_model(Report)
+
+
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("server_binding", [False, True])
 def test_async_bulk_create_expressions(pg_aliases, monkeypatch, backend, server_binding):
     from django.db.models.expressions import RawSQL
 
