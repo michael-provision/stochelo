@@ -4972,6 +4972,40 @@ def test_aatomic_concurrent_8_tasks_strict_isolation(pg_aliases):
     asyncio.run(_run())
 
 
+def test_discarded_transaction_wakes_blocked_queries(pg_aliases):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    locked = rows.create(slug="locked", title="locked")
+    events = []
+    waiting = []
+
+    async def owner():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="discarded", title="discarded")
+            transaction.on_commit(lambda: events.append("discarded"), using=alias)
+            for _ in range(2):
+                waiting.append(asyncio.create_task(rows.select_for_update().aget(pk=locked.pk)))
+            await asyncio.sleep(0)
+            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+            raise ValueError("abort")
+
+    async def scenario():
+        with pytest.raises(ValueError, match="abort"):
+            await asyncio.create_task(owner())
+        results = await asyncio.wait_for(asyncio.gather(*waiting, return_exceptions=True), 3)
+        assert len(results) == 2
+        assert all(isinstance(error, OperationalError) for error in results)
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="next", title="next")
+
+    with _open_psycopg_conn() as blocker:
+        blocker.execute("SELECT id FROM stochelo_async_tx_category WHERE id = %s FOR UPDATE", (locked.pk,))
+        asyncio.run(scenario())
+    assert events == []
+    assert list(rows.values_list("slug", flat=True)) == ["locked", "next"]
+    assert get_pool_stats().in_use_connections == 0
+
+
 @pytest.mark.parametrize("upsert", [False, True])
 def test_aatomic_cancellation_between_queries_and_mid_io_no_slot_leak(pg_aliases, upsert):
     alias = pg_aliases["uni"]

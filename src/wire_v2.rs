@@ -17455,6 +17455,27 @@ mod py_wire_v2 {
         }
     }
 
+    struct AsyncPgTxWaiter {
+        event_loop: Py<PyAny>,
+        future: Py<PyAny>,
+        on_error: Py<PyAny>,
+    }
+
+    impl AsyncPgTxWaiter {
+        fn new(
+            py: Python<'_>,
+            event_loop: &Py<PyAny>,
+            future: &Py<PyAny>,
+            on_error: &Py<PyAny>,
+        ) -> Self {
+            Self {
+                event_loop: event_loop.clone_ref(py),
+                future: future.clone_ref(py),
+                on_error: on_error.clone_ref(py),
+            }
+        }
+    }
+
     struct AsyncPgTxShared {
         owner_pid: u32,
         state: super::TokioMutex<AsyncPgTxState>,
@@ -17464,7 +17485,7 @@ mod py_wire_v2 {
         closed_atomic: AtomicBool,
         active_wire_op: AtomicU64,
         next_op_id: AtomicU64,
-        in_flight_ops: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+        in_flight_ops: Mutex<HashMap<u64, (tokio::task::AbortHandle, AsyncPgTxWaiter)>>,
     }
 
     impl AsyncPgTxShared {
@@ -17631,8 +17652,13 @@ mod py_wire_v2 {
             self.shared.next_op_id.fetch_add(1, Ordering::AcqRel) + 1
         }
 
-        fn spawn_tracked<F>(&self, rt: &super::TokioRuntime, op_id: u64, fut: F)
-        where
+        fn spawn_tracked<F>(
+            &self,
+            rt: &super::TokioRuntime,
+            op_id: u64,
+            waiter: AsyncPgTxWaiter,
+            fut: F,
+        ) where
             F: std::future::Future<Output = ()> + Send + 'static,
         {
             let mut ops = self
@@ -17641,7 +17667,7 @@ mod py_wire_v2 {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let join_handle = rt.spawn(fut);
-            ops.insert(op_id, join_handle.abort_handle());
+            ops.insert(op_id, (join_handle.abort_handle(), waiter));
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -17678,7 +17704,8 @@ mod py_wire_v2 {
             let shared = Arc::clone(&self.shared);
             let op_id = self.next_op_id();
             let sql_owned = sql.to_owned();
-            self.spawn_tracked(&rt, op_id, async move {
+            let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
+            self.spawn_tracked(&rt, op_id, waiter, async move {
                 let query_res = run_tx_query_on_shared(&shared, op_id, async |entry| {
                     entry.exec_query_in_tx(&sql_owned, &wire_params).await
                 })
@@ -17905,21 +17932,27 @@ mod py_wire_v2 {
                 .lock()
                 .ok()
                 .and_then(|mut ops| ops.remove(&op_id));
-            if let Some(h) = handle {
+            if let Some((h, _)) = handle {
                 self.shared.broken_atomic.store(true, Ordering::Release);
                 h.abort();
             }
         }
 
-        fn discard_sync(&self) {
+        fn discard_sync(&self, py: Python<'_>) {
             self.shared.broken_atomic.store(true, Ordering::Release);
             self.shared.closed_atomic.store(true, Ordering::Release);
             self.shared.in_tx_atomic.store(false, Ordering::Release);
             self.shared.tx_aborted_atomic.store(false, Ordering::Release);
-            if let Ok(mut ops) = self.shared.in_flight_ops.lock() {
-                for (_, h) in ops.drain() {
-                    h.abort();
-                }
+            let pending = {
+                let mut ops = self
+                    .shared
+                    .in_flight_ops
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *ops)
+            };
+            for (handle, _) in pending.values() {
+                handle.abort();
             }
             if let Ok(mut state) = self.shared.state.try_lock() {
                 state.broken = true;
@@ -17946,6 +17979,15 @@ mod py_wire_v2 {
                     }
                 });
             }
+            for (_, waiter) in pending.into_values() {
+                finish_py_future_err(
+                    py,
+                    &waiter.event_loop,
+                    &waiter.future,
+                    &waiter.on_error,
+                    async_pg_tx_err_to_py(py, AsyncPgTxErr::Closed),
+                );
+            }
         }
 
         fn commit_async(
@@ -17970,7 +18012,8 @@ mod py_wire_v2 {
                 .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
             let shared = Arc::clone(&self.shared);
             let op_id = self.next_op_id();
-            self.spawn_tracked(&rt, op_id, async move {
+            let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
+            self.spawn_tracked(&rt, op_id, waiter, async move {
                 let res: Result<bool, AsyncPgTxErr> = async {
                     let mut state = shared.state.lock().await;
                     if state.closed {
@@ -18099,7 +18142,8 @@ mod py_wire_v2 {
                 .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
             let shared = Arc::clone(&self.shared);
             let op_id = self.next_op_id();
-            self.spawn_tracked(&rt, op_id, async move {
+            let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
+            self.spawn_tracked(&rt, op_id, waiter, async move {
                 let res: Result<(), AsyncPgTxErr> = async {
                     let mut state = shared.state.lock().await;
                     if state.closed {
@@ -18243,7 +18287,8 @@ mod py_wire_v2 {
                 .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
             let shared = Arc::clone(&self.shared);
             let op_id = self.next_op_id();
-            self.spawn_tracked(&rt, op_id, async move {
+            let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
+            self.spawn_tracked(&rt, op_id, waiter, async move {
                 let result = run_tx_query_on_shared(&shared, op_id, async |entry| {
                     run_wrapper_query(entry, &sql, &bound, simple)
                         .await
@@ -18618,7 +18663,8 @@ mod py_wire_v2 {
             let shared = Arc::clone(&self.shared);
             let op_id = self.next_op_id();
             let sql_owned = sql.to_owned();
-            self.spawn_tracked(&rt, op_id, async move {
+            let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
+            self.spawn_tracked(&rt, op_id, waiter, async move {
                 let res: Result<super::AsyncWriteOutcome, AsyncPgTxErr> = async {
                     let mut state = shared.state.lock().await;
                     if state.closed {
@@ -18822,7 +18868,8 @@ mod py_wire_v2 {
                 .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
             let shared = Arc::clone(&self.shared);
             let op_id = self.next_op_id();
-            self.spawn_tracked(&rt, op_id, async move {
+            let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
+            self.spawn_tracked(&rt, op_id, waiter, async move {
                 let res: Result<Option<Vec<super::AsyncBatchResult>>, AsyncPgTxErr> = async {
                     let mut state = shared.state.lock().await;
                     if state.closed {
@@ -19002,7 +19049,8 @@ mod py_wire_v2 {
             let op_id = self.next_op_id();
             let sel_sql_owned = select_sql.to_owned();
             let coercions_owned = col_coercions.to_vec();
-            self.spawn_tracked(&rt, op_id, async move {
+            let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
+            self.spawn_tracked(&rt, op_id, waiter, async move {
                 let res: Result<super::AsyncSelectForUpdateOutcome, AsyncPgTxErr> = async {
                     let mut state = shared.state.lock().await;
                     if state.closed {
@@ -19137,7 +19185,8 @@ mod py_wire_v2 {
                 .map_err(|e| PyRuntimeError::new_err(format!("{e:?}")))?;
             let shared = Arc::clone(&self.shared);
             let op_id = self.next_op_id();
-            self.spawn_tracked(&rt, op_id, async move {
+            let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
+            self.spawn_tracked(&rt, op_id, waiter, async move {
                 let res: Result<(), AsyncPgTxErr> = async {
                     let mut state = shared.state.lock().await;
                     if state.closed {
