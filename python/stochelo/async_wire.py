@@ -930,6 +930,9 @@ _ACTIVE_ASYNC_TX: contextvars.ContextVar[dict[str, _AsyncTxState] | None] = (
 
 
 _SYNC_WORKER_TRANSACTIONS: dict[tuple[str, int], _AsyncTxState] = {}
+_COMMIT_WORKER: contextvars.ContextVar[tuple[threading.Thread, object] | None] = contextvars.ContextVar(
+    "stochelo_commit_worker", default=None
+)
 
 
 def _worker_identity() -> Any:
@@ -940,7 +943,11 @@ def _worker_identity() -> Any:
     ):
         return context
     if executor is not None:
-        return getattr(executor, "_work_thread", executor)
+        worker = getattr(executor, "_work_thread", executor)
+        committed = _COMMIT_WORKER.get()
+        if committed is not None and worker is committed[0]:
+            return committed[1]
+        return worker
     return SyncToAsync.single_thread_executor
 
 
@@ -948,6 +955,9 @@ def _uses_sync_worker(state: _AsyncTxState) -> bool:
     if state.tx is not None:
         return True
     worker = _worker_identity()
+    committed = _COMMIT_WORKER.get()
+    if committed is not None and state.sync_worker is committed[0] and worker is committed[1]:
+        return bool(state.sync_atomic_stack)
     return (
         worker is state.sync_executor
         or worker is state.sync_worker
@@ -1616,6 +1626,10 @@ class AsyncAtomic:
                 lock.release()
                 raise TransactionManagementError("The worker already has an active aatomic() block.")
 
+            def _after_commit() -> None:
+                _ACTIVE_ASYNC_TX.set(active_map)
+                _COMMIT_WORKER.set((threading.current_thread(), object()))
+
             def _enter_outer_sync() -> None:
                 tx_state.sync_worker = threading.current_thread()
                 worker_conn = _unwrap_conn(connections[db_alias])
@@ -1629,6 +1643,8 @@ class AsyncAtomic:
                 try:
                     outer_atomic.__enter__()
                     entered[0] = True
+                    if len(worker_conn.atomic_blocks) == 1 and worker_conn.commit_on_exit:
+                        worker_conn.on_commit(_after_commit)
                 except BaseException:
                     _detach_sync_obs_mirrors(worker_conn, restore_box[0])
                     restore_box[0] = None
