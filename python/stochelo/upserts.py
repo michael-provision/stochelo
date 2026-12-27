@@ -46,6 +46,7 @@ from stochelo._native import (
 from stochelo.oplog import _OPS_EMPTY, _has_op_not_in, _has_ops
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 from stochelo.bridge import (
+    I64_MAX,
     DeferredDbPrep,
     PrepareWriteValue,
     _is_valid_json_value,
@@ -364,6 +365,24 @@ def _get_pg_bulk_plan_meta(schema: ModelNativeSchema, conn: Any) -> _PgBulkPlanM
 def _resolve_use_tz_fast() -> bool:
     wrapped = _OBJ_GETATTR(settings, "_wrapped")
     return bool(wrapped.USE_TZ) if wrapped is not _EMPTY_SETTING else bool(settings.USE_TZ)
+
+
+def needs_django_integer_binding(conn: Any, schema: ModelNativeSchema, objs: list[Any]) -> bool:
+    """Let Django choose scalar or array binding when an integer may exceed its wire width."""
+    if conn.vendor != "postgresql" or not conn.settings_dict["OPTIONS"].get("server_side_binding"):
+        return False
+    for spec in schema.insert_fields_with_pk:
+        if not spec.is_fast_int:
+            continue
+        maximum = spec.int_max if spec.int_max is not None else I64_MAX
+        minimum = -maximum - 1
+        for obj in objs:
+            if type(obj) is not schema.model:
+                return True
+            value = obj.__dict__.get(spec.attname)
+            if value is not None and (type(value) is not int or not minimum <= value <= maximum):
+                return True
+    return False
 
 
 def try_pg_direct_bulk_create_all(
@@ -2087,6 +2106,9 @@ def native_bulk_create_with_conflicts(
     conn = connections[db_alias]
     if not is_supported_native_vendor(conn):
         return _fallback("unsupported_vendor")
+
+    if needs_django_integer_binding(conn, schema, objs_list):
+        return _fallback("unsupported_filter_or_value")
 
     can_return = bool(conn.features.can_return_rows_from_bulk_insert)
     if on_conflict is None and not can_return:

@@ -284,6 +284,7 @@ from stochelo.upserts import (
     native_model_save,
     native_update_or_create,
     needs_bulk_returning_plan,
+    needs_django_integer_binding,
     prepare_bulk_create_groups,
     prepare_bulk_create_returning_group,
     requires_model_init,
@@ -9253,6 +9254,10 @@ def _patched_bulk_create(
         return _ORIG_METHODS["bulk_create"](
             self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
         )
+
+    if needs_django_integer_binding(conn, schema, objs_list):
+        record_fallback_execution("unsupported_filter_or_value")
+        return _ORIG_METHODS["bulk_create"](self, objs_list, batch_size=batch_size)
 
     model_cls = self.model
     if (
