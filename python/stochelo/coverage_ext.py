@@ -4191,7 +4191,13 @@ def _pg_array_cast_type(base_field: models.Field, _depth: int = 0) -> str | None
     if ft is models.FloatField:
         return "double precision[]"
     if ft is models.DecimalField:
-        return "numeric[]"
+        digits = base_field.max_digits
+        places = base_field.decimal_places
+        if digits is None and places is None:
+            return "numeric[]"
+        if type(digits) is int and type(places) is int and 0 <= places <= digits and 1 <= digits <= 1000:
+            return f"numeric({digits},{places})[]"
+        return None
     if ft is models.TextField:
         return "text[]"
     if ft is models.UUIDField:
@@ -4287,6 +4293,10 @@ def prep_pg_array_value(
             if type(el) is not bool:
                 return False, None
             elems.append(el)
+        elif base_spec.is_decimal:
+            if for_lookup and _depth and (type(el) is not Decimal or not el.is_finite()):
+                return False, None
+            elems.append(base_spec.field.get_prep_value(el))
         elif base_spec.is_fast_float:
             if type(el) is float and math.isfinite(el):
                 elems.append(el)

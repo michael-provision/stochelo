@@ -1940,6 +1940,44 @@ def test_async_reverse_many_to_many_delete(pg_aliases, backend, instance):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("server_binding", [False, True])
+@isolate_apps()
+def test_async_decimal_array_lookups_preserve_scale(pg_aliases, monkeypatch, backend, server_binding):
+    from django.contrib.postgres.fields import ArrayField
+
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+
+    class Price(models.Model):
+        amounts = ArrayField(models.DecimalField(max_digits=7, decimal_places=2, null=True))
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_async_prices"
+
+    async def write():
+        prices = Price.objects.using(alias)
+        values = [Decimal("46.555"), None, Decimal("-1.675")]
+        async with stochelo.aatomic(using=alias):
+            await prices.acreate(amounts=values)
+            other = await prices.acreate(amounts=[Decimal("46.55")])
+            selected = prices.filter(amounts=values)
+            assert (await selected.aget()).amounts == [Decimal("46.56"), None, Decimal("-1.68")]
+            assert await prices.filter(amounts__contains=[Decimal("46.555")]).acount() == 1
+            assert await prices.filter(amounts__overlap=[Decimal("-1.675")]).acount() == 1
+            assert (await selected.adelete())[0] == 1
+            assert (await prices.aget()).pk == other.pk
+
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Price)
+    try:
+        asyncio.run(write())
+    finally:
+        with connections[alias].schema_editor() as editor:
+            editor.delete_model(Price)
+
+
 def test_async_delete_allows_plain_distinct(pg_aliases):
     alias = pg_aliases["uni"]
 
