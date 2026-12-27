@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
 import math
+import os
 import random
 import threading
 from typing import Any, Callable, Iterator
@@ -130,10 +131,28 @@ class _ShadowTelemetryStore:
             self._recent_mismatches.clear()
 
 
+@dataclass(eq=False)
+class _ShadowScope:
+    previous_enabled: bool
+    previous_config: _ShadowConfig
+
+
 _SHADOW_ENABLED = False
 _CONFIG = _ShadowConfig()
 _STORE = _ShadowTelemetryStore()
 _SHADOW_LOCAL = threading.local()
+_CONFIG_LOCK = threading.RLock()
+_SCOPES: list[_ShadowScope] = []
+
+
+def _reset_after_fork() -> None:
+    global _CONFIG_LOCK
+    _CONFIG_LOCK = threading.RLock()
+    _STORE._lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
 
 
 def validate_sample_rate(sample_rate: Any) -> float:
@@ -176,20 +195,23 @@ def enable_shadow_check(
     if isinstance(max_mismatch_samples, bool) or not isinstance(max_mismatch_samples, int) or max_mismatch_samples < 0:
         raise ValueError("max_mismatch_samples must be a non-negative integer.")
 
-    _STORE.set_maxlen(max_mismatch_samples)
-    _CONFIG = _ShadowConfig(
+    config = _ShadowConfig(
         sample_rate=rate,
         on_mismatch=handler,
         return_native=return_native,
         telemetry_hook=telemetry_hook,
         max_mismatch_samples=max_mismatch_samples,
     )
-    _SHADOW_ENABLED = True
+    with _CONFIG_LOCK:
+        _STORE.set_maxlen(max_mismatch_samples)
+        _CONFIG = config
+        _SHADOW_ENABLED = True
 
 
 def disable_shadow_check() -> None:
     global _SHADOW_ENABLED
-    _SHADOW_ENABLED = False
+    with _CONFIG_LOCK:
+        _SHADOW_ENABLED = False
 
 
 def is_shadow_enabled() -> bool:
@@ -206,21 +228,29 @@ def shadow_check(
     max_mismatch_samples: int = _DEFAULT_MAX_MISMATCH_SAMPLES,
 ) -> Iterator[None]:
     global _SHADOW_ENABLED, _CONFIG
-    prev_enabled = _SHADOW_ENABLED
-    prev_config = _CONFIG
-    enable_shadow_check(
-        sample_rate=sample_rate,
-        on_mismatch=on_mismatch,
-        return_native=return_native,
-        telemetry_hook=telemetry_hook,
-        max_mismatch_samples=max_mismatch_samples,
-    )
+    with _CONFIG_LOCK:
+        scope = _ShadowScope(_SHADOW_ENABLED, _CONFIG)
+        enable_shadow_check(
+            sample_rate=sample_rate,
+            on_mismatch=on_mismatch,
+            return_native=return_native,
+            telemetry_hook=telemetry_hook,
+            max_mismatch_samples=max_mismatch_samples,
+        )
+        _SCOPES.append(scope)
     try:
         yield
     finally:
-        _CONFIG = prev_config
-        _STORE.set_maxlen(prev_config.max_mismatch_samples)
-        _SHADOW_ENABLED = prev_enabled
+        with _CONFIG_LOCK:
+            index = _SCOPES.index(scope)
+            _SCOPES.pop(index)
+            if index < len(_SCOPES):
+                _SCOPES[index].previous_config = scope.previous_config
+                _SCOPES[index].previous_enabled = scope.previous_enabled
+            else:
+                _CONFIG = scope.previous_config
+                _STORE.set_maxlen(_CONFIG.max_mismatch_samples)
+                _SHADOW_ENABLED = scope.previous_enabled
 
 
 def get_shadow_telemetry() -> ShadowTelemetrySnapshot:
