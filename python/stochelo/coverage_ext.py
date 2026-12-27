@@ -4296,6 +4296,13 @@ def prep_pg_array_value(
                 elems.append(float(el))
             else:
                 return False, None
+        elif base_spec.is_datetime or base_spec.is_time or base_spec.is_date:
+            if for_lookup and _depth:
+                return False, None
+            prepared = base_spec.field.get_prep_value(el)
+            if base_spec.is_time and prepared is not None and prepared.tzinfo is not None:
+                prepared = prepared.replace(tzinfo=None)
+            elems.append(prepared)
         elif base_spec.is_uuid:
             if isinstance(el, uuid.UUID):
                 elems.append(str(el) if uuid_as_str else el)
