@@ -6446,6 +6446,10 @@ def build_native_agg(
                 c_field = c_spec.field.target_field if c_spec.is_foreign_key else c_spec.field
                 if getattr(c_field, "generated", False):
                     c_field = getattr(c_field, "output_field", c_field)
+        if src_meta.value_kind in ("pg_range", "pg_hstore", "duration", "search_vector"):
+            return None, "has_annotations_or_expressions"
+        if c_spec is not None and (c_spec.is_binary or c_spec.is_ip):
+            return None, "has_annotations_or_expressions"
         src_is_json = src_meta.value_kind == "json"
         if c_spec is not None and c_field is not None:
             if c_spec.is_json:

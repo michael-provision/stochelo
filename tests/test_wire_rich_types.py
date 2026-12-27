@@ -712,6 +712,27 @@ def test_async_aggregate_follows_transaction_timezone(pg_unified_db):
         transaction.set_rollback(True, using=alias)
 
 
+def test_async_binary_array_aggregation(pg_unified_db):
+    from django.contrib.postgres.aggregates import ArrayAgg
+
+    alias, _ = pg_unified_db
+    rows = WrtLedgerEntry.objects.using(alias).filter(label="binary-aggregation")
+    data = [b"\x00\xff", None, b""]
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for blob in data:
+                await rows.acreate(label="binary-aggregation", raw_blob=blob)
+            blobs = ArrayAgg("raw_blob", order_by="pk")
+            assert await rows.aaggregate(blobs=blobs) == {"blobs": data}
+            grouped = rows.values("label").annotate(blobs=blobs)
+            assert (await grouped.aget())["blobs"] == data
+            assert (await rows.adelete())[0] == len(data)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
+
+
 def _assert_deferred_fields_on_wire(alias: str) -> None:
     def run_deferred():
         only_objs = list(
