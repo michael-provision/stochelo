@@ -17384,7 +17384,10 @@ mod py_wire_v2 {
                 adapt
                     .getattr("Transformer")?
                     .call0()?
-                    .call_method1("dump_sequence", ((value,), (format,)))?;
+                    .call_method1("dump_sequence", ((&value,), (format,)))?;
+                if value.is_instance_of::<PyInt>() {
+                    checked_pg_integer_type(&value)?;
+                }
             }
         }
         Ok(None)

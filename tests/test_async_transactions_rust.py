@@ -5,13 +5,13 @@ from decimal import Decimal
 import inspect
 import os
 import statistics
-import struct
 import time
 
 from asgiref.sync import ThreadSensitiveContext, async_to_sync, sync_to_async
 import django
 from django.conf import settings
 from django.core.exceptions import FieldDoesNotExist
+from postgres_integer_binding import integer_binding_error
 from postgres_test_database import POSTGRES_TEST_DATABASE
 
 if not settings.configured:
@@ -168,15 +168,6 @@ def _open_psycopg_conn() -> psycopg.Connection:
     if cfg.get("PASSWORD"):
         kwargs["password"] = cfg["PASSWORD"]
     return psycopg.connect(**kwargs)
-
-
-def _integer_binding_error(pg_aliases, field, value):
-    with closing(connections[pg_aliases["stock"]].copy()) as conn:
-        conn.settings_dict["OPTIONS"]["server_side_binding"] = True
-        param = field.get_db_prep_save(value, connection=conn)
-        with conn.cursor() as cursor, pytest.raises((DataError, OverflowError, struct.error)) as failure:
-            cursor.execute("SELECT %s", [param])
-        return failure.value
 
 
 def _pg_available() -> bool:
@@ -3188,7 +3179,7 @@ def test_async_time_parameters_use_transaction_cursor(pg_aliases, monkeypatch, b
                 cursor.execute("SELECT %s::time", [unknown])
                 expected_time = cursor.fetchone()[0]
                 error = None
-            except (DataError, AssertionError) as exc:
+            except (DataError, AssertionError, TypeError) as exc:
                 expected_time = wall.replace(hour=9)
                 error = exc
 
@@ -3334,7 +3325,7 @@ def test_async_integer_expression_binding(pg_aliases, monkeypatch, backend, oper
     monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", True)
     rows = AsyncTxAccount.objects.using(alias)
     row = rows.create(code="a", note="original", created_at=_base_dt())
-    error = type(_integer_binding_error(pg_aliases, field(), value))
+    error = type(integer_binding_error(pg_aliases["stock"], field(), value))
     label = Cast(models.Value(value, output_field=field()), models.TextField())
 
     async def write():
@@ -3372,7 +3363,7 @@ def test_async_wide_integer_lookups(pg_aliases, monkeypatch, backend, server_bin
 
     bounds = [2**31, 2**80]
     if server_binding:
-        errors = {n: type(_integer_binding_error(pg_aliases, models.IntegerField(), n)) for n in bounds}
+        errors = {n: type(integer_binding_error(pg_aliases["stock"], models.IntegerField(), n)) for n in bounds}
 
     async def read():
         async with stochelo.aatomic(using=alias):
@@ -3401,7 +3392,7 @@ def test_async_bulk_create_integer_binding(pg_aliases, monkeypatch, backend, sha
     accounts = AsyncTxAccount.objects.using(alias)
 
     conflict = shape in ("conflict", "split_conflict")
-    expected = None if conflict else _integer_binding_error(pg_aliases, models.IntegerField(), value)
+    expected = None if conflict else integer_binding_error(pg_aliases["stock"], models.IntegerField(), value)
 
     async def write():
         async with stochelo.aatomic(using=alias):
@@ -3447,7 +3438,7 @@ def test_server_bound_async_inserts_validate_before_writing(pg_aliases, monkeypa
     alias = pg_aliases[backend]
     monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", True)
     accounts = AsyncTxAccount.objects.using(alias)
-    error = type(_integer_binding_error(pg_aliases, models.IntegerField(), value))
+    error = type(integer_binding_error(pg_aliases["stock"], models.IntegerField(), value))
 
     async def write():
         async with stochelo.aatomic(using=alias):
