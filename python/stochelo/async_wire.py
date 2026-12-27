@@ -8485,6 +8485,15 @@ async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
 
 
 async def alist(qs: QuerySet) -> list[Any]:
+    from stochelo.patch import _active_async_patch
+
+    with _active_async_patch() as installed:
+        if not installed:
+            return [obj async for obj in qs]
+        return await _alist(qs)
+
+
+async def _alist(qs: QuerySet) -> list[Any]:
     if not _has_standard_qs_methods(qs, ("__aiter__", "_fetch_all")):
         return [obj async for obj in qs]
     if qs._result_cache is not None and (not qs._prefetch_related_lookups or qs._prefetch_done):
