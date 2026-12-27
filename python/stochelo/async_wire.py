@@ -9828,9 +9828,15 @@ async def patched_adelete_impl(
 
     conn = target.conn
 
-    function_flags = plan.function_flags() if retained_query is None else None
-    if function_flags and await _validate_async_function_features(function_flags, target):
-        plan = plan.with_pg_legacy_uuid4()
+    if not annotated:
+        function_flags = plan.function_flags(False, False)
+        try:
+            if function_flags and await _validate_async_function_features(function_flags, target):
+                plan = plan.with_pg_legacy_uuid4()
+        except Exception as exc:
+            if not delete_graph:
+                target.mark_for_rollback(exc)
+            raise
 
     if delete_graph:
         if self._native_deferred[0]:
