@@ -1149,6 +1149,34 @@ async def _async_fk_write(
             await attach(items)
 
 
+_ASYNC_ROW_METHODS = (
+    "__aiter__", "aiterator", "aget", "afirst", "alast", "aearliest", "alatest",
+    "ain_bulk", "aget_or_create", "aupdate_or_create",
+)
+
+
+def _fallback_alias(instance: Any, is_write: bool, kwargs: dict[str, Any]) -> str:
+    if isinstance(instance, QuerySet):
+        if is_write and not instance._db:
+            return router.db_for_write(instance.model, **instance._hints)
+        return instance.db
+    alias = kwargs.get("using") or getattr(kwargs.get("from_queryset"), "_db", None)
+    if alias:
+        return alias
+    route = router.db_for_write if is_write else router.db_for_read
+    return route(type(instance), instance=instance)
+
+
+def guard_iterable_fallback(method: Any) -> Any:
+    @functools.wraps(method)
+    def guarded(iterable: Any) -> Any:
+        if _ACTIVE_ASYNC_TX.get() or is_direct_driver_enabled():
+            _guard_fallback_alias(iterable.queryset.db, "aiterator")
+        return method(iterable)
+
+    return guarded
+
+
 def guard_query_fallback(bridge: Any) -> Any:
     @functools.wraps(bridge)
     def guarded(method: Any = None, *args: Any, **kwargs: Any) -> Any:
@@ -1166,8 +1194,31 @@ def guard_query_fallback(bridge: Any) -> Any:
                     if blocked:
                         fetch = bridge(method, *args, **kwargs)
                         return lambda: _guard_routed_prefetch(fetch(), blocked)
-            elif isinstance(qs, QuerySet) and method.__name__ == "explain":
-                _guard_fallback_alias(qs.db, "aexplain")
+            elif isinstance(qs, QuerySet):
+                name = "__aiter__" if method.__name__ == "_fetch_all" else "a" + method.__name__
+                if qs._result_cache is None or name not in (
+                    "__aiter__", "acount", "aexists", "acontains",
+                ):
+                    alias = _fallback_alias(qs, getattr(method, "alters_data", False), {})
+                    _guard_fallback_alias(alias, name)
+                if (
+                    name in _ASYNC_ROW_METHODS and qs._prefetch_related_lookups
+                    and (name != "__aiter__" or not qs._prefetch_done)
+                ):
+                    if name == "__aiter__":
+                        _guard_fallback_alias(qs.db, "prefetch_related")
+                    if blocked := _guard_prefetch_fallback(qs):
+                        fetch = bridge(method, *args, **kwargs)
+                        return lambda *a, **kw: _guard_routed_prefetch(fetch(*a, **kw), blocked)
+            elif isinstance(qs, models.Model):
+                invoke = bridge(method, *args, **kwargs)
+
+                def call(*values: Any, **options: Any) -> Any:
+                    alias = _fallback_alias(qs, method.__name__ != "refresh_from_db", options)
+                    _guard_fallback_alias(alias, "a" + method.__name__)
+                    return invoke(*values, **options)
+
+                return call
         return bridge(method, *args, **kwargs)
 
     return guarded
@@ -1301,27 +1352,13 @@ def _guard_prefetch_fallback(qs: QuerySet | RawQuerySet) -> frozenset[str]:
 def guard_async_fallback(method: Any) -> Any:
     """Keep synchronous fallbacks on the connection that owns the transaction."""
     is_write = getattr(method, "alters_data", False)
-    fetches_rows = method.__name__ in (
-        "__aiter__", "aiterator", "aget", "afirst", "alast", "aearliest", "alatest",
-        "ain_bulk", "aget_or_create", "aupdate_or_create",
-    )
+    fetches_rows = method.__name__ in _ASYNC_ROW_METHODS
 
     @functools.wraps(method)
     def fallback(instance: Any, /, *args: Any, **kwargs: Any) -> Any:
         active = _ACTIVE_ASYNC_TX.get()
         if active or is_direct_driver_enabled():
-            if isinstance(instance, QuerySet):
-                alias = instance._db
-                if not alias:
-                    if is_write:
-                        alias = router.db_for_write(instance.model, **instance._hints)
-                    else:
-                        alias = instance.db
-            else:
-                alias = kwargs.get("using") or getattr(kwargs.get("from_queryset"), "_db", None)
-                if not alias:
-                    route = router.db_for_write if is_write else router.db_for_read
-                    alias = route(type(instance), instance=instance)
+            alias = _fallback_alias(instance, is_write, kwargs)
             _guard_fallback_alias(alias, method.__name__)
             if fetches_rows and isinstance(instance, QuerySet) and instance._prefetch_related_lookups:
                 blocked = _guard_prefetch_fallback(instance)

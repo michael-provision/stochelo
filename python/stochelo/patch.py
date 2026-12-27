@@ -289,6 +289,7 @@ from stochelo.async_wire import (
     _get_active_async_tx,
     _has_sync_pg_session,
     guard_async_fallback,
+    guard_iterable_fallback,
     guard_query_fallback,
     guard_related_manager_fallback,
     patched_aaggregate_impl,
@@ -463,6 +464,7 @@ _ASYNC_MODEL_FALLBACKS: dict[str, Any] = {}
 _ORIG_SUBQUERY_METHODS: dict[str, Any] = {}
 _ORIG_PREFETCH_FUNCS: dict[str, Any] = {}
 _ORIG_ASYNC_BRIDGES: dict[Any, Any] = {}
+_ORIG_ITERABLE_AITER: Any = None
 _LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
 _INSTALLED = False
 _INSTALLED_MIGRATIONS_ACCEL = False
@@ -11991,7 +11993,7 @@ def install(
     accelerate_migrations: bool = True,
     accelerate_post_migrate: bool = True,
 ) -> None:
-    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
+    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR, _ORIG_ITERABLE_AITER
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL
     if os.environ.get("STOCHELO_DISABLED") == "1":
         return
@@ -12140,8 +12142,13 @@ def install(
         _ORIG_PREFETCH_FUNCS["contenttypes_fields"] = _ct_fields_mod.prefetch_related_objects
         _ct_fields_mod.prefetch_related_objects = _patched_prefetch_related_objects_fn
 
-    _ORIG_ASYNC_BRIDGES[django_query] = django_query.sync_to_async
-    django_query.sync_to_async = guard_query_fallback(django_query.sync_to_async)
+    from django.db.models import base as django_base
+
+    _ORIG_ITERABLE_AITER = django_query.BaseIterable.__aiter__
+    django_query.BaseIterable.__aiter__ = guard_iterable_fallback(_ORIG_ITERABLE_AITER)
+    for module in (django_query, django_base):
+        _ORIG_ASYNC_BRIDGES[module] = module.sync_to_async
+        module.sync_to_async = guard_query_fallback(module.sync_to_async)
     if hasattr(_rel_desc_mod, "sync_to_async"):
         _ORIG_ASYNC_BRIDGES[_rel_desc_mod] = _rel_desc_mod.sync_to_async
         _rel_desc_mod.sync_to_async = guard_related_manager_fallback(_rel_desc_mod.sync_to_async)
@@ -12191,7 +12198,7 @@ def _restore_lazy_queries() -> list[Exception]:
 
 
 def uninstall() -> None:
-    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
+    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR, _ORIG_ITERABLE_AITER
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL, _RUNTIME_ENABLED
     if not _INSTALLED:
         return
@@ -12239,6 +12246,8 @@ def uninstall() -> None:
     for module, bridge in _ORIG_ASYNC_BRIDGES.items():
         module.sync_to_async = bridge
     _ORIG_ASYNC_BRIDGES.clear()
+    django_query.BaseIterable.__aiter__ = _ORIG_ITERABLE_AITER
+    _ORIG_ITERABLE_AITER = None
 
     for name, original in _ORIG_MODEL_METHODS.items():
         setattr(models.Model, name, original)
