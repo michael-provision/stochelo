@@ -1032,6 +1032,28 @@ def guard_on_commit(method: Any) -> Any:
     return on_commit
 
 
+async def _await_worker_cleanup(func: Callable, *args: Any) -> None:
+    finished = False
+
+    def run_once() -> None:
+        nonlocal finished
+        if finished:
+            return
+        try:
+            func(*args)
+        finally:
+            finished = True
+
+    cancelled = None
+    while not finished:
+        try:
+            await _await_shielded(sync_to_async(run_once, thread_sensitive=True)())
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        raise cancelled
+
+
 def _run_commit_hooks(hooks: list[tuple[Callable, bool]]) -> None:
     for func, robust in hooks:
         try:
@@ -2015,11 +2037,11 @@ class AsyncAtomic:
                 try:
                     with tx_state.conn.wrap_database_errors:
                         if tx_state.commit_hooks:
-                            async def commit() -> None:
-                                nonlocal committed
-                                committed = await _await_tx_op(tx_state.tx, "commit_async")
-
-                            await _await_shielded(commit())
+                            commit = asyncio.ensure_future(_await_tx_op(tx_state.tx, "commit_async"))
+                            try:
+                                await _await_shielded(commit)
+                            finally:
+                                committed = _tx_op_succeeded(commit) and commit.result()
                         else:
                             await _await_tx_op(tx_state.tx, "commit_async")
                 except BaseException:
@@ -2095,7 +2117,7 @@ class AsyncAtomic:
                 _ACTIVE_ASYNC_TX.reset(cv_token)
                 try:
                     if committed and tx_state.commit_hooks:
-                        await _await_shielded(sync_to_async(_run_commit_hooks)(tx_state.commit_hooks))
+                        await _await_worker_cleanup(_run_commit_hooks, tx_state.commit_hooks)
                 finally:
                     tx_state.commit_hooks.clear()
                     _release_patch(tx_state.patch_token, exc_value)
@@ -2161,7 +2183,7 @@ class AsyncAtomic:
         return False
 
 
-def _savepoint_succeeded(operation: asyncio.Future[Any]) -> bool:
+def _tx_op_succeeded(operation: asyncio.Future[Any]) -> bool:
     return operation.done() and not operation.cancelled() and operation.exception() is None
 
 
@@ -2180,7 +2202,7 @@ async def _rollback_async_savepoint(
         if not preserve_error:
             raise
     finally:
-        tx_state.needs_rollback = rollback is None or not _savepoint_succeeded(rollback)
+        tx_state.needs_rollback = rollback is None or not _tx_op_succeeded(rollback)
         if not tx_state.needs_rollback:
             tx_state.rollback_exc = None
         if obs is not None:
@@ -4318,7 +4340,7 @@ async def _create_async_savepoint(state: _AsyncTxState, sid: str) -> None:
     try:
         await _await_shielded(opening)
     except asyncio.CancelledError:
-        if _savepoint_succeeded(opening):
+        if _tx_op_succeeded(opening):
             state.pending_savepoint_release = sid
         raise
     state.pending_savepoint_release = None

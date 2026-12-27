@@ -2927,6 +2927,52 @@ def test_aatomic_cancellation_during_savepoint_release(pg_aliases, monkeypatch):
     assert not rows.exists()
 
 
+@pytest.mark.parametrize("when", ["confirmation", "dispatch"])
+def test_aatomic_shutdown_finishes_confirmed_hooks(pg_aliases, monkeypatch, when):
+    import stochelo.async_wire as wire
+
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    events = []
+
+    def cancel_pending_tasks():
+        for task in asyncio.all_tasks():
+            task.cancel()
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="saved", title="saved")
+            transaction.on_commit(lambda: events.append("first"), using=alias)
+            transaction.on_commit(lambda: events.append("second"), using=alias)
+            if when == "confirmation":
+                resolve = wire._resolve_future_ok
+
+                def confirm(future, value):
+                    cancel_pending_tasks()
+                    resolve(future, value)
+
+                monkeypatch.setattr(wire, "_resolve_future_ok", confirm)
+            else:
+                dispatch = wire.sync_to_async
+
+                def interrupt(func, **kwargs):
+                    monkeypatch.setattr(wire, "sync_to_async", dispatch)
+
+                    async def submit(*args):
+                        cancel_pending_tasks()
+                        await asyncio.sleep(0)
+                        return await dispatch(func, **kwargs)(*args)
+
+                    return submit
+
+                monkeypatch.setattr(wire, "sync_to_async", interrupt)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(write())
+    assert rows.filter(slug="saved").exists()
+    assert events == ["first", "second"]
+
+
 @pytest.mark.parametrize("outcome", ["rollback", "deferred", "cancel_after_commit"])
 def test_aatomic_commit_hooks_require_confirmation(pg_aliases, monkeypatch, outcome):
     import stochelo.async_wire as wire
