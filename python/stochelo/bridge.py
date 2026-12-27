@@ -7,7 +7,7 @@ import math
 import os
 import sys
 import threading
-from typing import Any, cast
+from typing import Any, Literal, cast
 import uuid
 import warnings
 import weakref
@@ -4113,7 +4113,7 @@ def build_native_scalar_expr(
     allow_multi_valued: bool = False,
     outer_ctx: OuterRefContext | None = None,
     subquery_dbs: set[str] | None = None,
-    allow_aggregates: bool = False,
+    allow_aggregates: bool | Literal["annotation"] = False,
     filter_annotations: dict[str, AnnotationMeta] | None = None,
     allow_mixed_concat: bool = False,
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
@@ -4163,6 +4163,11 @@ def build_native_scalar_expr(
         )
         if reason is not None or agg_meta is None:
             return None, reason or "has_annotations_or_expressions"
+        if (
+            allow_aggregates == "annotation" and expr.filter is not None
+            and agg_meta.native_agg.may_raise_empty_result()
+        ):
+            return None, "has_annotations_or_expressions"
         return _agg_meta_to_scalar_meta(agg_meta), None
 
     if expr_type in (KeyTransform, KeyTextTransform):
@@ -4327,6 +4332,8 @@ def build_native_scalar_expr(
                 if not allow_aggregates:
                     return None, "has_annotations_or_expressions"
                 if ann.agg is not None:
+                    if allow_aggregates == "annotation" and ann.agg.native_agg.may_raise_empty_result():
+                        return None, "has_annotations_or_expressions"
                     return _agg_meta_to_scalar_meta(ann.agg), None
                 if ann.scalar is not None:
                     return ann.scalar, None
@@ -7704,7 +7711,7 @@ def _build_col_vs_expr_filter(
     under_negation: bool,
     outer_ctx: OuterRefContext | None = None,
     subquery_dbs: set[str] | None = None,
-    allow_aggregates: bool = False,
+    allow_aggregates: bool | Literal["annotation"] = False,
     allow_multi_valued: bool = False,
 ) -> tuple[NativeFilter | None, str | None]:
     if lookup_name not in EXPR_CMP_LOOKUPS and lookup_name not in TEXT_LOOKUPS:
@@ -8624,7 +8631,7 @@ def _build_atom_filter(
         *,
         in_cur_neg: bool | None = None,
         path_nullable: bool = False,
-        allow_aggregates: bool = False,
+        allow_aggregates: bool | Literal["annotation"] = False,
     ) -> tuple[NativeFilter | None, str | None]:
         if lookup_name == "in" and is_subq_rhs:
             return _build_col_in_subquery_filter(

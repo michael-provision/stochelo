@@ -1917,6 +1917,12 @@ pub(crate) mod py_bindings {
             self.spec.subquery_columns()
         }
 
+        fn may_raise_empty_result(&self) -> bool {
+            [Dialect::Postgres, Dialect::Sqlite]
+                .into_iter()
+                .any(|dialect| self.spec.raises_empty_result(Some(dialect)))
+        }
+
         #[staticmethod]
         #[pyo3(signature = (alias, func, expr=None, distinct=false, default_val=None, filter=None, delimiter=None, order_by=None, default_pg_cast=None, default_elems=None, *, sqlite_decimal_default_as_real=None))]
         #[allow(clippy::too_many_arguments)]

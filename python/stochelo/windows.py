@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from django.db import models
 from django.db.models import Avg, Count, Max, Min, Sum
@@ -447,7 +447,7 @@ def build_window_or_func_scalar_expr(
     allow_multi_valued: bool = False,
     outer_ctx: Any = None,
     subquery_dbs: set[str] | None = None,
-    allow_aggregates: bool = False,
+    allow_aggregates: bool | Literal["annotation"] = False,
 ) -> tuple[Any, str | None]:
     expr_type = type(expr)
 

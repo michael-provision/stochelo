@@ -5,7 +5,7 @@ import json
 import math
 import re
 import threading
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
 import uuid
 
 from django.conf import settings
@@ -976,7 +976,7 @@ def _build_ext_aggregate_expr(
     *,
     outer_ctx: Any,
     subquery_dbs: set[str] | None,
-    allow_aggregates: bool,
+    allow_aggregates: bool | Literal["annotation"],
 ) -> tuple[Any, str | None]:
     if not allow_aggregates:
         return None, "has_annotations_or_expressions"
@@ -1224,7 +1224,7 @@ def build_ext_scalar_expr(
     allow_multi_valued: bool,
     outer_ctx: Any,
     subquery_dbs: set[str] | None = None,
-    allow_aggregates: bool = False,
+    allow_aggregates: bool | Literal["annotation"] = False,
 ) -> tuple[Any, str | None]:
     expr_type = type(expr)
 
