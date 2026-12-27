@@ -3,7 +3,7 @@ import asyncio
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, aclosing, asynccontextmanager
+from contextlib import ExitStack, aclosing, asynccontextmanager, nullcontext
 import contextvars
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as datetime_time, timedelta
@@ -1028,22 +1028,25 @@ def guard_on_commit(method: Any) -> Any:
     return on_commit
 
 
-async def _await_worker_cleanup(func: Callable, *args: Any) -> None:
+async def _await_worker_cleanup(
+    func: Callable[[asyncio.CancelledError | None], None], lock: asyncio.Lock | None = None
+) -> None:
     finished = False
+    cancelled = None
 
     def run_once() -> None:
         nonlocal finished
         if finished:
             return
         try:
-            func(*args)
+            func(cancelled)
         finally:
             finished = True
 
-    cancelled = None
     while not finished:
         try:
-            await _await_shielded(sync_to_async(run_once, thread_sensitive=True)())
+            async with lock if lock is not None else nullcontext():
+                await _await_shielded(sync_to_async(run_once, thread_sensitive=True)())
         except asyncio.CancelledError as exc:
             cancelled = exc
     if cancelled is not None:
@@ -1959,7 +1962,7 @@ class AsyncAtomic:
             conn = tx_state.sync_connection
             released = False
 
-            def _exit_sync() -> None:
+            def _exit_sync(cancelled: asyncio.CancelledError | None) -> None:
                 nonlocal released
                 token = tx_state.local_scope.set(tx_state.active_scope)
                 try:
@@ -1971,7 +1974,7 @@ class AsyncAtomic:
                         stack.__exit__(type(error), error, None)
                     else:
                         block = tx_state.sync_atomic_stack.pop()
-                        if block.cancelled_write:
+                        if block.cancelled_write or cancelled is not None:
                             conn.set_rollback(True)
                         if error is not None:
                             block.__exit__(type(error), error, None)
@@ -1987,15 +1990,11 @@ class AsyncAtomic:
                         tx_state.sync_mirror_restore = None
                         tx_state.sync_connection = None
 
-            async def finish() -> None:
-                async with tx_state.write_lock:
-                    await sync_to_async(_exit_sync, thread_sensitive=True)()
-
             try:
-                await _await_shielded(finish())
+                await _await_worker_cleanup(_exit_sync, tx_state.write_lock)
             except asyncio.CancelledError:
                 if released:
-                    await _await_shielded(sync_to_async(conn.set_rollback)(True))
+                    await _await_worker_cleanup(lambda _: conn.set_rollback(True))
                 raise
             finally:
                 if is_outer:
@@ -2116,7 +2115,7 @@ class AsyncAtomic:
                 _ACTIVE_ASYNC_TX.reset(cv_token)
                 try:
                     if committed and tx_state.commit_hooks:
-                        await _await_worker_cleanup(_run_commit_hooks, tx_state.commit_hooks)
+                        await _await_worker_cleanup(lambda _: _run_commit_hooks(tx_state.commit_hooks))
                 finally:
                     tx_state.commit_hooks.clear()
                     _release_patch(tx_state.patch_token, exc_value)
