@@ -10735,6 +10735,18 @@ def build_native_order_by(
     for item in field_names:
         if has_typed_literal(item):
             return None, {}, "has_annotations_or_expressions", False
+        literal = item if type(item) is Value else None
+        if ann_map and isinstance(item, str):
+            ann = ann_map.get(item.removeprefix("-"))
+            if ann is not None and not ann.selected:
+                literal = ann.literal
+        if literal is not None:
+            field = literal._output_field_or_none
+            if isinstance(field, (models.IntegerField, models.FloatField, models.DecimalField)):
+                if _resolve_cast_target(field) is None:
+                    return None, {}, "numeric_literal_ordering", False
+                cast = Cast(literal, field)
+                item = cast.desc() if isinstance(item, str) and item.startswith("-") else cast
         if ann_map and isinstance(item, BaseExpression) and not isinstance(item, OrderBy):
             item = _selected_order_expression(item, ann_map, selected_fields, distinct_on)
         if type(item) is F and item.name in ann_map and ann_map[item.name].literal is not None:

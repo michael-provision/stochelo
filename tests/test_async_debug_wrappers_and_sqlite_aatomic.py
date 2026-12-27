@@ -1018,6 +1018,45 @@ def test_pg_negative_raw_sql_keeps_wrapper_params_and_transaction(pg_seeded, bac
     assert not AsyncObsGroup.objects.using(pg_seeded["std"]).filter(name="-0").exists()
 
 
+@pytest.mark.parametrize(
+    "literal",
+    [models.Value(3.5), models.Value(Decimal("5.25"), output_field=AsyncObsItem._meta.get_field("price"))],
+)
+def test_numeric_value_ordering(pg_seeded, literal):
+    def read():
+        items = AsyncObsItem.objects.using(pg_seeded["std"])
+        named = items.annotate(weight=literal)
+        return [
+            list(items.order_by(literal, "-pk").values_list("pk", flat=True)),
+            list(named.order_by("-weight", "-pk").values_list("pk", flat=True)),
+            list(named.values("pk").order_by("weight", "-pk").values_list("pk", flat=True)),
+        ]
+
+    expected = read()
+    assert expected == [[3, 2, 1]] * 3
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        assert read() == expected
+        assert stochelo.get_telemetry().native_executions == 3
+
+
+def test_async_inferred_decimal_ordering(pg_seeded):
+    async def read():
+        alias = pg_seeded["uni"]
+        async with stochelo.aatomic(using=alias):
+            items = AsyncObsItem.objects.using(alias)
+            await items.acreate(code="extra", title="Extra", created_at=_base_dt())
+            rows = items.order_by(models.Value(Decimal("3.25")), "-pk")
+            return await stochelo.alist(rows.values_list("code", flat=True))
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if django.VERSION < (6, 1):
+            with pytest.raises(django.db.DataError):
+                asyncio.run(read())
+        else:
+            assert asyncio.run(read())[0] == "extra"
+
+
 @pytest.mark.parametrize("server_binding", [False, True])
 def test_explicit_value_ordering(pg_seeded, server_binding):
     stock, native = "aobs_literal_std", "aobs_literal_uni"
