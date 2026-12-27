@@ -145,6 +145,8 @@ Nested `aatomic()` blocks on one connection must finish in order. Await a nested
 
 If a native PostgreSQL write is cancelled after dispatch, Stochelo rolls back to the enclosing savepoint or rolls back the transaction. This applies even when the caller catches `CancelledError`. Commit callbacks registered in the rolled-back scope are discarded.
 
+`aatomic()` checks for pending cancellation before starting a commit or releasing a savepoint. Cancellation during savepoint release can force the enclosing block to roll back. Once the outer commit has started, the write may persist even if the caller receives `CancelledError`. Check the outcome before retrying a write.
+
 ## Safe Production Rollout
 
 `stochelo` includes built-in controls for gradual adoption and instant rollback:
