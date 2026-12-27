@@ -4060,6 +4060,53 @@ def test_prefetch_fallback_checks_related_alias(pg_aliases, sync_parent, nested)
         asyncio.run(in_transaction())
 
 
+@pytest.mark.parametrize("method", ["aupdate", "abulk_update"])
+@pytest.mark.parametrize("shape", ["annotate", "order"])
+@pytest.mark.parametrize("reader_active", [False, True])
+def test_joined_async_writes_use_the_write_transaction(
+    pg_aliases, monkeypatch, method, shape, reader_active
+):
+    from django.db import router
+    from django.db.models.expressions import RawSQL
+
+    writer, reader = pg_aliases["uni"], pg_aliases["aux"]
+    category = AsyncTxCategory.objects.using(writer).create(slug="a", title="Original")
+    accounts = AsyncTxAccount.objects.using(writer)
+    account = accounts.create(code="routed", balance=10, category=category, created_at=_base_dt())
+
+    class SplitRouter:
+        def db_for_read(self, model, **hints):
+            return reader
+
+        def db_for_write(self, model, **hints):
+            return writer
+
+    monkeypatch.setattr(router, "routers", [SplitRouter()])
+    rows = AsyncTxAccount.objects.filter(category__slug="a")
+    title = RawSQL('"stochelo_async_tx_category"."title"', (), output_field=models.CharField())
+    rows = rows.annotate(category_title=title) if shape == "annotate" else rows.order_by(title)
+
+    class Rollback(Exception):
+        pass
+
+    async def write():
+        async with stochelo.aatomic(using=reader) if reader_active else nullcontext():
+            with pytest.raises(Rollback):
+                async with stochelo.aatomic(using=writer):
+                    if method == "aupdate":
+                        assert await rows.aupdate(balance=20) == 1
+                    else:
+                        account.balance = 20
+                        assert await rows.abulk_update([account], ["balance"]) == 1
+                    pending = await accounts.values_list("balance", flat=True).aget(pk=account.pk)
+                    raise Rollback()
+        return pending
+
+    pending = asyncio.run(write())
+    assert accounts.get(pk=account.pk).balance == 10
+    assert pending == 20
+
+
 @pytest.mark.parametrize("sync_parent", [False, True])
 def test_prefetch_fallback_respects_instance_router(pg_aliases, monkeypatch, sync_parent):
     from django.db import router

@@ -4909,6 +4909,8 @@ def _prepare_async_queryset(
             from stochelo.patch import _materialize_django_query
 
             clone = qs._clone()
+            if for_write:
+                clone._for_write = True
             _materialize_django_query(clone, reason)
             return clone
         return qs
