@@ -1,5 +1,5 @@
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import aclosing, contextmanager, nullcontext
 import copy
 import datetime
@@ -252,6 +252,7 @@ from stochelo.related_defer import (
 )
 from stochelo.query_recovery import (
     can_recover_clean_queryset,
+    can_recover_queryset,
     collect_unrestricted_select_related,
     try_build_recovered_clone,
     try_recover_native_plan_on_clone,
@@ -4030,7 +4031,7 @@ def _patched_aggregate_impl(
         return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
 
     if _shadow._SHADOW_ENABLED:
-        action = _shadow.decide_shadow_action()
+        action = _shadow_read_action(self, agg_metas)
         if action == "stock_only":
             stock_qs = self._clone()
             with _shadow.force_stock_context():
@@ -6726,7 +6727,9 @@ def _can_shadow_model_fetch(qs: QuerySet) -> bool:
     aliases = {}
     for lookup in qs._prefetch_related_lookups:
         if isinstance(lookup, Prefetch):
-            if lookup.queryset is not None and not _can_shadow_model_fetch(lookup.queryset):
+            if lookup.queryset is not None and (
+                not _can_shadow_query_sql(lookup.queryset) or not _can_shadow_model_fetch(lookup.queryset)
+            ):
                 return False
             path = lookup.prefetch_through
         else:
@@ -6751,8 +6754,35 @@ def _can_shadow_model_fetch(qs: QuerySet) -> bool:
     return True
 
 
-def _shadow_fetch_action(qs: QuerySet) -> str:
+def _can_shadow_query_sql(qs: QuerySet) -> bool:
+    plan = qs._native_combinator_plan or qs._native_plan
+    if plan is None or (qs._query is not None and not is_tracked_query(qs._query)):
+        return can_recover_queryset(qs, allow_cached=True) is not None
+    if qs._native_raw_sqls or qs._native_order_raw_sqls or plan.function_flags() & FUNCTION_RAW_SQL:
+        return False
+    for annotation in qs._native_annotations.values():
+        if annotation.scalar is not None and annotation.scalar.native_expr.function_flags() & FUNCTION_RAW_SQL:
+            return False
+        if annotation.agg is not None and annotation.agg.native_agg.function_flags() & FUNCTION_RAW_SQL:
+            return False
+    return True
+
+
+def _shadow_read_action(qs: QuerySet, aggregates: Sequence[AggregateItemMeta] = ()) -> str:
     action = _shadow.decide_shadow_action()
+    if action != "sample":
+        return action
+    if not _can_shadow_query_sql(qs):
+        return "stock_only"
+    for item in aggregates:
+        expr = item.native_agg if item.kind == "agg" else item.native_expr
+        if expr is not None and expr.function_flags() & FUNCTION_RAW_SQL:
+            return "stock_only"
+    return action
+
+
+def _shadow_fetch_action(qs: QuerySet) -> str:
+    action = _shadow_read_action(qs)
     if action == "sample" and qs._iterable_class is ModelIterable and not _can_shadow_model_fetch(qs):
         return "stock_only"
     return action
@@ -7103,7 +7133,7 @@ def _patched_count(self: QuerySet) -> int:
 def _patched_count_impl(self: QuerySet) -> int:
     if _ensure_native_combinator_plan(self) is not None:
         if _shadow._SHADOW_ENABLED:
-            action = _shadow.decide_shadow_action()
+            action = _shadow_read_action(self)
             if action == "stock_only":
                 stock_qs = self._clone()
                 with _shadow.force_stock_context():
@@ -7201,7 +7231,7 @@ def _patched_count_impl(self: QuerySet) -> int:
         return _ORIG_METHODS["count"](self)
 
     if _shadow._SHADOW_ENABLED:
-        action = _shadow.decide_shadow_action()
+        action = _shadow_read_action(self)
         if action == "stock_only":
             stock_qs = self._clone()
             with _shadow.force_stock_context():
@@ -7313,7 +7343,7 @@ def _patched_exists(self: QuerySet) -> bool:
 def _patched_exists_impl(self: QuerySet) -> bool:
     if _ensure_native_combinator_plan(self) is not None:
         if _shadow._SHADOW_ENABLED:
-            action = _shadow.decide_shadow_action()
+            action = _shadow_read_action(self)
             if action == "stock_only":
                 stock_qs = self._clone()
                 with _shadow.force_stock_context():
@@ -7416,7 +7446,7 @@ def _patched_exists_impl(self: QuerySet) -> bool:
             exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
 
     if _shadow._SHADOW_ENABLED:
-        action = _shadow.decide_shadow_action()
+        action = _shadow_read_action(self)
         if action == "stock_only":
             stock_qs = self._clone()
             with _shadow.force_stock_context():
