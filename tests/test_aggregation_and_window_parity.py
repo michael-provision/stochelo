@@ -1841,6 +1841,42 @@ def test_unsupported_any_value_respects_postgres_query_shape(pg_env, monkeypatch
         verify(unified)
 
 
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("expression", [False, True])
+def test_bulk_update_validates_retained_filter_functions(pg_env, monkeypatch, use_async, expression):
+    _, alias, _ = pg_env
+    monkeypatch.setattr(type(connections[alias].features), "supports_any_value", False)
+    books = AwpBook.objects.using(alias)
+    book = books.first()
+    original = book.pages
+    book.pages = F("pages") + 1 if expression else original + 1
+
+    async def verify(ids):
+        async with stochelo.aatomic(using=alias):
+            await books.filter(pk=book.pk).aupdate(pages=0)
+            assert await books.none().filter(id__in=ids).abulk_update([book], ["pages"]) == 0
+            with pytest.raises(NotSupportedError, match="ANY_VALUE"):
+                await books.filter(id__in=ids).none().abulk_update([book], ["pages"])
+            with pytest.raises(transaction.TransactionManagementError):
+                await books.acount()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        ids = books.values("id").annotate(sample=AnyValue("pages")).values("sample")
+        if use_async:
+            asyncio.run(verify(ids))
+        else:
+            with transaction.atomic(using=alias):
+                books.filter(pk=book.pk).update(pages=0)
+                unsaved = AwpBook(pk=book.pk, publisher=AwpPublisher())
+                with pytest.raises(ValueError, match="unsaved related object"):
+                    books.filter(id__in=ids).bulk_update([unsaved], ["publisher"])
+                assert books.none().filter(id__in=ids).bulk_update([book], ["pages"]) == 0
+                with pytest.raises(NotSupportedError, match="ANY_VALUE"):
+                    books.filter(id__in=ids).none().bulk_update([book], ["pages"])
+                assert transaction.get_rollback(using=alias)
+    assert books.get(pk=book.pk).pages == original
+
+
 @pytest.mark.parametrize("raw", [False, True])
 def test_async_truncated_aggregate_dates(pg_env, raw):
     from zoneinfo import ZoneInfo

@@ -10738,6 +10738,7 @@ async def patched_abulk_update_impl(
         or plan.is_distinct()
         or plan.has_distinct_on()
         or self._native_annotations
+        or plan.function_flags(False, False) & ~_VERSION_INDEPENDENT_FUNCTIONS
     )
 
     if any(

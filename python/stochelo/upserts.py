@@ -1914,12 +1914,6 @@ def native_bulk_update(
     if not is_supported_native_vendor(conn):
         return _fallback("unsupported_vendor")
 
-    ok_where, where_is_empty, extra_where_sql, extra_where_params, where_reason = (
-        _compile_bulk_update_where(qs, plan, schema, conn, db_alias)
-    )
-    if not ok_where:
-        return _fallback(where_reason or "direct_query_access")
-
     prepare_related_fields_for_bulk(
         objs_list,
         schema,
@@ -1927,6 +1921,15 @@ def native_bulk_update(
         field_specs=field_specs,
         field_objs=field_objs,
     )
+
+    from stochelo.patch import _prepare_function_plan
+
+    plan = _prepare_function_plan(plan, conn, for_write=True)
+    ok_where, where_is_empty, extra_where_sql, extra_where_params, where_reason = (
+        _compile_bulk_update_where(qs, plan, schema, conn, db_alias)
+    )
+    if not ok_where:
+        return _fallback(where_reason or "direct_query_access")
 
     max_batch_size = conn.ops.bulk_batch_size([opts.pk, opts.pk, *field_objs], objs_tuple)
     batches_params = _prepare_bulk_update_batches(
