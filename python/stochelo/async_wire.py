@@ -6838,7 +6838,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet, *, collection_aggregate: boo
         and (
             (collection_aggregate and bool(query.annotations))
             or any(
-                type(node) in (PgArrayAgg, PgJSONBAgg)
+                type(node) in (PgArrayAgg, PgJSONBAgg, JSONArray)
                 or (type(node) in SUPPORTED_AGG_TYPES and node.filter is not None)
                 for expr in query.annotation_select.values()
                 for node in expr.flatten()
