@@ -480,6 +480,7 @@ _ORIG_PREFETCH_FUNCS: dict[str, Any] = {}
 _ORIG_ASYNC_BRIDGES: dict[Any, Any] = {}
 _ORIG_ITERABLE_AITER: Any = None
 _ORIG_ON_COMMIT: Any = None
+_RESTORE_PG_CURSOR: Any = None
 _ORIG_VALIDATE_TRANSACTION: Any = None
 _ORIG_CONNECTION_GET: Any = None
 _INHERITED = object()
@@ -12328,7 +12329,7 @@ def install(
 
 
 def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None:
-    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
+    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR, _RESTORE_PG_CURSOR
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL
     if os.environ.get("STOCHELO_DISABLED") == "1":
         return
@@ -12491,6 +12492,12 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
     else:
         _INSTALLED_MIGRATIONS_ACCEL = False
 
+    pg = sys.modules.get("django.db.backends.postgresql.base")
+    if getattr(pg, "ServerBindingCursor", None) is not None:
+        from stochelo.backends.postgresql.integers import guard_server_cursor
+
+        _RESTORE_PG_CURSOR = guard_server_cursor(pg.ServerBindingCursor)
+
     _INSTALLED = True
     _refresh_async_guards()
 
@@ -12533,7 +12540,7 @@ def uninstall() -> None:
 
 
 def _uninstall() -> None:
-    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
+    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR, _RESTORE_PG_CURSOR
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL, _RUNTIME_ENABLED
     if not _INSTALLED:
         return
@@ -12597,6 +12604,10 @@ def _uninstall() -> None:
         _ADDED_BASE_CONN_UNIFIED_ATTR = False
 
     _ORIG_METHODS.clear()
+    if _RESTORE_PG_CURSOR is not None:
+        _RESTORE_PG_CURSOR()
+        _RESTORE_PG_CURSOR = None
+
     _INSTALLED = False
     _refresh_async_guards()
     with _CIRCUIT_LOCK:

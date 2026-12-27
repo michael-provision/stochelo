@@ -1,10 +1,12 @@
 import asyncio
-from contextlib import closing
+from contextlib import closing, nullcontext
 import datetime
 from decimal import Decimal
 import os
+import struct
 import uuid
 
+from postgres_integer_binding import integer_binding_error
 from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
@@ -1211,6 +1213,71 @@ def test_pg_integer_arithmetic_uses_configured_binding(pg_pair, threshold, serve
     assert run(unified) == expected
 
 
+@pytest.mark.parametrize("patched", [False, True], ids=["native", "django"])
+@pytest.mark.parametrize("width", [16, 32])
+@pytest.mark.parametrize("method", ["positional", "named", "many", "array"])
+def test_pg_rejects_truncated_binary_integer_parameters(pg_pair, patched, method, width):
+    from django.db.backends.postgresql.base import ServerBindingCursor
+    from psycopg.types.numeric import Int2, Int4
+
+    alias = pg_pair[0] if patched else pg_pair[1]
+    integer = Int2 if width == 16 else Int4
+
+    class Derived(integer):
+        pass
+
+    field = models.SmallIntegerField() if width == 16 else models.IntegerField()
+    upper = 1 << (width - 1)
+    failures = {n: type(integer_binding_error(pg_pair[0], field, n)) for n in (-upper - 1, upper)}
+    original = ServerBindingCursor._convert_query, getattr(ServerBindingCursor, "_query_cls", None)
+    with closing(connections[alias].copy()) as conn:
+        conn.settings_dict["OPTIONS"]["server_side_binding"] = True
+        conn.ensure_connection()
+        with (stochelo.patch_django() if patched else nullcontext()), conn.cursor() as cur:
+            cur.execute("CREATE TEMP TABLE narrow_binding (value bigint)")
+            insert = "INSERT INTO narrow_binding VALUES (%s)"
+            cur.execute(insert, [integer(-upper)])
+            for value, error in failures.items():
+                param = integer(value)
+                with pytest.raises(error) as failure:
+                    if method == "positional":
+                        prefix = 1 if width == 16 else 100_000
+                        cur.execute("INSERT INTO narrow_binding SELECT %s::bigint + %s", [prefix, param])
+                    elif method == "named":
+                        cur.execute("INSERT INTO narrow_binding VALUES (%(v)s)", {"v": Derived(value)})
+                    elif method == "array":
+                        cur.execute("INSERT INTO narrow_binding SELECT unnest(%b)", [[[None, param]]])
+                    else:
+                        cur.executemany(
+                            "INSERT INTO narrow_binding SELECT %s WHERE %s", [(integer(0), False), (param, True)]
+                        )
+                assert getattr(failure.value.__cause__, "sqlstate", None) is None
+            cur.execute(insert, [integer(upper - 1)])
+            cur.execute("SELECT value FROM narrow_binding ORDER BY value")
+            assert cur.fetchall() == [(-upper,), (upper - 1,)]
+    assert original == (ServerBindingCursor._convert_query, getattr(ServerBindingCursor, "_query_cls", None))
+
+
+@pytest.mark.parametrize("patched", [False, True], ids=["native", "django"])
+def test_server_bound_custom_integer_dumper_can_widen_values(pg_pair, patched):
+    from psycopg.types.numeric import Int2
+
+    class Wide(psycopg.adapt.Dumper):
+        oid = 20
+        format = psycopg.pq.Format.BINARY
+
+        def dump(self, obj):
+            return obj.to_bytes(8, "big", signed=True)
+
+    alias = pg_pair[0] if patched else pg_pair[1]
+    with closing(connections[alias].copy()) as conn:
+        conn.settings_dict["OPTIONS"]["server_side_binding"] = True
+        with (stochelo.patch_django() if patched else nullcontext()), conn.cursor() as cur:
+            cur.adapters.register_dumper(Int2, Wide)
+            cur.execute("SELECT %s, %b", [Int2(32768), Int2(-32769)])
+            assert cur.fetchone() == (32768, -32769)
+
+
 @pytest.mark.parametrize("threshold", [0, None])
 @pytest.mark.parametrize("server_binding", [False, True])
 def test_pg_explicit_integer_widths(pg_pair, threshold, server_binding):
@@ -1243,8 +1310,8 @@ def test_pg_explicit_integer_widths(pg_pair, threshold, server_binding):
                     try:
                         cur.execute("SELECT pg_typeof(%s)::text, %s * %s", [n, n, n])
                         results.append(cur.fetchone())
-                    except DataError:
-                        results.append(DataError)
+                    except (DataError, struct.error, OverflowError) as exc:
+                        results.append(type(exc))
                 for array in (
                     *([None, n] for n in values),
                     [Int4(2**63)], [1, Int2(32768)], [Int2(1), Int8(2)],
@@ -1252,8 +1319,8 @@ def test_pg_explicit_integer_widths(pg_pair, threshold, server_binding):
                     try:
                         cur.execute("SELECT pg_typeof(%s)::text, %s", [array, array])
                         results.append(cur.fetchone())
-                    except DataError:
-                        results.append(DataError)
+                    except (DataError, struct.error, OverflowError) as exc:
+                        results.append(type(exc))
                 return kinds, results
 
     expected = run(stock)
@@ -1851,19 +1918,21 @@ def test_server_bound_bulk_update_reports_first_batch_error(pg_pair, engine, inv
     "field,value",
     [("small_code", 32768), ("small_code", "-32769"), ("big_count", 2**63)],
 )
-def test_server_bound_bulk_update_validates_inactive_values(pg_pair, use_async, field, value):
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_server_bound_bulk_update_validates_inactive_values(pg_pair, use_async, field, value, batch_size):
     alias = "pti_bulk_server_binding"
     cfg = _pg_cfg("stochelo.backends.postgresql")
     cfg["OPTIONS"] = {"server_side_binding": True}
     _register_alias(alias, cfg)
     uid = pg_pair[2][0]
+    error = type(integer_binding_error(pg_pair[0], PtiRecord._meta.get_field(field), value))
 
     async def run_async(rows, objects):
         async with stochelo.aatomic(using=alias):
-            assert await rows.none().abulk_update(objects, [field]) == 0
+            assert await rows.none().abulk_update(objects, [field], batch_size=batch_size) == 0
             await rows.filter(uid=uid).aupdate(active=False)
-            with pytest.raises(DataError):
-                await rows.abulk_update(objects, [field])
+            with pytest.raises(error):
+                await rows.abulk_update(objects, [field], batch_size=batch_size)
 
     try:
         with stochelo.patch_django(), stochelo.direct_driver():
@@ -1875,11 +1944,11 @@ def test_server_bound_bulk_update_validates_inactive_values(pg_pair, use_async, 
                 if use_async:
                     asyncio.run(run_async(rows, objects))
                 else:
-                    assert rows.none().bulk_update(objects, [field]) == 0
+                    assert rows.none().bulk_update(objects, [field], batch_size=batch_size) == 0
                     with transaction.atomic(using=alias):
                         rows.filter(uid=uid).update(active=False)
-                        with pytest.raises(DataError):
-                            rows.bulk_update(objects, [field])
+                        with pytest.raises(error):
+                            rows.bulk_update(objects, [field], batch_size=batch_size)
                 assert rows.get(uid=uid).active
     finally:
         stochelo.close_direct_connections()
@@ -1925,8 +1994,6 @@ def test_warm_save_validates_assignments_when_no_row_matches(pg_pair, use_async,
 @pytest.mark.parametrize("method", ["create", "save", "get_or_create", "update_or_create", "update_existing"])
 @pytest.mark.parametrize("invalid", [32768, "-32769"])
 def test_server_bound_insert_uses_field_integer_width(pg_pair, engine, method, invalid):
-    import struct
-
     stock, _, uids = pg_pair
     uid = uids[0]
     alias = "pti_insert_width"
@@ -1938,16 +2005,12 @@ def test_server_bound_insert_uses_field_integer_width(pg_pair, engine, method, i
         values.pop("id")
         values.pop("uid")
         values["small_code"] = invalid
-        with closing(connections[stock].copy()) as reference:
-            reference.settings_dict["OPTIONS"] = {"server_side_binding": True}
-            field = PtiRecord._meta.get_field("small_code")
-            with reference.cursor() as cursor, pytest.raises((DataError, struct.error, OverflowError)) as expected:
-                cursor.execute("SELECT %s", [field.get_db_prep_save(invalid, connection=reference)])
+        expected = integer_binding_error(stock, models.SmallIntegerField(), invalid)
         with stochelo.patch_django(), stochelo.direct_driver():
             rows = PtiRecord.objects.using(alias)
             key = uid if method == "update_existing" else uuid.uuid4()
             with transaction.atomic(using=alias):
-                with pytest.raises(type(expected.value)) as failure:
+                with pytest.raises(type(expected)) as failure:
                     if method == "create":
                         rows.create(uid=key, **values)
                     elif method == "save":
@@ -1970,15 +2033,16 @@ def test_server_bound_updates_validate_only_written_integers(pg_pair):
     cfg["OPTIONS"] = {"server_side_binding": True}
     _register_alias(alias, cfg)
     try:
+        error = type(integer_binding_error(pg_pair[0], models.SmallIntegerField(), 32768))
         with stochelo.patch_django(), stochelo.direct_driver():
             with connections[alias].cursor() as cursor:
                 cursor.execute("SET plan_cache_mode = force_generic_plan")
             missing = PtiRecord(pk=-1, small_code=32768, unit="short")
             with pytest.raises(PtiRecord.NotUpdated):
                 missing.save(using=alias, update_fields=["unit"])
-            with pytest.raises(DataError):
+            with pytest.raises(error):
                 missing.save(using=alias, update_fields=["small_code"])
-            with pytest.raises(DataError):
+            with pytest.raises(error):
                 PtiRecord.objects.using(alias).filter(pk=-1).update(small_code=32768)
     finally:
         stochelo.close_direct_connections()
@@ -2559,8 +2623,6 @@ def test_pg_executemany_preserves_mixed_parameter_types(pg_pair):
 @pytest.mark.parametrize("mode", ["plain", "explicit_pk", "ignore", "update"])
 @pytest.mark.parametrize("value", [32768, "-32769"])
 def test_server_bound_bulk_create_preserves_pending_work(pg_pair, engine, mode, value):
-    import struct
-
     alias = "pti_insert_binding"
     cfg = _pg_cfg(engine)
     cfg["OPTIONS"] = {"server_side_binding": True}
@@ -2569,6 +2631,7 @@ def test_server_bound_bulk_create_preserves_pending_work(pg_pair, engine, mode, 
     uid = uuid.uuid4()
     committed = []
     try:
+        error = type(integer_binding_error(pg_pair[0], models.SmallIntegerField(), value))
         with stochelo.patch_django(), stochelo.direct_driver():
             pending, invalid = rows.order_by("pk")[:2]
             pending.pk = None
@@ -2583,7 +2646,7 @@ def test_server_bound_bulk_create_preserves_pending_work(pg_pair, engine, mode, 
             with transaction.atomic(using=alias):
                 pending.save(using=alias, force_insert=True)
                 transaction.on_commit(lambda: committed.append(uid), using=alias)
-                with pytest.raises((DataError, struct.error, OverflowError)) as failure:
+                with pytest.raises(error) as failure:
                     rows.bulk_create([invalid], **options)
                 assert getattr(failure.value.__cause__, "sqlstate", None) is None
                 assert rows.filter(uid=uid).exists()

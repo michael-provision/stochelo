@@ -12296,10 +12296,12 @@ def _requires_update_join_check(schema: ModelNativeSchema, node: Any) -> bool:
 
 def _validate_pg_integer_param(conn: Any, field: models.Field, value: int) -> None:
     from psycopg.adapt import PyFormat, Transformer
+    from stochelo.backends.postgresql.integers import reject_integer_truncation
 
     with conn.wrap_database_errors:
         typed = field.get_db_prep_save(value, connection=conn)
         Transformer().dump_sequence([typed], [PyFormat.AUTO])
+        reject_integer_truncation(typed)
 
 
 def validate_pg_integer_bindings(

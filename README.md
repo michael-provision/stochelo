@@ -102,6 +102,8 @@ For SQLite, Stochelo uses Python's SQLite library (3.49.1 or newer with extensio
 
 PostgreSQL cursors support `executemany(..., returning=True)`. Use `nextset()` or `results()` to read each input's result, including an empty result when `ON CONFLICT DO NOTHING` skips a row. With autocommit enabled, the native driver rolls back its batch if the input iterator raises. Psycopg can commit earlier rows in that situation. Results already received describe the statements that ran and do not guarantee a commit.
 
+With PostgreSQL server-side binding, some older Psycopg binary dumpers can silently change the sign of an out-of-range smallint or integer. Stochelo rejects those values before sending them to PostgreSQL. This also covers Django's standard server-binding cursor while Stochelo is installed. Custom cursor factories control their own parameter binding.
+
 For PostgreSQL connections with an explicit `OPTIONS["cursor_factory"]` or a custom `OPTIONS["row_factory"]`, Stochelo uses Django's psycopg driver to preserve cursor callbacks and row conversion. Pooling on these aliases uses Django's pool options and requires `psycopg_pool`. Async ORM calls on these aliases run on Django's thread-sensitive worker, including inside `aatomic()`.
 
 On an open Rust PostgreSQL connection you can assign a cursor subclass to `cursor_factory` to override methods such as `execute()` or `fetchone()`. It keeps the current session and transaction. For cursor extensions that need a libpq connection or explicit binary or prepared query modes, configure the factory in `OPTIONS` before opening the connection.

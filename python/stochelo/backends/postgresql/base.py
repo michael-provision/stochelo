@@ -33,7 +33,6 @@ from psycopg._queries import (
     MAX_CACHED_STATEMENT_LENGTH,
     MAX_CACHED_STATEMENT_PARAMS,
     PostgresClientQuery,
-    PostgresQuery,
     _query2pg,
     _query2pg_nocache,
 )
@@ -79,6 +78,7 @@ from stochelo._native import (
 )
 from stochelo.apps import get_pg_max_prepared_statements
 from stochelo.backends._signals import send_parent_connection_created
+from stochelo.backends.postgresql.integers import ServerQuery, validate_and_reorder_params
 from stochelo.schema import has_pg_factory_options, pg_template_overrides
 from stochelo.sync_pool import (
     SyncPgPool,
@@ -96,12 +96,9 @@ from stochelo.wire import (
 )
 
 if psycopg_version() < (3, 2):
-    from psycopg._queries import _validate_and_reorder_params
     from psycopg.copy import _parse_row_text, format_row_text
 else:
     from psycopg._copy_base import _parse_row_text, format_row_text
-
-    _validate_and_reorder_params = PostgresQuery.validate_and_reorder_params
 
 
 register_fork_handler()
@@ -651,7 +648,7 @@ def _server_params(sql: str, params: Any, context=None) -> tuple[str, Sequence[A
         or _positional_count(sql) is None
         or _needs_server_dumpers(params)
     ):
-        statement = PostgresQuery(Transformer.from_context(context))
+        statement = ServerQuery(Transformer.from_context(context))
         statement.convert(sql, params)
         values = []
         for oid, fmt, data in zip(statement.types, statement.formats or (), statement.params or (), strict=True):
@@ -665,7 +662,7 @@ def _server_params(sql: str, params: Any, context=None) -> tuple[str, Sequence[A
     else:
         parse = _query2pg_nocache
     statement, _, order, parts = parse(query, "utf-8")
-    return statement.decode(), _validate_and_reorder_params(parts, params, order)
+    return statement.decode(), validate_and_reorder_params(parts, params, order)
 
 
 def _batch_requires_conversion(sql: str, rows: Sequence[Any]) -> bool:
