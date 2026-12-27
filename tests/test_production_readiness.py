@@ -195,6 +195,25 @@ def test_apply_stochelo_settings_and_telemetry_hook():
         assert not stochelo.is_direct_driver_enabled()
 
 
+def test_postgresql_backend_reports_missing_driver():
+    code = """
+import sys
+sys.modules["psycopg"] = None
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+from django.db.utils import load_backend
+
+settings.configure()
+load_backend("stochelo.backends.sqlite3")
+try:
+    load_backend("stochelo.backends.postgresql")
+except ImproperlyConfigured as exc:
+    print(exc)
+"""
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert "stochelo[postgresql]" in proc.stdout
+
+
 def test_django_installed_apps_autowires_stochelo_config():
     code = """
 import json
