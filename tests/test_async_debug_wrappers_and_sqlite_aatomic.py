@@ -2482,6 +2482,74 @@ def test_sqlite_sync_atomic_blocks_asyncio_run_fallbacks(sqlite_file_alias):
         assert not rows.filter(code="guard").exists()
 
 
+def test_sqlite_on_commit_can_start_another_worker_transaction(sqlite_file_alias):
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    events = []
+
+    async def committed():
+        assert await rows.filter(code="first").aexists()
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(code="callback", name="callback")
+        events.append("callback")
+
+    async def scenario():
+        ready = asyncio.Event()
+        waiting = asyncio.Event()
+
+        async def first():
+            async with stochelo.aatomic(using=alias):
+                await rows.acreate(code="first", name="first")
+                await sync_to_async(transaction.on_commit)(async_to_sync(committed), using=alias)
+                ready.set()
+                await waiting.wait()
+                assert not events
+
+        async def second():
+            await ready.wait()
+            waiting.set()
+            async with stochelo.aatomic(using=alias):
+                assert await rows.filter(code="callback").aexists()
+                events.append("second")
+
+        await asyncio.wait_for(asyncio.gather(first(), second()), 5)
+
+    with stochelo.patch_django():
+        async_to_sync(scenario)()
+    assert events == ["callback", "second"]
+
+
+def test_postgres_worker_on_commit_preserves_other_transactions(pg_seeded):
+    import psycopg
+
+    alias = "aobs_commit_cursor"
+    cfg = _pg_cfg("stochelo.backends.postgresql")
+    cfg["OPTIONS"]["cursor_factory"] = psycopg.ClientCursor
+    _register_alias(alias, cfg)
+    groups = AsyncObsGroup.objects.using(alias)
+    other = groups.using(pg_seeded["uni"])
+
+    async def committed():
+        assert await other.filter(code="pending").aexists()
+        await groups.acreate(code="callback", name="callback")
+
+    async def scenario():
+        async with stochelo.aatomic(using=other.db):
+            await other.acreate(code="pending", name="pending")
+            async with stochelo.aatomic(using=alias):
+                await sync_to_async(transaction.on_commit)(async_to_sync(committed), using=alias)
+                assert not await groups.filter(code="callback").aexists()
+            raise ValueError("rollback outer")
+
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(ValueError, match="rollback outer"):
+            async_to_sync(scenario)()
+        assert groups.filter(code="callback").exists()
+        assert not other.filter(code="pending").exists()
+    finally:
+        _unregister_alias(alias)
+
+
 def test_sqlite_aatomic_respects_sync_transaction(sqlite_file_alias):
     alias, _, _ = sqlite_file_alias
     rows = AsyncObsGroup.objects.using(alias)
