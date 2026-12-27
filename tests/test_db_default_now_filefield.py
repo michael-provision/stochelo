@@ -11,7 +11,7 @@ from django.conf import settings
 from django.core.exceptions import FieldError
 from django.core.files.base import ContentFile
 from django.core.files.storage import FileSystemStorage
-from django.db import IntegrityError, connection, connections, models
+from django.db import IntegrityError, connection, connections, models, transaction
 from django.db.models import Count, Value
 from django.db.models.deletion import ProtectedError, RestrictedError
 from django.db.models.functions import Now
@@ -821,6 +821,31 @@ def test_filefield_native_reads_writes_wire_and_uncommitted_fallback():
         with pytest.raises(FieldError):
             unnamed.save()
         assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("operation", ["save", "update", "create"])
+def test_file_preparation_error_rolls_back_savepoint(operation):
+    calls = []
+    with stochelo.patch_django(), transaction.atomic():
+        row = DnfAsset.objects.create(title="outer")
+        transaction.on_commit(lambda: calls.append("outer"))
+        with transaction.atomic():
+            DnfAsset.objects.create(title="inner")
+            transaction.on_commit(lambda: calls.append("inner"))
+            unnamed = ContentFile(b"no-name")
+            with pytest.raises(FieldError) as rejected:
+                if operation == "update":
+                    row.attachment = unnamed
+                    row.save(update_fields=["attachment"])
+                elif operation == "save":
+                    DnfAsset(title="bad", attachment=unnamed).save()
+                else:
+                    DnfAsset.objects.create(title="bad", attachment=unnamed)
+            with pytest.raises(transaction.TransactionManagementError) as blocked:
+                DnfAsset.objects.count()
+            assert blocked.value.__cause__ is rejected.value
+        assert DnfAsset.objects.get().title == "outer"
+    assert calls == ["outer"]
 
 
 def test_filefield_and_hybrid_custom_converter_direct_wire_sqlite():
