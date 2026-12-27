@@ -4233,7 +4233,7 @@ def prep_pg_array_value(
     for_lookup: bool = False,
     _depth: int = 0,
 ) -> tuple[bool, list[Any] | None]:
-    if _depth > 8 or not isinstance(value, (list, tuple)):
+    if _depth > 8 or not isinstance(value, (list, tuple)) or base_spec.is_json:
         return False, None
     elems: list[Any] = []
     if base_spec.is_pg_array:

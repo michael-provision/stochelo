@@ -1207,6 +1207,8 @@ def _is_supported_pg_array_base_field(base_field: models.Field, depth: int = 0) 
         return False
     if type(base_field) in (models.DateField, models.TimeField, models.DateTimeField):
         return True
+    if type(base_field) is models.JSONField:
+        return base_field.encoder is None and base_field.decoder is None
     if type(base_field).pre_save is not models.Field.pre_save:
         return False
     if hasattr(base_field, "from_db_value"):
@@ -1237,7 +1239,7 @@ def has_nested_datetime(field: models.Field) -> bool:
 def _is_standard_pg_array_field(field: models.Field, depth: int = 0) -> bool:
     if _PgArrayField is None or type(field) is not _PgArrayField:
         return False
-    if hasattr(field, "from_db_value"):
+    if hasattr(field, "from_db_value") and field.from_db_value != field._from_db_value:
         return False
     if type(field).pre_save is not models.Field.pre_save:
         return False
