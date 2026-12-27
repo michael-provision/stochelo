@@ -169,7 +169,6 @@ _PG_FAST_WIRE_PARAM_TYPES = frozenset(
         bytes,
         uuid.UUID,
         datetime.date,
-        datetime.time,
         datetime.timedelta,
         Decimal,
     }
@@ -2046,7 +2045,10 @@ def _resolve_wire_params(
             pt = type(p)
             if pt is float and p == 0 and math.copysign(1, p) < 0:
                 break
-            if pt not in fast_types and not (pt is datetime.datetime and p.tzinfo is not None):
+            if pt not in fast_types and not (
+                (pt is datetime.datetime and p.tzinfo is not None)
+                or (pt is datetime.time and p.tzinfo is None)
+            ):
                 break
         else:
             return params_t
@@ -2066,7 +2068,11 @@ def _resolve_wire_params(
             ):
                 return None
     elif vendor == "postgresql" and resolved:
-        if any(type(p) is DeferredDbPrep and p.lookup_name == "raw_sql_array" for p in params_t):
+        if any(
+            (type(source) is DeferredDbPrep and source.lookup_name == "raw_sql_array")
+            or (type(value) is datetime.time and value.tzinfo is not None)
+            for source, value in zip(params_t, resolved)
+        ):
             return _PgCursorParams(resolved) if allow_client_binding else None
         if conn.settings_dict.get("OPTIONS", {}).get("server_side_binding") is not True:
             try:
