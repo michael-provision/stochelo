@@ -7074,12 +7074,29 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
 
 
 def _patched_iterator(self: QuerySet, chunk_size=None):
+    if chunk_size is None:
+        if self._prefetch_related_lookups:
+            raise ValueError(
+                "chunk_size must be provided when using QuerySet.iterator() after "
+                "prefetch_related()."
+            )
+    elif chunk_size <= 0:
+        raise ValueError("Chunk size must be strictly positive.")
+
+    return _iterate_queryset(self, chunk_size, _ORIG_METHODS["iterator"])
+
+
+def _iterate_queryset(self: QuerySet, chunk_size: int | None, orig_iterator: Any) -> Iterator[Any]:
     import sys
 
+    if not is_installed():
+        yield from orig_iterator(self, chunk_size=chunk_size)
+        return
     if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
-        return _ORIG_METHODS["iterator"](self, chunk_size=chunk_size)
+        yield from orig_iterator(self, chunk_size=chunk_size)
+        return
 
     if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
         target = (
@@ -7087,18 +7104,18 @@ def _patched_iterator(self: QuerySet, chunk_size=None):
             if (self._query is not None and not is_tracked_query(self._query))
             else _build_stock_queryset_for_read(self, _bypass_reason())
         )
-        return _ORIG_METHODS["iterator"](target, chunk_size=chunk_size)
+        yield from orig_iterator(target, chunk_size=chunk_size)
+        return
 
     if self._native_tuple_packs is not None:
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "has_joins_or_relations")
-        return _ORIG_METHODS["iterator"](self, chunk_size=chunk_size)
+        yield from orig_iterator(self, chunk_size=chunk_size)
+        return
 
     recovered = _try_recover_clean_clone(self)
     target_qs = recovered if recovered is not None else self
-    return native_queryset_iterator(
-        target_qs, chunk_size, _ORIG_METHODS["iterator"], sys.modules[__name__]
-    )
+    yield from native_queryset_iterator(target_qs, chunk_size, orig_iterator, sys.modules[__name__])
 
 
 def _needs_sqlite_annotation_fallback(

@@ -6102,15 +6102,6 @@ def native_queryset_iterator(
     orig_iterator: Any,
     patch_mod: Any,
 ) -> Iterator[Any]:
-    if chunk_size is None:
-        if qs._prefetch_related_lookups:
-            raise ValueError(
-                "chunk_size must be provided when using QuerySet.iterator() after "
-                "prefetch_related()."
-            )
-    elif chunk_size <= 0:
-        raise ValueError("Chunk size must be strictly positive.")
-
     if getattr(qs, "_native_combinator_plan", None) is not None:
         record_fallback_execution("has_annotations_or_expressions")
         return orig_iterator(qs, chunk_size=chunk_size)
