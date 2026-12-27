@@ -6152,7 +6152,20 @@ pub(crate) fn function_flags_in_filter(node: &FilterNode) -> u8 {
             .iter()
             .fold(0, |flags, n| flags | function_flags_in_filter(n)),
         FilterNode::And(a, b) | FilterNode::Or(a, b) => {
-            function_flags_in_filter(a) | function_flags_in_filter(b)
+            let left = function_flags_in_filter(a);
+            let right = function_flags_in_filter(b);
+            if right & !left != 0
+                && (matches!(**a, FilterNode::AlwaysTrue | FilterNode::AlwaysFalse)
+                    || a.needs_simplify())
+                && matches!(
+                    (node, (**a).clone().simplify_for_aggregate(None)),
+                    (FilterNode::And(..), FilterNode::AlwaysFalse)
+                        | (FilterNode::Or(..), FilterNode::AlwaysTrue)
+                )
+            {
+                return left;
+            }
+            left | right
         }
         FilterNode::Not(inner) | FilterNode::TrimmedJoin { inner, .. } => {
             function_flags_in_filter(inner)
