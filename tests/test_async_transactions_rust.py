@@ -733,6 +733,42 @@ def test_async_filtered_window_reads_pending_rows(pg_aliases, distinct):
 
 
 @pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("use_tz", [False, True])
+def test_datetime_array_aggregates(pg_aliases, monkeypatch, backend, use_tz):
+    from zoneinfo import ZoneInfo
+
+    from django.contrib.postgres.aggregates import ArrayAgg
+    from django.test import override_settings
+
+    alias = pg_aliases[backend]
+    zone = "America/Toronto"
+    if use_tz:
+        monkeypatch.setitem(connections.databases[alias], "TIME_ZONE", zone)
+    rows = AsyncTxAccount.objects.using(alias)
+    times = ArrayAgg("created_at", order_by="pk")
+    expected = [
+        datetime.datetime(2026, month, 15, 12, tzinfo=ZoneInfo(zone) if use_tz else None)
+        for month in (1, 7)
+    ]
+
+    def verify(result):
+        assert result["first"].isoformat() == expected[0].isoformat()
+        assert [v.isoformat() for v in result["times"]] == [v.isoformat() for v in expected]
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for value in expected:
+                await rows.acreate(code=str(value.month), created_at=value)
+            verify(await rows.aaggregate(times=times, first=models.Min("created_at")))
+            grouped = rows.values("balance").annotate(times=times, first=models.Min("created_at"))
+            verify(await grouped.aget())
+
+    with override_settings(USE_TZ=use_tz, TIME_ZONE="UTC" if use_tz else zone):
+        asyncio.run(read())
+        verify(rows.aggregate(times=times, first=models.Min("created_at")))
+
+
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
 def test_async_reads_follow_transaction_timezone(pg_aliases, backend):
     from django.db.models import Min
     from django.db.models.expressions import RawSQL
