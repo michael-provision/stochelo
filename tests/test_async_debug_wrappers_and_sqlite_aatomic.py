@@ -2501,6 +2501,28 @@ def test_sqlite_aatomic_respects_sync_transaction(sqlite_file_alias):
         assert not rows.filter(code__in=["pending", "nested"]).exists()
 
 
+def test_sqlite_aatomic_rejects_a_different_sync_worker(sqlite_file_alias):
+    from asgiref.sync import ThreadSensitiveContext
+
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+
+    async def scenario():
+        async with stochelo.aatomic(using=alias):
+            async with ThreadSensitiveContext():
+                with pytest.raises(TransactionManagementError, match="worker"):
+                    await rows.acreate(code="escaped", name="escaped")
+                with pytest.raises(TransactionManagementError, match="worker"):
+                    async with stochelo.aatomic(using=alias):
+                        pytest.fail("A savepoint must use the transaction's worker")
+            await rows.acreate(code="kept", name="kept")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(scenario())
+    assert rows.filter(code="kept").exists()
+    assert not rows.filter(code="escaped").exists()
+
+
 def test_sqlite_aatomic_blocks_tasks_after_exit(sqlite_file_alias):
     alias, _, _ = sqlite_file_alias
 

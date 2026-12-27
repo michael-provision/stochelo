@@ -3211,6 +3211,37 @@ def _rollback_thread_transaction(block, alias):
 
 
 @pytest.mark.parametrize("backend", ["stock", "uni"])
+def test_aatomic_rejects_a_different_sync_worker(pg_aliases, backend):
+    from django.db.models import Prefetch, aprefetch_related_objects
+
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+    other = rows.using(pg_aliases["aux"])
+    block = transaction.atomic(using=alias)
+
+    async def run():
+        await sync_to_async(block.__enter__)()
+        try:
+            async with stochelo.aatomic(using=alias):
+                pending = await rows.acreate(slug="pending", title="pending")
+                account = AsyncTxAccount(category_id=pending.pk)
+                async with ThreadSensitiveContext():
+                    with pytest.raises(TransactionManagementError, match="worker"):
+                        await rows.acreate(slug="escaped", title="escaped")
+                    with pytest.raises(TransactionManagementError, match="worker"):
+                        await rows.acount()
+                    with pytest.raises(NotSupportedError, match="prefetch_related"):
+                        await aprefetch_related_objects([account], Prefetch("category", queryset=rows))
+                    assert await other.acount() == 0
+                assert await rows.acount() == 1
+        finally:
+            await _rollback_thread_transaction(block, alias)
+
+    asyncio.run(run())
+    assert not rows.exists()
+
+
+@pytest.mark.parametrize("backend", ["stock", "uni"])
 @pytest.mark.parametrize("scoped", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
 def test_async_queries_share_thread_sensitive_transaction(pg_aliases, backend, scoped, nested):
