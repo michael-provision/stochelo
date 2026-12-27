@@ -2815,6 +2815,60 @@ def test_async_json_bulk_update_order(pg_aliases, monkeypatch, backend, server_b
             editor.delete_model(Item)
 
 
+@pytest.mark.parametrize("backend", ["stock", "uni", "pgbouncer"])
+@pytest.mark.parametrize("server_binding", [False, True])
+@isolate_apps()
+def test_async_time_parameters_use_transaction_cursor(pg_aliases, monkeypatch, backend, server_binding):
+    from zoneinfo import ZoneInfo
+
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+
+    class Shift(models.Model):
+        starts = models.TimeField()
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_async_time_parameters"
+
+    shifts = Shift.objects.using(alias)
+    wall = datetime.time(12, 30, 45, 123456)
+    fixed = wall.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+    unknown = wall.replace(tzinfo=ZoneInfo("America/Toronto"))
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            first = await shifts.acreate(starts=fixed)
+            assert (await shifts.aget(pk=first.pk)).starts == wall
+            assert await shifts.filter(starts__lt=fixed.replace(hour=20)).aexists()
+            await shifts.abulk_create([Shift(starts=fixed), Shift(starts=fixed)])
+            with pytest.raises(DataError):
+                await shifts.abulk_create([Shift(starts=wall), Shift(starts=fixed)])
+            assert await shifts.acount() == 3
+            changed, created = await shifts.aupdate_or_create(
+                pk=first.pk, defaults={"starts": fixed.replace(hour=9)}
+            )
+            assert not created and changed.pk == first.pk
+            async with stochelo.aatomic(using=alias):
+                await shifts.acreate(starts=wall)
+                with pytest.raises(DataError, match="without a date"):
+                    await shifts.filter(pk=first.pk).aupdate(starts=unknown)
+                with pytest.raises(TransactionManagementError):
+                    await shifts.acount()
+            assert await shifts.acount() == 3
+
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Shift)
+    try:
+        asyncio.run(write())
+        assert list(shifts.order_by("pk").values_list("starts", flat=True)) == [
+            wall.replace(hour=9), wall, wall,
+        ]
+    finally:
+        with connections[alias].schema_editor() as editor:
+            editor.delete_model(Shift)
+
+
 @pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
 @pytest.mark.parametrize("server_binding", [False, True])
 def test_async_bulk_create_expressions(pg_aliases, monkeypatch, backend, server_binding):

@@ -4247,6 +4247,7 @@ async def _target_exec_select_for_update_and_write(
         or not obs.is_plain_fast_path
         or _PG_CURSOR_COLUMN in coercions_b
         or type(select_params) in (_PgClientParams, _PgCursorParams)
+        or type(update_params_prefix) is _PgCursorParams
     ):
 
         async def _run_on_tx(exec_target: _AsyncExecTarget) -> tuple[list[Any], int, list[Any] | None] | None:
@@ -4277,6 +4278,8 @@ async def _target_exec_select_for_update_and_write(
                 if resolved_pk is None:
                     return None
                 params = update_params_prefix + resolved_pk
+                if type(update_params_prefix) is _PgCursorParams:
+                    params = _PgCursorParams(params)
                 if returning_coercions is not None:
                     returned = await _target_exec_write_returning(
                         exec_target, update_sql, params, returning_coercions
@@ -7253,7 +7256,7 @@ def _is_compilable_pg_expression(expr: Any) -> bool:
         return False
     field = expr.target
     return (
-        type(field) in (models.JSONField, models.BinaryField, models.GenericIPAddressField)
+        type(field) in (models.JSONField, models.BinaryField, models.GenericIPAddressField, models.TimeField)
         or _is_standard_pg_array_field(field)
         or _is_standard_pg_range_field(field)
         or _is_standard_pg_hstore_field(field)
@@ -10241,7 +10244,16 @@ async def patched_abulk_create_impl(
                         _is_save_expression(obj.__dict__.get(spec.attname))
                         for obj in batch for spec in specs
                     )
-                    if span > step and (has_expressions or (plan is not None and plan.mixed_col_indices)):
+                    use_compiler = has_expressions or (
+                        plan is not None and len(batch) > 1 and any(
+                            spec.is_time and any(
+                                type(row[i]) is datetime_time and row[i].tzinfo is not None
+                                for row in plan.row_values
+                            )
+                            for i, spec in enumerate(plan.active_specs)
+                        )
+                    )
+                    if span > step and (use_compiler or (plan is not None and plan.mixed_col_indices)):
                         span = step
                         continue
                     if not start and (plan is not None or has_expressions):
@@ -10251,7 +10263,7 @@ async def patched_abulk_create_impl(
                         meta = _get_returning_wire_coercions(schema, ret_specs, conn) if ret_specs else None
                         if ret_specs and meta is None:
                             return await _fb("non_primitive_or_converter")
-                    if has_expressions:
+                    if use_compiler:
                         query = InsertQuery(
                             schema.model,
                             on_conflict=on_conflict,
