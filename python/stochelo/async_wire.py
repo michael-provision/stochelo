@@ -1900,12 +1900,30 @@ class AsyncAtomic:
         owner = task_key[0]
         if task is owner or task.get_context() is owner.get_context():
             return await self._exit_frame(task_key, exc_type, exc_value, traceback)
-        cleanup = asyncio.Task(
-            self._exit_frame(task_key, exc_type, exc_value, traceback),
-            context=owner.get_context(),
-            eager_start=False,
-        )
-        return await _await_shielded(cleanup)
+        frame = self._task_frames[task_key][-1]
+        cancelled = None
+        while True:
+            cleanup = asyncio.Task(
+                self._exit_frame(task_key, exc_type, exc_value, traceback),
+                context=owner.get_context(),
+                eager_start=False,
+            )
+            try:
+                if exc_type is None:
+                    result = await cleanup
+                else:
+                    result = await _await_shielded(cleanup)
+            except asyncio.CancelledError as exc:
+                frames = self._task_frames.get(task_key)
+                if not frames or frames[-1] is not frame:
+                    raise
+                cancelled = exc
+                if exc_type is None:
+                    exc_type, exc_value, traceback = type(exc), exc, exc.__traceback__
+            else:
+                if cancelled is not None:
+                    raise cancelled
+                return result
 
     async def _exit_frame(
         self,

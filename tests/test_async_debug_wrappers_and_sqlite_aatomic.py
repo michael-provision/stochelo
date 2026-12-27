@@ -3470,6 +3470,28 @@ def test_sqlite_generator_cleanup_restores_owner(sqlite_file_alias, nested, eage
     assert not rows.filter(code="discard").exists()
 
 
+def test_sqlite_shutdown_closes_generator_on_shared_worker(sqlite_file_alias):
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+
+    async def stream():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(code="discard", name="discard")
+            yield 1
+
+    async def scenario():
+        generator = stream()
+        assert await anext(generator) == 1
+        return asyncio.create_task(generator.aclose())
+
+    with stochelo.patch_django():
+        close = asyncio.run(scenario())
+        assert close.done()
+        assert not asyncio.run(rows.filter(code="discard").aexists())
+        asyncio.run(rows.acreate(code="kept", name="kept"))
+    assert rows.filter(code="kept").exists()
+
+
 def test_sqlite_aatomic_bare_decorator_on_default_memory_db():
     conn = connections["default"]
     with conn.schema_editor() as ed:

@@ -5041,6 +5041,53 @@ def test_aatomic_rejects_queries_from_outside_the_current_savepoint(pg_aliases):
 
 
 @pytest.mark.parametrize("eager", [False, True])
+@pytest.mark.parametrize("close", [False, True])
+def test_cancelled_generator_completion_rolls_back(pg_aliases, eager, close):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+
+    async def stream():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="discard", title="discard")
+            yield 1
+
+    async def scenario():
+        if eager:
+            asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+        async with stochelo.aatomic(using=alias) if close else nullcontext():
+            generator = stream()
+            assert await anext(generator) == 1
+            finish = asyncio.create_task(generator.aclose() if close else generator.asend(None))
+            await asyncio.sleep(0)
+            assert finish.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await finish
+            if close:
+                await rows.acreate(slug="kept", title="kept")
+
+    asyncio.run(scenario())
+    assert get_pool_stats().in_use_connections == 0
+    assert list(rows.values_list("slug", flat=True)) == (["kept"] if close else [])
+
+
+def test_shutdown_closes_pending_generator_transaction(pg_aliases):
+    block = stochelo.aatomic(using=pg_aliases["uni"])
+
+    async def stream():
+        async with block:
+            yield 1
+
+    async def scenario():
+        generator = stream()
+        assert await anext(generator) == 1
+        return asyncio.create_task(generator.aclose())
+
+    close = asyncio.run(scenario())
+    assert close.done()
+    assert get_pool_stats().in_use_connections == 0
+
+
+@pytest.mark.parametrize("eager", [False, True])
 def test_generator_cleanup_uses_its_own_transaction(pg_aliases, eager):
     import contextvars
 
