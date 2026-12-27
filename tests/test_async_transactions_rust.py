@@ -2226,6 +2226,47 @@ def test_async_delete_batch_rolls_back_caught_exception(pg_aliases, backend, ins
 
 
 @pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
+@pytest.mark.parametrize("operation", ["union", "intersection", "difference", "slice"])
+@pytest.mark.parametrize("savepoint", [False, True])
+def test_async_bulk_update_rejected_filter_rolls_back(pg_aliases, backend, operation, savepoint):
+    alias = pg_aliases[backend]
+    accounts = AsyncTxAccount.objects.using(alias)
+    if operation == "slice":
+        stochelo.set_enabled(False)
+        try:
+            target = AsyncTxAccount.objects.using(alias)[:1]
+        finally:
+            stochelo.set_enabled(True)
+        error = TypeError
+    else:
+        target = getattr(accounts, operation)(accounts.filter(balance=0))
+        error = NotSupportedError
+    commits = []
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            row = await accounts.acreate(code="outer", created_at=_base_dt())
+            transaction.on_commit(lambda: commits.append("outer"), using=alias)
+            async with stochelo.aatomic(using=alias) if savepoint else nullcontext():
+                assert await target.abulk_update([], ["balance"]) == 0
+                await accounts.acreate(code="inner", created_at=_base_dt())
+                transaction.on_commit(lambda: commits.append("inner"), using=alias)
+                row.balance = 5
+                with pytest.raises(error) as rejected:
+                    await target.abulk_update([row], ["balance"])
+                with pytest.raises(TransactionManagementError) as blocked:
+                    await accounts.acount()
+                assert blocked.value.__cause__ is rejected.value
+            if savepoint:
+                assert await accounts.acount() == 1
+
+    asyncio.run(write())
+    expected = ["outer"] if savepoint else []
+    assert commits == expected
+    assert list(accounts.values_list("code", flat=True)) == expected
+
+
+@pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
 @pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize("scope", ["pool", "transaction", "savepoint"])
 def test_async_bulk_update_rolls_back_caught_exception(pg_aliases, backend, batch_size, scope):

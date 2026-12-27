@@ -10764,15 +10764,18 @@ async def patched_abulk_update_impl(
         return await _fb("model_inheritance_or_proxy")
 
     retained_query = _materialized_write_query(self)
+    rejects_filter = getattr(self, "_native_combinator_op", None) is not None or (
+        type(self._query) is sql.Query and (self._query.combinator or self._query.is_sliced)
+    )
     if (
-        ((plan is None or has_non_shadow_query(self)) and retained_query is None)
-        or getattr(self, "_native_combinator_plan", None) is not None
+        ((plan is None or has_non_shadow_query(self)) and retained_query is None and not rejects_filter)
         or getattr(self, "_deferred_filter", None) is not None
         or getattr(self, "_native_has_outer_ref", False)
     ):
         return await _fb("direct_query_access")
     use_compiler = bool(
-        retained_query is not None
+        rejects_filter
+        or retained_query is not None
         or self._native_filtered_relations
         or plan.has_group_by()
         or plan.is_sliced()
@@ -10879,8 +10882,8 @@ async def patched_abulk_update_impl(
                         )
                         if compiled is None:
                             return await _fb("unsupported_filter_or_value")
-                        for sql, params, _ in compiled:
-                            result = await _target_exec_write(target, sql, params)
+                        for update_sql, params, _ in compiled:
+                            result = await _target_exec_write(target, update_sql, params)
                             if result is None:
                                 if start:
                                     target.mark_for_rollback()
