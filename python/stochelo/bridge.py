@@ -1240,7 +1240,9 @@ def _prep_kind_value(kind: str, value: Any, *, allow_str: bool = True) -> tuple[
             return True, value
         return False, None
     if kind == "decimal":
-        if isinstance(value, Decimal) and value.is_finite():
+        if type(value) is not Decimal and isinstance(value, Decimal):
+            value = Decimal(value)
+        if type(value) is Decimal and value.is_finite():
             return True, DeferredDbPrep(_SYNTH_DECIMAL_FIELD, value, "exact")
         if type(value) is int and I64_MIN <= value <= I64_MAX:
             return True, DeferredDbPrep(_SYNTH_DECIMAL_FIELD, Decimal(value), "exact")
@@ -1587,7 +1589,9 @@ def _prep_scalar_value(
         target = target.target_field
 
     if spec.is_decimal:
-        if isinstance(value, Decimal) and value.is_finite():
+        if type(value) is not Decimal and isinstance(value, Decimal):
+            value = Decimal(value)
+        if type(value) is Decimal and value.is_finite():
             return True, DeferredDbPrep(target, value, lookup_name)
         if type(value) is int:
             return True, DeferredDbPrep(target, Decimal(value), lookup_name)

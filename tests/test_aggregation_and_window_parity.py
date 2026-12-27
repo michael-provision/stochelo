@@ -373,6 +373,31 @@ def _assert_parity(fn, stock_alias: str, native_alias: str, *, expect_native: bo
     return native_res
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_decimal_subclasses_use_the_field_value_in_filters_and_defaults(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    class Price(Decimal):
+        def is_finite(self):
+            raise AssertionError("DecimalField validates a normalized Decimal")
+
+    price = Price("25.00")
+
+    def read(alias):
+        books = AwpBook.objects.using(alias)
+        return (
+            books.filter(price=price).count(),
+            books.filter(price__in=[price]).count(),
+            books.filter(price__range=(price, price)).count(),
+            books.alias(cost=F("price") + 0).filter(cost=price).count(),
+            books.aggregate(value=Max("price", filter=Q(price=price))),
+            books.filter(pages=-1).aggregate(value=Max("price", default=price)),
+        )
+
+    result = _assert_parity(read, stock, unified)
+    assert result == (1, 1, 1, 1, {"value": Decimal("25.00")}, {"value": Decimal("25.00")})
+
+
 def _run_stddev_variance_suite(
     stock_alias: str, native_alias: str, *, is_pg: bool
 ) -> None:
