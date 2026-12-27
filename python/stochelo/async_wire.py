@@ -1339,7 +1339,7 @@ def _worker_bridge(
         except asyncio.CancelledError:
             cancelled = True
             if started:
-                await _await_shielded(sync_to_async(rollback)())
+                await _await_worker_cleanup(lambda _: rollback())
             raise
         finally:
             block.pending_writes -= 1
@@ -1643,7 +1643,7 @@ class AsyncAtomic:
                     await _await_shielded(sync_to_async(_enter_inner, thread_sensitive=True)())
                 except BaseException as exc:
                     try:
-                        await _await_shielded(sync_to_async(_undo_inner, thread_sensitive=True)(exc))
+                        await _await_worker_cleanup(lambda _, error=exc: _undo_inner(error))
                     finally:
                         existing.restore_scope(token)
                     raise
@@ -1781,14 +1781,12 @@ class AsyncAtomic:
                     raise
                 tx_state.sync_connection = worker_conn
 
-            def _cleanup_outer_sync(
-                exc_t: type[BaseException], exc_v: BaseException, exc_tb: Any
-            ) -> None:
+            def _cleanup_outer_sync(error: BaseException) -> None:
                 tx_state.sync_atomic_stack.clear()
                 worker_conn = _unwrap_conn(connections[db_alias])
                 try:
                     if entered[0]:
-                        outer_atomic.__exit__(exc_t, exc_v, exc_tb)
+                        outer_atomic.__exit__(type(error), error, error.__traceback__)
                 finally:
                     _detach_sync_obs_mirrors(worker_conn, restore_box[0])
                     restore_box[0] = None
@@ -1799,11 +1797,7 @@ class AsyncAtomic:
             except BaseException as exc:
                 try:
                     if entered[0] or restore_box[0] is not None:
-                        await _await_shielded(
-                            sync_to_async(_cleanup_outer_sync, thread_sensitive=True)(
-                                type(exc), exc, exc.__traceback__
-                            )
-                        )
+                        await _await_worker_cleanup(lambda _, error=exc: _cleanup_outer_sync(error))
                 finally:
                     _SYNC_WORKER_TRANSACTIONS.pop(key, None)
                     lock.release()
