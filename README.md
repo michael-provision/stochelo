@@ -16,6 +16,14 @@ Prebuilt wheels are published for macOS (`arm64`), Linux glibc (`manylinux2014` 
 pip install stochelo
 ```
 
+For `stochelo.backends.postgresql`, use the PostgreSQL extra to install Psycopg 3 with a bundled copy of libpq.
+
+```bash
+pip install "stochelo[postgresql]"
+```
+
+The base package works for SQLite and for projects that already provide Psycopg 3.1.12 or later in the 3.x series.
+
 ## Quick Start
 
 Add `stochelo` to `INSTALLED_APPS`:

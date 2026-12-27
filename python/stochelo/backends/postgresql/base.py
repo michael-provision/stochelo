@@ -15,7 +15,17 @@ import uuid
 import zoneinfo
 
 import django
-import psycopg
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+
+try:
+    import psycopg
+except ImportError as exc:
+    raise ImproperlyConfigured(
+        "Could not import Psycopg 3 for the Stochelo PostgreSQL backend. "
+        "Install it with pip install 'stochelo[postgresql]'."
+    ) from exc
+
 from psycopg import sql as psycopg_sql
 from psycopg._queries import (
     MAX_CACHED_STATEMENT_LENGTH,
@@ -33,8 +43,6 @@ from psycopg.types.datetime import DateLoader, IntervalLoader, TimestampLoader, 
 from psycopg.types.hstore import HstoreLoader
 from psycopg.types.json import Json, Jsonb
 from psycopg.types.numeric import Int2, Int4, Int8, IntNumeric
-from django.conf import settings
-from django.core.exceptions import ImproperlyConfigured
 from django.db.backends.base.base import NO_DB_ALIAS, BaseDatabaseWrapper
 from django.db.backends.base.operations import BaseDatabaseOperations
 from django.db.backends.postgresql.base import (
