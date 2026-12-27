@@ -1551,6 +1551,28 @@ def _run_uuid_scenario(alias: str) -> None:
             )
 
 
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
+def test_legacy_uuid4_in_nested_combined_filter(pg_aliases, monkeypatch):
+    alias, _ = pg_aliases
+    conn = connections[alias]
+    monkeypatch.setattr(conn.features, "is_postgresql_18", False)
+    monkeypatch.setattr(conn, "pg_version", 150000)
+    statements = []
+
+    def capture(execute, sql, params, many, context):
+        statements.append(sql)
+        return execute(sql, params, many, context)
+
+    with stochelo.patch_django(), conn.execute_wrapper(capture):
+        rows = W23UuidRow.objects.using(alias)
+        branch = rows.order_by().values_list(UUID4(), flat=True)
+        pair = branch.union(branch, all=True)
+        rows.filter(uid__in=pair.union(branch, all=True)).count()
+    [statement] = statements
+    assert statement.count("GEN_RANDOM_UUID()") == 3
+    assert "UUIDV4()" not in statement
+
+
 @pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1+ only")
 @pytest.mark.parametrize("mode", ["patch", "direct_driver", "unified_wire"])
 def test_uuid4_uuid7_parity_sqlite(sqlite_aliases, mode):

@@ -6392,10 +6392,10 @@ pub fn rewrite_uuid4_pg_legacy_in_filter(node: &mut FilterNode) {
         FilterNode::Not(inner) | FilterNode::TrimmedJoin { inner, .. } => {
             rewrite_uuid4_pg_legacy_in_filter(inner)
         }
-        FilterNode::Atom { .. }
-        | FilterNode::CombinatorSubquery { .. }
-        | FilterNode::AlwaysTrue
-        | FilterNode::AlwaysFalse => {}
+        FilterNode::CombinatorSubquery { subplan, .. } => {
+            subplan.visit_subqueries_mut(&mut rewrite_uuid4_pg_legacy_in_subquery);
+        }
+        FilterNode::Atom { .. } | FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => {}
     }
 }
 
