@@ -1219,6 +1219,7 @@ def _is_supported_pg_array_base_field(base_field: models.Field, depth: int = 0) 
             *FAST_STR_FIELD_TYPES,
             *PG_ARRAY_INT_FIELD_TYPES,
             models.BooleanField,
+            models.DecimalField,
             models.FloatField,
             models.UUIDField,
         ),

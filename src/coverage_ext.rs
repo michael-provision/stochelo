@@ -296,6 +296,18 @@ pub fn is_valid_pg_array_type(ty: &str) -> bool {
     ) {
         return true;
     }
+    if let Some(inner) = base
+        .strip_prefix("numeric(")
+        .and_then(|s| s.strip_suffix(')'))
+        && let Some((precision, scale)) = inner.split_once(',')
+        && precision
+            .bytes()
+            .chain(scale.bytes())
+            .all(|b| b.is_ascii_digit())
+        && let (Ok(p), Ok(s)) = (precision.parse::<u16>(), scale.parse::<u16>())
+    {
+        return (1..=1000).contains(&p) && s <= p;
+    }
     if let Some(rest) = base.strip_prefix("varchar(")
         && let Some(digits) = rest.strip_suffix(')')
     {
@@ -7562,6 +7574,12 @@ mod tests {
         assert!(!is_valid_collation_name("bad\"coll"));
         assert!(is_valid_pg_array_type("integer[]"));
         assert!(is_valid_pg_array_type("varchar(64)[]"));
+        assert!(is_valid_pg_array_type("numeric(7,2)[]"));
+        assert!(is_valid_pg_array_type("numeric(12,0)[][]"));
+        assert!(!is_valid_pg_array_type("numeric(0,0)[]"));
+        assert!(!is_valid_pg_array_type("numeric(2,3)[]"));
+        assert!(!is_valid_pg_array_type("numeric(7,+2)[]"));
+        assert!(!is_valid_pg_array_type("numeric(7,2,1)[]"));
         assert!(!is_valid_pg_array_type("varchar(0)[]"));
         assert!(!is_valid_pg_array_type("integer[]; DROP TABLE x"));
 
