@@ -1052,6 +1052,51 @@ def test_combined_implicit_projection(request, env, operation):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_empty_filter_in_having_preserves_matched_groups(request, env):
+    stock, unified, seed = request.getfixturevalue(env)
+    keys = [book.pk for book in seed["books"]]
+
+    def queries(alias):
+        books = AwpBook.objects.using(alias).order_by("pk").values("pk")
+        never = Q(pk__in=[]) & Q(active=True)
+        counts = books.annotate(matches=Count("pk", filter=never))
+        totals = books.annotate(total=Sum("price", filter=never))
+        yield counts.filter(matches=0)
+        yield counts.exclude(matches=0)
+        yield counts.filter(matches__in=[0, 1])
+        yield counts.filter(Q(matches__range=(0, 1)) | Q(pk=keys[-1]))
+        yield totals.filter(total__isnull=True)
+        yield totals.exclude(total=0)
+        yield counts.alias(adjusted=F("matches") + 1).filter(adjusted=1)
+        yield books.annotate(n=Count("pk", filter=Q(pages__gt=2**40))).filter(n=0)
+        yield books.annotate(n=Count("pk", filter=Q(pages__lt=0))).filter(n=0)
+        yield books.annotate(n=Sum("pages", filter=never, default=0)).filter(n=0)
+
+    def selected(alias):
+        return [q.values_list("pk", flat=True) for q in queries(alias)]
+
+    expected = [list(q) for q in selected(stock)]
+    assert expected[:4] == [[], keys, [], [keys[-1]]]
+    assert expected[-2:] == [keys, keys]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            queries = selected(unified)
+            for rows, pks in zip(queries, expected, strict=True):
+                assert [pk async for pk in rows] == pks
+                assert await rows.all().acount() == len(pks)
+                assert await rows.all().aexists() is bool(pks)
+            reviews = AwpReview.objects.using(unified)
+            assert await reviews.acount() > 0
+            assert await reviews.filter(book_id__in=queries[0]).aupdate(verified=False) == 0
+            assert await reviews.filter(book_id__in=queries[2]).adelete() == (0, {})
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [list(q) for q in selected(unified)] == expected
+        asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_empty_aggregate_filter_skips_its_argument(request, env):
     from django.db.models.expressions import RawSQL
 

@@ -448,6 +448,19 @@ pub enum FilterNode {
 }
 
 impl ScalarExpr {
+    pub(crate) fn raises_empty_result(&self, dialect: Option<Dialect>) -> bool {
+        match self {
+            Self::Agg(agg) => agg.raises_empty_result(dialect),
+            Self::BinOp { left, right, .. } => {
+                left.raises_empty_result(dialect) || right.raises_empty_result(dialect)
+            }
+            Self::CastNumeric(inner) | Self::Neg(inner) | Self::Unaliased(inner) => {
+                inner.raises_empty_result(dialect)
+            }
+            _ => false,
+        }
+    }
+
     pub fn aggregate_subquery_columns(&self) -> Option<Vec<String>> {
         use crate::coverage_ext::CoverageExtExpr;
         use crate::windows::ExtFuncExpr;
@@ -665,12 +678,27 @@ fn order_terms_contains_json_object(terms: &[OrderTerm]) -> bool {
 }
 
 impl AggSpec {
-    pub(crate) fn has_empty_filter(&self, dialect: Dialect) -> bool {
+    pub(crate) fn has_default(&self) -> bool {
+        self.default_val.is_some()
+            || matches!(
+                self.func,
+                AggFunc::ArrayAgg {
+                    default_elems: Some(_),
+                    ..
+                }
+            )
+    }
+
+    pub(crate) fn raises_empty_result(&self, dialect: Option<Dialect>) -> bool {
+        !self.has_default() && self.has_empty_filter(dialect)
+    }
+
+    pub(crate) fn has_empty_filter(&self, dialect: Option<Dialect>) -> bool {
         self.filter.as_deref().is_some_and(|filter| {
             matches!(filter, FilterNode::AlwaysFalse)
                 || (filter.needs_simplify()
                     && matches!(
-                        filter.clone().simplify_for_aggregate(Some(dialect)),
+                        filter.clone().simplify_for_aggregate(dialect),
                         FilterNode::AlwaysFalse
                     ))
         })
@@ -883,7 +911,10 @@ impl FilterNode {
                 ..
             } => !vals.iter().any(|v| !v.is_null()),
             Self::Atom { .. } | Self::AlwaysTrue | Self::AlwaysFalse => false,
-            Self::ExprCmp { .. } | Self::AggCmp { .. } => false,
+            Self::ExprCmp { lhs, rhs, .. } => {
+                lhs.contains_agg() || rhs.as_ref().is_some_and(ScalarExpr::contains_agg)
+            }
+            Self::AggCmp { agg, .. } => agg.filter.is_some(),
             Self::Xor(nodes) => nodes
                 .iter()
                 .any(|n| matches!(n, Self::AlwaysTrue | Self::AlwaysFalse) || n.needs_simplify()),
@@ -936,19 +967,16 @@ impl FilterNode {
             } if !vals.iter().any(|v| !v.is_null()) => Self::AlwaysFalse,
             Self::Atom { col_ref, lookup } => Self::Atom { col_ref, lookup },
             Self::ExprCmp {
-                lhs,
-                op,
-                rhs,
-                guard_lhs_null,
-                guard_rhs_null,
-            } => Self::ExprCmp {
-                lhs,
-                op,
-                rhs,
-                guard_lhs_null,
-                guard_rhs_null,
-            },
-            Self::AggCmp { agg, op, rhs } => Self::AggCmp { agg, op, rhs },
+                ref lhs, ref rhs, ..
+            } if lhs.raises_empty_result(dialect)
+                || rhs
+                    .as_ref()
+                    .is_some_and(|expr| expr.raises_empty_result(dialect)) =>
+            {
+                Self::AlwaysFalse
+            }
+            Self::AggCmp { ref agg, .. } if agg.raises_empty_result(dialect) => Self::AlwaysFalse,
+            Self::ExprCmp { .. } | Self::AggCmp { .. } => self,
             Self::Exists(subq) => {
                 if fold_exists && subq.is_statically_empty() {
                     Self::AlwaysFalse
@@ -975,7 +1003,7 @@ impl FilterNode {
                 subq,
                 guard_lhs_null,
             } => {
-                if subq.is_statically_empty() {
+                if lhs.raises_empty_result(dialect) || subq.is_statically_empty() {
                     Self::AlwaysFalse
                 } else {
                     Self::ExprInSubquery {
@@ -985,6 +1013,7 @@ impl FilterNode {
                     }
                 }
             }
+            Self::CoverageExt(ext) if ext.raises_empty_result(dialect) => Self::AlwaysFalse,
             Self::CoverageExt(ext) => crate::coverage_ext::simplify_coverage_ext_filter(*ext),
             Self::And(left, right) => {
                 let l = left.simplify_conditions(dialect, fold_exists);
@@ -2047,6 +2076,33 @@ mod tests {
         let resolved = resolve_join_kinds(&[j1, j2], &flt);
         assert_eq!(resolved[0].1, JoinKind::Inner);
         assert_eq!(resolved[1].1, JoinKind::LeftOuter);
+    }
+
+    #[test]
+    fn empty_aggregate_predicates_fold_before_negation() {
+        let mut agg = AggSpec {
+            alias: "total".into(),
+            func: AggFunc::Sum(ScalarExpr::Col(ColRef::base("price"))),
+            default_val: None,
+            filter: Some(Box::new(FilterNode::Atom {
+                col_ref: ColRef::base("id"),
+                lookup: Lookup::InList(vec![SqlParam::Null]),
+            })),
+        };
+        let predicate = |agg: &AggSpec| FilterNode::AggCmp {
+            agg: agg.clone(),
+            op: ExprCmpOp::IsNull(true),
+            rhs: None,
+        };
+        let empty = predicate(&agg);
+        assert!(empty.needs_simplify());
+        assert_eq!(empty.clone().simplify(), FilterNode::AlwaysFalse);
+        assert_eq!(
+            FilterNode::Not(Box::new(empty)).simplify(),
+            FilterNode::AlwaysTrue
+        );
+        agg.default_val = Some(SqlParam::Int(1));
+        assert_eq!(predicate(&agg).simplify(), predicate(&agg));
     }
 
     #[test]

@@ -5628,7 +5628,7 @@ pub(crate) mod py_bindings {
             }
             if outer.select_items.iter().any(|item| {
                 matches!(item, SelectItem::Agg(agg)
-                    if agg.default_val.is_none() && agg.has_empty_filter(Dialect::Postgres))
+                    if agg.raises_empty_result(Some(Dialect::Postgres)))
             }) {
                 return Ok((true, String::new(), PyTuple::empty(py)));
             }
