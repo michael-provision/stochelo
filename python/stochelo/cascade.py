@@ -28,7 +28,7 @@ from django.db.models.sql.constants import GET_ITERATOR_CHUNK_SIZE
 from django.utils import timezone
 
 from stochelo._native import NativeQueryPlan, hydrate_models
-from stochelo.bridge import apply_row_converters, resolve_db_params
+from stochelo.bridge import apply_row_converters, resolve_db_params, validate_function_features
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
     DELETION_SKIP_COLLECTION,
@@ -1625,6 +1625,9 @@ def try_native_cascade_delete(
     else:
         root_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
 
+    flags = root_plan.function_flags()
+    if flags and validate_function_features(flags, conn):
+        root_plan = root_plan.with_pg_legacy_uuid4()
     if root_plan.is_known_empty():
         qs._result_cache = None
         record_native_execution(empty_short_circuit=True)
