@@ -9395,6 +9395,7 @@ async def patched_aupdate_impl(
 
     if django.VERSION >= (6, 1) and getattr(self, "_native_distinct_fields", ()):
         raise TypeError("Cannot call update() after .distinct(*fields).")
+    source._for_write = True
     validate_update_fields(schema, kwargs)
     update_annotations = getattr(self, "_native_annotations", {})
     has_blocking_annotations = retained_query is not None or bool(
@@ -9423,7 +9424,6 @@ async def patched_aupdate_impl(
         record_external_wire_execution()
         return 0
 
-    source._for_write = True
     db_alias = self.db
     target, reason = await _resolve_async_pg_target_for_db(
         db_alias, getattr(self, "_native_subquery_dbs", ())

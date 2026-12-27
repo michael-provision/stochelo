@@ -4110,6 +4110,40 @@ def test_prefetch_fallback_respects_instance_router(pg_aliases, monkeypatch, syn
         asyncio.run(in_transaction())
 
 
+@pytest.mark.parametrize("method", ["update", "aupdate"])
+@pytest.mark.parametrize("operation", ["empty", "invalid_field", "sliced"])
+def test_update_keeps_django_routing_state(pg_aliases, monkeypatch, method, operation):
+    from django.db import router
+
+    writer, reader = pg_aliases["uni"], pg_aliases["aux"]
+    AsyncTxCategory.objects.using(writer).create(slug="a", title="Original")
+
+    class SplitRouter:
+        def db_for_read(self, model, **hints):
+            return reader
+
+        def db_for_write(self, model, **hints):
+            return writer
+
+    monkeypatch.setattr(router, "routers", [SplitRouter()])
+    rows = AsyncTxCategory.objects.filter(slug="a")
+    if operation == "sliced":
+        rows = rows[:1]
+    assert list(rows)[0]._state.db == reader
+    update = rows.update if method == "update" else async_to_sync(rows.aupdate)
+    if operation == "empty":
+        assert update() == 0
+        assert list(rows)[0]._state.db == writer
+    elif operation == "invalid_field":
+        with pytest.raises(FieldDoesNotExist):
+            update(pk=42)
+    else:
+        with pytest.raises(TypeError, match="slice"):
+            update(title="replacement")
+    expected = reader if operation == "sliced" else writer
+    assert list(rows.all())[0]._state.db == expected
+
+
 def test_aatomic_does_not_serve_stale_fallback_reads(pg_aliases):
     alias = pg_aliases["uni"]
 
