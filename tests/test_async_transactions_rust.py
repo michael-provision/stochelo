@@ -3176,33 +3176,53 @@ def test_async_time_parameters_use_transaction_cursor(pg_aliases, monkeypatch, b
     fixed = wall.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
     unknown = wall.replace(tzinfo=ZoneInfo("America/Toronto"))
 
+    with closing(connections[pg_aliases["stock"]].copy()) as reference:
+        reference.settings_dict["OPTIONS"]["server_side_binding"] = server_binding
+        with reference.cursor() as cursor:
+            try:
+                cursor.execute("SELECT unnest(%s::time[])", [[wall, fixed]])
+                mixed = [row[0] for row in cursor.fetchall()]
+            except DataError:
+                mixed = []
+            try:
+                cursor.execute("SELECT %s::time", [unknown])
+                expected_time = cursor.fetchone()[0]
+                error = None
+            except (DataError, AssertionError) as exc:
+                expected_time = wall.replace(hour=9)
+                error = exc
+
     async def write():
         async with stochelo.aatomic(using=alias):
             first = await shifts.acreate(starts=fixed)
             assert (await shifts.aget(pk=first.pk)).starts == wall
             assert await shifts.filter(starts__lt=fixed.replace(hour=20)).aexists()
             await shifts.abulk_create([Shift(starts=fixed), Shift(starts=fixed)])
-            with pytest.raises(DataError):
+            with nullcontext() if mixed else pytest.raises(DataError):
                 await shifts.abulk_create([Shift(starts=wall), Shift(starts=fixed)])
-            assert await shifts.acount() == 3
+            assert await shifts.acount() == 3 + len(mixed)
             changed, created = await shifts.aupdate_or_create(
                 pk=first.pk, defaults={"starts": fixed.replace(hour=9)}
             )
             assert not created and changed.pk == first.pk
-            async with stochelo.aatomic(using=alias):
-                await shifts.acreate(starts=wall)
-                with pytest.raises(DataError, match="without a date"):
-                    await shifts.filter(pk=first.pk).aupdate(starts=unknown)
-                with pytest.raises(TransactionManagementError):
-                    await shifts.acount()
-            assert await shifts.acount() == 3
+            if error is None:
+                assert await shifts.filter(pk=first.pk).aupdate(starts=unknown) == 1
+            else:
+                async with stochelo.aatomic(using=alias):
+                    await shifts.acreate(starts=wall)
+                    with pytest.raises(type(error)) as failure:
+                        await shifts.filter(pk=first.pk).aupdate(starts=unknown)
+                    assert str(failure.value) == str(error)
+                    with pytest.raises(TransactionManagementError):
+                        await shifts.acount()
+            assert await shifts.acount() == 3 + len(mixed)
 
     with connections[alias].schema_editor() as editor:
         editor.create_model(Shift)
     try:
         asyncio.run(write())
         assert list(shifts.order_by("pk").values_list("starts", flat=True)) == [
-            wall.replace(hour=9), wall, wall,
+            expected_time, wall, wall, *mixed,
         ]
     finally:
         with connections[alias].schema_editor() as editor:

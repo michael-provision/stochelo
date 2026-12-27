@@ -637,6 +637,8 @@ def _needs_server_dumpers(params: Any, *, many: bool = False) -> bool:
             cls = type(value)
             if cls not in _SERVER_BINDABLE_TYPES and not _uses_standard_json_dumper(value):
                 return True
+            if cls is datetime.time and value.tzinfo is not None:
+                return True
             limit = _SIGNED_LIMITS.get(cls)
             if limit is not None and not -limit <= value < limit:
                 return True
