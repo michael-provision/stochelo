@@ -1497,6 +1497,29 @@ def test_async_projected_in_bulk_composite_key(pg_read_env):
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+@pytest.mark.parametrize("method", ["iter", "alist"])
+def test_distinct_composite_projection_reuses_async_results(request, fixture, method):
+    stock, native, _ = request.getfixturevalue(fixture)
+
+    def project(alias):
+        return CpiUser.objects.using(alias).filter(pk=(1, 1)).order_by().values("pk", "email").distinct()
+
+    async def read(query):
+        if method == "alist":
+            return await stochelo.alist(query)
+        return [row async for row in query]
+
+    expected = list(project(stock))
+    assert expected == [{"pk": (1, 1), "email": "alice@t1.example"}]
+    with stochelo.patch_django():
+        query = project(native)
+        first = asyncio.run(read(query))
+        assert first == expected
+        assert asyncio.run(read(query))[0] is first[0]
+        assert query[0] is first[0]
+
+
 @pytest.mark.parametrize("projection", ["flat", "tuple", "named", "values", "related", "annotated"])
 def test_async_composite_projection(pg_read_env, projection):
     stock, native, _ = pg_read_env
