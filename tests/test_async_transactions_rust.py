@@ -566,6 +566,34 @@ def test_async_queryset_operators_use_pending_rows(pg_aliases, operation):
     assert list(accounts.filter(note="matched").values_list("code", flat=True)) == ["b", "c"]
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_aatomic_reads_projected_aggregates(pg_aliases, monkeypatch, backend, server_binding):
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            await accounts.acreate(code="one", balance=3, created_at=_base_dt())
+            await accounts.acreate(code="two", balance=7, created_at=_base_dt())
+            projected = accounts.order_by("code").values_list("code", Sum("balance") + 1)
+            assert await projected.acount() == 2
+            assert await projected.aexists()
+            assert await projected.afirst() == ("one", 4)
+            assert await projected.aaggregate(n=Count("*")) == {"n": 2}
+            assert [row async for row in projected.aiterator(chunk_size=1)] == [("one", 4), ("two", 8)]
+            assert await stochelo.alist(accounts.order_by("code").values(total=Sum("balance"))) == [
+                {"total": 3}, {"total": 7},
+            ]
+            raise ValueError("rollback")
+
+    with pytest.raises(ValueError, match="rollback"):
+        asyncio.run(read())
+    assert not accounts.exists()
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 @pytest.mark.parametrize("operation", ["slice", "union", "count", "exists"])
 @pytest.mark.parametrize("outer", ["async", "sync"])
 def test_compiled_json_reads_with_cold_postgres_features(pg_aliases, operation, outer):
