@@ -4686,6 +4686,31 @@ def build_native_scalar_expr(
                     None,
                 )
             return None, "has_annotations_or_expressions"
+        if type(val) not in (int, float, str) and issubclass(type(val), (int, float, str)):
+            if isinstance(val, str) and explicit_kind in (None, "str"):
+                val = str.__str__(val)
+            elif isinstance(val, int) and explicit_kind in (None, "int") and type(val).__int__ is int.__int__:
+                val = int(val)
+            elif explicit_kind in (None, "int", "float", "str", "decimal"):
+                field = explicit_out or expr.output_field
+                kind = _output_field_value_kind(field)
+                if kind is None:
+                    return None, "has_annotations_or_expressions"
+                literal = NativeExpr.lit(DeferredDbPrep(field, val, "lit"))
+                if kind == "decimal":
+                    literal = NativeExpr.cast_numeric(literal)
+                return (
+                    ScalarExprMeta(
+                        native_expr=literal,
+                        value_kind=kind,
+                        output_type=type(field),
+                        is_col=False,
+                        nullable=False,
+                        coerce_kind=kind,
+                        is_literal=True,
+                    ),
+                    None,
+                )
         if (type(val) is int or (isinstance(val, int) and not isinstance(val, bool))) and (
             I64_MIN <= int(val) <= I64_MAX or explicit_kind in (None, "int")
         ):
