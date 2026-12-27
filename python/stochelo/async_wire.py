@@ -9,10 +9,12 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time as datetime_time, timedelta
 from decimal import Decimal
 import functools
+from inspect import CO_ASYNC_GENERATOR
 import itertools
 import math
 import operator
 import os
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -1443,6 +1445,15 @@ def _get_tx_obs_context(tx_state: _AsyncTxState) -> tuple[_AsyncObsContext | Non
     )
 
 
+_AtomicOwner = tuple[asyncio.Task[Any], int | None]
+
+
+def _atomic_owner() -> _AtomicOwner:
+    """Keep a generator identifiable when a different task finalizes it."""
+    caller = sys._getframe(2)
+    return asyncio.current_task(), id(caller) if caller.f_code.co_flags & CO_ASYNC_GENERATOR else None
+
+
 class AsyncAtomic:
     """Native async transaction context manager and decorator for PostgreSQL and SQLite."""
 
@@ -1456,7 +1467,7 @@ class AsyncAtomic:
         self.savepoint = savepoint
         self.durable = durable
         self._task_frames: dict[
-            int, list[tuple[bool, str | None, _AsyncTxState, contextvars.Token | None]]
+            _AtomicOwner, list[tuple[bool, str | None, _AsyncTxState, contextvars.Token | None]]
         ] = {}
 
     def __call__(self, func: Any) -> Any:
@@ -1473,7 +1484,7 @@ class AsyncAtomic:
 
     async def __aenter__(self) -> _AsyncTxState:
         db_alias = self.using or DEFAULT_DB_ALIAS
-        task_key = id(asyncio.current_task())
+        task_key = _atomic_owner()
         active_map = _ACTIVE_ASYNC_TX.get()
         existing = _get_active_async_tx(db_alias) if active_map and db_alias in active_map else None
 
@@ -1738,10 +1749,41 @@ class AsyncAtomic:
         exc_value: BaseException | None,
         traceback: Any,
     ) -> bool:
-        task_key = id(asyncio.current_task())
-        frames = self._task_frames.get(task_key)
-        if not frames:
-            return False
+        task_key = _atomic_owner()
+        task, generator = task_key
+        if task_key not in self._task_frames:
+            if generator is not None:
+                owners = [key for key in self._task_frames if key[1] == generator]
+            else:
+                active = (_ACTIVE_ASYNC_TX.get() or {}).get(self.using or DEFAULT_DB_ALIAS)
+                owners = [
+                    key for key, frames in self._task_frames.items()
+                    if active is not None and frames[-1][2] is active
+                    and key[0].get_context().get(active.local_scope) is active.local_scope.get()
+                ]
+                if not owners and exc_type is GeneratorExit and len(self._task_frames) == 1:
+                    owners = list(self._task_frames)
+            if len(owners) != 1:
+                return False
+            task_key = owners[0]
+        owner = task_key[0]
+        if task is owner or task.get_context() is owner.get_context():
+            return await self._exit_frame(task_key, exc_type, exc_value, traceback)
+        cleanup = asyncio.Task(
+            self._exit_frame(task_key, exc_type, exc_value, traceback),
+            context=owner.get_context(),
+            eager_start=False,
+        )
+        return await _await_shielded(cleanup)
+
+    async def _exit_frame(
+        self,
+        task_key: _AtomicOwner,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: Any,
+    ) -> bool:
+        frames = self._task_frames[task_key]
         is_outer, sid, tx_state, cv_token = frames.pop()
         if not frames:
             self._task_frames.pop(task_key, None)

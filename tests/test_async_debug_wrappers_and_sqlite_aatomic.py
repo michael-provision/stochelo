@@ -3031,6 +3031,35 @@ def test_sqlite_aatomic_bare_decorator_cancellation_and_query_logging(sqlite_fil
     assert not AsyncObsItem.objects.using(alias).filter(code="sq-standalone-rb").exists()
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("eager", [False, True])
+def test_sqlite_generator_cleanup_restores_owner(sqlite_file_alias, nested, eager):
+    from contextlib import nullcontext
+
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+
+    async def stream():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(code="discard", name="discard")
+            yield 1
+
+    async def scenario():
+        if eager:
+            asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+        async with stochelo.aatomic(using=alias) if nested else nullcontext():
+            generator = stream()
+            assert await anext(generator) == 1
+            await asyncio.shield(generator.aclose())
+            assert not await rows.filter(code="discard").aexists()
+            await rows.acreate(code="kept", name="kept")
+
+    with stochelo.patch_django():
+        asyncio.run(scenario())
+    assert rows.filter(code="kept").exists()
+    assert not rows.filter(code="discard").exists()
+
+
 def test_sqlite_aatomic_bare_decorator_on_default_memory_db():
     conn = connections["default"]
     with conn.schema_editor() as ed:
