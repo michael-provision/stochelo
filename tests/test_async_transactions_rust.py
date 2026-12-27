@@ -3302,6 +3302,58 @@ def test_aatomic_sync_parent_rolls_back_out_of_order_blocks(pg_aliases, backend)
     assert list(rows.values_list("slug", flat=True)) == ["prior"]
 
 
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("operation", ["insert", "read", "explain"])
+def test_async_query_fallback_uses_transaction_connection(pg_aliases, backend, operation):
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+    sql = "SELECT * FROM stochelo_async_tx_category WHERE slug = %s"
+    insert = "INSERT INTO stochelo_async_tx_category (slug, title) VALUES (%s, %s) RETURNING *"
+    cached = rows.raw(sql, ["pending"])
+    assert list(cached) == []
+    pending = rows.raw(sql, ["pending"]).__aiter__()
+
+    async def scenario():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="pending", title="pending")
+            assert [obj async for obj in cached] == []
+            assert [obj async for obj in rows.raw(sql, ["pending"], using=pg_aliases["aux"])] == []
+            with pytest.raises(NotSupportedError, match="separate connection"):
+                if operation == "insert":
+                    await stochelo.alist(rows.raw(insert, ["escaped", "escaped"]))
+                elif operation == "read":
+                    _ = [obj async for obj in pending]
+                else:
+                    await rows.filter(slug="pending").aexplain(analyze=True)
+            assert await rows.acount() == 1
+            raise RuntimeError("roll back")
+
+    with pytest.raises(RuntimeError, match="roll back"):
+        asyncio.run(scenario())
+    assert not rows.exists()
+
+
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+def test_async_query_fallback_reuses_sync_transaction(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+    sql = "SELECT * FROM stochelo_async_tx_category WHERE slug = %s"
+
+    async def read():
+        return [obj.slug async for obj in rows.raw(sql, ["pending"])]
+
+    with transaction.atomic(using=alias):
+        rows.create(slug="pending", title="pending")
+        with pytest.raises(NotSupportedError, match="separate connection"):
+            asyncio.run(read())
+        with pytest.raises(NotSupportedError, match="separate connection"):
+            asyncio.run(rows.aexplain())
+        assert async_to_sync(read)() == ["pending"]
+        assert async_to_sync(rows.aexplain)()
+        transaction.set_rollback(True, using=alias)
+    assert not rows.exists()
+
+
 def test_aatomic_prevents_fallback_writes_from_committing_elsewhere(pg_aliases):
     alias = pg_aliases["uni"]
 

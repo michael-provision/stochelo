@@ -49,6 +49,7 @@ from django.db.models.query import (
     NamedValuesListIterable,
     Prefetch,
     QuerySet,
+    RawQuerySet,
     ValuesIterable,
     ValuesListIterable,
     aprefetch_related_objects,
@@ -1148,6 +1149,27 @@ async def _async_fk_write(
             await attach(items)
 
 
+def guard_query_fallback(bridge: Any) -> Any:
+    @functools.wraps(bridge)
+    def guarded(method: Any = None, *args: Any, **kwargs: Any) -> Any:
+        if _ACTIVE_ASYNC_TX.get() or is_direct_driver_enabled():
+            qs = getattr(method, "__self__", None)
+            if isinstance(qs, RawQuerySet) and method.__name__ == "_fetch_all":
+                if qs._result_cache is None:
+                    _guard_fallback_alias(qs.query.using, "RawQuerySet.__aiter__")
+                if qs._prefetch_related_lookups and not qs._prefetch_done:
+                    _guard_fallback_alias(qs.db, "prefetch_related")
+                    blocked = _guard_prefetch_fallback(qs)
+                    if blocked:
+                        fetch = bridge(method, *args, **kwargs)
+                        return lambda: _guard_routed_prefetch(fetch(), blocked)
+            elif isinstance(qs, QuerySet) and method.__name__ == "explain":
+                _guard_fallback_alias(qs.db, "aexplain")
+        return bridge(method, *args, **kwargs)
+
+    return guarded
+
+
 def guard_related_manager_fallback(bridge: Any) -> Any:
     @functools.wraps(bridge)
     def guarded(method: Any = None, *args: Any, **kwargs: Any) -> Any:
@@ -1243,7 +1265,7 @@ async def _guard_routed_iterator(rows: Any, aliases: frozenset[str]) -> AsyncIte
         await rows.aclose()
 
 
-def _guard_prefetch_fallback(qs: QuerySet) -> frozenset[str]:
+def _guard_prefetch_fallback(qs: QuerySet | RawQuerySet) -> frozenset[str]:
     active = _ACTIVE_ASYNC_TX.get() or {}
     aliases = {db for db, state in active.items() if state.tx is not None}
     aliases.update(

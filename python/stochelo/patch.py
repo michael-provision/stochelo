@@ -287,6 +287,7 @@ from stochelo.async_wire import (
     _get_active_async_tx,
     _has_sync_pg_session,
     guard_async_fallback,
+    guard_query_fallback,
     guard_related_manager_fallback,
     patched_aaggregate_impl,
     patched_abulk_create_impl,
@@ -459,7 +460,7 @@ _ASYNC_QS_FALLBACKS: dict[str, Any] = {}
 _ASYNC_MODEL_FALLBACKS: dict[str, Any] = {}
 _ORIG_SUBQUERY_METHODS: dict[str, Any] = {}
 _ORIG_PREFETCH_FUNCS: dict[str, Any] = {}
-_ORIG_RELATED_BRIDGES: dict[Any, Any] = {}
+_ORIG_ASYNC_BRIDGES: dict[Any, Any] = {}
 _LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
 _INSTALLED = False
 _INSTALLED_MIGRATIONS_ACCEL = False
@@ -11903,8 +11904,8 @@ def _guard_contenttype_managers(**kwargs: Any) -> None:
         from django.contrib.contenttypes import fields as module
     if not hasattr(module, "sync_to_async"):
         return
-    if module not in _ORIG_RELATED_BRIDGES:
-        _ORIG_RELATED_BRIDGES[module] = module.sync_to_async
+    if module not in _ORIG_ASYNC_BRIDGES:
+        _ORIG_ASYNC_BRIDGES[module] = module.sync_to_async
         module.sync_to_async = guard_related_manager_fallback(module.sync_to_async)
     class_prepared.disconnect(_guard_contenttype_managers)
 
@@ -12099,8 +12100,10 @@ def install(
         _ORIG_PREFETCH_FUNCS["contenttypes_fields"] = _ct_fields_mod.prefetch_related_objects
         _ct_fields_mod.prefetch_related_objects = _patched_prefetch_related_objects_fn
 
+    _ORIG_ASYNC_BRIDGES[django_query] = django_query.sync_to_async
+    django_query.sync_to_async = guard_query_fallback(django_query.sync_to_async)
     if hasattr(_rel_desc_mod, "sync_to_async"):
-        _ORIG_RELATED_BRIDGES[_rel_desc_mod] = _rel_desc_mod.sync_to_async
+        _ORIG_ASYNC_BRIDGES[_rel_desc_mod] = _rel_desc_mod.sync_to_async
         _rel_desc_mod.sync_to_async = guard_related_manager_fallback(_rel_desc_mod.sync_to_async)
     class_prepared.connect(_guard_contenttype_managers)
     _guard_contenttype_managers()
@@ -12193,9 +12196,9 @@ def uninstall() -> None:
             "contenttypes_fields", _ORIG_PREFETCH_FUNCS["query"]
         )
     _ORIG_PREFETCH_FUNCS.clear()
-    for module, bridge in _ORIG_RELATED_BRIDGES.items():
+    for module, bridge in _ORIG_ASYNC_BRIDGES.items():
         module.sync_to_async = bridge
-    _ORIG_RELATED_BRIDGES.clear()
+    _ORIG_ASYNC_BRIDGES.clear()
 
     for name, original in _ORIG_MODEL_METHODS.items():
         setattr(models.Model, name, original)
