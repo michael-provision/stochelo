@@ -1683,6 +1683,42 @@ def test_combined_uuid_functions_legacy_postgres(pg_aliases, monkeypatch):
 
 
 @pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
+def test_aggregate_uuid_functions_legacy_postgres(pg_aliases, monkeypatch):
+    alias, _ = pg_aliases
+    conn = connections[alias]
+    rows = W23UuidRow.objects.using(alias)
+    rows.all().delete()
+    rows.create(label="before")
+    monkeypatch.setattr(type(conn.features), "is_postgresql_18", property(lambda self: False))
+    monkeypatch.setattr(type(conn.features), "supports_uuid7_function", property(lambda self: False))
+    statements = []
+
+    def capture(execute, sql, params, many, context):
+        statements.append(sql)
+        return execute(sql, params, many, context)
+
+    async def verify():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(label="pending")
+            result = await rows.order_by(UUID7()).aaggregate(n=Count("*"))
+            assert result == {"n": 2}
+            with pytest.raises(NotSupportedError, match="UUID7 requires PostgreSQL"):
+                await rows.filter(uid__in=rows.values_list(UUID7())).aaggregate(n=Count("*"))
+            assert await rows.acount() == 2
+
+    with stochelo.patch_django():
+        with conn.execute_wrapper(capture):
+            rows.filter(uid__in=rows.values_list(UUID4())).aggregate(n=Count("*"))
+        [statement] = statements
+        assert "GEN_RANDOM_UUID()" in statement
+        with pytest.raises(NotSupportedError, match="UUID7 requires PostgreSQL"):
+            rows.filter(uid__in=rows.values_list(UUID7())).aggregate(n=Count("*"))
+        assert rows.values_list(UUID7()).aggregate(n=Count("*")) == {"n": 1}
+        with stochelo.direct_driver():
+            asyncio.run(verify())
+
+
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
 @pytest.mark.parametrize("position", ["first", "last", "lag", "lead", "default", "aggregate", "partition", "order"])
 def test_window_uuid_legacy_postgres(pg_aliases, monkeypatch, position):
     from django.db.models.functions import FirstValue, Lag, LastValue, Lead, RowNumber
