@@ -447,6 +447,100 @@ pub enum FilterNode {
     AlwaysFalse,
 }
 
+#[cfg(any(feature = "python", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum AggregateState {
+    Constant,
+    Active,
+    EmptyResult,
+}
+
+#[cfg(any(feature = "python", test))]
+impl ScalarExpr {
+    fn empty_result_value(&self) -> Option<SqlParam> {
+        use crate::coverage_ext::CoverageExtExpr;
+
+        match self {
+            Self::Lit(value) => Some(value.clone()),
+            Self::Agg(agg) => Some(match &agg.func {
+                AggFunc::CountStar | AggFunc::Count { .. } => SqlParam::Int(0),
+                _ => agg.default_val.clone().unwrap_or(SqlParam::Null),
+            }),
+            Self::Coalesce(args) => {
+                for arg in args {
+                    let value = arg.empty_result_value()?;
+                    if !value.is_null() {
+                        return Some(value);
+                    }
+                }
+                Some(SqlParam::Null)
+            }
+            Self::CoverageExt(func) => match func.as_ref() {
+                CoverageExtExpr::PgTypeCast { expr, .. } => expr.empty_result_value(),
+                _ => None,
+            },
+            Self::CastNumeric(arg) => arg.empty_result_value(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn fold_empty_aggregates(&mut self, dialect: Dialect) -> AggregateState {
+        use crate::coverage_ext::CoverageExtExpr;
+        use AggregateState::*;
+
+        let mut state = Constant;
+        let mut argument = |arg: &mut Self| {
+            let mut arg_state = arg.fold_empty_aggregates(dialect);
+            if arg_state == EmptyResult
+                && let Some(value) = arg.empty_result_value()
+            {
+                *arg = Self::Lit(value);
+                arg_state = Constant;
+            }
+            state = state.max(arg_state);
+        };
+        match self {
+            Self::Agg(agg) if !agg.has_empty_filter(Some(dialect)) => return Active,
+            Self::Agg(agg) if agg.has_default() => {
+                if let Some(value) = &agg.default_val {
+                    *self = Self::Lit(value.clone());
+                }
+                return Constant;
+            }
+            Self::Agg(_) => return EmptyResult,
+            Self::BinOp { left, right, .. } => {
+                return left
+                    .fold_empty_aggregates(dialect)
+                    .max(right.fold_empty_aggregates(dialect));
+            }
+            Self::CastNumeric(inner) | Self::Neg(inner) | Self::Unaliased(inner) => {
+                return inner.fold_empty_aggregates(dialect);
+            }
+            Self::Coalesce(args) => args.iter_mut().for_each(argument),
+            Self::NullIf { a, b } => {
+                argument(a);
+                argument(b);
+            }
+            Self::UnaryFunc { arg, .. } => argument(arg),
+            Self::ExtFunc(func) => crate::windows::visit_ext_func_mut(func, &mut argument),
+            Self::CoverageExt(func) => match func.as_mut() {
+                CoverageExtExpr::MathFunc { args, .. }
+                | CoverageExtExpr::GenericFunc { args, .. } => args.iter_mut().for_each(argument),
+                CoverageExtExpr::Mod { left, right, .. }
+                | CoverageExtExpr::Power { left, right } => {
+                    argument(left);
+                    argument(right);
+                }
+                other if other.contains_agg() => return Active,
+                _ => {}
+            },
+            _ if self.contains_agg() => return Active,
+            _ => {}
+        }
+        state
+    }
+}
+
 impl ScalarExpr {
     pub(crate) fn raises_empty_result(&self, dialect: Option<Dialect>) -> bool {
         match self {
@@ -2076,6 +2170,40 @@ mod tests {
         let resolved = resolve_join_kinds(&[j1, j2], &flt);
         assert_eq!(resolved[0].1, JoinKind::Inner);
         assert_eq!(resolved[1].1, JoinKind::LeftOuter);
+    }
+
+    #[test]
+    fn functions_catch_empty_counts_but_arithmetic_propagates_them() {
+        let count = |filter| {
+            ScalarExpr::Agg(Box::new(AggSpec {
+                alias: "n".into(),
+                func: AggFunc::CountStar,
+                default_val: None,
+                filter,
+            }))
+        };
+        let empty = count(Some(Box::new(FilterNode::AlwaysFalse)));
+        let add = |arg| ScalarExpr::BinOp {
+            left: Box::new(arg),
+            op: ArithOp::Add,
+            right: Box::new(ScalarExpr::Lit(SqlParam::Int(1))),
+        };
+        for dialect in [Dialect::Postgres, Dialect::Sqlite] {
+            let mut direct = ScalarExpr::Coalesce(vec![empty.clone(), count(None)]);
+            assert_eq!(
+                direct.fold_empty_aggregates(dialect),
+                AggregateState::Active
+            );
+            assert_eq!(
+                direct,
+                ScalarExpr::Coalesce(vec![ScalarExpr::Lit(SqlParam::Int(0)), count(None)])
+            );
+            let mut nested = ScalarExpr::Coalesce(vec![add(empty.clone()), count(None)]);
+            assert_eq!(
+                nested.fold_empty_aggregates(dialect),
+                AggregateState::EmptyResult
+            );
+        }
     }
 
     #[test]

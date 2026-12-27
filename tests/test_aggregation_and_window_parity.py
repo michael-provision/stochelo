@@ -1135,6 +1135,54 @@ def test_expressions_wrapping_empty_filtered_aggregates(request, env):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_wrapped_empty_filter_totals(request, env):
+    from django.db.models.expressions import RawSQL
+    from django.db.models.functions import Abs
+
+    stock, unified, seed = request.getfixturevalue(env)
+    never = Q(pk__in=[])
+
+    def query(alias, empty):
+        books = AwpBook.objects.using(alias)
+        return books.filter(pages__lt=0) if empty else books.all()
+
+    def expressions():
+        matches = Count("pk", filter=never)
+        missing = RawSQL("missing_column", [], output_field=IntegerField())
+        return {
+            "adjusted": matches + 1,
+            "absolute": Abs(matches + 2),
+            "wrapped": Abs(models.ExpressionWrapper(matches, output_field=IntegerField())) + 6,
+            "fallback": Abs(Coalesce(Value(55), matches + 3)) + 1,
+            "unused": Abs(Sum(missing, filter=never)),
+            "published": Count("pk", filter=Q(pages__gt=0)),
+        }
+
+    expected = [query(stock, empty).aggregate(**expressions()) for empty in (False, True)]
+    assert expected[0] == {
+        "adjusted": 0,
+        "absolute": 0,
+        "wrapped": 0,
+        "fallback": 56,
+        "unused": None,
+        "published": len(seed["books"]),
+    }
+    assert expected[1] == {**expected[0], "published": 0}
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            for empty, totals in zip((False, True), expected):
+                assert await query(unified, empty).aaggregate(**expressions()) == totals
+            assert await query(unified, False).aaggregate(n=Count("pk", filter=never) + 1) == {"n": 0}
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for empty, totals in zip((False, True), expected):
+            assert query(unified, empty).aggregate(**expressions()) == totals
+        assert query(unified, False).aggregate(n=Count("pk", filter=never) + 1) == {"n": 0}
+        asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_empty_aggregate_filter_skips_its_argument(request, env):
     from django.db.models.expressions import RawSQL
 

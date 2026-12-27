@@ -77,6 +77,7 @@ from stochelo._native import (
     FUNCTION_RAW_SQL,
     FastAggTypes,
     FastFilterTypes,
+    NativeAgg,
     NativeExpr,
     NativeFilter,
     NativeQueryPlan,
@@ -94,6 +95,7 @@ from stochelo._native import (
     hydrate_values_list,
 )
 from stochelo.bridge import (
+    COMPARABLE_NUMERIC_KINDS,
     DeferredDbPrep,
     I64_MAX,
     I64_MIN,
@@ -3657,6 +3659,39 @@ def _aggregate_alias_conflict(
     return False
 
 
+def _resolve_empty_aggregate_filters(items: list[AggregateItemMeta], conn: Any) -> None:
+    """Fold numeric expressions while preserving typed results on empty querysets."""
+    postgres = conn.vendor == "postgresql"
+    pending = []
+    live = False
+    for index, item in enumerate(items):
+        if item.native_expr is None:
+            continue
+        active, empty, folded = item.native_expr.fold_empty_aggregates(postgres)
+        live |= active
+        if item.value_kind not in COMPARABLE_NUMERIC_KINDS:
+            continue
+        if empty:
+            folded = NativeExpr.lit(item.empty_default if item.elidable else 0)
+        if folded is not None:
+            pending.append((index, folded))
+
+    if not pending:
+        return
+    live = live or any(
+        m.native_agg is not None and m.native_agg.has_live_aggregate(postgres) for m in items
+    )
+    for index, value in pending:
+        item = items[index]
+        expr = item.native_expr
+        if not live:
+            count = NativeAgg.make("_rows", "count_star")
+            if item.elidable or expr.function_flags() & FUNCTION_RAW_SQL:
+                expr = NativeExpr.lit(item.empty_default)
+            value = NativeExpr.case_when([(NativeFilter.agg_cmp(count, "gt", 0), value)], expr)
+        items[index] = replace(item, native_expr=value)
+
+
 def _patched_aggregate_impl(
     self: QuerySet,
     args: tuple[Any, ...],
@@ -3917,7 +3952,7 @@ def _patched_aggregate_impl(
                 required_joins,
                 allow_multi_valued=False,
                 subquery_dbs=agg_subquery_dbs,
-                allow_aggregates=True,
+                allow_aggregates="terminal",
                 filter_annotations=all_annotations,
                 filtered_relations=filtered_relations,
             )
@@ -3959,6 +3994,7 @@ def _patched_aggregate_impl(
                 )
             )
 
+    _resolve_empty_aggregate_filters(agg_metas, conn)
     for m in agg_metas:
         if m.bit_agg_name is not None:
             validate_bit_agg_features(m.bit_agg_name, m.bit_agg_has_default, conn)
@@ -4465,7 +4501,7 @@ def prepare_aggregate_for_async(
                 required_joins,
                 allow_multi_valued=False,
                 subquery_dbs=agg_subquery_dbs,
-                allow_aggregates=True,
+                allow_aggregates=True if over_select else "terminal",
                 filter_annotations=all_annotations,
                 filtered_relations=filtered_relations,
             )
@@ -4514,6 +4550,7 @@ def prepare_aggregate_for_async(
             projected_plan = _aggregate_subquery_plan(qs, plan, agg_metas)
         exec_plan = plan if projected_plan is None else projected_plan
     else:
+        _resolve_empty_aggregate_filters(agg_metas, _conn)
         exec_plan, _, _ = _attach_joins_to_plan(plan, qs._native_joins, required_joins)
     function_flags = exec_plan.function_flags()
     for m in agg_metas:

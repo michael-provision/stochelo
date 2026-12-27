@@ -4113,7 +4113,7 @@ def build_native_scalar_expr(
     allow_multi_valued: bool = False,
     outer_ctx: OuterRefContext | None = None,
     subquery_dbs: set[str] | None = None,
-    allow_aggregates: bool | Literal["annotation"] = False,
+    allow_aggregates: bool | Literal["annotation", "terminal"] = False,
     filter_annotations: dict[str, AnnotationMeta] | None = None,
     allow_mixed_concat: bool = False,
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
@@ -5755,6 +5755,12 @@ def build_native_scalar_expr(
         if hw and inner_meta.contains_agg:
             return None, "has_annotations_or_expressions"
         wrapped_expr = inner_meta.native_expr
+        if (
+            allow_aggregates == "terminal"
+            and type(expr.expression) in SUPPORTED_AGG_TYPES
+            and expr.expression.filter is not None
+        ):
+            wrapped_expr = NativeExpr.unaliased(wrapped_expr)
         if out_kind == "decimal" and inner_meta.value_kind != "decimal":
             wrapped_expr = NativeExpr.cast_numeric(wrapped_expr)
         return (
@@ -7711,7 +7717,7 @@ def _build_col_vs_expr_filter(
     under_negation: bool,
     outer_ctx: OuterRefContext | None = None,
     subquery_dbs: set[str] | None = None,
-    allow_aggregates: bool | Literal["annotation"] = False,
+    allow_aggregates: bool | Literal["annotation", "terminal"] = False,
     allow_multi_valued: bool = False,
 ) -> tuple[NativeFilter | None, str | None]:
     if lookup_name not in EXPR_CMP_LOOKUPS and lookup_name not in TEXT_LOOKUPS:
@@ -8631,7 +8637,7 @@ def _build_atom_filter(
         *,
         in_cur_neg: bool | None = None,
         path_nullable: bool = False,
-        allow_aggregates: bool | Literal["annotation"] = False,
+        allow_aggregates: bool | Literal["annotation", "terminal"] = False,
     ) -> tuple[NativeFilter | None, str | None]:
         if lookup_name == "in" and is_subq_rhs:
             return _build_col_in_subquery_filter(
