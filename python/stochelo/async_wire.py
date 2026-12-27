@@ -7313,7 +7313,7 @@ def _has_compilable_filter(query: sql.Query) -> bool:
     reason = getattr(query, "_stochelo_fallback_reason", None)
     if query.combinator:
         return False
-    if reason in ("distinct_on_fields", "custom_integer_conversion"):
+    if reason in ("distinct_on_fields", "custom_integer_conversion", "numeric_literal_ordering"):
         return True
     if reason not in ("has_unsupported_lookup", "has_annotations_or_expressions"):
         return False

@@ -5256,6 +5256,9 @@ def _project_ordering(
                 return ann is not None and ann.literal is not None
             return type(inner) is Value and bool(qs._native_annotations)
         name = term.removeprefix("-")
+        ann = qs._native_annotations.get(name)
+        if ann is not None and ann.literal is not None:
+            return True
         return (name in schema.forward_fks_by_name or "__" in name) and (
             (name in previous_keys) != (name in qs._native_select_keys)
         )
