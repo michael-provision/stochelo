@@ -2482,6 +2482,44 @@ def test_sqlite_sync_atomic_blocks_asyncio_run_fallbacks(sqlite_file_alias):
         assert not rows.filter(code="guard").exists()
 
 
+@pytest.mark.parametrize("rollback", [False, True])
+def test_sqlite_shutdown_closes_queued_transaction(sqlite_file_alias, monkeypatch, rollback):
+    import stochelo.async_wire as wire
+
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    events = []
+    dispatch = wire.sync_to_async
+
+    def interrupt(func, **kwargs):
+        monkeypatch.setattr(wire, "sync_to_async", dispatch)
+
+        async def submit():
+            for task in asyncio.all_tasks():
+                task.cancel()
+            await asyncio.sleep(0)
+            return await dispatch(func, **kwargs)()
+
+        return submit
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(code="queued", name="queued")
+            await sync_to_async(transaction.on_commit)(lambda: events.append("queued"), using=alias)
+            monkeypatch.setattr(wire, "sync_to_async", interrupt)
+            if rollback:
+                raise ValueError("rollback")
+
+    def next_request():
+        assert transaction.get_autocommit(using=alias)
+        assert not rows.filter(code="queued").exists()
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(write())
+    asyncio.run(sync_to_async(next_request)())
+    assert events == []
+
+
 def test_sqlite_on_commit_can_start_another_worker_transaction(sqlite_file_alias):
     alias, _, _ = sqlite_file_alias
     rows = AsyncObsGroup.objects.using(alias)
