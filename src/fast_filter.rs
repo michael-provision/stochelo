@@ -1608,10 +1608,10 @@ pub mod py_fast_filter {
                     return Ok(Some(SqlParam::Int(n)));
                 }
                 2 => {
-                    if vt_addr == self.types.str_type_addr {
+                    if vt_addr == self.types.str_type_addr || val.is_instance_of::<PyString>() {
                         return Ok(val.extract::<String>().ok().map(SqlParam::Str));
                     }
-                    if val.is_instance_of::<PyString>() || vt_addr == self.types.uuid_type_addr {
+                    if vt_addr == self.types.uuid_type_addr {
                         return Ok(val.str()?.extract::<String>().ok().map(SqlParam::Str));
                     }
                     return Ok(None);
@@ -3615,7 +3615,9 @@ pub mod py_fast_filter {
                     ))
                 }
                 text_lk if text_lk.is_text_lookup() => {
-                    if text_lk == StdLookup::IExact && !val.is_instance_of::<PyString>() {
+                    if text_lk == StdLookup::IExact
+                        && val.get_type_ptr() as usize != self.types.str_type_addr
+                    {
                         return Ok(AtomCompileResult::Fallback);
                     }
                     let Some(s) = self.prep_text_value(field, val)? else {

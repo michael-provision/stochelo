@@ -4112,6 +4112,14 @@ def build_json_path_filter(
         if type(value) is str:
             val_str = value
         elif isinstance(value, str):
+            if last == "iexact":
+                lhs = NativeExpr.json_extract(spec.column, segments[:-1], True, join_key)
+                predicate = bridge._build_typed_iexact(lhs, value, guard_lhs_null=False)
+                if under_negation:
+                    predicate = NativeFilter.combine_and(
+                        predicate, NativeFilter.atom(spec.column, "isnull", False, join_key)
+                    )
+                return predicate, None
             val_str = str(value)
         elif isinstance(value, uuid.UUID) or type(value) is int:
             if last == "iexact":

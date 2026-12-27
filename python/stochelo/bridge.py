@@ -573,6 +573,7 @@ def materialize_annotate_args_kwargs(
     )
 
 _SQLITE_DECIMAL_CTX = DecimalContext(prec=15)
+_SYNTH_TEXT_FIELD = models.TextField()
 _SYNTH_INTEGER_FIELD = models.IntegerField()
 _SYNTH_FLOAT_FIELD = models.FloatField()
 _SYNTH_DECIMAL_FIELD = models.DecimalField()
@@ -1229,8 +1230,8 @@ def _prep_kind_value(kind: str, value: Any, *, allow_str: bool = True) -> tuple[
     if kind == "str":
         if type(value) is str:
             return True, value
-        if isinstance(value, str):
-            return True, str(value)
+        if issubclass(type(value), str):
+            return True, str.__str__(value)
         if isinstance(value, uuid.UUID) or type(value) is int:
             return True, str(value)
         return False, None
@@ -1562,8 +1563,8 @@ def _prep_scalar_value(
     if spec.is_fast_str:
         if type(value) is str:
             return True, value
-        if isinstance(value, str):
-            return True, str(value)
+        if issubclass(type(value), str):
+            return True, str.__str__(value)
         if isinstance(value, uuid.UUID) or type(value) is int:
             return True, str(value)
         return False, None
@@ -4015,17 +4016,15 @@ def _build_json_key_annotation_filter(
         return NativeFilter.json_isnull(j_col, path_list, value, j_jk, guard_col_null=False), None
 
     if lookup_name in TEXT_LOOKUPS and lookup_name != "contains":
+        text_lhs = NativeExpr.json_extract(j_col, path_list, True, j_jk)
         if type(value) is str:
             val_str = value
-        elif isinstance(value, str):
-            val_str = str(value)
-        elif isinstance(value, uuid.UUID) or type(value) is int:
+        elif isinstance(value, (str, uuid.UUID)) or type(value) is int:
+            if lookup_name == "iexact":
+                return _build_typed_iexact(text_lhs, value, guard_lhs_null=False), None
             val_str = str(value)
         else:
             return None, "has_unsupported_lookup"
-        text_lhs = NativeExpr.json_extract(j_col, path_list, True, j_jk)
-        if lookup_name == "iexact" and not isinstance(value, str):
-            return _build_typed_iexact(text_lhs, value, guard_lhs_null=False), None
         return (
             NativeFilter.expr_text_lookup(text_lhs, lookup_name, val_str, guard_lhs_null=False),
             None,
@@ -6946,6 +6945,8 @@ def build_native_agg(
 def _build_typed_iexact(
     lhs: NativeExpr, value: Any, *, guard_lhs_null: bool, strip_hyphens_sqlite: bool = False
 ) -> NativeFilter:
+    if isinstance(value, str):
+        value = DeferredDbPrep(_SYNTH_TEXT_FIELD, value, "iexact")
     return NativeFilter.expr_text_lookup_expr(
         lhs,
         "iexact",
@@ -7104,11 +7105,9 @@ def _build_lookup_atom(
             return None, "has_unsupported_lookup"
         if type(value) is str:
             val_str = value
-        elif isinstance(value, str):
-            val_str = str(value)
         elif (
             (spec.is_file and isinstance(value, FieldFile))
-            or isinstance(value, uuid.UUID)
+            or isinstance(value, (str, uuid.UUID))
             or type(value) is int
         ):
             if lookup_name == "iexact":
@@ -8426,9 +8425,7 @@ def _build_annotation_filter(
                     )
                 if type(value) is str:
                     val_str = value
-                elif isinstance(value, str):
-                    val_str = str(value)
-                elif isinstance(value, uuid.UUID) or (
+                elif isinstance(value, (str, uuid.UUID)) or (
                     scalar_meta.value_kind == "str" and type(value) is int
                 ):
                     if lookup_name == "iexact":
