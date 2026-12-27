@@ -584,6 +584,22 @@ def test_standard_django_fields_and_char_pk_rich_native():
         assert snap.fallback_executions == 0, f"Unexpected fallbacks: {snap}"
 
 
+def test_decimal_writes_use_integer_subclass_value():
+    class Price(int):
+        def __int__(self):
+            raise AssertionError("DecimalField must use the integer value directly")
+
+    row = RwbCharPkRich.objects.create(key="a")
+    with stochelo.patch_django():
+        row.amount = Price(5)
+        row.save(update_fields=["amount"])
+        RwbCharPkRich.objects.bulk_create([RwbCharPkRich(key="b", amount=Price(-7))])
+
+    assert list(RwbCharPkRich.objects.order_by("key").values_list("amount", flat=True)) == [
+        Decimal("5.00"), Decimal("-7.00")
+    ]
+
+
 def test_bulk_create_uses_underlying_string_enum_value():
     from enum import Enum
 

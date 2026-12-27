@@ -798,11 +798,6 @@ def _prep_upsert_write_scalar(
                 return False, None
             return (True, fv) if math.isfinite(fv) else (False, None)
         return False, None
-    if spec.is_decimal:
-        if isinstance(value, int) and not isinstance(value, bool):
-            target = spec.field.target_field if spec.is_foreign_key else spec.field
-            return True, target.get_db_prep_save(Decimal(int(value)), connection=conn)
-        return False, None
     return False, None
 
 
