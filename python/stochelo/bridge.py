@@ -12329,6 +12329,24 @@ def validate_pg_integer_bindings(
             raise
 
 
+def validate_pg_write_bindings(
+    conn: Any,
+    specs: Iterable[FieldSpec],
+    values: Iterable[Any],
+    *,
+    async_tx: Any = None,
+    mark_rollback: bool = True,
+) -> None:
+    """Apply the driver's integer widths to the fields selected for a write."""
+    if conn.vendor != "postgresql" or not conn.settings_dict["OPTIONS"].get("server_side_binding"):
+        return
+    for spec, value in zip(specs, values):
+        if spec.is_fast_int and isinstance(value, int):
+            validate_pg_integer_bindings(
+                conn, spec, (value,), async_tx=async_tx, mark_rollback=mark_rollback
+            )
+
+
 def prepare_pg_update_binding(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],

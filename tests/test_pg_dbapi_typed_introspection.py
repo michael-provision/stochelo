@@ -1893,6 +1893,49 @@ def test_warm_save_validates_assignments_when_no_row_matches(pg_pair, use_async,
                 missing.save(using=unified, update_fields=[field])
 
 
+@pytest.mark.parametrize("engine", ["django.db.backends.postgresql", "stochelo.backends.postgresql"])
+@pytest.mark.parametrize("method", ["create", "save", "get_or_create", "update_or_create", "update_existing"])
+@pytest.mark.parametrize("invalid", [32768, "-32769"])
+def test_server_bound_insert_uses_field_integer_width(pg_pair, engine, method, invalid):
+    import struct
+
+    stock, _, uids = pg_pair
+    uid = uids[0]
+    alias = "pti_insert_width"
+    cfg = _pg_cfg(engine)
+    cfg["OPTIONS"] = {"server_side_binding": True}
+    _register_alias(alias, cfg)
+    try:
+        values = PtiRecord.objects.using(stock).values().get(uid=uid)
+        values.pop("id")
+        values.pop("uid")
+        values["small_code"] = invalid
+        with closing(connections[stock].copy()) as reference:
+            reference.settings_dict["OPTIONS"] = {"server_side_binding": True}
+            field = PtiRecord._meta.get_field("small_code")
+            with reference.cursor() as cursor, pytest.raises((DataError, struct.error, OverflowError)) as expected:
+                cursor.execute("SELECT %s", [field.get_db_prep_save(invalid, connection=reference)])
+        with stochelo.patch_django(), stochelo.direct_driver():
+            rows = PtiRecord.objects.using(alias)
+            key = uid if method == "update_existing" else uuid.uuid4()
+            with transaction.atomic(using=alias):
+                with pytest.raises(type(expected.value)) as failure:
+                    if method == "create":
+                        rows.create(uid=key, **values)
+                    elif method == "save":
+                        PtiRecord(uid=key, **values).save(using=alias)
+                    elif method == "get_or_create":
+                        rows.get_or_create(uid=key, defaults=values)
+                    else:
+                        rows.update_or_create(uid=key, defaults=values)
+                assert getattr(failure.value.__cause__, "sqlstate", None) is None
+                assert transaction.get_rollback(using=alias) == (method in {"create", "save"})
+            assert rows.filter(uid=key).exists() == (key == uid)
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
 def test_server_bound_updates_validate_only_written_integers(pg_pair):
     alias = "pti_server_int_update"
     cfg = _pg_cfg("stochelo.backends.postgresql")

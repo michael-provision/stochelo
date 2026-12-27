@@ -163,6 +163,7 @@ from stochelo.bridge import (
     resolve_join_path,
     validate_bit_agg_features,
     validate_function_features,
+    validate_pg_write_bindings,
     validate_update_fields,
 )
 from stochelo.cascade import (
@@ -9092,6 +9093,8 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
         returning_pk = (not include_pk) and schema.pk_is_auto
         sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
         try:
+            specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
+            validate_pg_write_bindings(conn, specs, db_params)
             wire_ok, wire_res = try_execute_wire_write(
                 conn, sql_str, db_params, returning_single=returning_pk
             )
