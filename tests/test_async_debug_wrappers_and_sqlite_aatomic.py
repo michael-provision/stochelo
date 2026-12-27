@@ -2579,6 +2579,68 @@ def test_sqlite_shutdown_closes_queued_transaction(sqlite_file_alias, monkeypatc
     assert events == []
 
 
+@pytest.mark.parametrize("rollback", [False, True])
+def test_worker_commit_hooks_from_event_loop_follow_savepoints(sqlite_file_alias, rollback):
+    from asgiref.sync import ThreadSensitiveContext
+
+    alias, _, _ = sqlite_file_alias
+    events = []
+
+    async def scenario():
+        async with stochelo.aatomic(using=alias):
+            transaction.on_commit(lambda: events.append("first"), using=alias)
+            await sync_to_async(transaction.on_commit)(lambda: events.append("second"), using=alias)
+            with pytest.raises(TypeError):
+                transaction.on_commit(None, using=alias)
+            async with ThreadSensitiveContext():
+                with pytest.raises(TransactionManagementError):
+                    transaction.on_commit(lambda: events.append("wrong"), using=alias)
+            try:
+                async with stochelo.aatomic(using=alias):
+                    transaction.on_commit(lambda: events.append("nested"), using=alias)
+                    if rollback:
+                        raise ValueError("undo")
+            except ValueError:
+                pass
+            transaction.on_commit(lambda: events.append("last"), using=alias)
+            assert not events
+
+    asyncio.run(scenario())
+    assert events == (["first", "second"] if rollback else ["first", "second", "nested"]) + ["last"]
+
+
+def test_worker_rolls_back_on_hook_registration_error(sqlite_file_alias, monkeypatch):
+    from django.db.backends.base.base import BaseDatabaseWrapper
+
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    events = []
+    original = BaseDatabaseWrapper.on_commit
+
+    def callback():
+        events.append("unexpected")
+
+    def register(conn, func, robust=False):
+        original(conn, func, robust=robust)
+        if func is callback:
+            raise RuntimeError("cannot register")
+
+    async def scenario():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(code="prior", name="prior")
+            with pytest.raises(RuntimeError, match="cannot register"):
+                async with stochelo.aatomic(using=alias):
+                    await rows.acreate(code="discarded", name="discarded")
+                    transaction.on_commit(callback, using=alias)
+            transaction.on_commit(lambda: events.append("prior"), using=alias)
+
+    monkeypatch.setattr(BaseDatabaseWrapper, "on_commit", register)
+    with stochelo.patch_django():
+        asyncio.run(scenario())
+    assert events == ["prior"]
+    assert list(rows.filter(code__in=["prior", "discarded"]).values_list("code", flat=True)) == events
+
+
 def test_sqlite_on_commit_can_start_another_worker_transaction(sqlite_file_alias):
     alias, _, _ = sqlite_file_alias
     rows = AsyncObsGroup.objects.using(alias)
@@ -2614,6 +2676,22 @@ def test_sqlite_on_commit_can_start_another_worker_transaction(sqlite_file_alias
     with stochelo.patch_django():
         async_to_sync(scenario)()
     assert events == ["callback", "second"]
+
+
+def test_shadow_transaction_registers_callbacks_on_the_worker(pg_seeded):
+    alias = pg_seeded["uni"]
+    rows = AsyncObsGroup.objects.using(alias)
+    events = []
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(code="pending", name="pending")
+            transaction.on_commit(lambda: events.append(rows.get(code="pending").name), using=alias)
+            assert events == []
+
+    with stochelo.patch_django(), stochelo.shadow_check(sample_rate=1.0):
+        asyncio.run(write())
+    assert events == ["pending"]
 
 
 def test_postgres_worker_on_commit_preserves_other_transactions(pg_seeded):
