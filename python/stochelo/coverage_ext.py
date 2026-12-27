@@ -4224,6 +4224,7 @@ def prep_pg_array_value(
     value: Any,
     *,
     uuid_as_str: bool = False,
+    for_lookup: bool = False,
     _depth: int = 0,
 ) -> tuple[bool, list[Any] | None]:
     if _depth > 8 or not isinstance(value, (list, tuple)):
@@ -4235,10 +4236,10 @@ def prep_pg_array_value(
             return False, None
         expected_len: int | None = None
         for el in value:
-            if el is None:
+            if el is None or (for_lookup and not isinstance(el, list)):
                 return False, None
             ok_sub, sub_elems = prep_pg_array_value(
-                inner_base, el, uuid_as_str=uuid_as_str, _depth=_depth + 1
+                inner_base, el, uuid_as_str=uuid_as_str, for_lookup=for_lookup, _depth=_depth + 1
             )
             if not ok_sub or sub_elems is None:
                 return False, None
@@ -4308,6 +4309,8 @@ def prep_pg_array_value(
                 return False, None
         else:
             return False, None
+        if for_lookup and _depth and type(elems[-1]) is not type(el):
+            return False, None
     return True, elems
 
 
@@ -4328,7 +4331,7 @@ def build_pg_array_filter(
         pg_array_type = _pg_array_cast_type(spec.field.base_field)
         if pg_array_type is None:
             return None, "has_unsupported_lookup"
-        ok_arr, elems = prep_pg_array_value(base_spec, value, uuid_as_str=False)
+        ok_arr, elems = prep_pg_array_value(base_spec, value, for_lookup=True)
         if not ok_arr or elems is None:
             return None, "has_unsupported_lookup"
         return (
@@ -4360,7 +4363,7 @@ def build_pg_array_filter(
     if pg_array_type is None:
         return None, "has_unsupported_lookup"
     if getattr(spec, "array_ndim", 1) >= 2:
-        ok_arr, elems = prep_pg_array_value(base_spec, value, uuid_as_str=False)
+        ok_arr, elems = prep_pg_array_value(base_spec, value, for_lookup=True)
         if not ok_arr or elems is None:
             return None, "has_unsupported_lookup"
         return (
