@@ -2440,6 +2440,14 @@ class DatabaseWrapper(DjangoPgDatabaseWrapper):
             return None
         return self._stochelo_rust_session
 
+    def _commit(self):
+        session = self._stochelo_rust_session
+        if self.run_on_commit and session is not None:
+            _, aborted = session.transaction_state
+            if aborted:
+                self.run_on_commit = []
+        return super()._commit()
+
     def _savepoint(self, sid):
         session = self._fast_control_session()
         if session is not None:
