@@ -2825,6 +2825,36 @@ def test_sqlite_aatomic_commit_rollback_savepoints_durable_decorator(sqlite_file
         assert dec_codes == ["sq-dec-a-1", "sq-dec-a-2", "sq-dec-c-1", "sq-dec-c-2"]
 
 
+@pytest.mark.parametrize("installed", [False, True])
+def test_sqlite_commit_hook_worker_ownership(sqlite_file_alias, installed):
+    from asgiref.sync import ThreadSensitiveContext
+    from contextlib import nullcontext
+    from django.db.backends.base.base import BaseDatabaseWrapper
+
+    alias, _, _ = sqlite_file_alias
+    events = []
+
+    async def register(name):
+        await sync_to_async(transaction.on_commit)(lambda: events.append(name), using=alias)
+
+    async def scenario():
+        unrelated = contextvars.copy_context()
+        async with stochelo.aatomic(using=alias):
+            await register("owner")
+            with pytest.raises(TransactionManagementError, match="another aatomic"):
+                await asyncio.create_task(register("unrelated"), context=unrelated)
+            async with ThreadSensitiveContext():
+                with pytest.raises(TransactionManagementError, match="current aatomic"):
+                    await register("different worker")
+            assert not events
+        assert events == ["owner"]
+
+    original = BaseDatabaseWrapper.on_commit
+    with stochelo.patch_django() if installed else nullcontext():
+        asyncio.run(scenario())
+    assert BaseDatabaseWrapper.on_commit is original
+
+
 def test_sqlite_aatomic_bare_decorator_cancellation_and_query_logging(sqlite_file_alias):
     alias, _engine, seeded = sqlite_file_alias
     g1 = seeded["groups"][0]
