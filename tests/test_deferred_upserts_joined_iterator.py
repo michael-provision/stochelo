@@ -1245,6 +1245,58 @@ def test_duj_deferred_save_and_values_postgres_unified(pg_unified_db):
     _run_deferred_save_and_values_suite(pg_unified_db)
 
 
+@pytest.mark.parametrize("fixture", ["pg_db", "pg_unified_db"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_iterator_uses_the_consuming_transaction(request, fixture, shared):
+    from concurrent.futures import ThreadPoolExecutor
+
+    alias = request.getfixturevalue(fixture)
+    items = DujPlainItem.objects.using(alias)
+    item = items.create(code=uuid.uuid4().hex, score=1)
+
+    def consume(stream):
+        try:
+            with transaction.atomic(using=alias):
+                items.filter(pk=item.pk).update(score=2)
+                scores = [row.score for row in stream]
+                transaction.set_rollback(True, using=alias)
+                return scores
+        finally:
+            connections[alias].close()
+
+    with stochelo.patch_django(), stochelo.direct_driver(), ThreadPoolExecutor(max_workers=1) as worker:
+        rows = items.filter(pk=item.pk)
+        conn = connections[alias]
+        if shared:
+            conn.inc_thread_sharing()
+        try:
+            for query in (rows, rows.select_for_update()):
+                stream = query.iterator(chunk_size=1)
+                assert worker.submit(consume, stream).result() == [2]
+                assert rows.get().score == 1
+        finally:
+            if shared:
+                conn.dec_thread_sharing()
+
+
+@pytest.mark.parametrize("disable", [False, True])
+def test_pending_iterator_respects_patch_lifetime(pg_unified_db, disable):
+    items = DujPlainItem.objects.using(pg_unified_db)
+    item = items.create(code=uuid.uuid4().hex, score=1)
+    with stochelo.patch_django():
+        stream = items.filter(pk=item.pk).values_list("score", flat=True).iterator()
+        if disable:
+            try:
+                stochelo.set_enabled(False)
+                stochelo.reset_telemetry()
+                assert list(stream) == [1]
+                assert stochelo.get_telemetry().native_executions == 0
+            finally:
+                stochelo.set_enabled(True)
+            return
+    assert list(stream) == [1]
+
+
 def test_duj_joined_iterator_sqlite(sqlite_db):
     _run_joined_iterator_suite(sqlite_db)
 
