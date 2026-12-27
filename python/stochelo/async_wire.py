@@ -2237,6 +2237,10 @@ def _serialize_transaction_write(operation: Any) -> Any:
         async with _write_scope(target):
             try:
                 return await operation(target, *args, **kwargs)
+            except asyncio.CancelledError:
+                if target.tx_state is not None and kwargs.get("mark_rollback", True):
+                    target.mark_for_rollback()
+                raise
             except Exception as exc:
                 if target.tx_state is not None and kwargs.get("mark_rollback", True):
                     target.mark_for_rollback(exc)
@@ -9734,8 +9738,8 @@ async def _exec_bulk_create_groups(
         if not mixed:
             apply_group(bool(with_pk_end), results)
         return True
-    except BaseException:
-        if atomic:
+    except BaseException as exc:
+        if atomic or (target.tx_state is not None and isinstance(exc, asyncio.CancelledError)):
             target.mark_for_rollback()
         raise
 

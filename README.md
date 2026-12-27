@@ -137,6 +137,8 @@ Async ORM calls from unrelated tasks raise `TransactionManagementError` if they 
 
 Nested `aatomic()` blocks on one connection must finish in order. Await a nested block before using its parent transaction again. A sibling task trying to use the parent while a savepoint is active gets `TransactionManagementError`. If the parent exits first, the transaction rolls back. Tasks can still run concurrent reads within the same block or open independent outer transactions. Outer blocks on separate Django workers can overlap on the same database alias. Blocks sharing a worker and alias take turns.
 
+If a native PostgreSQL write is cancelled after dispatch, Stochelo rolls back to the enclosing savepoint or rolls back the transaction. This applies even when the caller catches `CancelledError`. Commit callbacks registered in the rolled-back scope are discarded.
+
 ## Safe Production Rollout
 
 `stochelo` includes built-in controls for gradual adoption and instant rollback:
