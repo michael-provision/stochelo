@@ -186,6 +186,8 @@ Shadow comparisons and fail-open retries can run a read twice. When either featu
 
 Stochelo also reads model instances through Django once if the model or a loaded relation has custom field converters. For `values()` and `values_list()`, it checks the projected columns. This prevents repeated calls to application code in `from_db_value()` or a custom `get_db_converters()` chain.
 
+A synchronous `iterator()` stream and a direct `prefetch_related_objects()` call run once. When shadow mode is active with `return_native=False`, Django serves the rows. An iterator selects the policy on its first read and keeps it for subsequent prefetch batches.
+
 These reads do not increment the shadow comparison or fail-open recovery counts. Projections of ordinary fields and scalar reads such as `count()` remain eligible when their expressions are safe to repeat.
 
 Inspect live coverage, circuit-breaker state, and pool metrics with `stochelo.get_telemetry()`, `stochelo.get_sync_pool_stats()`, and `stochelo.get_pool_stats()`.
