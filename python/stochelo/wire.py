@@ -47,6 +47,7 @@ from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo import _SHARED_SQLITE
 from stochelo._sqlite_runtime import connection_has_pending_rows
+from stochelo._transaction_guard import _ACTIVE_ASYNC_TX, _SYNC_WORKER_TRANSACTIONS, guard_sync_query
 from stochelo._native import (
     FUNCTION_RAW_SQL,
     RustPgSession,
@@ -1121,6 +1122,8 @@ def _is_cursor_wrapper_instrumented(many: bool = False) -> bool:
 def _get_unified_session_fast(conn: Any) -> Any | None:
     if _is_async_unsafe_active():
         return None
+    if _ACTIVE_ASYNC_TX.get() or _SYNC_WORKER_TRANSACTIONS:
+        guard_sync_query(_unwrap_conn(conn))
     if (
         _DjangoCursorWrapper.execute is not _STOCK_CURSOR_WRAPPER_EXECUTE
         or _DjangoCursorWrapper._execute is not _STOCK_CURSOR_WRAPPER__EXECUTE
@@ -1698,6 +1701,8 @@ def _get_unified_session_for_write(conn: Any) -> Any | None:
 def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
     if _is_async_unsafe_active():
         return None, "async_context_unsafe"
+    if _ACTIVE_ASYNC_TX.get() or _SYNC_WORKER_TRANSACTIONS:
+        guard_sync_query(_unwrap_conn(conn))
     if type(conn) is _ConnectionProxy:
         conn = conn._connections[conn._alias]
     queries_logged = is_debug_or_logged(conn)
@@ -1771,6 +1776,8 @@ def _has_database_transaction(conn: Any) -> bool:
 def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]:
     if _is_async_unsafe_active():
         return None, None, "async_context_unsafe"
+    if _ACTIVE_ASYNC_TX.get() or _SYNC_WORKER_TRANSACTIONS:
+        guard_sync_query(_unwrap_conn(conn))
     vendor = conn.vendor
     if vendor not in ("sqlite", "postgresql"):
         return None, None, "unsupported_vendor"
@@ -1882,8 +1889,6 @@ def _wire_tz_cache_key(conn: Any) -> tuple[Any, ...]:
                     return _PG_NO_TZ_UTC_KEY
                 sess_tz = "UTC" if session.tz_is_utc else session.parameter_status("TimeZone")
                 return ("postgresql", False, (conn_tz_name, sess_tz), None)
-            from stochelo.async_wire import _ACTIVE_ASYNC_TX
-
             tz_name = conn.timezone_name
             active = _ACTIVE_ASYNC_TX.get()
             if active:

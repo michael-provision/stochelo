@@ -2611,6 +2611,73 @@ def test_sqlite_cancellation_at_savepoint_exit(sqlite_file_alias, monkeypatch, w
     assert list(rows.filter(code__in=["kept", "child"]).values_list("code", flat=True)) == events
 
 
+def test_sqlite_cancelled_entry_releases_worker(sqlite_file_alias, monkeypatch):
+    import stochelo.async_wire as wire
+
+    alias, _, _ = sqlite_file_alias
+    enter = wire._WorkerAtomic.__enter__
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+
+        def cancel(block):
+            result = enter(block)
+            loop.call_soon_threadsafe(child.cancel)
+            return result
+
+        async def open_transaction():
+            async with stochelo.aatomic(using=alias):
+                pytest.fail("cancelled transaction entered")
+
+        monkeypatch.setattr(wire._WorkerAtomic, "__enter__", cancel)
+        child = asyncio.create_task(open_transaction())
+        with pytest.raises(asyncio.CancelledError):
+            await child
+        assert await sync_to_async(transaction.get_autocommit)(using=alias)
+
+    asyncio.run(scenario())
+
+
+def test_sqlite_sync_queries_respect_worker_ownership(sqlite_file_alias):
+    from django.db.backends.base.base import BaseDatabaseWrapper
+    from django.db.utils import ConnectionHandler
+
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    get_connection = ConnectionHandler.__getitem__
+    validate = BaseDatabaseWrapper.validate_no_broken_transaction
+
+    async def scenario():
+        resume = asyncio.Event()
+
+        async def stale():
+            await resume.wait()
+            await sync_to_async(rows.create)(code="late", name="late")
+
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(TransactionManagementError):
+                await sync_to_async(rows.create, thread_sensitive=False)(code="other", name="other")
+            with pytest.raises(ValueError, match="abort"):
+                async with stochelo.aatomic(using=alias):
+                    child = asyncio.create_task(stale())
+                    raise ValueError("abort")
+            resume.set()
+            with pytest.raises(TransactionManagementError):
+                await child
+            with pytest.raises(TransactionManagementError):
+                await asyncio.create_task(
+                    sync_to_async(rows.create)(code="foreign", name="foreign"),
+                    context=contextvars.Context(),
+                )
+            await sync_to_async(rows.create)(code="owner", name="owner")
+
+    asyncio.run(scenario())
+    codes = rows.filter(code__in=["late", "other", "foreign", "owner"]).values_list("code", flat=True)
+    assert list(codes) == ["owner"]
+    assert ConnectionHandler.__getitem__ is get_connection
+    assert BaseDatabaseWrapper.validate_no_broken_transaction is validate
+
+
 @pytest.mark.parametrize("save", [False, True])
 def test_sqlite_cancelled_worker_write_rolls_back_its_savepoint(sqlite_file_alias, save):
     from django.db.models.signals import post_save
