@@ -305,7 +305,7 @@ from stochelo.wire import (
 _resolve_wire_params = functools.partial(_resolve_params, allow_client_binding=True)
 
 _SYNC_AATOMIC_LOCKS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+    asyncio.AbstractEventLoop, weakref.WeakValueDictionary[tuple[str, int], asyncio.Lock]
 ] = weakref.WeakKeyDictionary()
 _SYNC_AATOMIC_LOCKS_GUARD = threading.Lock()
 
@@ -803,16 +803,17 @@ class _MirrorQueriesLog:
         return bool(self._primary)
 
 
-def _get_sync_aatomic_lock(loop: asyncio.AbstractEventLoop, db_alias: str) -> asyncio.Lock:
+def _get_sync_aatomic_lock(loop: asyncio.AbstractEventLoop, db_alias: str, owner: Any) -> asyncio.Lock:
+    key = (db_alias, id(owner))
     with _SYNC_AATOMIC_LOCKS_GUARD:
         per_loop = _SYNC_AATOMIC_LOCKS.get(loop)
         if per_loop is None:
-            per_loop = {}
+            per_loop = weakref.WeakValueDictionary()
             _SYNC_AATOMIC_LOCKS[loop] = per_loop
-        lock = per_loop.get(db_alias)
+        lock = per_loop.get(key)
         if lock is None:
             lock = asyncio.Lock()
-            per_loop[db_alias] = lock
+            per_loop[key] = lock
         return lock
 
 
@@ -933,9 +934,14 @@ _SYNC_WORKER_TRANSACTIONS: dict[tuple[str, int], _AsyncTxState] = {}
 
 def _worker_identity() -> Any:
     executor = _get_active_current_thread_executor()
+    context = SyncToAsync.thread_sensitive_context.get(None)
+    if context is not None and (
+        executor is None or executor is SyncToAsync.context_to_thread_executor.get(context)
+    ):
+        return context
     if executor is not None:
         return getattr(executor, "_work_thread", executor)
-    return SyncToAsync.thread_sensitive_context.get(None) or SyncToAsync.single_thread_executor
+    return SyncToAsync.single_thread_executor
 
 
 def _uses_sync_worker(state: _AsyncTxState) -> bool:
@@ -1582,11 +1588,11 @@ class AsyncAtomic:
         ):
             from stochelo.patch import _refresh_async_guards
 
-            lock = _get_sync_aatomic_lock(loop, db_alias)
             candidate_conns = (
                 (same_conn, conn) if same_conn is not None else (conn,)
             )
             executor = _worker_identity()
+            lock = _get_sync_aatomic_lock(loop, db_alias, executor)
             await lock.acquire()
             outer_atomic = _DjangoAtomic(
                 using=db_alias, savepoint=self.savepoint, durable=self.durable
@@ -4505,7 +4511,9 @@ async def _resolve_async_pg_target_for_db(
         write_lock = (
             active_tx.write_lock
             if active_tx is not None
-            else _get_sync_aatomic_lock(asyncio.get_running_loop(), db_alias)
+            else _get_sync_aatomic_lock(
+                asyncio.get_running_loop(), db_alias, _worker_identity() if tx_conn is parent_conn else tx_conn
+            )
         )
         await _wait_for_transaction_write(write_lock, db_alias)
         if active_tx is not None:
