@@ -501,6 +501,29 @@ def test_shadow_read_keeps_the_policy_that_sampled_it(return_native):
             ProdBook.objects.count()
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_shadow_prefetch_stays_on_django_after_disable(failure):
+    mismatches = []
+    prefetch = stochelo_patch.run_native_prefetch_related
+
+    def native_prefetch(rows, *args, **kwargs):
+        stochelo.disable_shadow_check()
+        if failure:
+            raise RuntimeError("native prefetch failed")
+        prefetch(rows, *args, **kwargs)
+        rows[0].author.name = "wrong author"
+
+    with (
+        stochelo.patch_django(),
+        mock.patch.object(stochelo_patch, "run_native_prefetch_related", native_prefetch),
+        stochelo.shadow_check(on_mismatch=mismatches.append, return_native=False),
+    ):
+        books = list(ProdBook.objects.filter(pages=120).prefetch_related("author"))
+        assert books[0].author.name == "Django"
+        assert [event["operation"] for event in mismatches] == ["_fetch_all"]
+        assert not stochelo.is_shadow_enabled()
+
+
 def test_shadow_forced_mismatch_modes_and_canary_safety(caplog):
     with stochelo.patch_django():
         # 1. Forced count mismatch with default safe canary (on_mismatch="log", return_native=False)

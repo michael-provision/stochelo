@@ -3610,7 +3610,7 @@ def _execute_fast_native_aggregate(
 
 
 def _patched_aggregate(self: QuerySet, *args, **kwargs) -> dict[str, Any]:
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
@@ -5896,7 +5896,7 @@ def _patched_prefetch_related(self: QuerySet, *lookups) -> QuerySet:
 
 
 def _patched_prefetch_related_objects(self: QuerySet) -> None:
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         _ORIG_METHODS["_prefetch_related_objects"](self)
         return
     if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
@@ -5922,7 +5922,7 @@ def _patched_prefetch_related_objects(self: QuerySet) -> None:
 
 
 def _patched_prefetch_related_objects_fn(model_instances, *related_lookups) -> None:
-    if _PREFETCH_GUARD.get() or (_shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval()):
+    if _PREFETCH_GUARD.get() or _shadow.is_in_shadow_stock_eval():
         _ORIG_PREFETCH_FUNCS["query"](model_instances, *related_lookups)
         return
     if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
@@ -6669,7 +6669,7 @@ def _patched_fetch_all(self: QuerySet) -> None:
         if _fetch_prefetch_on_alias(self, blocked, _patched_fetch_all):
             return
 
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         _ORIG_METHODS["_fetch_all"](self)
@@ -7045,7 +7045,7 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
 def _patched_iterator(self: QuerySet, chunk_size=None):
     import sys
 
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["iterator"](self, chunk_size=chunk_size)
@@ -7114,7 +7114,7 @@ def _patched_count(self: QuerySet) -> int:
     if self._result_cache is not None:
         return len(self._result_cache)
 
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["count"](self)
@@ -7320,7 +7320,7 @@ def _patched_exists(self: QuerySet) -> bool:
     if self._result_cache is not None:
         return bool(self._result_cache)
 
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["exists"](self)
@@ -7501,7 +7501,7 @@ def _patched_exists_impl(self: QuerySet) -> bool:
 
 
 def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["get"](self, *args, **kwargs)
@@ -7954,7 +7954,7 @@ def _try_direct_first_or_last(
 
 
 def _patched_first(self: QuerySet) -> Any:
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["first"](self)
@@ -8031,7 +8031,7 @@ def _patched_first_impl(self: QuerySet) -> Any:
 
 
 def _patched_last(self: QuerySet) -> Any:
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["last"](self)
@@ -8093,7 +8093,7 @@ def _patched_last_impl(self: QuerySet) -> Any:
 
 
 def _patched_earliest(self: QuerySet, *fields) -> Any:
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["earliest"](self, *fields)
@@ -8156,7 +8156,7 @@ def _patched_earliest_impl(self: QuerySet, fields: tuple[Any, ...]) -> Any:
 
 
 def _patched_latest(self: QuerySet, *fields) -> Any:
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["latest"](self, *fields)
@@ -8219,7 +8219,7 @@ def _patched_latest_impl(self: QuerySet, fields: tuple[Any, ...]) -> Any:
 
 
 def _patched_contains(self: QuerySet, obj: Any) -> bool:
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["contains"](self, obj)
@@ -8446,7 +8446,7 @@ def _execute_native_explain(
 
 
 def _patched_explain(self: QuerySet, *, format: str | None = None, **options: Any) -> str:
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["explain"](self, format=format, **options)
@@ -8597,7 +8597,7 @@ def _patched_explain_impl(
 def _patched_in_bulk(
     self: QuerySet, id_list: Any = None, *, field_name: str = "pk"
 ) -> dict[Any, Any]:
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
         return _ORIG_METHODS["in_bulk"](self, id_list=id_list, field_name=field_name)
