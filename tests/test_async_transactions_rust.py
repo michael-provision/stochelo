@@ -4259,6 +4259,31 @@ def test_aatomic_does_not_serve_stale_fallback_reads(pg_aliases):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("shape", ["joined", "extra"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_afirst_uses_ordered_cache_before_preparing_query(pg_aliases, shape, empty):
+    from django.db.models.expressions import RawSQL
+
+    alias = pg_aliases["uni"]
+    category = AsyncTxCategory.objects.using(alias).create(slug="a", title="A")
+    accounts = AsyncTxAccount.objects.using(alias)
+    account = accounts.create(code="cached", balance=10, category=category, created_at=_base_dt())
+    rows = accounts.filter(balance=20 if empty else 10).order_by("pk")
+    if shape == "joined":
+        title = RawSQL('"stochelo_async_tx_category"."title"', (), output_field=models.CharField())
+        rows = rows.filter(category__slug="a").annotate(category_title=title).prefetch_related("category")
+    else:
+        rows = rows.extra(where=["balance > 0"])
+    cached = list(rows)
+    accounts.filter(pk=account.pk).update(balance=20)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            assert await rows.afirst() is (None if empty else cached[0])
+
+    asyncio.run(read())
+
+
 def test_aatomic_uncommitted_visibility_reads_prefetch_and_isolation(pg_aliases):
     alias = pg_aliases["uni"]
 

@@ -8366,12 +8366,15 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
     if not _has_standard_read_methods(self, "first"):
         return await orig_afirst(self)
     cache = self._result_cache
+    if cache is not None:
+        from stochelo.patch import _first_last_preserves_ordering
+
+        if _first_last_preserves_ordering(self, self.ordered):
+            return cache[0] if cache else None
     self = _prepare_async_queryset(self, "first")
     if _is_async_wire_active():
         preserves_order = _native_first_last_preserves_ordering(self, "first")
         if getattr(self, "_native_combinator_plan", None) is not None:
-            if preserves_order and self._result_cache is not None:
-                return self._result_cache[0] if self._result_cache else None
             qs = self if preserves_order else self.order_by("pk")
             ok, rows = await try_async_wire_select(qs[:1])
             if ok and rows is not None:
@@ -8384,12 +8387,6 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
                 preserves_order = _ungrouped_first_last_preserves_ordering(self, "first")
             elif not preserves_order and self._native_plan.has_group_by():
                 _validate_group_ordering(self, "first")
-            if (
-                preserves_order
-                and cache is not None
-                and (not self._prefetch_related_lookups or self._prefetch_done)
-            ):
-                return cache[0] if cache else None
             qs = self if preserves_order else self.order_by("pk")
             ok, rows = await try_async_wire_select(qs[:1])
             if ok and rows is not None:
