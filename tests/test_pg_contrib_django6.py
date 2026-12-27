@@ -1572,6 +1572,33 @@ def test_async_postgres_field_lookups_in_transaction(pg_env, model, fields, cond
     assert list(rows.values_list("label", flat=True)) == ["found", "other"]
 
 
+@pytest.mark.parametrize("lookup", ["exact", "contains", "contained_by", "overlap"])
+@pytest.mark.parametrize("value", [[["1", "2"]], [[1, "2"]], [(1, 2)]])
+def test_pg_nested_array_lookup_keeps_inner_types(pg_env, lookup, value):
+    from django.db import DataError
+
+    alias = pg_env["uni"]
+    rows = W16Array2DRow.objects.using(alias)
+    rows.all().delete()
+    row = rows.create(label="keep", int_grid=[[1, 2]])
+    filters = {f"int_grid__{lookup}": value}
+    with pytest.raises(DataError):
+        W16Array2DRow.objects.using(pg_env["stock"]).filter(**filters).count()
+
+    async def delete():
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(DataError):
+                async with stochelo.aatomic(using=alias):
+                    await rows.filter(**filters).adelete()
+            assert (await rows.aget()).pk == row.pk
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(DataError):
+            rows.filter(**filters).update(label="changed")
+        asyncio.run(delete())
+    assert rows.get().label == "keep"
+
+
 @pytest.mark.parametrize("mode", ["patch", "direct_driver", "unified_wire"])
 def test_pg_2d_array_field(pg_env, mode):
     stock_alias = pg_env["stock"]
