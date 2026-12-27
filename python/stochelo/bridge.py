@@ -11858,7 +11858,12 @@ def prepare_bulk_create_rich_params(
             if not ok:
                 return None
             if type(db_param) is DeferredDbPrep:
-                prepped = db_param.prepare_save(conn)
+                try:
+                    prepped = db_param.prepare_save(conn)
+                except ValueError:
+                    if spec.is_ip:
+                        return None
+                    raise
             else:
                 prepped = db_param
             if columnar:

@@ -277,6 +277,7 @@ from stochelo.upserts import (
     _has_standard_qs_methods,
     _has_standard_read_methods,
     _is_nested_fallback,
+    bulk_create_batch_steps,
     execute_bulk_create_returning_group,
     native_bulk_create_with_conflicts,
     native_bulk_update,
@@ -9299,7 +9300,13 @@ def _patched_bulk_create(
             self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
         )
 
+    step_with_pk, step_without_pk, split = bulk_create_batch_steps(
+        conn, schema, objs_with_pk, objs_without_pk, batch_size
+    )
     if schema.file_fields:
+        if split and any(kwargs_has_uncommitted_file(schema, obj.__dict__) for obj in objs_list):
+            record_fallback_execution("uncommitted_file")
+            return _ORIG_METHODS["bulk_create"](self, objs_list, batch_size=batch_size)
         for obj in objs_list:
             commit_uncommitted_file_fields(obj, schema.file_fields, add=True)
 
@@ -9423,29 +9430,9 @@ def _patched_bulk_create(
                     self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
                 )
 
-    step_with_pk = 1
-    if objs_with_pk:
-        batch_fields_with = [s.field for s in schema.insert_fields_with_pk]
-        max_batch_with = conn.ops.bulk_batch_size(batch_fields_with, objs_with_pk)
-        step_with_pk = max(min(batch_size, max_batch_with) if batch_size else max_batch_with, 1)
-
-    step_without_pk = 1
-    if objs_without_pk:
-        batch_fields_without = [s.field for s in schema.insert_fields_without_pk]
-        max_batch_without = conn.ops.bulk_batch_size(batch_fields_without, objs_without_pk)
-        step_without_pk = max(
-            min(batch_size, max_batch_without) if batch_size else max_batch_without, 1
-        )
-
-    batches_with = (len(objs_with_pk) + step_with_pk - 1) // step_with_pk if objs_with_pk else 0
-    batches_without = (
-        (len(objs_without_pk) + step_without_pk - 1) // step_without_pk if objs_without_pk else 0
-    )
-    total_batches = batches_with + batches_without
-
     outer_ctx = (
         transaction.atomic(using=db_alias, savepoint=False)
-        if total_batches > 1
+        if split
         else nullcontext()
     )
 

@@ -969,7 +969,12 @@ def _prepare_bulk_create_extended_params(
             raw_val = obj_dict[spec.attname]
             if isinstance(raw_val, DatabaseDefault):
                 return None
-            ok, prepped = _prep_upsert_write_scalar(spec, raw_val, conn)
+            try:
+                ok, prepped = _prep_upsert_write_scalar(spec, raw_val, conn)
+            except ValueError:
+                if spec.is_ip:
+                    return None
+                raise
             if not ok:
                 return None
             if columnar:
@@ -1103,6 +1108,29 @@ class _BulkCreatePlan(NamedTuple):
     row_values: list[list[Any]]
 
 
+def bulk_create_batch_steps(
+    conn: Any,
+    schema: ModelNativeSchema,
+    objs_with_pk: list[Any],
+    objs_without_pk: list[Any],
+    batch_size: int | None,
+) -> tuple[int, int, bool]:
+    def step(group: list[Any], specs: tuple[FieldSpec, ...]) -> int:
+        if not group:
+            return 1
+        limit = conn.ops.bulk_batch_size([s.field for s in specs], group)
+        return max(min(batch_size, limit) if batch_size else limit, 1)
+
+    with_pk = step(objs_with_pk, schema.insert_fields_with_pk)
+    without_pk = step(objs_without_pk, schema.insert_fields_without_pk)
+    split = (
+        bool(objs_with_pk and objs_without_pk)
+        or len(objs_with_pk) > with_pk
+        or len(objs_without_pk) > without_pk
+    )
+    return with_pk, without_pk, split
+
+
 def prepare_bulk_create_groups(
     objs: list[Any], schema: ModelNativeSchema
 ) -> tuple[list[Any], list[Any]]:
@@ -1192,7 +1220,12 @@ def prepare_bulk_create_returning_group(
                 ):
                     return None
                 raw_val = resolve_const_db_default(spec)
-            ok, prepped = _prep_upsert_write_scalar(spec, raw_val, conn)
+            try:
+                ok, prepped = _prep_upsert_write_scalar(spec, raw_val, conn)
+            except ValueError:
+                if spec.is_ip and prepare_value is None:
+                    return None
+                raise
             if not ok and prepare_value is not None:
                 ok, prepped = prepare_value(spec, raw_val)
             if not ok:
@@ -2142,7 +2175,12 @@ def native_bulk_create_with_conflicts(
     if objs_without_pk and not schema.insert_columns_without_pk and not schema.generated_fields:
         return _fallback("unsupported_write_option")
 
+    step_with_pk, step_without_pk, split = bulk_create_batch_steps(
+        conn, schema, objs_with_pk, objs_without_pk, batch_size
+    )
     if schema.file_fields:
+        if split and any(kwargs_has_uncommitted_file(schema, obj.__dict__) for obj in objs_list):
+            return _fallback("uncommitted_file")
         for obj in objs_list:
             commit_uncommitted_file_fields(obj, schema.file_fields, add=True)
 
@@ -2256,29 +2294,9 @@ def native_bulk_create_with_conflicts(
     unique_cols = [f.column for f in resolved_unique_fields] if resolved_unique_fields else []
     update_cols = [f.column for f in resolved_update_fields] if resolved_update_fields else []
 
-    step_with_pk = 1
-    if objs_with_pk:
-        batch_fields_with = [s.field for s in schema.insert_fields_with_pk]
-        max_batch_with = conn.ops.bulk_batch_size(batch_fields_with, objs_with_pk)
-        step_with_pk = max(min(batch_size, max_batch_with) if batch_size else max_batch_with, 1)
-
-    step_without_pk = 1
-    if objs_without_pk:
-        batch_fields_without = [s.field for s in schema.insert_fields_without_pk]
-        max_batch_without = conn.ops.bulk_batch_size(batch_fields_without, objs_without_pk)
-        step_without_pk = max(
-            min(batch_size, max_batch_without) if batch_size else max_batch_without, 1
-        )
-
-    batches_with = (len(objs_with_pk) + step_with_pk - 1) // step_with_pk if objs_with_pk else 0
-    batches_without = (
-        (len(objs_without_pk) + step_without_pk - 1) // step_without_pk if objs_without_pk else 0
-    )
-    total_batches = batches_with + batches_without
-
     outer_ctx = (
         transaction.atomic(using=db_alias, savepoint=False)
-        if total_batches > 1
+        if split
         else nullcontext()
     )
 
