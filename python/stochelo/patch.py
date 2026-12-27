@@ -10686,7 +10686,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
 
     is_empty, sql_str, params = plan.compile_update(conn.vendor, assignments)
     if is_empty:
-        if any(type(value) is NativeExpr for _, value in assignments):
+        if any(type(value) in (NativeExpr, DeferredDbPrep) for _, value in assignments):
             return _ORIG_METHODS["update"](self, **kwargs)
         self._result_cache = None
         record_native_execution(empty_short_circuit=True)

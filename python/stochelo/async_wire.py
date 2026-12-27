@@ -110,6 +110,7 @@ from stochelo._native import (
     reset_async_pool_stats as _native_reset_async_pool_stats,
 )
 from stochelo.bridge import (
+    DeferredDbPrep,
     PgArrayAgg,
     PgJSONBAgg,
     PrepareWriteValue,
@@ -2343,6 +2344,15 @@ class _AsyncExecTarget:
     last_short_circuited: bool = False
     write_lock: asyncio.Lock | None = None
     writing: bool = False
+
+    def resolve_update_params(self, params: tuple[Any, ...]) -> tuple[Any, ...] | None:
+        if type(params) is _PgCursorParams:
+            return params
+        try:
+            return _resolve_wire_params(params, self.conn)
+        except Exception as exc:
+            self.mark_for_rollback(exc)
+            raise
 
     def prepare_write_value(self, spec: FieldSpec, value: Any) -> tuple[bool, Any]:
         try:
@@ -9146,7 +9156,11 @@ async def _async_create_on_target(
     if not ok_payload or db_params is None or all_values is None:
         if (
             payload_reason == "unsupported_filter_or_value"
-            and ("pk" in kwargs or not cls._meta._property_names.isdisjoint(kwargs))
+            and (
+                "pk" in kwargs
+                or not cls._meta._property_names.isdisjoint(kwargs)
+                or any(_is_scalar_subclass(value) for value in kwargs.values())
+            )
         ) or (
             payload_reason == "has_annotations_or_expressions"
             and any(_is_save_expression(value) for value in kwargs.values())
@@ -9611,7 +9625,7 @@ async def patched_aupdate_impl(
 
     is_empty, sql_str, params = plan.compile_update("postgresql", assignments)
     if is_empty:
-        if any(type(value) is NativeExpr for _, value in assignments):
+        if any(type(value) in (NativeExpr, DeferredDbPrep) for _, value in assignments):
             return await compiled_update("unsupported_filter_or_value")
         source._result_cache = None
         record_native_execution(empty_short_circuit=True)
@@ -9619,11 +9633,7 @@ async def patched_aupdate_impl(
         record_external_wire_execution()
         return 0
 
-    try:
-        resolved_params = _resolve_wire_params(params, conn)
-    except Exception as exc:
-        target.mark_for_rollback(exc)
-        raise
+    resolved_params = target.resolve_update_params(params)
     if resolved_params is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return await orig_aupdate(source, **kwargs)
@@ -10246,11 +10256,11 @@ async def patched_abulk_create_impl(
                         can_return=True,
                         prepare_value=target.prepare_field_value if can_roll_back else None,
                     )
-                    has_expressions = plan is None and can_roll_back and any(
-                        _is_save_expression(obj.__dict__.get(spec.attname))
+                    compile_values = plan is None and can_roll_back and any(
+                        _requires_save_compiler(obj.__dict__.get(spec.attname))
                         for obj in batch for spec in specs
                     )
-                    use_compiler = has_expressions or (
+                    use_compiler = compile_values or (
                         plan is not None and len(batch) > 1 and any(
                             spec.is_time and any(
                                 type(row[i]) is datetime_time and row[i].tzinfo is not None
@@ -10262,7 +10272,7 @@ async def patched_abulk_create_impl(
                     if span > step and (use_compiler or (plan is not None and plan.mixed_col_indices)):
                         span = step
                         continue
-                    if not start and (plan is not None or has_expressions):
+                    if not start and (plan is not None or compile_values):
                         ret_specs = plan.ret_specs if plan else bulk_create_returning_specs(
                             schema, with_pk, on_conflict
                         )
@@ -11848,8 +11858,16 @@ async def _fetch_deferred_fields(
     return True
 
 
+def _is_scalar_subclass(value: Any) -> bool:
+    return type(value) not in (str, int, float, bool) and issubclass(type(value), (str, int, float))
+
+
 def _is_save_expression(value: Any) -> bool:
     return isinstance(value, (BaseExpression, Combinable)) and not isinstance(value, DatabaseDefault)
+
+
+def _requires_save_compiler(value: Any) -> bool:
+    return _is_save_expression(value) or _is_scalar_subclass(value)
 
 
 async def _compile_expression_save(
@@ -11863,7 +11881,7 @@ async def _compile_expression_save(
         return None
     values = {spec.attname: data[spec.attname] for spec in specs}
     expressions = tuple(spec for spec in specs if _is_save_expression(values[spec.attname]))
-    if not expressions:
+    if not expressions and not any(_is_scalar_subclass(value) for value in values.values()):
         return None
     dbs: set[str] = set()
     assignments, reason = prepare_update_assignments(
@@ -12161,9 +12179,7 @@ async def patched_model_asave_impl(
         elif any(p is None for p in upd_params[-pk_count:]):
             return await _fb("unsupported_filter_or_value")
 
-        resolved_upd = (
-            upd_params if type(upd_params) is _PgCursorParams else _resolve_wire_params(upd_params, conn)
-        )
+        resolved_upd = target.resolve_update_params(upd_params)
         if resolved_upd is None:
             return await _fb("non_primitive_or_converter")
 
@@ -12231,11 +12247,14 @@ async def patched_model_asave_impl(
         if not await _load_deferred_save_fields(self, insert_specs, save_target=target):
             return await _fb("deferred_fields")
         pending_ins_defaults: list[tuple[str, Any]] = []
-        expressions = tuple(
-            spec for spec in insert_specs if _is_save_expression(self.__dict__.get(spec.attname))
+        compiled_fields = tuple(
+            spec for spec in insert_specs if _requires_save_compiler(self.__dict__.get(spec.attname))
         )
-        if expressions or schema.allowed_db_returning_field_objs:
-            if expressions:
+        if compiled_fields or schema.allowed_db_returning_field_objs:
+            if compiled_fields:
+                expressions = tuple(
+                    spec for spec in compiled_fields if _is_save_expression(self.__dict__[spec.attname])
+                )
                 returned = await _insert_with_expressions(target, schema, self, insert_specs, expressions)
             else:
                 prepared = prepare_save_insert(

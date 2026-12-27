@@ -153,6 +153,34 @@ def test_update_conversion_error_rolls_back_on_empty_and_matching_querysets():
                 assert rows.get().code == "a"
 
 
+@pytest.mark.parametrize("method", ["create", "save"])
+def test_integer_conversion_error_in_model_write_rolls_back(method):
+    calls = []
+    committed = []
+
+    class Amount(int):
+        def __int__(self):
+            calls.append(self)
+            raise ValueError("invalid amount")
+
+    row = RwbStandardFields.objects.create(code="a")
+    with stochelo.patch_django():
+        with transaction.atomic():
+            RwbStandardFields.objects.update(code="discard")
+            transaction.on_commit(lambda: committed.append(True))
+            with pytest.raises(ValueError):
+                if method == "create":
+                    RwbStandardFields.objects.create(code="b", signed_int=Amount(1))
+                else:
+                    row.signed_int = Amount(1)
+                    row.save(update_fields=["signed_int"])
+            with pytest.raises(transaction.TransactionManagementError):
+                RwbStandardFields.objects.count()
+    assert calls == [1]
+    assert committed == []
+    assert RwbStandardFields.objects.get().code == "a"
+
+
 def test_jsonfield_tuples_and_custom_encoder_writes_native():
     sample_uuid = uuid.UUID("d85e2076-b67c-4ee7-8c3a-2bf5a2cc2475")
     sample_dt = datetime.datetime(2026, 6, 15, 12, 30, 0, tzinfo=datetime.timezone.utc)
