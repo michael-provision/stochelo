@@ -76,6 +76,9 @@ from django.db.transaction import TransactionManagementError
 from stochelo._native import (
     FUNCTION_ANY_VALUE,
     FUNCTION_RAW_SQL,
+    FUNCTION_UUID4,
+    FUNCTION_UUID7,
+    FUNCTION_VOLATILE,
     FastAggTypes,
     FastFilterTypes,
     NativeAgg,
@@ -6763,16 +6766,19 @@ def _can_repeat_model_fetch(qs: QuerySet) -> bool:
     return True
 
 
+_NON_REPEATABLE_FUNCTIONS = FUNCTION_RAW_SQL | FUNCTION_VOLATILE | FUNCTION_UUID4 | FUNCTION_UUID7
+
+
 def _can_repeat_query_sql(qs: QuerySet) -> bool:
     plan = qs._native_combinator_plan or qs._native_plan
     if plan is None or (qs._query is not None and not is_tracked_query(qs._query)):
         return can_recover_queryset(qs, allow_cached=True) is not None
-    if qs._native_raw_sqls or qs._native_order_raw_sqls or plan.function_flags() & FUNCTION_RAW_SQL:
+    if qs._native_raw_sqls or qs._native_order_raw_sqls or plan.function_flags() & _NON_REPEATABLE_FUNCTIONS:
         return False
     for annotation in qs._native_annotations.values():
-        if annotation.scalar is not None and annotation.scalar.native_expr.function_flags() & FUNCTION_RAW_SQL:
+        if annotation.scalar is not None and annotation.scalar.native_expr.function_flags() & _NON_REPEATABLE_FUNCTIONS:
             return False
-        if annotation.agg is not None and annotation.agg.native_agg.function_flags() & FUNCTION_RAW_SQL:
+        if annotation.agg is not None and annotation.agg.native_agg.function_flags() & _NON_REPEATABLE_FUNCTIONS:
             return False
     return True
 
@@ -6819,7 +6825,7 @@ def _read_action(
         return "stock_only"
     for item in aggregates:
         expr = item.native_agg if item.kind == "agg" else item.native_expr
-        if expr is not None and expr.function_flags() & FUNCTION_RAW_SQL:
+        if expr is not None and expr.function_flags() & _NON_REPEATABLE_FUNCTIONS:
             return "stock_only"
     return action
 

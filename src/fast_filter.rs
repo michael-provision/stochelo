@@ -2804,7 +2804,9 @@ pub mod py_fast_filter {
 
             self.commit_hops(hops);
             if subq.is_statically_empty()
-                && crate::coverage_ext::function_flags_in_subquery(&subq) == 0
+                && crate::coverage_ext::function_flags_in_subquery(&subq)
+                    & !crate::coverage_ext::FUNCTION_VOLATILE
+                    == 0
             {
                 return Ok(AtomCompileResult::Node(
                     FilterNode::AlwaysFalse,
@@ -2941,7 +2943,9 @@ pub mod py_fast_filter {
             }
             self.commit_hops(hops);
             if subplan.is_statically_empty()
-                && crate::coverage_ext::function_flags_in_combinator(&subplan) == 0
+                && crate::coverage_ext::function_flags_in_combinator(&subplan)
+                    & !crate::coverage_ext::FUNCTION_VOLATILE
+                    == 0
             {
                 return Ok(AtomCompileResult::Node(
                     FilterNode::AlwaysFalse,

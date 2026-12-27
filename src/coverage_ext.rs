@@ -5820,6 +5820,7 @@ pub(crate) const FUNCTION_UUID7: u8 = 2;
 pub(crate) const FUNCTION_UUID7_SHIFT: u8 = 4;
 pub(crate) const FUNCTION_ANY_VALUE: u8 = 8;
 pub(crate) const FUNCTION_RAW_SQL: u8 = 16;
+pub(crate) const FUNCTION_VOLATILE: u8 = 32;
 
 pub(crate) fn uuid_flags(flags: u8) -> (bool, bool, bool) {
     (
@@ -5857,7 +5858,7 @@ pub(crate) fn function_flags_in_scalar(expr: &ScalarExpr) -> u8 {
                     acc |= function_flags_in_scalar(s);
                 }
             }
-            CoverageExtExpr::Now => {}
+            CoverageExtExpr::Now => acc |= FUNCTION_VOLATILE,
             CoverageExtExpr::DateExtract { expr, .. }
             | CoverageExtExpr::TruncDate { expr, .. }
             | CoverageExtExpr::TruncTime { expr, .. }
@@ -5897,6 +5898,8 @@ pub(crate) fn function_flags_in_scalar(expr: &ScalarExpr) -> u8 {
             CoverageExtExpr::GenericFunc { function, args } => {
                 if function.starts_with(RAW_SQL_FUNC_PREFIX) {
                     acc |= FUNCTION_RAW_SQL;
+                } else if function == RANDOM_FUNC_NAME {
+                    acc |= FUNCTION_VOLATILE;
                 }
                 if function
                     .strip_prefix(EXT_AGG_FUNC_PREFIX)
@@ -8014,6 +8017,9 @@ mod tests {
             function: RANDOM_FUNC_NAME.to_string(),
             args: vec![],
         }));
+        assert_eq!(function_flags_in_scalar(&rand_expr), FUNCTION_VOLATILE);
+        let now = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Now));
+        assert_eq!(function_flags_in_scalar(&now), FUNCTION_VOLATILE);
         let dur_sec = ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::DateExtract {
             part: DatePart::Second,
             source_kind: DateSourceKind::Duration,
