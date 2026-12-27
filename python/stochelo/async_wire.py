@@ -7343,8 +7343,14 @@ def _is_compiled_aggregate_projection(qs: QuerySet, *, collection_aggregate: boo
         and reason in ("has_joins_or_relations", "has_unsupported_lookup", "has_annotations_or_expressions")
         and _is_compilable_set_branch(query)
     )
+    projected_aggregate = (
+        reason == "has_annotations_or_expressions"
+        and not query.combinator
+        and qs._fields is not None
+        and any(expr.contains_aggregate for expr in query.annotation_select.values())
+    )
     if (query.distinct_fields or query.select_for_update) and not (
-        joined or locked or compiled_filter or combined
+        joined or locked or compiled_filter or combined or projected_aggregate
     ):
         return False
     grouped = (
@@ -7387,7 +7393,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet, *, collection_aggregate: boo
         return False
     if query.combinator:
         return reason == "combined_projection" or combined
-    if grouped or joined or locked or compiled_filter:
+    if grouped or joined or locked or compiled_filter or projected_aggregate:
         return True
     if (
         reason == "has_annotations_or_expressions"
