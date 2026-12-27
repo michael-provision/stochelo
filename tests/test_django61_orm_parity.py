@@ -1552,6 +1552,29 @@ def _run_uuid_scenario(alias: str) -> None:
 
 
 @pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
+def test_uuid7_filter_short_circuit_order(pg_aliases, monkeypatch):
+    alias, _ = pg_aliases
+    features = type(connections[alias].features)
+    monkeypatch.setattr(features, "supports_uuid7_function", property(lambda self: False))
+    rows = W23UuidRow.objects.using(alias)
+    rows.all().delete()
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=alias):
+        rows.create(label="before")
+        unsupported = Q(uid__in=rows.values_list(UUID7(), flat=True))
+        empty = Q(pk__in=[])
+        assert rows.none().filter(unsupported).delete() == (0, {})
+        assert rows.filter(empty & unsupported).update(label="wrong") == 0
+        assert rows.filter(~empty | unsupported).update(label="after") == 1
+        with pytest.raises(NotSupportedError, match="UUID7"):
+            rows.filter(unsupported & empty).count()
+        with pytest.raises(NotSupportedError, match="UUID7"):
+            rows.filter(unsupported | ~empty).exists()
+        with pytest.raises(NotSupportedError, match="UUID7"):
+            rows.filter(models.Exists(rows.none())).filter(unsupported).count()
+    assert rows.get().label == "after"
+
+
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
 def test_legacy_uuid4_in_nested_combined_filter(pg_aliases, monkeypatch):
     alias, _ = pg_aliases
     conn = connections[alias]
