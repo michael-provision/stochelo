@@ -612,7 +612,7 @@ fn render_subquery_body(
     *subq_counter += 1;
     let sub_alias = format!("u{subq_id}");
     let simplified_where = subq.filter.clone().simplify_for(Some(dialect));
-    let simplified_having = subq.having.clone().simplify();
+    let simplified_having = subq.having.clone().simplify_for(Some(dialect));
     let resolved_raw = resolve_joins(&subq.joins, &simplified_where);
     let resolved_joins = alias_subquery_joins(&resolved_raw, &sub_alias);
 
@@ -1322,14 +1322,7 @@ pub(crate) fn render_agg_expr_ctx(
     subq_counter: &mut usize,
     agg: &AggSpec,
 ) {
-    let has_array_default = matches!(
-        &agg.func,
-        AggFunc::ArrayAgg {
-            default_elems: Some(_),
-            ..
-        }
-    );
-    let has_default = agg.default_val.is_some() || has_array_default;
+    let has_default = agg.has_default();
     let decimal_cast = match &agg.default_val {
         Some(SqlParam::DecimalDefault { sqlite_as_real, .. }) if dialect == Dialect::Sqlite => {
             Some(if *sqlite_as_real { "REAL" } else { "NUMERIC" })
@@ -2796,7 +2789,7 @@ fn compile_select_internal(
     };
     let simplified_having_owned;
     let simplified_having: &FilterNode = if having.needs_simplify() {
-        simplified_having_owned = having.clone().simplify();
+        simplified_having_owned = having.clone().simplify_for(Some(dialect));
         &simplified_having_owned
     } else {
         having
@@ -3237,7 +3230,7 @@ pub(crate) fn compile_qualify_select_with_options(
     force_empty: bool,
 ) -> CompiledQuery {
     let simplified_where = filter.clone().simplify_for(Some(dialect));
-    let simplified_having = having.clone().simplify();
+    let simplified_having = having.clone().simplify_for(Some(dialect));
     let simplified_qualify = qualify.clone().simplify();
     if force_empty
         || slice.is_empty()
@@ -3552,7 +3545,7 @@ pub fn compile_qualify_count(
     force_empty: bool,
 ) -> CompiledQuery {
     let simplified_where = filter.clone().simplify_for(Some(dialect));
-    let simplified_having = having.clone().simplify();
+    let simplified_having = having.clone().simplify_for(Some(dialect));
     let simplified_qualify = qualify.clone().simplify();
     if force_empty
         || slice.is_empty()
@@ -3623,7 +3616,7 @@ pub fn compile_qualify_exists(
     force_empty: bool,
 ) -> CompiledQuery {
     let simplified_where = filter.clone().simplify_for(Some(dialect));
-    let simplified_having = having.clone().simplify();
+    let simplified_having = having.clone().simplify_for(Some(dialect));
     let simplified_qualify = qualify.clone().simplify();
     if force_empty
         || slice.is_empty()
@@ -3702,7 +3695,7 @@ pub(crate) fn compile_combinator_leaf(
 ) -> CompiledQuery {
     let exists_mode = projection != Projection::Rows;
     let simplified_where = subq.filter.clone().simplify_for(Some(dialect));
-    let simplified_having = subq.having.clone().simplify();
+    let simplified_having = subq.having.clone().simplify_for(Some(dialect));
     if subq.force_empty
         || subq.slice.is_empty()
         || matches!(simplified_where, FilterNode::AlwaysFalse)
@@ -3939,7 +3932,7 @@ pub(crate) fn aggregate_items_with_defaults(
         let SelectItem::Agg(agg) = item else {
             continue;
         };
-        if !agg.has_empty_filter(dialect)
+        if !agg.has_empty_filter(Some(dialect))
             || matches!(
                 agg.func,
                 AggFunc::ArrayAgg { .. } | AggFunc::JSONBAgg { .. }
@@ -4188,7 +4181,7 @@ pub fn compile_count_with_distinct_targets(
     };
     let simplified_having_owned;
     let simplified_having: &FilterNode = if having.needs_simplify() {
-        simplified_having_owned = having.clone().simplify();
+        simplified_having_owned = having.clone().simplify_for(Some(dialect));
         &simplified_having_owned
     } else {
         having
@@ -4417,7 +4410,7 @@ pub fn compile_exists_with_distinct_targets(
     };
     let simplified_having_owned;
     let simplified_having: &FilterNode = if having.needs_simplify() {
-        simplified_having_owned = having.clone().simplify();
+        simplified_having_owned = having.clone().simplify_for(Some(dialect));
         &simplified_having_owned
     } else {
         having

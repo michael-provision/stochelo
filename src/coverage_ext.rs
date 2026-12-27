@@ -1446,6 +1446,29 @@ impl CoverageExtExpr {
 }
 
 impl CoverageExtFilter {
+    pub(crate) fn raises_empty_result(&self, dialect: Option<Dialect>) -> bool {
+        match self {
+            Self::DecimalAggCmp { agg, .. } => agg.raises_empty_result(dialect),
+            Self::ExprInList { lhs, .. }
+            | Self::ExprRange { lhs, .. }
+            | Self::ExprTextLookup { lhs, .. }
+            | Self::PgArrayExprLookup { lhs, .. } => lhs.raises_empty_result(dialect),
+            Self::ExprRangeExpr { lhs, lo, hi, .. } => {
+                lhs.raises_empty_result(dialect)
+                    || lo.raises_empty_result(dialect)
+                    || hi.raises_empty_result(dialect)
+            }
+            Self::ExprTextLookupExpr { lhs, rhs, .. }
+            | Self::PgBinaryOp { lhs, rhs, .. }
+            | Self::PgSearchMatch {
+                vector: lhs,
+                query: rhs,
+                ..
+            } => lhs.raises_empty_result(dialect) || rhs.raises_empty_result(dialect),
+            _ => false,
+        }
+    }
+
     pub fn subquery_depth(&self) -> usize {
         match self {
             Self::ExprInList { lhs, .. }
