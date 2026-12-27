@@ -4901,11 +4901,23 @@ pub mod py_wire {
         })
     }
 
+    #[derive(Debug)]
+    pub(crate) enum ParamError {
+        Unsupported,
+        Json(PyErr),
+    }
+
+    impl From<WireError> for ParamError {
+        fn from(_: WireError) -> Self {
+            Self::Unsupported
+        }
+    }
+
     pub(crate) fn extract_wire_param_item(
         py: Python<'_>,
         item: &Bound<'_, PyAny>,
         allow_array: bool,
-    ) -> Result<WireParam, WireError> {
+    ) -> Result<WireParam, ParamError> {
         extract_wire_param_item_depth(py, item, if allow_array { 8 } else { 0 }, false)
     }
 
@@ -4914,7 +4926,7 @@ pub mod py_wire {
         item: &Bound<'_, PyAny>,
         array_depth_remaining: u8,
         allow_nonfinite: bool,
-    ) -> Result<WireParam, WireError> {
+    ) -> Result<WireParam, ParamError> {
         if item.is_none() {
             Ok(WireParam::Null)
         } else if item.is_instance_of::<PyBool>() {
@@ -4929,9 +4941,9 @@ pub mod py_wire {
                     PgType::INT4 => item.extract::<i32>().map(WireParam::PgInt4),
                     PgType::INT8 => item.extract::<i64>().map(WireParam::PgInt8),
                     PgType::NUMERIC => item.str().and_then(|s| s.extract()).map(WireParam::Decimal),
-                    _ => return Err(WireError::UnsupportedParam),
+                    _ => return Err(ParamError::Unsupported),
                 }
-                .map_err(|_| WireError::UnsupportedParam);
+                .map_err(|_| ParamError::Unsupported);
             }
             if let Ok(n) = item.extract::<i64>() {
                 Ok(WireParam::Int(n))
@@ -4947,7 +4959,7 @@ pub mod py_wire {
                 .extract::<f64>()
                 .map_err(|_| WireError::UnsupportedParam)?;
             if !allow_nonfinite && !f.is_finite() {
-                return Err(WireError::UnsupportedParam);
+                return Err(ParamError::Unsupported);
             }
             Ok(WireParam::Float(f))
         } else if item.is_instance_of::<PyString>() {
@@ -5074,7 +5086,7 @@ pub mod py_wire {
             let month = d.get_month();
             let day = d.get_day();
             if !is_valid_ymd(year, month, day) {
-                return Err(WireError::UnsupportedParam);
+                return Err(ParamError::Unsupported);
             }
             let pg_days = i32::try_from(days_from_civil(year, month, day) - PG_EPOCH_UNIX_DAYS)
                 .map_err(|_| WireError::UnsupportedParam)?;
@@ -5085,7 +5097,7 @@ pub mod py_wire {
                 .getattr("tzinfo")
                 .map_err(|_| WireError::UnsupportedParam)?;
             if !tzinfo.is_none() {
-                return Err(WireError::UnsupportedParam);
+                return Err(ParamError::Unsupported);
             }
             let hour = t.get_hour();
             let minute = t.get_minute();
@@ -5133,17 +5145,16 @@ pub mod py_wire {
                     let dumps = item
                         .getattr("dumps")
                         .map_err(|_| WireError::UnsupportedParam)?;
-                    let json_str: String = if !dumps.is_none() {
-                        dumps
-                            .call1((inner,))
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?
-                    } else {
+                    let encoder = if dumps.is_none() {
                         get_cached_json_dumps(py)?
-                            .call1((inner,))
-                            .and_then(|v| v.extract())
-                            .map_err(|_| WireError::UnsupportedParam)?
+                    } else {
+                        &dumps
                     };
+                    let json_str = encoder
+                        .call1((inner,))
+                        .map_err(ParamError::Json)?
+                        .extract::<String>()
+                        .map_err(|_| ParamError::Unsupported)?;
                     if type_name_str == "Jsonb" {
                         Ok(WireParam::Jsonb(json_str))
                     } else {
@@ -5166,7 +5177,7 @@ pub mod py_wire {
                         .and_then(|v| v.extract())
                         .map_err(|_| WireError::UnsupportedParam)?;
                     if is_snan {
-                        return Err(WireError::UnsupportedParam);
+                        return Err(ParamError::Unsupported);
                     }
                     let s: String = item
                         .str()
@@ -5188,7 +5199,7 @@ pub mod py_wire {
                         .and_then(|m| m.extract())
                         .map_err(|_| WireError::UnsupportedParam)?;
                     if !mod_name.starts_with("psycopg") {
-                        return Err(WireError::UnsupportedParam);
+                        return Err(ParamError::Unsupported);
                     }
                     let empty: bool = item
                         .getattr("isempty")
@@ -5235,25 +5246,35 @@ pub mod py_wire {
                         upper,
                     })
                 }
-                _ => Err(WireError::UnsupportedParam),
+                _ => Err(ParamError::Unsupported),
             }
         }
     }
 
     pub(crate) fn extract_pg_wire_params(
         params: &Bound<'_, PyTuple>,
-    ) -> Result<Vec<WireParam>, WireError> {
+    ) -> Result<Vec<WireParam>, ParamError> {
         let bound = extract_wire_params(params, WireDialect::Postgres)?;
         if bound.iter().any(WireParam::contains_nul_text) {
-            return Err(WireError::UnsupportedParam);
+            return Err(ParamError::Unsupported);
         }
         Ok(bound)
+    }
+
+    pub(crate) fn extract_pg_write_params(
+        params: &Bound<'_, PyTuple>,
+    ) -> PyResult<Option<Vec<WireParam>>> {
+        match extract_pg_wire_params(params) {
+            Ok(bound) => Ok(Some(bound)),
+            Err(ParamError::Json(err)) => Err(err),
+            Err(ParamError::Unsupported) => Ok(None),
+        }
     }
 
     fn extract_wire_params(
         params: &Bound<'_, PyTuple>,
         dialect: WireDialect,
-    ) -> Result<Vec<WireParam>, WireError> {
+    ) -> Result<Vec<WireParam>, ParamError> {
         let py = params.py();
         let len = params.len();
         let mut out = Vec::with_capacity(len);

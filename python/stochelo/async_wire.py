@@ -2354,6 +2354,8 @@ class _AsyncExecTarget:
     def prepare_field_value(self, spec: FieldSpec, value: Any) -> tuple[bool, Any]:
         if spec.is_custom_presave_ok:
             return False, None
+        if type(spec.field) is models.JSONField and not hasattr(value, "resolve_expression"):
+            return True, spec.field.get_db_prep_save(value, connection=self.conn)
         if spec.is_duration:
             if type(value) not in (
                 str, bytes, int, float, bool, Decimal, date, datetime, datetime_time, UUID, dict
@@ -10215,6 +10217,7 @@ async def patched_abulk_create_impl(
             max_batch = conn.ops.bulk_batch_size(fields, group)
             step = max(min(batch_size, max_batch) if batch_size else max_batch, 1)
             atomic = step < len(group) or bool(objs_with_pk and objs_without_pk)
+            ordered_json = can_roll_back and step < len(group) and any(spec.is_json for spec in specs)
             ret_specs = ()
             meta = None
             span = len(group)
@@ -10306,6 +10309,8 @@ async def patched_abulk_create_impl(
                     )
                     if resolved is None:
                         return await _fb("non_primitive_or_converter")
+                    if ordered_json:
+                        resolved = _PgCursorParams(resolved)
                     statements.append((sql, resolved, meta[0] if meta else None))
                 start += span
             groups[with_pk] = (group, ret_specs, meta)
@@ -10319,7 +10324,12 @@ async def patched_abulk_create_impl(
         _record_target_wire_execution(target)
         return objs_list
 
-    if needs_bulk_returning_plan(schema, objs_with_pk):
+    if needs_bulk_returning_plan(schema, objs_with_pk) or (
+        can_roll_back
+        and batch_size
+        and batch_size < len(objs_list)
+        and any(s.is_json and getattr(s.field, "encoder", None) is not None for s in schema.concrete_fields)
+    ):
         return await insert_returning_groups()
     if server_binding and len(objs_list) > 1:
         for group, specs in (
