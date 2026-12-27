@@ -1378,11 +1378,20 @@ def _fallback_alias(instance: Any, is_write: bool, kwargs: dict[str, Any]) -> st
     return route(type(instance), instance=instance)
 
 
+class _WorkerValuesListIterable(ValuesListIterable):
+    def __iter__(self):
+        yield from super().__iter__()
+
+
 def guard_iterable_fallback(method: Any) -> Any:
     @functools.wraps(method)
     def guarded(iterable: Any) -> Any:
         if _ACTIVE_ASYNC_TX.get() or _SYNC_WORKER_TRANSACTIONS or is_direct_driver_enabled():
             _guard_fallback_alias(iterable.queryset.db, "aiterator")
+        if type(iterable) is ValuesListIterable:
+            iterable = _WorkerValuesListIterable(
+                iterable.queryset, chunked_fetch=iterable.chunked_fetch, chunk_size=iterable.chunk_size
+            )
         return method(iterable)
 
     return guarded
