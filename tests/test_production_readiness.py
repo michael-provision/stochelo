@@ -594,6 +594,30 @@ def test_shadow_type_equality_and_ring_buffer_bound():
             assert len(snap.recent_mismatches) == 3
 
 
+@pytest.mark.parametrize("initially_enabled", [False, True])
+def test_overlapping_shadow_scopes_restore_the_original_handler(initially_enabled):
+    from contextlib import ExitStack
+
+    calls = []
+
+    def options(name):
+        return {"sample_rate": 1.0, "telemetry_hook": lambda event: calls.append(name)}
+
+    with stochelo.patch_django(), ExitStack() as cleanup:
+        if initially_enabled:
+            stochelo.enable_shadow_check(**options("original"))
+        cleanup.callback(stochelo.disable_shadow_check)
+        with ExitStack() as first, ExitStack() as second:
+            first.enter_context(stochelo.shadow_check(**options("first")))
+            second.enter_context(stochelo.shadow_check(**options("second")))
+            first.close()
+            assert ProdBook.objects.count() == 5
+            assert calls == ["second"]
+        assert stochelo.is_shadow_enabled() is initially_enabled
+        assert ProdBook.objects.count() == 5
+        assert calls == (["second", "original"] if initially_enabled else ["second"])
+
+
 def test_shadow_sampling_rate_boundaries_and_context_restore():
     with stochelo.patch_django():
         assert not stochelo.is_shadow_enabled()
