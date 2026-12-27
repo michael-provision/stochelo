@@ -2349,7 +2349,7 @@ class _AsyncExecTarget:
     write_lock: asyncio.Lock | None = None
     writing: bool = False
 
-    def resolve_update_params(self, params: tuple[Any, ...]) -> tuple[Any, ...] | None:
+    def resolve_write_params(self, params: tuple[Any, ...]) -> tuple[Any, ...] | None:
         if type(params) is _PgCursorParams:
             return params
         try:
@@ -9638,7 +9638,7 @@ async def patched_aupdate_impl(
         record_external_wire_execution()
         return 0
 
-    resolved_params = target.resolve_update_params(params)
+    resolved_params = target.resolve_write_params(params)
     if resolved_params is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return await orig_aupdate(source, **kwargs)
@@ -9986,7 +9986,7 @@ async def patched_adelete_impl(
         record_external_wire_execution()
         return 0, {}
 
-    resolved_params = _PgCursorParams(params) if annotated else _resolve_wire_params(params, conn)
+    resolved_params = _PgCursorParams(params) if annotated else target.resolve_write_params(params)
     if resolved_params is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return await orig_adelete(source)
@@ -12188,7 +12188,7 @@ async def patched_model_asave_impl(
         elif any(p is None for p in upd_params[-pk_count:]):
             return await _fb("unsupported_filter_or_value")
 
-        resolved_upd = target.resolve_update_params(upd_params)
+        resolved_upd = target.resolve_write_params(upd_params)
         if resolved_upd is None:
             return await _fb("non_primitive_or_converter")
 

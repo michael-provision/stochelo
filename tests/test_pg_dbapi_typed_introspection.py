@@ -2111,6 +2111,33 @@ def test_server_bound_insert_uses_field_integer_width(pg_pair, engine, method, i
         _unregister_alias(alias)
 
 
+@pytest.mark.parametrize("value", [2**15, 2**80])
+def test_async_delete_binding_error_rolls_back_savepoint(pg_pair, monkeypatch, value):
+    stock, alias, (uid, *_) = pg_pair
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", True)
+    rows = PtiRecord.objects.using(alias)
+    error = type(integer_binding_error(stock, models.SmallIntegerField(), value))
+    callbacks = []
+
+    async def delete():
+        async with stochelo.aatomic(using=alias):
+            transaction.on_commit(lambda: callbacks.append("outer"), using=alias)
+            async with stochelo.aatomic(using=alias):
+                await rows.filter(uid=uid).aupdate(active=False)
+                transaction.on_commit(lambda: callbacks.append("inner"), using=alias)
+                with pytest.raises(error) as rejected:
+                    await rows.filter(small_code__in=[7, value]).adelete()
+                with pytest.raises(transaction.TransactionManagementError) as blocked:
+                    await rows.acount()
+                assert blocked.value.__cause__ is rejected.value
+            assert (await rows.aget(uid=uid)).active
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(delete())
+    assert callbacks == ["outer"]
+    assert rows.get(uid=uid).active
+
+
 def test_server_bound_updates_validate_only_written_integers(pg_pair):
     alias = "pti_server_int_update"
     cfg = _pg_cfg("stochelo.backends.postgresql")
