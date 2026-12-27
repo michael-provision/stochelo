@@ -286,6 +286,7 @@ from stochelo.upserts import (
 )
 from stochelo.async_wire import (
     _PREFETCH_GUARD,
+    _SYNC_WORKER_TRANSACTIONS,
     _get_active_async_tx,
     _has_sync_pg_session,
     guard_async_fallback,
@@ -465,6 +466,7 @@ _ORIG_SUBQUERY_METHODS: dict[str, Any] = {}
 _ORIG_PREFETCH_FUNCS: dict[str, Any] = {}
 _ORIG_ASYNC_BRIDGES: dict[Any, Any] = {}
 _ORIG_ITERABLE_AITER: Any = None
+_ORIG_STANDALONE_FETCH: Any = None
 _LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
 _INSTALLED = False
 _PATCH_LOCK = threading.RLock()
@@ -6628,6 +6630,22 @@ def _execute_native_fetch(
         self._prefetch_related_objects()
 
 
+def _fetch_prefetch_on_alias(qs: QuerySet, blocked: frozenset[str], fetch: Any) -> bool:
+    alias = qs.db
+    if alias in blocked:
+        raise NotSupportedError(
+            f"prefetch_related() cannot fall back to a separate connection on {alias!r}."
+        )
+    if qs._db is not None or alias is None:
+        return False
+    qs._db = alias
+    try:
+        fetch(qs)
+    finally:
+        qs._db = None
+    return True
+
+
 def _patched_fetch_all(self: QuerySet) -> None:
     if self._result_cache is not None:
         if self._prefetch_related_lookups and not self._prefetch_done:
@@ -6635,17 +6653,8 @@ def _patched_fetch_all(self: QuerySet) -> None:
         return
 
     if blocked := _PREFETCH_GUARD.get():
-        alias = self.db
-        if alias in blocked:
-            raise NotSupportedError(
-                f"prefetch_related() cannot fall back to a separate connection on {alias!r}."
-            )
-        if self._db is None and alias is not None:
-            self._db = alias
-            try:
-                return _patched_fetch_all(self)
-            finally:
-                self._db = None
+        if _fetch_prefetch_on_alias(self, blocked, _patched_fetch_all):
+            return
 
     if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
@@ -11943,6 +11952,49 @@ def _invalidate_queryset_getitem_cache() -> None:
             method.__defaults__ = method.__defaults__
 
 
+def _refresh_async_guards() -> None:
+    global _ORIG_ITERABLE_AITER, _ORIG_STANDALONE_FETCH
+    with _PATCH_LOCK:
+        if not _INSTALLED and _SYNC_WORKER_TRANSACTIONS and _ORIG_STANDALONE_FETCH is None:
+            fetch = _ORIG_STANDALONE_FETCH = QuerySet._fetch_all
+
+            @wraps(fetch)
+            def guarded_fetch(qs: QuerySet) -> None:
+                if qs._result_cache is None and (blocked := _PREFETCH_GUARD.get()):
+                    if _fetch_prefetch_on_alias(qs, blocked, fetch):
+                        return
+                fetch(qs)
+
+            QuerySet._fetch_all = guarded_fetch
+
+        if _INSTALLED or _SYNC_WORKER_TRANSACTIONS:
+            if _ORIG_ITERABLE_AITER is not None:
+                return
+            from django.db.models import base as django_base
+            from django.db.models.fields import related_descriptors as _rel_desc_mod
+
+            _ORIG_ITERABLE_AITER = django_query.BaseIterable.__aiter__
+            django_query.BaseIterable.__aiter__ = guard_iterable_fallback(_ORIG_ITERABLE_AITER)
+            for module in (django_query, django_base):
+                _ORIG_ASYNC_BRIDGES[module] = module.sync_to_async
+                module.sync_to_async = guard_query_fallback(module.sync_to_async)
+            if hasattr(_rel_desc_mod, "sync_to_async"):
+                _ORIG_ASYNC_BRIDGES[_rel_desc_mod] = _rel_desc_mod.sync_to_async
+                _rel_desc_mod.sync_to_async = guard_related_manager_fallback(_rel_desc_mod.sync_to_async)
+            class_prepared.connect(_guard_contenttype_managers)
+            _guard_contenttype_managers()
+        elif _ORIG_ITERABLE_AITER is not None:
+            class_prepared.disconnect(_guard_contenttype_managers)
+            for module, bridge in _ORIG_ASYNC_BRIDGES.items():
+                module.sync_to_async = bridge
+            _ORIG_ASYNC_BRIDGES.clear()
+            django_query.BaseIterable.__aiter__ = _ORIG_ITERABLE_AITER
+            _ORIG_ITERABLE_AITER = None
+            if _ORIG_STANDALONE_FETCH is not None:
+                QuerySet._fetch_all = _ORIG_STANDALONE_FETCH
+                _ORIG_STANDALONE_FETCH = None
+
+
 def _guard_contenttype_managers(**kwargs: Any) -> None:
     module = sys.modules.get("django.contrib.contenttypes.fields")
     if module is None and hasattr(sys.modules.get("django.contrib.contenttypes.models"), "ContentType"):
@@ -11996,6 +12048,7 @@ def _reset_patch_after_fork() -> None:
     _PATCH_LOCK = threading.RLock()
     _PATCH_USERS.clear()
     _UNINSTALL_PENDING = False
+    _refresh_async_guards()
 
 
 if hasattr(os, "register_at_fork"):
@@ -12012,7 +12065,7 @@ def install(
 
 
 def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None:
-    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR, _ORIG_ITERABLE_AITER
+    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL
     if os.environ.get("STOCHELO_DISABLED") == "1":
         return
@@ -12161,19 +12214,6 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
         _ORIG_PREFETCH_FUNCS["contenttypes_fields"] = _ct_fields_mod.prefetch_related_objects
         _ct_fields_mod.prefetch_related_objects = _patched_prefetch_related_objects_fn
 
-    from django.db.models import base as django_base
-
-    _ORIG_ITERABLE_AITER = django_query.BaseIterable.__aiter__
-    django_query.BaseIterable.__aiter__ = guard_iterable_fallback(_ORIG_ITERABLE_AITER)
-    for module in (django_query, django_base):
-        _ORIG_ASYNC_BRIDGES[module] = module.sync_to_async
-        module.sync_to_async = guard_query_fallback(module.sync_to_async)
-    if hasattr(_rel_desc_mod, "sync_to_async"):
-        _ORIG_ASYNC_BRIDGES[_rel_desc_mod] = _rel_desc_mod.sync_to_async
-        _rel_desc_mod.sync_to_async = guard_related_manager_fallback(_rel_desc_mod.sync_to_async)
-    class_prepared.connect(_guard_contenttype_managers)
-    _guard_contenttype_managers()
-
     if accelerate_post_migrate:
         install_post_migrate_accel()
         _INSTALLED_POST_MIGRATE_ACCEL = True
@@ -12187,6 +12227,7 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
         _INSTALLED_MIGRATIONS_ACCEL = False
 
     _INSTALLED = True
+    _refresh_async_guards()
 
 
 def _restore_lazy_queries() -> list[Exception]:
@@ -12227,7 +12268,7 @@ def uninstall() -> None:
 
 
 def _uninstall() -> None:
-    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR, _ORIG_ITERABLE_AITER
+    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL, _RUNTIME_ENABLED
     if not _INSTALLED:
         return
@@ -12265,19 +12306,12 @@ def _uninstall() -> None:
         from django.db.models.fields import related_descriptors as _rel_desc_mod
 
         _rel_desc_mod.prefetch_related_objects = _ORIG_PREFETCH_FUNCS["related_descriptors"]
-    class_prepared.disconnect(_guard_contenttype_managers)
     _ct_fields_mod = sys.modules.get("django.contrib.contenttypes.fields")
     if getattr(_ct_fields_mod, "prefetch_related_objects", None) is _patched_prefetch_related_objects_fn:
         _ct_fields_mod.prefetch_related_objects = _ORIG_PREFETCH_FUNCS.get(
             "contenttypes_fields", _ORIG_PREFETCH_FUNCS["query"]
         )
     _ORIG_PREFETCH_FUNCS.clear()
-    for module, bridge in _ORIG_ASYNC_BRIDGES.items():
-        module.sync_to_async = bridge
-    _ORIG_ASYNC_BRIDGES.clear()
-    django_query.BaseIterable.__aiter__ = _ORIG_ITERABLE_AITER
-    _ORIG_ITERABLE_AITER = None
-
     for name, original in _ORIG_MODEL_METHODS.items():
         setattr(models.Model, name, original)
     _ORIG_MODEL_METHODS.clear()
@@ -12299,6 +12333,7 @@ def _uninstall() -> None:
 
     _ORIG_METHODS.clear()
     _INSTALLED = False
+    _refresh_async_guards()
     with _CIRCUIT_LOCK:
         _RUNTIME_ENABLED = os.environ.get("STOCHELO_DISABLED") != "1"
         _refresh_fast_native_ok_locked()
