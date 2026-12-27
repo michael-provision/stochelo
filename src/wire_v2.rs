@@ -4552,7 +4552,7 @@ fn format_pg_db_error_message(
 
 #[cfg(feature = "python")]
 mod py_wire_v2 {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::os::raw::c_int;
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -8263,6 +8263,48 @@ mod py_wire_v2 {
             ));
         }
         Ok(())
+    }
+
+    fn bind_pg_json_params(
+        py: Python<'_>,
+        rows: &[Bound<'_, PySequence>],
+        oids: &[u32],
+    ) -> PyResult<VecDeque<(usize, PgDbapiBoundParam)>> {
+        let mut json = VecDeque::new();
+        if !oids.contains(&PgType::JSON.oid()) && !oids.contains(&PgType::JSONB.oid()) {
+            return Ok(json);
+        }
+        for row in rows {
+            for (i, &oid) in oids.iter().enumerate() {
+                let ty = if oid == PgType::JSON.oid() {
+                    PgType::JSON
+                } else if oid == PgType::JSONB.oid() {
+                    PgType::JSONB
+                } else {
+                    continue;
+                };
+                let param = bind_pg_dbapi_statement_param(py, &row.get_item(i)?, &ty)?;
+                json.push_back((i, param));
+            }
+        }
+        Ok(json)
+    }
+
+    fn bind_pg_statement_row(
+        py: Python<'_>,
+        seq: &Bound<'_, PySequence>,
+        types: &[PgType],
+        json: &mut VecDeque<(usize, PgDbapiBoundParam)>,
+    ) -> PyResult<Vec<PgDbapiBoundParam>> {
+        let mut params = Vec::with_capacity(types.len());
+        for (i, ty) in types.iter().enumerate() {
+            if let Some((_, value)) = json.pop_front_if(|(idx, _)| *idx == i) {
+                params.push(value);
+            } else {
+                params.push(bind_pg_dbapi_statement_param(py, &seq.get_item(i)?, ty)?);
+            }
+        }
+        Ok(params)
     }
 
     fn bind_pg_dbapi_statement_param(
@@ -12437,6 +12479,11 @@ mod py_wire_v2 {
                 return execute_unnamed();
             }
 
+            let mut json = if cached_stmt.is_none() {
+                bind_pg_json_params(py, std::slice::from_ref(seq), oids_slice)?
+            } else {
+                VecDeque::new()
+            };
             let mut entry = match cached_stmt {
                 Some(hit) => hit,
                 None => py
@@ -12524,11 +12571,7 @@ mod py_wire_v2 {
             if plen != entry.stmt.params().len() {
                 return execute_unnamed();
             }
-            let mut bound_params: Vec<PgDbapiBoundParam> = Vec::with_capacity(expected_params);
-            for (i, ptype) in entry.stmt.params().iter().enumerate() {
-                let item = seq.get_item(i)?;
-                bound_params.push(bind_pg_dbapi_statement_param(py, &item, ptype)?);
-            }
+            let bound_params = bind_pg_statement_row(py, seq, entry.stmt.params(), &mut json)?;
 
             let outcome = py
                 .detach(|| {
@@ -12816,6 +12859,7 @@ mod py_wire_v2 {
                     .map_err(|e| pg_exec_err_to_py(py, e));
             }
 
+            let mut json = bind_pg_json_params(py, &rows_py, &param_oids)?;
             let (stmt, expected_params) = py
                 .detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
@@ -12867,12 +12911,7 @@ mod py_wire_v2 {
                 if seq.len()? != expected_params {
                     return Err(PyValueError::new_err("parameter count mismatch"));
                 }
-                let mut bound_params = Vec::with_capacity(expected_params);
-                for (i, ptype) in stmt.params().iter().enumerate() {
-                    let v = seq.get_item(i)?;
-                    bound_params.push(bind_pg_dbapi_statement_param(py, &v, ptype)?);
-                }
-                all_rows_bound.push(bound_params);
+                all_rows_bound.push(bind_pg_statement_row(py, seq, stmt.params(), &mut json)?);
             }
 
             py.detach(|| {
@@ -15779,6 +15818,7 @@ mod py_wire_v2 {
                     Some(oids) if oids.len() == expected_params => oids,
                     _ => infer_pg_seq_oids_py(seq, false)?.as_slice().to_vec(),
                 };
+                let mut json = bind_pg_json_params(py, std::slice::from_ref(seq), &prep_oids)?;
                 let prep_types = build_pg_prepare_types(&prep_oids);
                 let stmt = py
                     .detach(|| {
@@ -15833,12 +15873,7 @@ mod py_wire_v2 {
                     })
                     .map_err(|e| pg_exec_err_to_py(py, e))?;
 
-                let mut bound_params: Vec<PgDbapiBoundParam> =
-                    Vec::with_capacity(expected_params);
-                for (i, ptype) in stmt.params().iter().enumerate() {
-                    let item = seq.get_item(i)?;
-                    bound_params.push(bind_pg_dbapi_statement_param(py, &item, ptype)?);
-                }
+                let bound_params = bind_pg_statement_row(py, seq, stmt.params(), &mut json)?;
 
                 py.detach(|| {
                     let mut guard = self.inner.lock().map_err(|_| PgExecErr::LockPoisoned)?;
