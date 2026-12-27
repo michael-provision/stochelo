@@ -1739,6 +1739,80 @@ def test_async_upsert_releases_lock_before_callable_fallback(pg_aliases, method)
         assert rows.get(slug="new").title == "1"
 
 
+@pytest.mark.parametrize("phase", ["entry", "upsert", "rollback"])
+def test_cancelled_savepoint_control_preserves_parent(pg_aliases, phase):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    events = []
+
+    async def child():
+        if phase == "upsert":
+            await rows.aupdate_or_create(slug="child", defaults={"title": "child"})
+            return
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="child", title="child")
+            transaction.on_commit(lambda: events.append("child"), using=alias)
+            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+            raise ValueError("undo child")
+
+    async def scenario():
+        async with stochelo.aatomic(using=alias):
+            await rows.aget_or_create(slug="first", defaults={"title": "first"})
+            transaction.on_commit(lambda: events.append("first"), using=alias)
+            task = asyncio.create_task(child())
+            if phase != "rollback":
+                asyncio.get_running_loop().call_soon(task.cancel)
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(ValueError, match="undo child"):
+                    await task
+            async with stochelo.aatomic(using=alias):
+                await rows.acreate(slug="last", title="last")
+                transaction.on_commit(lambda: events.append("last"), using=alias)
+
+    asyncio.run(scenario())
+    assert events == ["first", "last"]
+    assert list(rows.order_by("slug").values_list("slug", flat=True)) == events
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_cancelled_recovery_after_savepoint_release_error(pg_aliases, monkeypatch, rollback_fails):
+    import stochelo.async_wire as wire
+
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    events = []
+    execute = wire._await_tx_op
+
+    async def child():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="child", title="child")
+            transaction.on_commit(lambda: events.append("child"), using=alias)
+
+    async def scenario():
+        def control(tx, method, *args):
+            if method == "release_savepoint_async":
+                return execute(tx, method, "missing_release")
+            if method == "rollback_to_savepoint_async":
+                asyncio.get_running_loop().call_soon(task.cancel)
+                if rollback_fails:
+                    return execute(tx, method, "missing_rollback", True)
+            return execute(tx, method, *args)
+
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="first", title="first")
+            transaction.on_commit(lambda: events.append("first"), using=alias)
+            monkeypatch.setattr(wire, "_await_tx_op", control)
+            task = asyncio.create_task(child())
+            with pytest.raises(OperationalError, match="missing_release"):
+                await task
+
+    asyncio.run(scenario())
+    assert events == ([] if rollback_fails else ["first"])
+    assert list(rows.values_list("slug", flat=True)) == events
+
+
 @pytest.mark.parametrize("debug", [False, True])
 def test_aatomic_upsert_release_respects_nested_savepoints(pg_aliases, debug, monkeypatch):
     from stochelo import async_wire
