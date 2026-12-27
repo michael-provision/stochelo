@@ -4550,6 +4550,43 @@ def test_aatomic_rejects_queries_from_outside_the_current_savepoint(pg_aliases):
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("eager", [False, True])
+def test_generator_cleanup_uses_its_own_transaction(pg_aliases, eager):
+    import contextvars
+
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    block = stochelo.aatomic(using=alias)
+
+    async def stream(slug):
+        async with block:
+            await rows.acreate(slug=slug, title=slug)
+            yield slug
+
+    async def consume(slug, started, first_closed):
+        generator = stream(slug)
+        assert await anext(generator) == slug
+        await started.wait()
+        if slug == "second":
+            await first_closed.wait()
+            assert (await rows.aget()).slug == slug
+        await asyncio.create_task(generator.aclose(), context=contextvars.Context())
+        if slug == "first":
+            first_closed.set()
+        assert await rows.acount() == 0
+
+    async def scenario():
+        if eager:
+            asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+        barrier = asyncio.Barrier(2)
+        closed = asyncio.Event()
+        await asyncio.gather(consume("first", barrier, closed), consume("second", barrier, closed))
+        assert get_pool_stats().in_use_connections == 0
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+    assert not rows.exists()
+
+
 def test_aatomic_rolls_back_if_a_nested_task_outlives_the_outer_block(pg_aliases):
     alias = pg_aliases["uni"]
 
