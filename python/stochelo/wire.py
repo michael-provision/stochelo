@@ -2546,6 +2546,17 @@ def _pg_datetime_range_converter(tz_key: tuple[Any, ...]) -> Callable:
     return convert_range
 
 
+def _pg_datetime_array_converter(tz_key: tuple[Any, ...]) -> Callable:
+    convert = _pg_datetime_converter(tz_key)
+
+    def convert_array(value: Any, expr: Any, conn: Any) -> Any:
+        if isinstance(value, list):
+            return [convert_array(item, expr, conn) for item in value]
+        return convert(value, expr, conn)
+
+    return convert_array
+
+
 def _field_hybrid_wire_coercion(
     spec: FieldSpec,
     table: str,
@@ -2556,7 +2567,10 @@ def _field_hybrid_wire_coercion(
     if direct_tag is not None:
         return direct_tag, None
     if not spec.is_pg_range and _needs_session_timezone(spec, conn, tz_key):
-        return None
+        if not spec.is_pg_array or conn.vendor != "postgresql":
+            return None
+        convert = _pg_datetime_array_converter(tz_key or _wire_tz_cache_key(conn))
+        return COERCE_ARRAY, (spec.field.get_col(table), [convert])
 
     field = spec.field
     if spec.is_generated:

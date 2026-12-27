@@ -1342,6 +1342,63 @@ def test_async_prefetch_scalar_keys(pg_aliases, field, value):
             editor.delete_model(Parent)
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("use_tz", [False, True])
+@isolate_apps()
+def test_async_temporal_arrays(pg_aliases, monkeypatch, backend, use_tz):
+    from django.contrib.postgres.fields import ArrayField
+    from django.test import override_settings
+
+    alias = pg_aliases[backend]
+    zone = "America/Toronto"
+    if use_tz:
+        monkeypatch.setitem(connections.databases[alias], "TIME_ZONE", zone)
+
+    class Schedule(models.Model):
+        days = ArrayField(models.DateField())
+        times = ArrayField(models.TimeField())
+        windows = ArrayField(ArrayField(models.DateTimeField(null=True)))
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_async_schedule"
+
+    async def write():
+        rows = Schedule.objects.using(alias)
+        winter = datetime.datetime(2026, 1, 15, 12)
+        summer = datetime.datetime(2026, 7, 15, 12)
+        if use_tz:
+            winter = winter.replace(hour=17, tzinfo=datetime.timezone.utc)
+            summer = summer.replace(hour=16, tzinfo=datetime.timezone.utc)
+        async with stochelo.aatomic(using=alias):
+            row = await rows.acreate(
+                days=["2026-01-15"], times=["12:30"], windows=[[winter, None], [None, summer]]
+            )
+            selected = rows.filter(days__contains=[winter.date()], times=[datetime.time(12, 30)])
+            saved = await selected.aget()
+            assert saved.pk == row.pk
+            assert saved.windows[0][0].isoformat() == "2026-01-15T12:00:00" + ("-05:00" if use_tz else "")
+            assert saved.windows[1][1].isoformat() == "2026-07-15T12:00:00" + ("-04:00" if use_tz else "")
+            assert saved.windows[0][1] is None and saved.windows[1][0] is None
+            if use_tz:
+                assert await selected.aupdate(windows=[[winter.replace(hour=0)]]) == 1
+                assert (await rows.filter(windows=[[winter.date()]]).adelete())[0] == 0
+            with pytest.raises(DataError):
+                async with stochelo.aatomic(using=alias):
+                    await rows.filter(windows=[["invalid"]]).adelete()
+            assert await selected.aupdate(windows=[]) == 1
+            assert await rows.values_list("windows", flat=True).aget() == []
+
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Schedule)
+    try:
+        with override_settings(USE_TZ=use_tz, TIME_ZONE="UTC" if use_tz else zone):
+            asyncio.run(write())
+    finally:
+        with connections[alias].schema_editor() as editor:
+            editor.delete_model(Schedule)
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
 @pytest.mark.parametrize("server_binding", [True, False])
 @isolate_apps()

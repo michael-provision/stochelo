@@ -1205,6 +1205,8 @@ def _is_supported_pg_array_base_field(base_field: models.Field, depth: int = 0) 
         return False
     if isinstance(base_field, (models.ForeignKey, models.AutoField)):
         return False
+    if type(base_field) in (models.DateField, models.TimeField, models.DateTimeField):
+        return True
     if type(base_field).pre_save is not models.Field.pre_save:
         return False
     if hasattr(base_field, "from_db_value"):
