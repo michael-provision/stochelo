@@ -2,7 +2,7 @@ from _thread import LockType
 import asyncio
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, aclosing, asynccontextmanager, nullcontext
 import contextvars
 from dataclasses import dataclass, field
@@ -924,6 +924,7 @@ class _AsyncTxState:
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     related_writer: asyncio.Task[Any] | None = None
     sync_lock: asyncio.Lock | None = None
+    worker_released: Future[None] | None = None
     sync_worker: threading.Thread | None = None
     sync_connection: Any = None
     sync_executor: Any = None
@@ -932,6 +933,25 @@ class _AsyncTxState:
     patch_token: object | None = None
     commit_hooks: list[tuple[Callable, bool]] = field(default_factory=list)
     savepoint_hook_counts: list[int] = field(default_factory=list)
+
+    async def acquire_worker(self) -> None:
+        assert self.sync_lock is not None
+        key = (self.db_alias, id(self.sync_executor))
+        self.worker_released = Future()
+        await self.sync_lock.acquire()
+        try:
+            while (owner := _SYNC_WORKER_TRANSACTIONS.setdefault(key, self)) is not self:
+                assert owner.worker_released is not None
+                await asyncio.shield(asyncio.wrap_future(owner.worker_released))
+        except BaseException:
+            self.sync_lock.release()
+            raise
+
+    def release_worker(self) -> None:
+        assert self.sync_lock is not None and self.worker_released is not None
+        _SYNC_WORKER_TRANSACTIONS.pop((self.db_alias, id(self.sync_executor)), None)
+        self.sync_lock.release()
+        self.worker_released.set_result(None)
 
     @property
     def requires_rollback(self) -> bool:
@@ -1747,7 +1767,6 @@ class AsyncAtomic:
             )
             executor = _worker_identity()
             lock = _get_sync_aatomic_lock(loop, db_alias, executor)
-            await lock.acquire()
             outer_atomic = _WorkerAtomic(
                 using=db_alias, savepoint=self.savepoint, durable=self.durable
             )
@@ -1765,10 +1784,7 @@ class AsyncAtomic:
                 sync_executor=executor,
                 sync_atomic_stack=[outer_atomic],
             )
-            key = (db_alias, id(executor))
-            if _SYNC_WORKER_TRANSACTIONS.setdefault(key, tx_state) is not tx_state:
-                lock.release()
-                raise TransactionManagementError("The worker already has an active aatomic() block.")
+            await tx_state.acquire_worker()
 
             def _after_commit() -> None:
                 _ACTIVE_ASYNC_TX.set(active_map)
@@ -1813,8 +1829,7 @@ class AsyncAtomic:
                     if entered[0] or restore_box[0] is not None:
                         await _await_worker_cleanup(lambda _, error=exc: _cleanup_outer_sync(error))
                 finally:
-                    _SYNC_WORKER_TRANSACTIONS.pop(key, None)
-                    lock.release()
+                    tx_state.release_worker()
                     _refresh_async_guards()
                 raise
 
@@ -2028,9 +2043,7 @@ class AsyncAtomic:
                         _ACTIVE_ASYNC_TX.reset(cv_token)
                     from stochelo.patch import _refresh_async_guards
 
-                    _SYNC_WORKER_TRANSACTIONS.pop((tx_state.db_alias, id(tx_state.sync_executor)), None)
-                    if tx_state.sync_lock is not None:
-                        tx_state.sync_lock.release()
+                    tx_state.release_worker()
                     _refresh_async_guards()
                 else:
                     tx_state.depth -= 1
