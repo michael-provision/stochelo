@@ -4186,6 +4186,7 @@ def _async_aggregate_expressions(
 
 
 def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.Query | None:
+    from django.db.models import functions
     from django.db.models.aggregates import AggregateOrderBy
     from django.db.models.expressions import CombinedExpression, OrderBy, RawSQL
 
@@ -4194,7 +4195,7 @@ def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.
     supported = (
         Count, Sum, Avg, Min, Max, Value, Star, RawSQL, Coalesce, CombinedExpression,
         PgArrayAgg, PgJSONBAgg, AggregateOrderBy, OrderBy,
-        AggregateFilter, models.Case, models.When,
+        AggregateFilter, models.Case, models.When, models.ExpressionWrapper,
     )
 
     def can_compile(expr: Any) -> bool:
@@ -4202,7 +4203,9 @@ def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.
             return True
         if type(expr) is Q:
             return all(can_compile(c[1] if isinstance(c, tuple) else c) for c in expr.children)
-        if type(expr) not in supported:
+        if type(expr) not in supported and not (
+            isinstance(expr, models.Func) and getattr(functions, type(expr).__name__, None) is type(expr)
+        ):
             return not hasattr(expr, "resolve_expression")
         if not can_compile(getattr(expr, "default", None)):
             return False
