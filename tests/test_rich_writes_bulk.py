@@ -584,6 +584,23 @@ def test_standard_django_fields_and_char_pk_rich_native():
         assert snap.fallback_executions == 0, f"Unexpected fallbacks: {snap}"
 
 
+def test_bulk_create_uses_underlying_string_enum_value():
+    from enum import Enum
+
+    class Status(str, Enum):
+        OPEN = "open"
+        CLOSED = "closed"
+
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        rows = [RwbParent(name=Status.OPEN), RwbParent(name=Status.CLOSED)]
+        RwbParent.objects.bulk_create(rows)
+        assert rows[0].name is Status.OPEN
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+    assert list(RwbParent.objects.order_by("pk").values_list("name", flat=True)) == ["open", "closed"]
+
+
 def test_scalar_coercion_numeric_string_and_char_int_uuid_native():
     u = uuid.UUID("d85e2076-b67c-4ee7-8c3a-2bf5a2cc2475")
     with stochelo.patch_django():
