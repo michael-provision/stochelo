@@ -2886,6 +2886,77 @@ def test_aatomic_warm_update_validates_values_on_the_pinned_connection(pg_aliase
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("backend", ["stock", "uni"])
+@pytest.mark.parametrize("mode", ["shadow", "disabled", "circuit"])
+def test_aatomic_keeps_fallback_on_its_worker(pg_aliases, monkeypatch, backend, mode):
+    import stochelo.patch as patch
+
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+    events = []
+
+    def reset():
+        stochelo.disable_shadow_check()
+        stochelo.set_enabled(True)
+        stochelo.reset_circuit_breaker()
+        stochelo.configure_fail_open()
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="first", title="first")
+            await sync_to_async(transaction.on_commit)(lambda: events.append("first"), using=alias)
+            assert await rows.acount() == 1
+            if mode == "shadow":
+                assert stochelo.get_shadow_telemetry().checked > 0
+            reset()
+            with pytest.raises(ValueError, match="undo"):
+                async with stochelo.aatomic(using=alias):
+                    await rows.acreate(slug="second", title="second")
+                    assert await rows.acount() == 2
+                    raise ValueError("undo")
+            assert await rows.acount() == 1
+
+    try:
+        if mode == "shadow":
+            stochelo.reset_shadow_telemetry()
+            stochelo.enable_shadow_check(sample_rate=1.0, on_mismatch="raise")
+        elif mode == "disabled":
+            stochelo.set_enabled(False)
+        else:
+            def fail(*args, **kwargs):
+                raise RuntimeError("native count failed")
+
+            stochelo.configure_fail_open(enabled=True, threshold=1, cooldown=0)
+            with monkeypatch.context() as scoped:
+                scoped.setattr(patch, "_execute_native_count", fail)
+                assert rows.count() == 0
+            assert stochelo.is_circuit_breaker_open()
+        asyncio.run(write())
+    finally:
+        reset()
+    assert list(rows.values_list("slug", flat=True)) == events == ["first"]
+
+
+def test_enabling_shadow_preserves_open_native_transaction(pg_aliases):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    events = []
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="before", title="before")
+            with stochelo.shadow_check(sample_rate=1.0, on_mismatch="raise"):
+                transaction.on_commit(lambda: events.append("after"), using=alias)
+                assert await rows.acount() == 1
+                await rows.acreate(slug="after", title="after")
+            raise ValueError("rollback")
+
+    with pytest.raises(ValueError, match="rollback"):
+        asyncio.run(write())
+    assert not rows.exists()
+    assert not events
+
+
 @pytest.mark.parametrize("backend", ["stock", "uni", "pgbouncer"])
 def test_aatomic_commit_hooks_follow_savepoints(pg_aliases, backend):
     alias = pg_aliases[backend]
