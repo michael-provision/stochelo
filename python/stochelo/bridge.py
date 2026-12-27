@@ -11498,8 +11498,8 @@ def _prep_write_scalar(
     if spec.is_fast_str:
         if type(value) is str:
             return True, value, value
-        if isinstance(value, str):
-            return True, str(value), value
+        if issubclass(type(value), str):
+            return True, str.__str__(value), value
         if isinstance(value, uuid.UUID) or type(value) is int:
             return True, str(value), value
         return False, None, None
