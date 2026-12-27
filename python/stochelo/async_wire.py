@@ -10813,10 +10813,7 @@ async def patched_abulk_update_impl(
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
     if batches_params is None:
         use_compiler = use_compiler or (schema.is_composite_pk and plan.has_joins()) or (
-            target.in_transaction and any(
-                isinstance(obj.__dict__.get(spec.attname), (BaseExpression, Combinable))
-                for spec in field_specs if spec.is_json for obj in objs_list
-            )
+            target.in_transaction and any(spec.is_json for spec in field_specs)
         )
         if use_compiler and target.in_transaction:
             await _ensure_async_pg_version(target, compiler_connection=conn)
@@ -10845,6 +10842,7 @@ async def patched_abulk_update_impl(
     if any(not t for t in pg_cast):
         return await _fb("unsupported_filter_or_value")
 
+    ordered_json = len(batches_params) > 1 and any(spec.is_json for spec in field_specs)
     sql_by_chunk_len: dict[int, str] = {}
     for batch_params in batches_params:
         chunk_len = len(batch_params) // row_width
@@ -10867,6 +10865,8 @@ async def patched_abulk_update_impl(
         resolved_chunk = _resolve_wire_params(exec_params, conn)
         if resolved_chunk is None:
             return await _fb("non_primitive_or_converter")
+        if ordered_json:
+            resolved_chunk = _PgCursorParams(resolved_chunk)
         statements.append((sql_str, resolved_chunk, None))
 
     batch_results = await _exec_atomic_write_batch(target, statements)

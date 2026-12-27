@@ -2735,6 +2735,56 @@ def test_json_encoding_errors_respect_write_boundaries(pg_aliases, backend, cust
             editor.delete_model(Item)
 
 
+@pytest.mark.parametrize("backend", ["stock", "uni"])
+@pytest.mark.parametrize("server_binding", [False, True])
+@isolate_apps()
+def test_async_json_bulk_update_order(pg_aliases, monkeypatch, backend, server_binding):
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+
+    class Item(models.Model):
+        code = models.CharField(max_length=32, unique=True)
+        qty = models.IntegerField()
+        payload = models.JSONField(null=True)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_async_bulk_update_json"
+
+    rows = Item.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            first = await rows.acreate(code="first", qty=1)
+            second = await rows.acreate(code="second", qty=2)
+            first.qty = models.F("qty") + 1
+            first.payload = {"changed": True}
+            assert await rows.abulk_update([first, second], ["qty", "payload"]) == 2
+            second.payload = {"bad": object()}
+            for conflict in (True, False):
+                first.code = "second" if conflict else "first"
+                first.qty = 5 if conflict else models.F("qty") + 1
+                async with stochelo.aatomic(using=alias):
+                    await rows.acreate(code="pending", qty=0)
+                    with pytest.raises(IntegrityError if conflict else TypeError):
+                        await rows.abulk_update([first, second], ["code", "qty", "payload"], batch_size=1)
+                    with pytest.raises(TransactionManagementError):
+                        await rows.acount()
+                assert await rows.acount() == 2
+
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Item)
+    try:
+        asyncio.run(write())
+        assert list(rows.order_by("code").values_list("qty", "payload")) == [
+            (2, {"changed": True}),
+            (2, None),
+        ]
+    finally:
+        with connections[alias].schema_editor() as editor:
+            editor.delete_model(Item)
+
+
 @pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
 @pytest.mark.parametrize("server_binding", [False, True])
 def test_async_bulk_create_expressions(pg_aliases, monkeypatch, backend, server_binding):
