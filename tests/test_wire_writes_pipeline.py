@@ -524,6 +524,7 @@ def test_bulk_create_returns_mixed_explicit_and_default_values(unified_alias):
 @pytest.mark.parametrize("batch_size", [None, 1])
 def test_caught_bulk_insert_preserves_transaction_boundaries(unified_alias, upsert, batch_size):
     alias, vendor = unified_alias
+    committed = []
     rows = W11SimpleAccount.objects.using(alias)
     options = (
         {"update_conflicts": True, "unique_fields": ["code"], "update_fields": ["balance"]}
@@ -532,6 +533,7 @@ def test_caught_bulk_insert_preserves_transaction_boundaries(unified_alias, upse
     with stochelo.patch_django(), stochelo.direct_driver():
         with transaction.atomic(using=alias):
             rows.create(code="marker")
+            transaction.on_commit(lambda: committed.append("marker"), using=alias)
             with pytest.raises(IntegrityError):
                 rows.bulk_create(
                     [W11SimpleAccount(code="new"), W11SimpleAccount(code="bad", balance=None)],
@@ -541,8 +543,11 @@ def test_caught_bulk_insert_preserves_transaction_boundaries(unified_alias, upse
             assert transaction.get_rollback(using=alias) is (batch_size == 1)
             if vendor == "sqlite" and batch_size is None:
                 rows.create(code="after")
+        with transaction.atomic(using=alias):
+            transaction.on_commit(lambda: committed.append("next"), using=alias)
     expected = ["marker", "after"] if vendor == "sqlite" and batch_size is None else []
     assert list(rows.order_by("pk").values_list("code", flat=True)) == expected
+    assert committed == (["marker", "next"] if expected else ["next"])
 
 
 def test_bulk_insert_counts_omitted_defaults_when_splitting_batches(sqlite_unified_alias):
