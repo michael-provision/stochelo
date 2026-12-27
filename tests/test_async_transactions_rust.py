@@ -2805,6 +2805,104 @@ def test_aatomic_preserves_string_cast_errors(pg_aliases, sql, value):
     assert rows.get().note == "old"
 
 
+@isolate_apps()
+def test_callable_default_error_precedes_write(pg_aliases):
+    alias = pg_aliases["uni"]
+    calls = []
+
+    def default_name():
+        calls.append("called")
+        raise ValueError("missing name")
+
+    class Entry(models.Model):
+        name = models.CharField(max_length=32, default=default_name)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_tx_default_prep"
+
+    rows = Entry.objects.using(alias)
+    accounts = AsyncTxAccount.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(ValueError, match="missing name"):
+                await rows.acreate()
+            await accounts.acreate(code="async", created_at=_base_dt())
+
+    with transaction.atomic(using=alias):
+        with pytest.raises(ValueError, match="missing name"):
+            rows.create()
+        accounts.create(code="sync", created_at=_base_dt())
+    asyncio.run(write())
+    assert calls == ["called", "called"]
+    assert set(accounts.values_list("code", flat=True)) == {"sync", "async"}
+
+
+@pytest.mark.parametrize("backend", ["uni", "stock"])
+@pytest.mark.parametrize("operation", ["save", "insert", "create", "update", "bulk_update"])
+@isolate_apps()
+def test_address_preparation_error_rolls_back_write(pg_aliases, monkeypatch, backend, operation):
+    alias = pg_aliases[backend]
+    monkeypatch.setattr(connections[alias], "rollback_exc", None)
+
+    class Route(models.Model):
+        name = models.CharField(max_length=32)
+        address = models.GenericIPAddressField()
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_tx_address_prep"
+
+    rows = Route.objects.using(alias)
+    data = {"name": "new", "address": "invalid"}
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.aupdate(name="pending")
+            with pytest.raises(ValueError) as rejected:
+                if operation == "save":
+                    await Route(pk=1, **data).asave(using=alias, update_fields=["address"])
+                elif operation == "insert":
+                    await Route(**data).asave(using=alias, force_insert=True)
+                elif operation == "create":
+                    await rows.acreate(**data)
+                elif operation == "bulk_update":
+                    await rows.abulk_update([Route(pk=1, **data)], ["address"])
+                else:
+                    await rows.aupdate(address="invalid")
+            with pytest.raises(TransactionManagementError) as blocked:
+                await rows.acount()
+            assert blocked.value.__cause__ is rejected.value
+
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Route)
+    try:
+        rows.create(pk=1, name="original", address="192.0.2.1")
+        with transaction.atomic(using=alias):
+            rows.update(name="pending")
+            with pytest.raises(ValueError) as rejected:
+                if operation == "save":
+                    Route(pk=1, **data).save(using=alias, update_fields=["address"])
+                elif operation == "insert":
+                    Route(**data).save(using=alias, force_insert=True)
+                elif operation == "create":
+                    rows.create(**data)
+                elif operation == "bulk_update":
+                    rows.bulk_update([Route(pk=1, **data)], ["address"])
+                else:
+                    rows.update(address="invalid")
+            with pytest.raises(TransactionManagementError) as blocked:
+                rows.count()
+            assert blocked.value.__cause__ is rejected.value
+        assert rows.get().name == "original"
+        asyncio.run(write())
+        assert rows.get().name == "original"
+    finally:
+        with connections[alias].schema_editor() as editor:
+            editor.delete_model(Route)
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock"])
 @pytest.mark.parametrize("operation", ["save", "insert", "create", "update", "empty"])
 @pytest.mark.parametrize("field", ["balance", "amount", "created_at"])

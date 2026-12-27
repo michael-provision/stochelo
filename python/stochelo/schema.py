@@ -689,6 +689,7 @@ class ModelNativeSchema:
     col_index_by_column: dict[str, int] = None  # type: ignore[assignment]
     parent_join_key_by_model: dict[type[models.Model], str | None] = None  # type: ignore[assignment]
     default_select_items: tuple[tuple[str, Any], ...] = ()
+    callable_default_attnames: tuple[str, ...] = ()
     auto_now_fields: tuple[FieldSpec, ...] = ()
     auto_now_or_add_fields: tuple[FieldSpec, ...] = ()
     const_db_default_fields: tuple[FieldSpec, ...] = ()
@@ -2454,6 +2455,9 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         forward_fks_by_name=forward_fks_by_name,
         forward_foreign_objects_by_name=forward_foreign_objects_by_name,
         concrete_fields=tuple(specs),
+        callable_default_attnames=tuple(
+            spec.attname for spec in specs if spec.field.has_default() and callable(spec.field.default)
+        ),
         attnames=tuple(spec.attname for spec in specs),
         columns=tuple(spec.column for spec in specs),
         bool_mask=tuple(spec.is_boolean for spec in specs),

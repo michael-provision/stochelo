@@ -262,6 +262,7 @@ from stochelo.upserts import (
     bulk_create_returning_specs,
     clear_refresh_caches,
     iter_bulk_create_statements,
+    mark_write_error,
     needs_bulk_returning_plan,
     prepare_bulk_create_groups,
     prepare_bulk_create_returning_group,
@@ -2350,13 +2351,16 @@ class _AsyncExecTarget:
     write_lock: asyncio.Lock | None = None
     writing: bool = False
 
-    def resolve_write_params(self, params: tuple[Any, ...]) -> tuple[Any, ...] | None:
+    def resolve_write_params(
+        self, params: tuple[Any, ...], *, mark_rollback: bool = True
+    ) -> tuple[Any, ...] | None:
         if type(params) is _PgCursorParams:
             return params
         try:
             return _resolve_wire_params(params, self.conn)
         except Exception as exc:
-            self.mark_for_rollback(exc)
+            if mark_rollback:
+                self.mark_for_rollback(exc)
             raise
 
     def prepare_write_value(self, spec: FieldSpec, value: Any) -> tuple[bool, Any]:
@@ -2416,14 +2420,7 @@ class _AsyncExecTarget:
         )
 
     def mark_for_rollback(self, exc: Exception | None = None) -> None:
-        if self.conn.in_atomic_block:
-            self.conn.needs_rollback = True
-            if exc is not None:
-                self.conn.rollback_exc = exc
-        if self.tx_state is not None:
-            self.tx_state.needs_rollback = True
-            if exc is not None:
-                self.tx_state.rollback_exc = exc
+        mark_write_error(self.conn, exc, self.tx_state)
 
 
 async def _wait_for_transaction_write(lock: asyncio.Lock, alias: str) -> None:
@@ -9040,9 +9037,14 @@ async def _async_insert_returning(
     schema: ModelNativeSchema,
     active_specs: tuple[FieldSpec, ...],
     db_params: tuple[Any, ...],
+    *,
+    mark_rollback: bool = True,
 ) -> list[tuple[FieldSpec, Any]] | None:
     sql, ret_specs = build_insert_returning_sql(schema, target.conn, active_specs)
-    return await _execute_insert_returning(target, schema, sql, db_params, ret_specs)
+    params = target.resolve_write_params(db_params, mark_rollback=mark_rollback)
+    if params is None:
+        return None
+    return await _execute_insert_returning(target, schema, sql, params, ret_specs)
 
 
 async def _execute_insert_returning(
@@ -9056,8 +9058,8 @@ async def _execute_insert_returning(
 ) -> list[tuple[FieldSpec, Any]] | None:
     conn = target.conn
     ret_meta = _get_returning_wire_coercions(schema, ret_specs, conn)
-    params = tuple(db_params) if from_compiler else _resolve_wire_params(db_params, conn)
-    if ret_meta is None or params is None:
+    params = tuple(db_params) if from_compiler else db_params
+    if ret_meta is None:
         return None
     coercions, converters = ret_meta
     rows = await _target_exec_write_returning(target, sql, params, coercions, use_cursor=from_compiler)
@@ -9105,12 +9107,19 @@ async def _async_create_on_target(
             % ", ".join(reverse_o2o_fields)
         )
 
-    if requires_model_init(schema, kwargs, db_alias):
+    if requires_model_init(
+        schema, kwargs, db_alias, in_transaction=conn.in_atomic_block or target.tx_state is not None
+    ):
         return await _async_create_from_model(target, db_alias, cls(**kwargs))
 
-    fast_res = try_fast_create_instance_and_params(
-        schema, kwargs, db_alias, conn, extract_params=True, adding=False
-    )
+    try:
+        fast_res = try_fast_create_instance_and_params(
+            schema, kwargs, db_alias, conn, extract_params=True, adding=False
+        )
+    except Exception as exc:
+        if not upsert:
+            target.mark_for_rollback(exc)
+        raise
     if fast_res is not None:
         instance, db_params, include_pk, reverse_o2o = fast_res
         assert db_params is not None
@@ -9118,7 +9127,7 @@ async def _async_create_on_target(
         target.validate_write_bindings(specs, db_params, mark_rollback=not upsert)
         returning_pk = (not include_pk) and schema.pk_is_auto
         sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
-        resolved_params = _resolve_wire_params(db_params, conn)
+        resolved_params = target.resolve_write_params(db_params, mark_rollback=not upsert)
         if resolved_params is None:
             return False, None, "non_primitive_or_converter"
         wire_res = await _target_exec_write(
@@ -9141,10 +9150,7 @@ async def _async_create_on_target(
                 rel_obj._state.fields_cache[rev_name] = instance
         return True, instance, None
 
-    if any(
-        spec.field.has_default() and callable(spec.field.default)
-        for spec in schema.concrete_fields
-    ):
+    if schema.callable_default_attnames:
         return await _async_create_from_model(target, db_alias, cls(**kwargs))
 
     prepare_value = target.prepare_write_value
@@ -9182,7 +9188,9 @@ async def _async_create_on_target(
         active_specs = tuple(s for s in active_specs if s.attname not in omitted_attnames)
     target.validate_write_bindings(active_specs, db_params, mark_rollback=not upsert)
     if schema.allowed_db_returning_field_objs:
-        returned = await _async_insert_returning(target, schema, active_specs, db_params)
+        returned = await _async_insert_returning(
+            target, schema, active_specs, db_params, mark_rollback=not upsert
+        )
         if returned is None:
             return False, None, "async_wire_exec_fallback"
         values_list = list(all_values)
@@ -9191,7 +9199,7 @@ async def _async_create_on_target(
         final_values = tuple(values_list)
     else:
         sql_str = schema.insert_sql_with_pk if include_pk else schema.insert_sql_without_pk
-        resolved_params = _resolve_wire_params(db_params, conn)
+        resolved_params = target.resolve_write_params(db_params, mark_rollback=not upsert)
         if resolved_params is None:
             return False, None, "non_primitive_or_converter"
         wire_res = await _target_exec_write(
@@ -12189,6 +12197,7 @@ async def patched_model_asave_impl(
             load_deferred=True,
             pending_defaults=pending_upd_defaults,
             prepare_value=target.prepare_write_value,
+            async_tx=target.tx_state,
         )
         pk_count = len(schema.pk_specs)
         returning = (
@@ -12282,7 +12291,8 @@ async def patched_model_asave_impl(
                 returned = await _insert_with_expressions(target, schema, self, insert_specs, expressions)
             else:
                 prepared = prepare_save_insert(
-                    self, insert_specs, conn, pending_ins_defaults, prepare_value=target.prepare_write_value
+                    self, insert_specs, conn, pending_ins_defaults,
+                    prepare_value=target.prepare_write_value, async_tx=target.tx_state,
                 )
                 if prepared is None:
                     return await _fb("unsupported_filter_or_value")
@@ -12321,6 +12331,7 @@ async def patched_model_asave_impl(
             load_deferred=True,
             pending_defaults=pending_ins_defaults,
             prepare_value=target.prepare_write_value,
+            async_tx=target.tx_state,
         )
         if ins_params is None:
             return await _fb("unsupported_filter_or_value")

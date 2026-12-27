@@ -11,6 +11,7 @@ from typing import Any, Iterator, NamedTuple
 
 import django
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import DEFAULT_DB_ALIAS, DataError, IntegrityError, connections, models, router, transaction
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
@@ -552,7 +553,12 @@ def requires_model_init(
     schema: ModelNativeSchema,
     kwargs: dict[str, Any],
     db_alias: str,
+    *,
+    in_transaction: bool = False,
 ) -> bool:
+    if in_transaction and schema.callable_default_attnames:
+        if any(name not in kwargs for name in schema.callable_default_attnames):
+            return True
     if not schema.pk_is_auto:
         for key in schema.pk_specs:
             if "pk" in kwargs or kwargs.get(key.attname, models.NOT_PROVIDED) is None:
@@ -583,6 +589,17 @@ def requires_model_init(
 
 def _current_time() -> datetime.time:
     return datetime.datetime.now().time()
+
+
+def mark_write_error(conn: Any, exc: Exception | None, async_tx: Any = None) -> None:
+    if conn.in_atomic_block:
+        conn.needs_rollback = True
+        if exc is not None:
+            conn.rollback_exc = exc
+    if async_tx is not None:
+        async_tx.needs_rollback = True
+        if exc is not None:
+            async_tx.rollback_exc = exc
 
 
 def try_fast_create_instance_and_params(
@@ -846,6 +863,7 @@ def _extract_instance_params_any(
     load_deferred: bool = False,
     pending_defaults: list[tuple[str, Any]] | None = None,
     prepare_value: PrepareWriteValue | None = None,
+    async_tx: Any = None,
 ) -> tuple[Any, ...] | None:
     if all_fast:
         fast_params = extract_instance_field_params(instance, attnames, tags)
@@ -875,7 +893,11 @@ def _extract_instance_params_any(
                 inst_dict[spec.attname] = raw_val
         if spec.is_json and is_json_null(raw_val) and pending_defaults is not None:
             pending_defaults.append((spec.attname, None))
-        ok, db_param = _prep_upsert_write_scalar(spec, raw_val, conn)
+        try:
+            ok, db_param = _prep_upsert_write_scalar(spec, raw_val, conn)
+        except Exception as exc:
+            mark_write_error(conn, exc, async_tx)
+            raise
         if not ok and prepare_value is not None:
             ok, db_param = prepare_value(spec, raw_val)
         if not ok:
@@ -1036,6 +1058,7 @@ def prepare_save_insert(
     pending_defaults: list[tuple[str, Any]],
     *,
     prepare_value: PrepareWriteValue | None = None,
+    async_tx: Any = None,
 ) -> tuple[tuple[FieldSpec, ...], tuple[Any, ...]] | None:
     active_specs = tuple(
         spec for spec in insert_specs
@@ -1057,6 +1080,7 @@ def prepare_save_insert(
         load_deferred=True,
         pending_defaults=pending_defaults,
         prepare_value=prepare_value,
+        async_tx=async_tx,
     )
     if params is None:
         return None
@@ -1593,9 +1617,17 @@ def _prepare_bulk_update_batches(
             limit,
         )
     if batches is None:
-        batches = _extract_bulk_update_batches_rich(
-            objs, pk_specs, field_specs, limit, conn, prepare_value
-        )
+        try:
+            batches = _extract_bulk_update_batches_rich(
+                objs, pk_specs, field_specs, limit, conn, prepare_value
+            )
+        except (TypeError, ValueError, ValidationError, DataError, OverflowError, struct.error) as exc:
+            if async_wire:
+                raise
+            if size < len(objs):
+                return None
+            mark_write_error(conn, exc)
+            raise
     if (
         batches is not None
         and not where_is_empty
@@ -3478,19 +3510,19 @@ def native_model_save(
                     else None
                 )
                 uf_arg = uf_post_set if uf_post_set is not None else update_fields
-                fast_upd = fast_save_meta.extract_save_update_params_fast(
-                    instance,
-                    uf_arg,
-                    vendor,
-                    timezone.now if schema.auto_now_fields else None,
-                    datetime.date.today if schema.auto_now_fields else None,
-                    _current_time if schema.auto_now_fields else None,
-                    use_tz,
-                    conn,
-                )
-                if fast_upd is not None:
-                    sql_upd, upd_params, _ = fast_upd
-                    try:
+                try:
+                    fast_upd = fast_save_meta.extract_save_update_params_fast(
+                        instance,
+                        uf_arg,
+                        vendor,
+                        timezone.now if schema.auto_now_fields else None,
+                        datetime.date.today if schema.auto_now_fields else None,
+                        _current_time if schema.auto_now_fields else None,
+                        use_tz,
+                        conn,
+                    )
+                    if fast_upd is not None:
+                        sql_upd, upd_params, _ = fast_upd
                         wire_ok, wire_res = try_execute_wire_write(
                             conn, sql_upd, upd_params, returning_single=False
                         )
@@ -3500,11 +3532,10 @@ def native_model_save(
                             with conn.cursor() as cursor:
                                 cursor.execute(sql_upd, upd_params)
                                 updated = bool(cursor.rowcount and cursor.rowcount > 0)
-                    except Exception as exc:
-                        if conn.in_atomic_block:
-                            conn.needs_rollback = True
-                            conn.rollback_exc = exc
-                        raise
+                except Exception as exc:
+                    mark_write_error(conn, exc)
+                    raise
+                if fast_upd is not None:
                     if updated:
                         instance._state.db = db_alias
                         instance._state.adding = False
@@ -3526,19 +3557,19 @@ def native_model_save(
         if (not pk_set or effective_force_insert) and not force_update and update_fields is None:
             include_pk = pk_set or (not schema.pk_is_auto)
             returning_pk = (not include_pk) and schema.pk_is_auto
-            fast_ins = fast_save_meta.extract_save_insert_params_fast(
-                instance,
-                include_pk,
-                vendor,
-                timezone.now if schema.auto_now_or_add_fields else None,
-                datetime.date.today if schema.auto_now_or_add_fields else None,
-                _current_time if schema.auto_now_or_add_fields else None,
-                use_tz,
-                conn,
-            )
-            if fast_ins is not None:
-                sql_ins, ins_params, _ = fast_ins
-                try:
+            try:
+                fast_ins = fast_save_meta.extract_save_insert_params_fast(
+                    instance,
+                    include_pk,
+                    vendor,
+                    timezone.now if schema.auto_now_or_add_fields else None,
+                    datetime.date.today if schema.auto_now_or_add_fields else None,
+                    _current_time if schema.auto_now_or_add_fields else None,
+                    use_tz,
+                    conn,
+                )
+                if fast_ins is not None:
+                    sql_ins, ins_params, _ = fast_ins
                     specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
                     if schema.allowed_db_returning_field_objs:
                         for spec, value in _execute_insert_returning(schema, conn, specs, ins_params):
@@ -3566,11 +3597,10 @@ def native_model_save(
                                             "INSERT RETURNING did not return generated primary key"
                                         )
                                     inst_dict[pk_attname] = row[0]
-                except Exception as exc:
-                    if conn.in_atomic_block:
-                        conn.needs_rollback = True
-                        conn.rollback_exc = exc
-                    raise
+            except Exception as exc:
+                mark_write_error(conn, exc)
+                raise
+            if fast_ins is not None:
                 instance._state.db = db_alias
                 instance._state.adding = False
                 record_native_execution()
@@ -3755,7 +3785,8 @@ def native_model_save(
                 sql_upd = write_meta.full_update_sql
 
         if schema.file_fields:
-            commit_uncommitted_file_fields(instance, upd_specs[:-pk_count], add=False)
+            with transaction.mark_for_rollback_on_error(using=db_alias):
+                commit_uncommitted_file_fields(instance, upd_specs[:-pk_count], add=False)
 
         pending_upd_defaults: list[tuple[str, Any]] = []
         upd_params = _extract_instance_params_any(
@@ -3938,7 +3969,8 @@ def native_model_save(
         returning_pk = (not include_pk) and schema.pk_is_auto
 
         if schema.file_fields:
-            commit_uncommitted_file_fields(instance, insert_specs, add=True)
+            with transaction.mark_for_rollback_on_error(using=db_alias):
+                commit_uncommitted_file_fields(instance, insert_specs, add=True)
 
         pending_ins_defaults: list[tuple[str, Any]] = []
         if schema.allowed_db_returning_field_objs:

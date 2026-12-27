@@ -278,6 +278,7 @@ from stochelo.upserts import (
     _has_standard_read_methods,
     _is_nested_fallback,
     execute_bulk_create_returning_group,
+    mark_write_error,
     native_bulk_create_with_conflicts,
     native_bulk_update,
     native_get_or_create,
@@ -9047,7 +9048,7 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
         with suppress_nested_fallback_telemetry():
             return _ORIG_METHODS["create"](self, **kwargs)
 
-    init_required = requires_model_init(schema, kwargs, db_alias)
+    init_required = requires_model_init(schema, kwargs, db_alias, in_transaction=conn.in_atomic_block)
     if init_required or not can_fast_direct_create(schema) or (
         schema.file_fields and kwargs_has_uncommitted_file(schema, kwargs)
     ):
@@ -9086,9 +9087,13 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
             obj._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
         return obj
 
-    fast_res = try_fast_create_instance_and_params(
-        schema, kwargs, db_alias, conn, extract_params=True, adding=False
-    )
+    try:
+        fast_res = try_fast_create_instance_and_params(
+            schema, kwargs, db_alias, conn, extract_params=True, adding=False
+        )
+    except Exception as exc:
+        mark_write_error(conn, exc)
+        raise
     if fast_res is not None:
         instance, db_params, include_pk, reverse_o2o = fast_res
         assert db_params is not None
@@ -9117,9 +9122,7 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
                             )
                         instance.__dict__[schema.pk_spec.attname] = row[0]
         except Exception as exc:
-            if conn.in_atomic_block:
-                conn.needs_rollback = True
-                conn.rollback_exc = exc
+            mark_write_error(conn, exc)
             raise
         if reverse_o2o:
             for rel_obj, rev_name in reverse_o2o:
@@ -9169,9 +9172,7 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
             omitted_entries,
         )
     except Exception as exc:
-        if conn.in_atomic_block:
-            conn.needs_rollback = True
-            conn.rollback_exc = exc
+        mark_write_error(conn, exc)
         raise
     record_native_execution()
     if post_save.receivers and not concrete_cls._meta.auto_created and post_save.has_listeners(cls):
@@ -10645,15 +10646,19 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
                     else bool(_django_settings.USE_TZ)
                 )
                 fast_plan = _prepare_function_plan(plan, conn_f, for_write=True)
-                fast_res = fast_save_meta.prepare_fast_update(
-                    fast_plan,
-                    kwargs,
-                    conn_f.vendor,
-                    None,
-                    None,
-                    use_tz_f,
-                    conn_f,
-                )
+                try:
+                    fast_res = fast_save_meta.prepare_fast_update(
+                        fast_plan,
+                        kwargs,
+                        conn_f.vendor,
+                        None,
+                        None,
+                        use_tz_f,
+                        conn_f,
+                    )
+                except Exception as exc:
+                    mark_write_error(conn_f, exc)
+                    raise
                 if fast_res is not None:
                     is_empty_f, sql_str_f, params_f = fast_res
                     if is_empty_f:
