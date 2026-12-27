@@ -1790,6 +1790,9 @@ def test_unsupported_any_value_respects_postgres_query_shape(pg_env, monkeypatch
             with pytest.raises(NotSupportedError, match=message):
                 list(titles.iterator())
             with pytest.raises(NotSupportedError, match=message):
+                nested = books.annotate(sample=Subquery(titles.values("sample")[:1]))
+                list(nested.iterator(chunk_size=1))
+            with pytest.raises(NotSupportedError, match=message):
                 list(titles.union(titles))
             with pytest.raises(NotSupportedError, match=message):
                 filtered.exists()

@@ -6323,6 +6323,7 @@ def _stream_native_iterator(
     if for_update_args is not None:
         exec_plan = exec_plan.with_for_update(*for_update_args)
 
+    exec_plan = patch_mod._prepare_function_plan(exec_plan, conn)
     is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
     if is_empty:
         record_native_execution(empty_short_circuit=True)
