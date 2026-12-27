@@ -1644,7 +1644,8 @@ def test_window_uuid_legacy_postgres(pg_aliases, monkeypatch, position):
 
 
 @pytest.mark.skipif(not IS_DJANGO_61 or not PG_AVAILABLE, reason="Django 6.1+ and PG 18 required")
-def test_uuid4_legacy_pg_rewrite_and_uuid7_guard(pg_aliases, monkeypatch):
+@pytest.mark.parametrize("stream", [False, True])
+def test_uuid4_legacy_pg_rewrite_and_uuid7_guard(pg_aliases, monkeypatch, stream):
     stock_alias, _ = pg_aliases
     W23UuidRow.objects.using(stock_alias).all().delete()
     W23UuidRow.objects.using(stock_alias).create(label="pg17_sim")
@@ -1661,16 +1662,20 @@ def test_uuid4_legacy_pg_rewrite_and_uuid7_guard(pg_aliases, monkeypatch):
         captured_sql.append(sql)
         return execute(sql, params, many, context)
 
+    def read(**expressions):
+        qs = W23UuidRow.objects.using(stock_alias).annotate(**expressions)
+        return list(qs.iterator(chunk_size=1) if stream else qs)
+
     stochelo.reset_telemetry()
     with stochelo.patch_django():
         with conn.execute_wrapper(_capture):
-            rows = list(W23UuidRow.objects.using(stock_alias).annotate(g4=UUID4()))
+            rows = read(g4=UUID4())
         assert len(rows) == 1
         assert isinstance(rows[0].g4, uuid.UUID) and rows[0].g4.version == 4
         assert any("GEN_RANDOM_UUID()" in s for s in captured_sql), captured_sql
 
         with pytest.raises(NotSupportedError):
-            list(W23UuidRow.objects.using(stock_alias).annotate(g7=UUID7()))
+            read(g7=UUID7())
         snap = stochelo.get_telemetry()
 
     assert snap.native_executions >= 1
