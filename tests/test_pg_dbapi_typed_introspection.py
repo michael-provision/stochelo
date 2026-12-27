@@ -1281,6 +1281,57 @@ def test_pg_rejects_truncated_binary_integer_parameters(pg_pair, patched, method
     assert original == (ServerBindingCursor._convert_query, getattr(ServerBindingCursor, "_query_cls", None))
 
 
+@pytest.mark.parametrize("field,width", [(models.SmallIntegerField, 16), (models.IntegerField, 32)])
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+def test_server_bound_iterators_reject_wrapped_integer_filters(pg_pair, field, width, use_async):
+    from asgiref.sync import async_to_sync
+    from django.db.backends.postgresql.base import DatabaseWrapper
+
+    alias = "pti_stream_binding"
+    cfg = _pg_cfg("django.db.backends.postgresql")
+    cfg["OPTIONS"] = {"server_side_binding": True}
+    _register_alias(alias, cfg)
+    original = DatabaseWrapper.create_cursor
+
+    async def read(rows):
+        return [n async for n in rows.aiterator(chunk_size=1)]
+
+    def stream(value):
+        rows = PtiRecord.objects.using(alias).filter(small_code=Value(value, output_field=field()))
+        codes = rows.values_list("small_code", flat=True)
+        return async_to_sync(read)(codes) if use_async else list(codes.iterator(chunk_size=1))
+
+    try:
+        invalid = (1 << width) - 5
+        error = type(integer_binding_error(pg_pair[0], field(), invalid))
+        connections[alias].ensure_connection()
+        connection = connections[alias].connection
+        factory = connection.server_cursor_factory
+        with stochelo.patch_django():
+            with pytest.raises(error):
+                stream(invalid)
+            assert stream(-5) == [-5]
+            assert connection.server_cursor_factory is factory
+        assert DatabaseWrapper.create_cursor is original
+    finally:
+        _unregister_alias(alias)
+
+
+def test_server_bound_stream_preserves_custom_cursor_factory(pg_pair):
+    class Custom(psycopg.ServerCursor):
+        pass
+
+    with closing(connections[pg_pair[0]].copy()) as conn:
+        conn.settings_dict["OPTIONS"]["server_side_binding"] = True
+        conn.ensure_connection()
+        conn.connection.server_cursor_factory = Custom
+        with stochelo.patch_django(), conn.chunked_cursor() as cur:
+            assert type(cur.cursor) is Custom
+            cur.execute("SELECT %s", [42])
+            assert cur.fetchone() == (42,)
+        assert conn.connection.server_cursor_factory is Custom
+
+
 @pytest.mark.parametrize("patched", [False, True], ids=["native", "django"])
 def test_server_bound_custom_integer_dumper_can_widen_values(pg_pair, patched):
     from psycopg.types.numeric import Int2

@@ -12496,7 +12496,7 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
     if getattr(pg, "ServerBindingCursor", None) is not None:
         from stochelo.backends.postgresql.integers import guard_server_cursor
 
-        _RESTORE_PG_CURSOR = guard_server_cursor(pg.ServerBindingCursor)
+        _RESTORE_PG_CURSOR = guard_server_cursor(pg.ServerBindingCursor, pg.DatabaseWrapper)
 
     _INSTALLED = True
     _refresh_async_guards()
