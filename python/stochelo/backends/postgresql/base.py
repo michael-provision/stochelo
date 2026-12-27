@@ -23,7 +23,9 @@ try:
 except ImportError as exc:
     raise ImproperlyConfigured(
         "Could not import Psycopg 3 for the Stochelo PostgreSQL backend. "
-        "Install it with pip install 'stochelo[postgresql]'."
+        "Install it with pip install 'stochelo[postgresql]'. "
+        "If no psycopg-binary wheel is available, install system libpq and run "
+        "pip install 'psycopg>=3.1.12,<4'."
     ) from exc
 
 from psycopg import sql as psycopg_sql
