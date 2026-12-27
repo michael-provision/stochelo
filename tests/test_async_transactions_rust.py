@@ -2588,6 +2588,91 @@ def test_async_decimal_array_lookups_preserve_scale(pg_aliases, monkeypatch, bac
             editor.delete_model(Price)
 
 
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("value", [2**32 - 5, str(-(2**63) - 1)])
+@pytest.mark.parametrize("cascade", ["direct", "leaf", "nested"])
+@isolate_apps("django.contrib.contenttypes")
+def test_instance_delete_integer_binding(pg_aliases, monkeypatch, server_binding, value, cascade):
+    alias = pg_aliases["uni"]
+    monkeypatch.setattr(connections[alias], "rollback_exc", None)
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+
+    class Entry(models.Model):
+        id = models.IntegerField(primary_key=True)
+        label = models.CharField(max_length=32)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_tx_manual_key"
+
+    tables = [Entry]
+    if cascade != "direct":
+        class Child(models.Model):
+            entry = models.ForeignKey(Entry, on_delete=models.CASCADE)
+
+            class Meta:
+                app_label = "contenttypes"
+                db_table = "stochelo_tx_manual_child"
+
+        tables.append(Child)
+    if cascade == "nested":
+        class Detail(models.Model):
+            child = models.ForeignKey(Child, on_delete=models.CASCADE)
+
+            class Meta:
+                app_label = "contenttypes"
+                db_table = "stochelo_tx_manual_detail"
+
+        tables.append(Detail)
+
+    rolls_back = server_binding and cascade != "nested"
+    rows = Entry.objects.using(alias)
+    if server_binding:
+        error = type(integer_binding_error(pg_aliases["stock"], Entry._meta.pk, value))
+
+    def expect_delete():
+        return pytest.raises(error) if server_binding else nullcontext()
+
+    def expect_query():
+        return pytest.raises(TransactionManagementError) if rolls_back else nullcontext()
+
+    async def delete():
+        entry = Entry(pk=value)
+        async with stochelo.aatomic(using=alias):
+            await rows.aupdate(label="pending")
+            with expect_delete() as rejected:
+                assert (await entry.adelete(using=alias))[0] == 0
+            with expect_query() as blocked:
+                assert await rows.acount() == 1
+            if server_binding and cascade == "direct":
+                assert blocked.value.__cause__ is rejected.value
+        assert entry.pk == (value if server_binding else None)
+
+    with connections[alias].schema_editor() as editor:
+        for table in tables:
+            editor.create_model(table)
+    try:
+        rows.create(id=-5, label="original")
+        entry = Entry(pk=value)
+        with transaction.atomic(using=alias):
+            rows.update(label="pending")
+            with expect_delete() as rejected:
+                assert entry.delete(using=alias)[0] == 0
+            with expect_query() as blocked:
+                assert rows.count() == 1
+            if server_binding and cascade == "direct":
+                assert blocked.value.__cause__ is rejected.value
+        assert entry.pk == (value if server_binding else None)
+        assert rows.get(pk=-5).label == ("original" if rolls_back else "pending")
+        rows.update(label="original")
+        asyncio.run(delete())
+        assert rows.get(pk=-5).label == ("original" if rolls_back else "pending")
+    finally:
+        with connections[alias].schema_editor() as editor:
+            for table in reversed(tables):
+                editor.delete_model(table)
+
+
 def test_async_delete_allows_plain_distinct(pg_aliases):
     alias = pg_aliases["uni"]
 

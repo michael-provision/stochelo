@@ -9719,6 +9719,11 @@ async def _execute_async_related_delete(
         }
         for model, edges in graph.edges_by_parent.items() if edges
     }
+    if instance_sql is not None:
+        collecting_children = bool(dependencies[schema.model])
+        target.validate_write_bindings(
+            schema.pk_specs, params, mark_rollback=not collecting_children
+        )
     order = _topological_delete_order(list(dependencies), dependencies)
     keys: dict[type[models.Model], list[Any]] = {model: [] for model in order}
     chunks_by_model: dict[type[models.Model], list[tuple[Any, ...]]] = {}
@@ -12381,6 +12386,8 @@ async def patched_model_adelete_impl(
 
     try:
         sql_str, pk_params = compile_instance_delete(self, schema, conn)
+        if ok_del:
+            target.validate_write_bindings(schema.pk_specs, pk_params, mark_rollback=False)
     except Exception as exc:
         if ok_del:
             target.mark_for_rollback(exc)

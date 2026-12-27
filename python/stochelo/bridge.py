@@ -12307,7 +12307,7 @@ def _validate_pg_integer_param(conn: Any, field: models.Field, value: int) -> No
 def validate_pg_integer_bindings(
     conn: Any,
     spec: FieldSpec,
-    values: tuple[Any, ...],
+    values: Iterable[Any],
     *,
     async_tx: Any = None,
     mark_rollback: bool = True,
