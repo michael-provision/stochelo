@@ -1818,6 +1818,34 @@ def test_warm_update_checks_values_even_when_no_rows_match(pg_pair, direct, fiel
             assert update(unified, valid) == 0
 
 
+@pytest.mark.parametrize("engine", ["django.db.backends.postgresql", "stochelo.backends.postgresql"])
+@pytest.mark.parametrize("invalid", [32768, 2**80])
+def test_server_bound_bulk_update_reports_first_batch_error(pg_pair, engine, invalid):
+    from django.db import IntegrityError
+
+    alias = "pti_ordered_bulk_update"
+    cfg = _pg_cfg(engine)
+    cfg["OPTIONS"] = {"server_side_binding": True}
+    _register_alias(alias, cfg)
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            rows = PtiRecord.objects.using(alias)
+            first, second = rows.order_by("pk")[:2]
+            original = first.uid
+            first.uid = second.uid
+            second.small_code = invalid
+            with transaction.atomic(using=alias):
+                rows.filter(pk=first.pk).update(active=False)
+                with pytest.raises(IntegrityError) as failure:
+                    rows.bulk_update([first, second], ["uid", "small_code"], batch_size=1)
+                assert failure.value.__cause__.sqlstate == "23505"
+                assert transaction.get_rollback(using=alias)
+            assert rows.filter(pk=first.pk, uid=original, active=True).exists()
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(
     "field,value",
