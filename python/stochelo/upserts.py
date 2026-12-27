@@ -781,7 +781,12 @@ def _prep_upsert_write_scalar(
         return True, db_param
     if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
         return False, None
+    if spec.is_fast_str and isinstance(value, int) and type(value).__str__ is int.__repr__:
+        return True, str(value)
     if spec.is_fast_float:
+        if isinstance(value, int) and not isinstance(value, bool) and type(value).__float__ is int.__float__:
+            fv = float(value)
+            return (True, fv) if math.isfinite(fv) else (False, None)
         if type(value) is Decimal and value.is_finite():
             fv = float(value)
             return (True, fv) if math.isfinite(fv) else (False, None)
