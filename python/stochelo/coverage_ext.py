@@ -1374,8 +1374,26 @@ def build_ext_scalar_expr(
                 if not is_std_json:
                     return None, "has_annotations_or_expressions"
             v_native = v_meta.native_expr
-            if type(sub_expr) is not Cast and v_meta.value_kind == "str" and not v_meta.is_col:
-                v_native = NativeExpr.pg_type_cast(v_native, "text")
+            if type(sub_expr) is F and sub_expr.name in annotations:
+                return None, "has_annotations_or_expressions"
+            if type(sub_expr) not in (Cast, F):
+                field = bridge._get_explicit_output_field(sub_expr)
+                if (
+                    type(sub_expr) is RawSQL
+                    or isinstance(field, (models.SmallIntegerField, models.DecimalField))
+                    or (isinstance(field, models.CharField) and field.max_length is not None)
+                    or (v_meta.value_kind == "decimal" and not v_meta.is_col)
+                    or (type(sub_expr) is Value and sub_expr._output_field_or_none is None)
+                ):
+                    return None, "has_annotations_or_expressions"
+                if not v_meta.is_col:
+                    if v_meta.value_kind == "str":
+                        v_native = NativeExpr.pg_type_cast(v_native, "text")
+                    elif v_meta.value_kind == "int":
+                        wide = v_meta.output_type in (models.BigIntegerField, models.PositiveBigIntegerField)
+                        v_native = NativeExpr.pg_type_cast(v_native, "bigint" if wide else "integer")
+                    elif v_meta.value_kind == "float":
+                        v_native = NativeExpr.pg_type_cast(v_native, "double precision")
             lowered_args.append(v_native)
             parsed_vals.append(v_meta)
         has_agg = any(m.contains_agg for m in parsed_vals)

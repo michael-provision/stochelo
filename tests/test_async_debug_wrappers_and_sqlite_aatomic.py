@@ -1786,6 +1786,70 @@ def test_async_json_expression_writes_in_transaction(pg_json_rows, operation):
     assert list(rows.values_list("payload", flat=True)) == [{"old": True}]
 
 
+@pytest.mark.parametrize("invalid", ["untyped", "overflow"])
+@pytest.mark.parametrize("operation", ["update", "delete"])
+def test_pg_json_array_rejects_invalid_write_filter(pg_json_rows, operation, invalid):
+    from django.db.models.expressions import OutputFieldIsNoneError
+    from django.db.models.functions import JSONArray
+
+    rows = pg_json_rows
+    rows.create(payload={"old": True})
+    value = models.Value(None if invalid == "untyped" else 2**39)
+    error = OutputFieldIsNoneError if invalid == "untyped" else DataError
+
+    def filtered():
+        match = rows.alias(items=JSONArray(value)).filter(items__isnull=False)
+        return rows.filter(pk__in=match.values("pk")) if operation == "delete" else match
+
+    async def write():
+        async with stochelo.aatomic(using=rows.db):
+            if operation == "delete":
+                await filtered().adelete()
+            else:
+                await filtered().aupdate(payload={})
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(error), transaction.atomic(using=rows.db):
+            if operation == "delete":
+                filtered().delete()
+            else:
+                filtered().update(payload={})
+        with pytest.raises(error):
+            asyncio.run(write())
+        assert list(rows.values_list("payload", flat=True)) == [{"old": True}]
+
+
+def test_pg_json_array_casts_arguments_before_encoding(pg_json_rows):
+    from django.db.models.functions import JSONArray
+
+    rows = pg_json_rows
+    rows.create(payload={})
+
+    def arrays():
+        return (
+            rows.alias(short=models.Value("abcdef", output_field=models.CharField(max_length=3)))
+            .annotate(
+                items=JSONArray(
+                    "short",
+                    models.Value(Decimal("1.236"), output_field=models.DecimalField(max_digits=5, decimal_places=2)),
+                    models.Value(2**39, output_field=models.BigIntegerField()),
+                )
+            )
+            .values_list("items", flat=True)
+        )
+
+    expected = [["abc", 1.24, 2**39]]
+    assert list(arrays()) == expected
+
+    async def read():
+        async with stochelo.aatomic(using=rows.db):
+            return [items async for items in arrays()]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert list(arrays()) == expected
+        assert asyncio.run(read()) == expected
+
+
 @pytest.mark.parametrize("operation", ["update", "bulk_update", "delete", "subquery_delete"])
 def test_async_json_expression_filters_in_transaction(pg_json_rows, operation):
     from django.db.models.functions import JSONArray, JSONObject
