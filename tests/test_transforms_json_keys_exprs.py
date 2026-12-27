@@ -751,6 +751,45 @@ def _run_chained_transforms_suite(alias: str, *, use_direct_wire: bool = False) 
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_unified_db", "pg_unified_db"])
+def test_string_enum_filters_target_the_same_rows_as_django(request, fixture):
+    from enum import Enum
+
+    class State(str, Enum):
+        ACTIVE = "active_100%"
+
+    alias = request.getfixturevalue(fixture)
+    rows = TjkRecord.objects.using(alias)
+    value = State.ACTIVE
+    with transaction.atomic(using=alias):
+        for title in (value.value, str(value), "activeX100s"):
+            rows.create(title=title, payload={"state": title})
+        rows.create(payload={"other": value.value})
+        rows.create(payload=None)
+
+        def selected():
+            return [
+                list(query.values_list("pk", flat=True))
+                for query in (
+                    rows.filter(title=value),
+                    rows.filter(title__in=[value]),
+                    rows.filter(title__range=(value, value)),
+                    rows.alias(lower=Lower("title")).filter(lower=value),
+                    rows.filter(title__iexact=value),
+                    rows.filter(title__contains=value),
+                    rows.filter(payload__state__iexact=value),
+                    rows.exclude(payload__state__iexact=value),
+                )
+            ]
+
+        expected = selected()
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert selected() == expected
+            assert rows.filter(title=value).update(note="matched") == 1
+        assert list(rows.filter(note="matched").values_list("title", flat=True)) == [value.value]
+        transaction.set_rollback(True, using=alias)
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_unified_db", "pg_unified_db"])
 @pytest.mark.parametrize("lookup", ["event_dt__year__in", "category__created_at__date__year__in"])
 @pytest.mark.parametrize("years", [[2025, None], [None]])
 def test_excluded_transform_membership_updates_matching_rows(request, fixture, lookup, years):
