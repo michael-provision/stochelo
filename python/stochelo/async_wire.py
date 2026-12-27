@@ -8930,6 +8930,8 @@ def _compile_update_statement(
 async def _execute_compiled_update(
     qs: QuerySet, target: _AsyncExecTarget, values: dict[str, Any]
 ) -> int | None:
+    if target.in_transaction:
+        await _ensure_async_pg_version(target, compiler_connection=target.conn)
     statement = _compile_update_statement(qs, target, values)
     if statement is None:
         return None
@@ -9697,6 +9699,7 @@ async def patched_abulk_create_impl(
                             unique_fields=resolved_unique_fields,
                         )
                         query.insert_values(fields, batch, raw=True)
+                        await _ensure_async_pg_version(target, compiler_connection=conn)
                         compiler = query.get_compiler(connection=conn)
                         compiler.returning_fields = [spec.field for spec in ret_specs] or None
                         (sql, params), = compiler.as_sql()
@@ -10241,7 +10244,14 @@ async def patched_abulk_update_impl(
     )
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
     if batches_params is None:
-        use_compiler = use_compiler or (schema.is_composite_pk and plan.has_joins())
+        use_compiler = use_compiler or (schema.is_composite_pk and plan.has_joins()) or (
+            target.in_transaction and any(
+                isinstance(obj.__dict__.get(spec.attname), (BaseExpression, Combinable))
+                for spec in field_specs if spec.is_json for obj in objs_list
+            )
+        )
+        if use_compiler and target.in_transaction:
+            await _ensure_async_pg_version(target, compiler_connection=conn)
         try:
             expr_statements = _bulk_update_expression_statements(
                 self, schema, objs_list, field_specs, size, target, use_compiler=use_compiler
@@ -11225,7 +11235,7 @@ def _is_save_expression(value: Any) -> bool:
     return isinstance(value, (BaseExpression, Combinable)) and not isinstance(value, DatabaseDefault)
 
 
-def _compile_expression_save(
+async def _compile_expression_save(
     target: _AsyncExecTarget,
     schema: ModelNativeSchema,
     specs: tuple[FieldSpec, ...],
@@ -11257,6 +11267,7 @@ def _compile_expression_save(
             query = UpdateQuery(schema.model)
             query.add_q(models.Q(**{s.attname: data[s.attname] for s in schema.pk_specs}))
             query.add_update_fields([(s.field, None, values[s.attname]) for s in specs])
+            await _ensure_async_pg_version(target, compiler_connection=target.conn)
             sql, params = query.get_compiler(connection=target.conn).as_sql()
         except Exception as exc:
             target.mark_for_rollback(exc)
@@ -11285,6 +11296,7 @@ async def _insert_with_expressions(
     query.insert_values([spec.field for spec in specs], [instance], raw=True)
     returning = tuple(s for s in schema.concrete_fields if s.field.db_returning)
     returning += tuple(s for s in expressions if not s.field.db_returning)
+    await _ensure_async_pg_version(target, compiler_connection=target.conn)
     compiler = query.get_compiler(connection=target.conn)
     compiler.returning_fields = [spec.field for spec in returning]
     try:
@@ -11523,7 +11535,7 @@ async def patched_model_asave_impl(
         pk_count = len(schema.pk_specs)
         returning = ()
         if upd_params is None:
-            compiled = _compile_expression_save(
+            compiled = await _compile_expression_save(
                 target, schema, upd_specs[:-pk_count], self.__dict__, update_fields_set
             )
             if compiled is None:

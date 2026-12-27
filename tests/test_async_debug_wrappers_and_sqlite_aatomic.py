@@ -1740,6 +1740,46 @@ def test_pg_async_wrapper_uses_result_timezone_for_naive_values(pg_seeded, path)
     assert stamp == datetime.datetime(2026, 1, 15, 22, 45)
 
 
+@pytest.mark.parametrize("operation", ["create", "bulk_create", "update", "save", "bulk_update", "upsert"])
+def test_async_json_expression_writes_in_transaction(pg_obs_aliases, operation):
+    from django.db.models.functions import JSONArray, JSONObject
+
+    alias = pg_obs_aliases["uni"]
+    conn = connections[alias]
+    rows = AsyncObsJson.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            value = JSONObject(numbers=JSONArray(models.Value(2), models.Value(3)))
+            if operation == "create":
+                await rows.acreate(pk=2, payload=value)
+            elif operation == "bulk_create":
+                await rows.abulk_create([AsyncObsJson(pk=2, payload=value)])
+            elif operation == "update":
+                assert await rows.aupdate(payload=value) == 1
+            elif operation == "save":
+                await AsyncObsJson(pk=1, payload=value).asave(using=alias, update_fields=["payload"])
+            elif operation == "bulk_update":
+                assert await rows.abulk_update([AsyncObsJson(pk=1, payload=value)], ["payload"]) == 1
+            else:
+                _, created = await rows.aupdate_or_create(pk=1, defaults={"payload": value})
+                assert not created
+            pk = 2 if operation in ("create", "bulk_create") else 1
+            assert (await rows.aget(pk=pk)).payload == {"numbers": [2, 3]}
+            raise RuntimeError("roll back")
+
+    with conn.schema_editor() as editor:
+        editor.create_model(AsyncObsJson)
+    try:
+        rows.create(pk=1, payload={"old": True})
+        with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(RuntimeError, match="roll back"):
+            asyncio.run(write())
+        assert list(rows.values_list("payload", flat=True)) == [{"old": True}]
+    finally:
+        with conn.schema_editor() as editor:
+            editor.delete_model(AsyncObsJson)
+
+
 @pytest.mark.parametrize("path", ["pool", "sync", "async"])
 def test_pg_async_wrapper_converts_json_after_reading(pg_rewrite_alias, path):
     alias = pg_rewrite_alias
