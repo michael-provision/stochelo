@@ -377,6 +377,27 @@ def test_shadow_does_not_replay_raw_sql(operation):
         connection.connection.create_function("stochelo_probe", 0, None)
 
 
+@pytest.mark.parametrize("return_native", [False, True])
+def test_shadow_skips_volatile_reads(return_native):
+    from django.db.models.functions import Now, Random
+
+    with stochelo.patch_django(), stochelo.shadow_check(
+        on_mismatch="raise", return_native=return_native
+    ):
+        books = ProdBook.objects.all()
+        samples = list(books.values_list(Random(), flat=True))
+        assert len(samples) == 5 and all(0 <= value < 1 for value in samples)
+        assert 0 <= books.aggregate(sample=Avg(Random()))["sample"] < 1
+        assert books.aggregate(latest=Max(Now()))["latest"] is not None
+        assert books.order_by("?").first() is not None
+        assert books.alias(sample=Random()).filter(sample__lt=1).count() == 5
+        if django.VERSION >= (6, 1):
+            assert books.values_list(models.functions.UUID4(), flat=True).first().version == 4
+        assert stochelo.get_shadow_telemetry().checked == 0
+        assert books.count() == 5
+        assert stochelo.get_shadow_telemetry().checked == 1
+
+
 def test_shadow_mode_full_read_parity_and_no_double_counting():
     with stochelo.patch_django(), stochelo.shadow_check(sample_rate=1.0, on_mismatch="raise"):
         stochelo.reset_telemetry()

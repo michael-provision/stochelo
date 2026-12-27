@@ -68,6 +68,7 @@ from stochelo._native import (
     async_wire_exec_cursor,
     FUNCTION_ANY_VALUE,
     FUNCTION_RAW_SQL,
+    FUNCTION_VOLATILE,
     NativeExpr,
     NativeFilter,
     NativeQueryPlan,
@@ -4633,8 +4634,11 @@ async def _ensure_async_pg_version(
         conn.__dict__["pg_version"] = ver_int
 
 
+_VERSION_INDEPENDENT_FUNCTIONS = FUNCTION_RAW_SQL | FUNCTION_VOLATILE
+
+
 async def _validate_async_function_features(flags: int, target: _AsyncExecTarget) -> bool:
-    if flags == FUNCTION_RAW_SQL:
+    if not flags & ~_VERSION_INDEPENDENT_FUNCTIONS:
         return False
     await _ensure_async_pg_version(target)
     return validate_function_features(flags, target.conn)
@@ -10599,7 +10603,7 @@ def _bulk_update_expression_statements(
         assignments, reason = prepare_update_assignments(schema, updates, subquery_dbs=dbs)
         if reason or assignments is None or any(db != conn.alias for db in dbs):
             return None
-        if any(type(val) is NativeExpr and val.function_flags() & ~FUNCTION_RAW_SQL for _, val in assignments):
+        if any(type(val) is NativeExpr and val.function_flags() & ~_VERSION_INDEPENDENT_FUNCTIONS for _, val in assignments):
             return None
         empty, sql_str, params = plan.compile_update("postgresql", assignments)
         if empty:
@@ -11775,7 +11779,7 @@ async def _compile_expression_save(
         spec for spec in expressions if update_fields is None or spec.name in update_fields
     )
     if reason or not assignments or any(
-        type(value) is NativeExpr and value.function_flags() & ~FUNCTION_RAW_SQL
+        type(value) is NativeExpr and value.function_flags() & ~_VERSION_INDEPENDENT_FUNCTIONS
         for _, value in assignments
     ):
         if not target.in_transaction:

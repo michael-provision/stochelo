@@ -180,6 +180,8 @@ STOCHELO = {
 }
 ```
 
+Reads containing `Random()`, `order_by("?")`, `Now()`, `UUID4()` or `UUID7()` can produce different values each time they run. When a comparison or a fail-open retry would repeat one of these reads, Stochelo evaluates it once through Django.
+
 Shadow comparisons and fail-open retries can run a read twice. When either feature could repeat a model's `pre_init`, `post_init`, custom `__init__()` or `from_db()`, Stochelo runs the query once through Django. This includes related objects. Stochelo also uses a single Django read when a prefetch target cannot be determined or uses a custom manager, or when a query contains `RawSQL`. A database function can have side effects even if it returns the same value each time.
 
 These reads do not increment the shadow comparison or fail-open recovery counts. Projections such as `values()` and scalar reads such as `count()` remain eligible when their expressions are safe to repeat.
