@@ -2407,6 +2407,63 @@ def test_async_reuses_prepared_integer_filter(pg_aliases, engine):
 
 
 @pytest.mark.parametrize("engine", ["stock", "uni"])
+def test_async_save_prepares_only_written_values(pg_aliases, engine):
+    calls = []
+
+    class Code(int):
+        def __str__(self):
+            calls.append(self)
+            return str(int(self) + len(calls))
+
+    alias = pg_aliases[engine]
+    rows = AsyncTxAccount.objects.using(alias)
+    row = rows.create(code="before", balance=5, created_at=_base_dt())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            row.code = Code(42)
+            row.balance = F("balance") + 1
+            await row.asave(using=alias, update_fields=["code", "balance"])
+            _, created = await rows.aupdate_or_create(
+                code="new", defaults={"note": Code(11)}, create_defaults={"created_at": _base_dt()}
+            )
+            assert created
+            _, created = await rows.aupdate_or_create(code="new", defaults={"note": Code(12)})
+            assert not created
+
+    asyncio.run(write())
+    assert calls == [42, 12]
+    assert list(rows.order_by("pk").values_list("code", "balance", "note")) == [
+        ("43", 6, ""),
+        ("new", 0, "14"),
+    ]
+
+
+@pytest.mark.parametrize("engine", ["stock", "uni"])
+def test_async_create_with_decimal_subclass(pg_aliases, engine):
+    class Amount(Decimal):
+        def is_finite(self):
+            raise AssertionError("DecimalField should validate the converted decimal")
+
+    alias = pg_aliases[engine]
+    rows = AsyncTxAccount.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            row = await rows.acreate(code="a", amount=Amount("7.50"), created_at=_base_dt())
+            assert type(row.amount) is Amount
+            assert (await rows.aget(pk=row.pk)).amount == Decimal("7.50")
+            row.amount = Amount("8.25")
+            await row.asave(using=alias, update_fields=["amount"])
+            assert (await rows.aget(pk=row.pk)).amount == Decimal("8.25")
+            row.amount = Amount("3.75")
+            assert await rows.abulk_update([row], ["amount"]) == 1
+
+    asyncio.run(write())
+    assert rows.get().amount == Decimal("3.75")
+
+
+@pytest.mark.parametrize("engine", ["stock", "uni"])
 @pytest.mark.parametrize("server_binding", [False, True])
 def test_async_decimal_writes_use_integer_subclass_value(pg_aliases, monkeypatch, engine, server_binding):
     class Price(int):

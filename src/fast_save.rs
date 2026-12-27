@@ -1267,7 +1267,7 @@ pub mod py_fast_save {
                 let Ok(dec_cls) = get_cached_decimal_cls(py) else {
                     return Ok(None);
                 };
-                if !val.is_instance(dec_cls)? {
+                if !val.get_type().is(dec_cls) {
                     return Ok(None);
                 }
                 let is_finite: bool = val

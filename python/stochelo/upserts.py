@@ -50,6 +50,7 @@ from stochelo.bridge import (
     _is_valid_json_value,
     _lookup_class_is_standard,
     _prep_scalar_value,
+    _is_scalar_subclass,
     _prep_write_scalar,
     apply_row_converters,
     commit_uncommitted_file_fields,
@@ -780,18 +781,11 @@ def _prep_upsert_write_scalar(
         return True, db_param
     if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
         return False, None
-    if spec.is_fast_str:
-        if isinstance(value, int) and not isinstance(value, bool):
-            return True, str(value)
-        return False, None
     if spec.is_fast_float:
-        if isinstance(value, int) and not isinstance(value, bool):
+        if type(value) is Decimal and value.is_finite():
             fv = float(value)
             return (True, fv) if math.isfinite(fv) else (False, None)
-        if isinstance(value, Decimal) and value.is_finite():
-            fv = float(value)
-            return (True, fv) if math.isfinite(fv) else (False, None)
-        if isinstance(value, str):
+        if type(value) is str:
             try:
                 fv = float(value)
             except ValueError:
@@ -852,7 +846,7 @@ def _extract_instance_params_any(
 
 def _defer_bulk_update_value(spec: FieldSpec, value: Any) -> bool:
     value_type = type(value)
-    if value_type in (int, str, float, bool) or not issubclass(value_type, (int, str, float)):
+    if not _is_scalar_subclass(value):
         return False
     if spec.is_fast_str:
         return not issubclass(value_type, str)
