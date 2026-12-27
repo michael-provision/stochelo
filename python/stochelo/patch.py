@@ -5862,7 +5862,7 @@ def _patched_prefetch_related_objects(self: QuerySet) -> None:
 
 
 def _patched_prefetch_related_objects_fn(model_instances, *related_lookups) -> None:
-    if _shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval():
+    if _PREFETCH_GUARD.get() or (_shadow._SHADOW_ENABLED and _shadow.is_in_shadow_stock_eval()):
         _ORIG_PREFETCH_FUNCS["query"](model_instances, *related_lookups)
         return
     if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
@@ -6589,7 +6589,7 @@ def _patched_fetch_all(self: QuerySet) -> None:
             self._prefetch_related_objects()
         return
 
-    if self._hints and (blocked := _PREFETCH_GUARD.get()):
+    if blocked := _PREFETCH_GUARD.get():
         alias = self.db
         if alias in blocked:
             raise NotSupportedError(

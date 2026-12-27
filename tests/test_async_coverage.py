@@ -1303,6 +1303,26 @@ def test_async_concurrent_prefetch_related_and_pgbouncer_postgres(pg_setup):
         asyncio.run(_check_zero_prepared_statements())
 
 
+def test_standalone_async_prefetch_guards_generic_foreign_keys(pg_setup):
+    from django.contrib.contenttypes.prefetch import GenericPrefetch
+    from django.db.models import aprefetch_related_objects
+
+    alias, _, _, _ = pg_setup
+    note = W17GenericNote.objects.using(alias).get(body="generic-ada")
+    authors = W17Author.objects.using(alias).filter(pk=note.object_id)
+    lookup = GenericPrefetch("content_object", [authors])
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            await authors.aupdate(bio="pending")
+            with pytest.raises(NotSupportedError, match="prefetch_related"):
+                await aprefetch_related_objects([note], lookup)
+            assert "content_object" not in note._state.fields_cache
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
+
+
 def test_late_generic_manager_respects_transactions(pg_setup):
     import subprocess
     import sys

@@ -3398,6 +3398,45 @@ def test_aatomic_guards_signal_fallbacks_for_queryset_and_model(pg_aliases):
 
 
 @pytest.mark.parametrize("sync_parent", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_standalone_async_prefetch_respects_transactions(pg_aliases, sync_parent, explicit):
+    from django.db.models import Prefetch, aprefetch_related_objects
+
+    alias, other = pg_aliases["uni"], pg_aliases["aux"]
+    categories = AsyncTxCategory.objects.using(alias)
+    category = categories.create(slug="a", title="committed")
+    accounts = AsyncTxAccount.objects.using(alias)
+    accounts.create(code="a", category=category, created_at=_base_dt())
+    sample = accounts.using(other if explicit else alias).get()
+    cached = accounts.select_related("category").get()
+    lookup = Prefetch("category", queryset=categories) if explicit else "category"
+
+    async def read():
+        await categories.aupdate(title="pending")
+        await aprefetch_related_objects([cached], lookup)
+        assert cached.category.title == "committed"
+        with pytest.raises(NotSupportedError, match="prefetch_related"):
+            await aprefetch_related_objects([sample], lookup)
+        assert "category" not in sample._state.fields_cache
+        independent = Prefetch("category", queryset=categories.using(other))
+        await aprefetch_related_objects([sample], independent)
+        assert (sample.category.title, sample.category._state.db) == ("committed", other)
+
+    async def in_transaction():
+        async with stochelo.aatomic(using=alias):
+            await read()
+
+    if sync_parent:
+        with transaction.atomic(using=alias):
+            asyncio.run(read())
+            fresh = accounts.get()
+            async_to_sync(aprefetch_related_objects)([fresh], lookup)
+            assert fresh.category.title == "pending"
+    else:
+        asyncio.run(in_transaction())
+
+
+@pytest.mark.parametrize("sync_parent", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
 def test_prefetch_fallback_checks_related_alias(pg_aliases, sync_parent, nested):
     from django.db.models import Prefetch
