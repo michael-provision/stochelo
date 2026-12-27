@@ -836,6 +836,33 @@ pub(crate) mod py_bindings {
             self.expr.contains_json_object()
         }
 
+        fn fold_empty_aggregates(
+            &self,
+            py: Python<'_>,
+            postgres: bool,
+        ) -> (bool, bool, Option<Self>) {
+            use crate::ir::AggregateState;
+
+            let dialect = if postgres {
+                Dialect::Postgres
+            } else {
+                Dialect::Sqlite
+            };
+            let mut expr = self.expr.clone();
+            let state = expr.fold_empty_aggregates(dialect);
+            let changed = (expr != self.expr).then(|| {
+                Self::from_parts(
+                    expr,
+                    self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
+                )
+            });
+            (
+                state == AggregateState::Active,
+                state == AggregateState::EmptyResult,
+                changed,
+            )
+        }
+
         fn can_group_ordering(&self) -> bool {
             can_group_ordering(&self.expr)
         }
@@ -1915,6 +1942,15 @@ pub(crate) mod py_bindings {
     impl NativeAgg {
         fn subquery_columns(&self) -> Option<Vec<String>> {
             self.spec.subquery_columns()
+        }
+
+        fn has_live_aggregate(&self, postgres: bool) -> bool {
+            let dialect = if postgres {
+                Dialect::Postgres
+            } else {
+                Dialect::Sqlite
+            };
+            !self.spec.has_empty_filter(Some(dialect))
         }
 
         fn may_raise_empty_result(&self) -> bool {
