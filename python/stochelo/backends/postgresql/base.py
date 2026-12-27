@@ -113,8 +113,6 @@ _SERVER_BINDABLE_TYPES = frozenset(
         datetime.timedelta,
         uuid.UUID,
         psycopg.Binary,
-        Json,
-        Jsonb,
         Int2,
         Int4,
         Int8,
@@ -308,8 +306,11 @@ def _quote_pg_literal(value: Any) -> str:
     if isinstance(value, uuid.UUID):
         return f"'{value}'::uuid"
     if hasattr(value, "obj") and hasattr(value, "dumps"):
-        dumped = value.dumps(value.obj) if value.dumps else json.dumps(value.obj)
-        return "'" + dumped.replace("'", "''") + "'::jsonb"
+        dumped = value.dumps(value.obj) if value.dumps is not None else json.dumps(value.obj)
+        if isinstance(dumped, bytes):
+            dumped = dumped.decode()
+        cast = "json" if isinstance(value, Json) else "jsonb"
+        return "'" + dumped.replace("'", "''") + "'::" + cast
     if isinstance(value, (list, tuple)):
         inner = ", ".join(_quote_pg_literal(x) for x in value)
         return f"ARRAY[{inner}]"
@@ -521,13 +522,17 @@ class _PsycopgAdaptContext:
         return self if self.pgconn is not None else None
 
 
+def _uses_standard_json_dumper(value: Any) -> bool:
+    return type(value) in (Json, Jsonb) and (value.dumps is None or value.dumps is json.dumps)
+
+
 def _needs_client_side_params(sql_str: str, params: Any, *, many: bool = False) -> bool:
     has_untyped = False
     check_sign = "::" in sql_str or "-" in sql_str
     for row in params if many else (params,):
         values = row.values() if isinstance(row, Mapping) else row
         for value in values:
-            if type(value) not in _SERVER_BINDABLE_TYPES:
+            if type(value) not in _SERVER_BINDABLE_TYPES and not _uses_standard_json_dumper(value):
                 return True
             if value is None or type(value) is str:
                 has_untyped = True
@@ -618,7 +623,7 @@ def _needs_server_dumpers(params: Any, *, many: bool = False) -> bool:
             return True
         for value in row:
             cls = type(value)
-            if cls not in _SERVER_BINDABLE_TYPES:
+            if cls not in _SERVER_BINDABLE_TYPES and not _uses_standard_json_dumper(value):
                 return True
             limit = _SIGNED_LIMITS.get(cls)
             if limit is not None and not -limit <= value < limit:
