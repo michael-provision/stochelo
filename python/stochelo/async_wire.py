@@ -253,7 +253,6 @@ from stochelo.upserts import (
     try_fast_create_instance_and_params,
 )
 from stochelo.wire import (
-    COERCE_DATETIME_UTC,
     COERCE_JSON,
     COERCE_JSON_KEY,
     DirectWireCursorDebugWrapper,
@@ -285,7 +284,7 @@ from stochelo.wire import (
     _is_debug_cursor_wrapper_instrumented,
     _is_make_debug_cursor_overridden,
     _map_agg_coercion,
-    _pg_datetime_converter,
+    _pg_datetime_result_coercion,
     _resolve_wire_col_coercion_hybrid,
     _resolve_wire_params as _resolve_params,
     _unwrap_conn,
@@ -8771,17 +8770,18 @@ async def patched_aaggregate_impl(
 
     tz_key: tuple[Any, ...] | None = None
     coercions_ba = bytearray(len(aliases))
-    datetime_aliases = []
+    converters = []
     for idx, (ck, vk) in enumerate(coerce_value_pairs):
-        if ck == "datetime" and tz_key is None:
+        if ck in ("datetime", "datetime_array") and tz_key is None:
             tz_key = _wire_tz_cache_key(conn)
         tag = _map_agg_coercion(ck, vk, conn, tz_key)
-        if tag is None and ck == "datetime":
-            tag = COERCE_DATETIME_UTC
-            datetime_aliases.append(aliases[idx])
         if tag is None:
-            _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
-            return await orig_aaggregate(self, *args, **kwargs)
+            hybrid = _pg_datetime_result_coercion(ck, conn, tz_key)
+            if hybrid is None:
+                _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
+                return await orig_aaggregate(self, *args, **kwargs)
+            tag, convert = hybrid
+            converters.append((aliases[idx], convert))
         coercions_ba[idx] = tag
     coercions_b = bytes(coercions_ba)
 
@@ -8806,10 +8806,8 @@ async def patched_aaggregate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
         return await orig_aaggregate(self, *args, **kwargs)
 
-    if datetime_aliases:
-        convert = _pg_datetime_converter(tz_key)
-        for alias in datetime_aliases:
-            result[alias] = convert(result[alias], None, conn)
+    for alias, convert in converters:
+        result[alias] = convert(result[alias], None, conn)
     _record_target_wire_execution(target)
     return result
 

@@ -2557,6 +2557,17 @@ def _pg_datetime_array_converter(tz_key: tuple[Any, ...]) -> Callable:
     return convert_array
 
 
+def _pg_datetime_result_coercion(
+    kind: Any, conn: Any, tz_key: tuple[Any, ...] | None
+) -> tuple[int, Callable] | None:
+    if conn.vendor == "postgresql":
+        if kind == "datetime":
+            return COERCE_DATETIME_UTC, _pg_datetime_converter(tz_key)
+        if kind == "datetime_array":
+            return COERCE_ARRAY, _pg_datetime_array_converter(tz_key or _wire_tz_cache_key(conn))
+    return None
+
+
 def _field_hybrid_wire_coercion(
     spec: FieldSpec,
     table: str,
@@ -2861,10 +2872,10 @@ def _map_expr_coercion(
         return COERCE_JSON_KEY
     if coerce_kind == "json_array":
         return None if is_sqlite else COERCE_ARRAY
-    if coerce_kind in ("array", "range"):
+    if coerce_kind in ("array", "datetime_array", "range"):
         if is_sqlite or _wire_datetime_coercion(conn, tz_key) != COERCE_DATETIME_UTC:
             return None
-        return COERCE_ARRAY if coerce_kind == "array" else COERCE_RANGE
+        return COERCE_RANGE if coerce_kind == "range" else COERCE_ARRAY
     if coerce_kind == "hstore":
         return None if is_sqlite else COERCE_HSTORE
     if coerce_kind is None:
@@ -2915,6 +2926,10 @@ def _map_agg_coercion(
         return COERCE_JSON
     if coerce_kind == "json_key":
         return COERCE_JSON_KEY
+    if coerce_kind == "datetime_array":
+        if is_sqlite or _wire_datetime_coercion(conn, tz_key) != COERCE_DATETIME_UTC:
+            return None
+        return COERCE_ARRAY
     if coerce_kind in ("array", "json_array"):
         return None if is_sqlite else COERCE_ARRAY
     if coerce_kind == "none":
@@ -3134,10 +3149,11 @@ def _resolve_wire_items_coercions_hybrid(
                         scalar_meta.coerce_kind, scalar_meta.value_kind, conn, eff_tz
                     )
                     if tag is None:
-                        if conn.vendor != "postgresql" or scalar_meta.coerce_kind != "datetime":
+                        hybrid = _pg_datetime_result_coercion(scalar_meta.coerce_kind, conn, eff_tz)
+                        if hybrid is None:
                             return None
-                        tag = COERCE_DATETIME_UTC
-                        converters.append((idx, None, [_pg_datetime_converter(eff_tz)]))
+                        tag, convert = hybrid
+                        converters.append((idx, None, [convert]))
                     coercions.append(tag)
         elif kind == "agg":
             agg_meta = payload
@@ -3145,10 +3161,11 @@ def _resolve_wire_items_coercions_hybrid(
                 eff_tz = _wire_tz_cache_key(conn)
             tag = _map_agg_coercion(agg_meta.coerce_kind, agg_meta.value_kind, conn, eff_tz)
             if tag is None:
-                if conn.vendor != "postgresql" or agg_meta.coerce_kind != "datetime":
+                hybrid = _pg_datetime_result_coercion(agg_meta.coerce_kind, conn, eff_tz)
+                if hybrid is None:
                     return None
-                tag = COERCE_DATETIME_UTC
-                converters.append((idx, None, [_pg_datetime_converter(eff_tz)]))
+                tag, convert = hybrid
+                converters.append((idx, None, [convert]))
             coercions.append(tag)
         else:
             return None

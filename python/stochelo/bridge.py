@@ -164,6 +164,7 @@ from stochelo.schema import (
     get_reverse_rels_by_accessor,
     get_reverse_rels_by_query_name,
     get_rust_schema_meta,
+    has_nested_datetime,
     is_json_null,
     resolve_const_db_default,
     resolve_m2m_hop_edges,
@@ -1059,7 +1060,7 @@ def _agg_meta_to_scalar_meta(agg_meta: AggMeta) -> ScalarExprMeta:
         agg_coerce = "float"
     elif agg_meta.coerce_kind in ("bool_sqlite", "bool"):
         agg_coerce = "bool"
-    elif agg_meta.coerce_kind in ("str", "json", "array", "json_array"):
+    elif agg_meta.coerce_kind in ("str", "json", "array", "json_array", "datetime_array"):
         agg_coerce = agg_meta.coerce_kind
     elif agg_meta.coerce_kind in RICH_VALUE_KINDS:
         agg_coerce = agg_meta.coerce_kind
@@ -6455,6 +6456,11 @@ def build_native_agg(
                 return None, "has_annotations_or_expressions"
         else:
             is_json_array = src_is_json
+        array_kind = "json_array" if is_json_array else "array"
+        if src_meta.value_kind == "datetime" or (
+            src_meta.value_kind == "pg_array" and c_field is not None and has_nested_datetime(c_field)
+        ):
+            array_kind = "datetime_array"
         default_pg_cast: str | None = None
         default_elems: list[Any] | None = None
         empty_def = None
@@ -6508,7 +6514,7 @@ def build_native_agg(
             AggMeta(
                 alias=alias,
                 native_agg=native_agg,
-                coerce_kind="json_array" if is_json_array else "array",
+                coerce_kind=array_kind,
                 empty_default=empty_def,
                 nullable=(not has_default) or (empty_def is None),
                 value_kind="pg_array",
