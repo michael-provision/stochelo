@@ -5,12 +5,13 @@ from decimal import Decimal
 from itertools import batched
 import math
 import operator
+import struct
 import threading
 from typing import Any, Iterator, NamedTuple
 
 import django
 from django.conf import settings
-from django.db import DEFAULT_DB_ALIAS, IntegrityError, connections, models, router, transaction
+from django.db import DEFAULT_DB_ALIAS, DataError, IntegrityError, connections, models, router, transaction
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
 from django.db.models.expressions import BaseExpression, Combinable, DatabaseDefault
@@ -1566,21 +1567,28 @@ def _prepare_bulk_update_batches(
         and conn.vendor == "postgresql"
         and conn.settings_dict["OPTIONS"].get("server_side_binding") is True
     ):
-        for params in batches:
-            count = len(params) // (2 * len(field_specs) + 1)
-            for index, spec in enumerate(pk_specs):
-                if spec.is_fast_int:
-                    keys = params[-count:]
-                    if len(pk_specs) > 1:
-                        keys = tuple(key[index] for key in keys)
-                    validate_pg_integer_bindings(conn, spec, keys, mark_rollback=not async_wire)
-            for i, spec in enumerate(field_specs):
-                if spec.is_fast_int:
-                    start = 2 * i * count
-                    validate_pg_integer_bindings(
-                        conn, spec, params[start + 1 : start + 2 * count : 2],
-                        mark_rollback=not async_wire,
-                    )
+        split = not async_wire and size < len(objs)
+        mark_rollback = not async_wire and not split
+        try:
+            for params in batches:
+                count = len(params) // (2 * len(field_specs) + 1)
+                for index, spec in enumerate(pk_specs):
+                    if spec.is_fast_int:
+                        keys = params[-count:]
+                        if len(pk_specs) > 1:
+                            keys = tuple(key[index] for key in keys)
+                        validate_pg_integer_bindings(conn, spec, keys, mark_rollback=mark_rollback)
+                for i, spec in enumerate(field_specs):
+                    if spec.is_fast_int:
+                        start = 2 * i * count
+                        validate_pg_integer_bindings(
+                            conn, spec, params[start + 1 : start + 2 * count : 2],
+                            mark_rollback=mark_rollback,
+                        )
+        except (DataError, OverflowError, struct.error):
+            if split:
+                return None
+            raise
     if batches is not None and limit < min(size, len(objs)):
         batches = _regroup_bulk_updates(batches, len(field_specs), size, limit)
     if batches is not None and len(pk_specs) > 1:
