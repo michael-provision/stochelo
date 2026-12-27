@@ -11760,6 +11760,36 @@ def _copy_method_metadata(original: Any, replacement: Any) -> Any:
     return replacement
 
 
+@contextmanager
+def _active_async_patch() -> Iterator[bool]:
+    token = _retain_patch()
+    try:
+        yield token is not None
+    finally:
+        if token is not None:
+            _release_patch(token, sys.exception())
+
+
+def _guard_async_method(name: str, replacement: Any, fallback: Any) -> Any:
+    if name in ("__aiter__", "aiterator"):
+        @wraps(fallback)
+        async def iterate(*args: Any, **kwargs: Any):
+            with _active_async_patch() as installed:
+                stream = (replacement if installed else fallback)(*args, **kwargs)
+                async with aclosing(stream):
+                    async for item in stream:
+                        yield item
+
+        return iterate
+
+    @wraps(fallback)
+    async def execute(*args: Any, **kwargs: Any) -> Any:
+        with _active_async_patch() as installed:
+            return await (replacement if installed else fallback)(*args, **kwargs)
+
+    return execute
+
+
 def _get_async_read_fallback(qs: QuerySet) -> QuerySet | None:
     """Let Django dispatch a recovery probe to the worker that executes the sync read."""
     if qs._native_tuple_packs is not None and qs._native_combinator_plan is None:
@@ -12355,6 +12385,7 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
         _ORIG_METHODS[name] = orig
         if name in async_targets:
             _ASYNC_QS_FALLBACKS[name] = guard_async_fallback(orig)
+            replacement = _guard_async_method(name, replacement, _ASYNC_QS_FALLBACKS[name])
         setattr(QuerySet, name, _copy_method_metadata(orig, replacement))
 
     _install_lookup_hooks()
@@ -12372,6 +12403,7 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
         _ORIG_MODEL_METHODS[name] = orig
         if name in ("asave", "arefresh_from_db", "adelete"):
             _ASYNC_MODEL_FALLBACKS[name] = guard_async_fallback(orig)
+            replacement = _guard_async_method(name, replacement, _ASYNC_MODEL_FALLBACKS[name])
         setattr(models.Model, name, _copy_method_metadata(orig, replacement))
 
     _ORIG_SUBQUERY_METHODS["Subquery.__init__"] = Subquery.__dict__["__init__"]

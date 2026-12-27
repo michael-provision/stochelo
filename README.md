@@ -123,7 +123,7 @@ async def publish_article(article_id: int):
 
 Call `stochelo.install()` before using `aatomic()` on PostgreSQL. Inside a native PostgreSQL transaction, use async ORM methods on that alias. A fallback to Django or a synchronous query through `sync_to_async()` or `asyncio.to_thread()` raises `django.db.NotSupportedError`. Those queries would use a separate connection and could miss pending writes or commit changes that survive a rollback. Other aliases keep their usual behavior.
 
-`patch_django()` scopes may overlap. If a scope installs the patch, Stochelo restores Django after the last scope and native PostgreSQL transaction have exited. Calling `uninstall()` during either returns immediately and defers restoration until then.
+`patch_django()` scopes may overlap. If a scope installs the patch, Stochelo waits for all scopes, native PostgreSQL transactions and running async ORM operations to finish before restoring Django. Calling `uninstall()` during that time returns immediately and defers restoration. An async call first awaited after restoration uses Django. If you stop reading an async iterator early, use `contextlib.aclosing()` to release its patch promptly.
 
 With Stochelo installed, `transaction.on_commit(func, using=alias)` inside a native PostgreSQL `aatomic()` block runs the synchronous callback on Django's thread-sensitive worker after PostgreSQL confirms the commit. Rolling back a savepoint drops callbacks registered inside it. If a callback fails after commit, the database changes are already permanent. Use `robust=True` to log the exception and continue with later callbacks.
 

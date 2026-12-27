@@ -4021,6 +4021,95 @@ def test_async_query_fallback_reuses_sync_transaction(pg_aliases, backend):
     assert not rows.exists()
 
 
+def test_async_calls_started_after_patch_exit_use_django(pg_aliases):
+    alias = pg_aliases["uni"]
+
+    async def verify():
+        with stochelo.patch_django():
+            rows = AsyncTxCategory.objects.using(alias).order_by("pk")
+            saved = AsyncTxCategory(slug="created", title="first")
+            save = saved.asave(using=alias)
+            count = rows.acount()
+            query = rows.aget(slug="created")
+            stream = rows.aiterator(chunk_size=1)
+            update = rows.aupdate(title="second")
+
+        assert not stochelo.is_installed()
+        await save
+        assert await count == 1
+        assert await query == saved
+        assert await update == 1
+        assert [row.title async for row in stream] == ["second"]
+
+    stochelo.uninstall()
+    try:
+        asyncio.run(verify())
+        assert not stochelo.is_installed()
+    finally:
+        stochelo.install()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_running_async_read_defers_patch_removal(pg_aliases, monkeypatch, cancel):
+    import stochelo.patch as patch
+
+    original = patch.patched_acount_impl
+
+    async def verify():
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def pause(*args):
+            started.set()
+            await resume.wait()
+            return await original(*args)
+
+        monkeypatch.setattr(patch, "patched_acount_impl", pause)
+        with stochelo.patch_django():
+            rows = AsyncTxCategory.objects.using(pg_aliases["uni"])
+            task = asyncio.create_task(rows.acount())
+            await started.wait()
+        try:
+            assert stochelo.is_installed()
+        finally:
+            if cancel:
+                task.cancel()
+            resume.set()
+            if cancel:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                assert await task == 0
+        assert not stochelo.is_installed()
+
+    stochelo.uninstall()
+    try:
+        asyncio.run(verify())
+    finally:
+        stochelo.install()
+
+
+def test_open_async_iterator_defers_patch_removal_until_close(pg_aliases):
+    rows = AsyncTxCategory.objects.using(pg_aliases["uni"])
+    rows.create(slug="first", title="first")
+
+    async def verify():
+        with stochelo.patch_django():
+            stream = rows.order_by("pk").aiterator(chunk_size=1)
+            assert (await anext(stream)).slug == "first"
+        try:
+            assert stochelo.is_installed()
+        finally:
+            await stream.aclose()
+        assert not stochelo.is_installed()
+
+    stochelo.uninstall()
+    try:
+        asyncio.run(verify())
+    finally:
+        stochelo.install()
+
+
 @pytest.mark.parametrize("scope", ["overlap", "transaction", "uninstall"])
 def test_aatomic_keeps_patches_until_rollback(pg_aliases, scope):
     from contextlib import ExitStack
