@@ -3484,7 +3484,7 @@ def _execute_native_aggregate(
     agg_metas: list[AggregateItemMeta],
 ) -> dict[str, Any]:
     exec_plan, _, _ = _attach_joins_to_plan(plan, self._native_joins, required_joins)
-    function_flags = exec_plan.function_flags()
+    function_flags = exec_plan.function_flags(False, False)
     for m in agg_metas:
         if m.kind == "agg" and m.native_agg is not None:
             function_flags |= m.native_agg.function_flags()
@@ -3563,6 +3563,9 @@ def _execute_fast_native_aggregate(
     empty_defaults: tuple[Any, ...],
     elide_empty: bool,
 ) -> dict[str, Any]:
+    flags = exec_plan.function_flags(False, False)
+    if flags and validate_function_features(flags, conn):
+        exec_plan = exec_plan.with_pg_legacy_uuid4()
     if elide_empty and exec_plan.is_known_empty(aggregate=True):
         if conn.vendor == "sqlite":
             exec_plan.validate_sqlite_aggregate_items(rust_items)
@@ -4405,7 +4408,7 @@ def prepare_aggregate_for_async(
                 coerce_value_pairs,
                 empty_defaults,
                 elide_empty,
-                exec_plan.function_flags(),
+                exec_plan.function_flags(False, False),
                 None,
             )
 
@@ -4578,12 +4581,14 @@ def prepare_aggregate_for_async(
     else:
         _resolve_empty_aggregate_filters(agg_metas, _conn)
         exec_plan, _, _ = _attach_joins_to_plan(plan, qs._native_joins, required_joins)
-    function_flags = exec_plan.function_flags()
+    function_flags = exec_plan.function_flags(over_select, over_select)
     for m in agg_metas:
         if m.kind == "agg" and m.native_agg is not None:
             function_flags |= m.native_agg.function_flags()
         elif m.native_expr is not None:
             function_flags |= m.native_expr.function_flags()
+    if over_select and function_flags & FUNCTION_UUID7:
+        return _django_aggregate_query(qs, agg_kwargs)
     compiler_query = None
     if over_select and (projected_plan is None or function_flags & FUNCTION_RAW_SQL):
         compiler_query = _django_aggregate_query(qs, agg_kwargs)
