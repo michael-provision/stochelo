@@ -1112,6 +1112,37 @@ def test_fail_open_threshold_zero_never_trips_and_combinator_plus_outer_read_pat
         assert stochelo.get_telemetry().fail_open_recoveries == 1
 
 
+@pytest.mark.parametrize("bypass", ["disabled", "breaker"])
+@pytest.mark.parametrize("cached", [True, False])
+def test_runtime_fallback_respects_evaluated_queryset(bypass, cached):
+    from django.db import transaction
+
+    with transaction.atomic(), stochelo.patch_django():
+        book = W22Book.objects.get(title="Minor Swing")
+        rows = W22Book.objects.filter(pk=book.pk, pages=120 if cached else 121).order_by("pk")
+        saved = list(rows)
+        assert saved == ([book] if cached else [])
+        W22Book.objects.filter(pk=book.pk).update(pages=121)
+        if bypass == "disabled":
+            stochelo.set_enabled(False)
+        else:
+            stochelo.configure_fail_open(enabled=True, threshold=1, cooldown=0)
+            with mock.patch.object(stochelo_patch, "_execute_native_count", side_effect=RuntimeError):
+                W22Book.objects.count()
+            assert stochelo.is_circuit_breaker_open()
+
+        expected = saved[0] if cached else None
+        assert rows.first() is expected
+        assert rows.contains(book) is cached
+        assert async_to_sync(rows.acount)() == rows.count() == len(saved)
+        assert async_to_sync(rows.aexists)() is rows.exists() is cached
+        assert async_to_sync(rows.afirst)() is expected
+        assert async_to_sync(rows.acontains)(book) is cached
+        assert rows.all().exists() is not cached
+        assert bool(rows.in_bulk()) is not cached
+        transaction.set_rollback(True)
+
+
 def test_kill_switch_subquery_union_iterator_deepcopy_and_async():
     import asyncio
     import copy

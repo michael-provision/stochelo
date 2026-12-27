@@ -914,8 +914,6 @@ def _build_stock_queryset_for_read(qs: QuerySet, reason: str) -> QuerySet:
     d = qs.__dict__.copy()
     for attr in _NATIVE_ATTRS:
         d.pop(attr, None)
-    d["_result_cache"] = None
-    d["_prefetch_done"] = False
     d["_native_fallback_reason"] = reason
     lookups = d.get("_prefetch_related_lookups")
     if lookups and type(lookups) is not tuple:
