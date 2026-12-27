@@ -89,6 +89,9 @@ class _UnadaptedFloat(float):
 
 _DEFAULT_FETCH_SIZE = object()
 _LEGACY_FETCH_SIZE = isinstance(Database.Cursor.arraysize, MemberDescriptorType)
+_TRUNCATES_ARRAYSIZE_ON_OVERFLOW = (
+    (3, 14) <= sys.version_info < (3, 14, 8) or sys.version_info[:3] == (3, 15, 0)
+)
 
 
 def _sqlite_fetch_size(size: Any, *, arraysize: bool = False) -> int:
@@ -114,7 +117,7 @@ def _sqlite_fetch_size(size: Any, *, arraysize: bool = False) -> int:
         if sys.version_info < (3, 14) and n > 2 * sys.maxsize + 1:
             raise OverflowError("Python int too large to convert to C size_t")
         if arraysize:
-            if sys.version_info >= (3, 14):
+            if _TRUNCATES_ARRAYSIZE_ON_OVERFLOW:
                 return n
             raise OverflowError("Python int too large to convert to C uint32_t")
         raise OverflowError("Python int too large for C uint32_t")
