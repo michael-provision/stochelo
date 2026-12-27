@@ -4587,6 +4587,50 @@ def test_generator_cleanup_uses_its_own_transaction(pg_aliases, eager):
     assert not rows.exists()
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_aatomic_rolls_back_an_unfinished_relationship_write(pg_aliases, monkeypatch, nested):
+    import stochelo.async_wire as wire
+
+    alias = pg_aliases["uni"]
+    account = AsyncTxAccount.objects.using(alias).create(code="a", created_at=_base_dt())
+    tags = AsyncTxTag.objects.using(alias)
+    old = tags.create(code="old", label="old")
+    new = tags.create(code="new", label="new")
+    account.tags.add(old)
+
+    async def scenario():
+        deleted = asyncio.Event()
+        resume = asyncio.Event()
+        execute = wire._await_tx_op
+
+        async def pause_after_delete(tx, name, *args):
+            result = await execute(tx, name, *args)
+            if name == "exec_write_async" and args[0].startswith("DELETE"):
+                deleted.set()
+                await resume.wait()
+            return result
+
+        monkeypatch.setattr(wire, "_await_tx_op", pause_after_delete)
+        async with stochelo.aatomic(using=alias) if nested else nullcontext():
+            child = None
+            try:
+                with pytest.raises(TransactionManagementError, match="write was still in progress"):
+                    async with stochelo.aatomic(using=alias):
+                        child = asyncio.create_task(account.tags.aset([new], clear=True))
+                        child.add_done_callback(lambda _: deleted.set())
+                        await deleted.wait()
+                        assert not child.done()
+            finally:
+                resume.set()
+                if child is not None:
+                    outcome = await asyncio.gather(child, return_exceptions=True)
+            assert isinstance(outcome[0], TransactionManagementError)
+
+    asyncio.run(scenario())
+    assert list(account.tags.all()) == [old]
+    assert get_pool_stats().in_use_connections == 0
+
+
 def test_aatomic_rolls_back_if_a_nested_task_outlives_the_outer_block(pg_aliases):
     alias = pg_aliases["uni"]
 
