@@ -137,10 +137,14 @@ class _ShadowScope:
     previous_config: _ShadowConfig
 
 
+class _ShadowLocal(threading.local):
+    force_stock_depth = 0
+
+
 _SHADOW_ENABLED = False
 _CONFIG = _ShadowConfig()
 _STORE = _ShadowTelemetryStore()
-_SHADOW_LOCAL = threading.local()
+_SHADOW_LOCAL = _ShadowLocal()
 _CONFIG_LOCK = threading.RLock()
 _SCOPES: list[_ShadowScope] = []
 
@@ -262,7 +266,7 @@ def reset_shadow_telemetry() -> None:
 
 
 def is_in_shadow_stock_eval() -> bool:
-    return getattr(_SHADOW_LOCAL, "force_stock_depth", 0) > 0
+    return _SHADOW_LOCAL.force_stock_depth > 0
 
 
 def is_in_shadow() -> bool:
@@ -292,7 +296,7 @@ def isolate_native_read(db_alias: str) -> Iterator[None]:
 
 @contextmanager
 def force_stock_context() -> Iterator[None]:
-    depth = getattr(_SHADOW_LOCAL, "force_stock_depth", 0)
+    depth = _SHADOW_LOCAL.force_stock_depth
     _SHADOW_LOCAL.force_stock_depth = depth + 1
     with suppress_telemetry():
         try:
