@@ -515,7 +515,7 @@ async def _tx_begin(
     return await fut
 
 
-async def _await_tx_op(tx: Any, method_name: str, *args: Any) -> Any:
+def _await_tx_op(tx: Any, method_name: str, *args: Any) -> asyncio.Future[Any]:
     loop = asyncio.get_running_loop()
     fut: asyncio.Future[Any] = loop.create_future()
     op_id = getattr(tx, method_name)(
@@ -528,7 +528,7 @@ async def _await_tx_op(tx: Any, method_name: str, *args: Any) -> Any:
                 tx.cancel_op(op_id)
 
         fut.add_done_callback(_on_done)
-    return await fut
+    return fut
 
 
 def _resolve_pg_isolation_level_sql(settings_dict: dict[str, Any]) -> str | None:
@@ -895,7 +895,7 @@ class _AsyncTxState:
     vendor: str = "postgresql"
     depth: int = 1
     savepoint_seq: int = 0
-    pending_upsert_release: str | None = None
+    pending_savepoint_release: str | None = None
     needs_rollback: bool = False
     rollback_exc: Exception | None = None
     active_scope: object | None = None
@@ -2113,7 +2113,7 @@ class AsyncAtomic:
         log_tx: bool = False,
     ) -> bool:
         if sid is not None:
-            tx_state.pending_upsert_release = None
+            tx_state.pending_savepoint_release = None
             hook_count = tx_state.savepoint_hook_counts.pop()
         if exc_type is None and not tx_state.needs_rollback:
             if sid is not None:
@@ -2135,30 +2135,7 @@ class AsyncAtomic:
                             None,
                             time.monotonic() - start,
                         )
-                    rb_start = time.monotonic() if log_tx else 0.0
-                    try:
-                        await _await_tx_op(
-                            tx_state.tx, "rollback_to_savepoint_async", sid, True
-                        )
-                    except BaseException:
-                        tx_state.needs_rollback = True
-                    finally:
-                        if log_tx and obs is not None:
-                            rb_dur = time.monotonic() - rb_start
-                            _record_async_debug_query(
-                                obs.obs_conn,
-                                obs.log_conns,
-                                tx_state.conn.ops.savepoint_rollback_sql(sid),
-                                None,
-                                rb_dur,
-                            )
-                            _record_async_debug_query(
-                                obs.obs_conn,
-                                obs.log_conns,
-                                tx_state.conn.ops.savepoint_commit_sql(sid),
-                                None,
-                                0.0,
-                            )
+                    await _rollback_async_savepoint(tx_state, sid, obs if log_tx else None, preserve_error=True)
                     raise
                 else:
                     if log_tx and obs is not None:
@@ -2178,35 +2155,50 @@ class AsyncAtomic:
             elif tx_state.tx.is_broken or tx_state.tx.is_closed:
                 tx_state.needs_rollback = True
             else:
-                rb_start = time.monotonic() if log_tx else 0.0
-                try:
-                    with tx_state.conn.wrap_database_errors:
-                        await _await_tx_op(
-                            tx_state.tx, "rollback_to_savepoint_async", sid, True
-                        )
-                    tx_state.rollback_exc = None
-                except BaseException:
-                    tx_state.needs_rollback = True
-                    if exc_type is None:
-                        raise
-                finally:
-                    if log_tx and obs is not None:
-                        rb_dur = time.monotonic() - rb_start
-                        _record_async_debug_query(
-                            obs.obs_conn,
-                            obs.log_conns,
-                            tx_state.conn.ops.savepoint_rollback_sql(sid),
-                            None,
-                            rb_dur,
-                        )
-                        _record_async_debug_query(
-                            obs.obs_conn,
-                            obs.log_conns,
-                            tx_state.conn.ops.savepoint_commit_sql(sid),
-                            None,
-                            0.0,
-                        )
+                await _rollback_async_savepoint(
+                    tx_state, sid, obs if log_tx else None, preserve_error=exc_type is not None
+                )
         return False
+
+
+def _savepoint_succeeded(operation: asyncio.Future[Any]) -> bool:
+    return operation.done() and not operation.cancelled() and operation.exception() is None
+
+
+async def _rollback_async_savepoint(
+    tx_state: _AsyncTxState, sid: str, obs: _AsyncObsContext | None, *, preserve_error: bool
+) -> None:
+    rb_start = time.monotonic() if obs is not None else 0.0
+    rollback = None
+    try:
+        with tx_state.conn.wrap_database_errors:
+            rollback = asyncio.ensure_future(
+                _await_tx_op(tx_state.tx, "rollback_to_savepoint_async", sid, True)
+            )
+            await _await_shielded(rollback)
+    except BaseException:
+        if not preserve_error:
+            raise
+    finally:
+        tx_state.needs_rollback = rollback is None or not _savepoint_succeeded(rollback)
+        if not tx_state.needs_rollback:
+            tx_state.rollback_exc = None
+        if obs is not None:
+            rb_dur = time.monotonic() - rb_start
+            _record_async_debug_query(
+                obs.obs_conn,
+                obs.log_conns,
+                tx_state.conn.ops.savepoint_rollback_sql(sid),
+                None,
+                rb_dur,
+            )
+            _record_async_debug_query(
+                obs.obs_conn,
+                obs.log_conns,
+                tx_state.conn.ops.savepoint_commit_sql(sid),
+                None,
+                0.0,
+            )
 
 
 def aatomic(
@@ -4320,8 +4312,16 @@ async def _target_exec_select_for_update_and_write(
 
 
 async def _create_async_savepoint(state: _AsyncTxState, sid: str) -> None:
-    await _await_tx_op(state.query_tx, "savepoint_async", sid, state.pending_upsert_release)
-    state.pending_upsert_release = None
+    opening = asyncio.ensure_future(
+        _await_tx_op(state.query_tx, "savepoint_async", sid, state.pending_savepoint_release)
+    )
+    try:
+        await _await_shielded(opening)
+    except asyncio.CancelledError:
+        if _savepoint_succeeded(opening):
+            state.pending_savepoint_release = sid
+        raise
+    state.pending_savepoint_release = None
 
 
 async def _target_savepoint(target: _AsyncExecTarget, sid: str) -> None:
@@ -4357,7 +4357,7 @@ async def _target_release_savepoint(target: _AsyncExecTarget, sid: str) -> None:
             assert target.tx_state is not None
             with target.conn.wrap_database_errors:
                 if obs.is_plain_fast_path:
-                    target.tx_state.pending_upsert_release = sid
+                    target.tx_state.pending_savepoint_release = sid
                 else:
                     await _await_tx_op(target.tx_state.tx, "release_savepoint_async", sid)
         elif target.kind == "rust_session":
