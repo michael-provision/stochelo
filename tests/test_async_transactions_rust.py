@@ -2374,6 +2374,35 @@ def test_converted_async_write_value(pg_aliases):
 
 @pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
 @pytest.mark.parametrize("server_binding", [False, True])
+def test_aatomic_updates_with_projected_aggregate(pg_aliases, monkeypatch, backend, server_binding):
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    accounts = AsyncTxAccount.objects.using(alias)
+    commits = []
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            one = await accounts.acreate(code="one", balance=1, created_at=_base_dt())
+            two = await accounts.acreate(code="two", balance=2, created_at=_base_dt())
+            transaction.on_commit(lambda: commits.append("saved"), using=alias)
+            selected = accounts.filter(code="one").values_list(Count("id"), flat=True)
+            assert await selected.aupdate(balance=F("balance") + 1) == 1
+            assert (await accounts.aget(code="one")).balance == 2
+            one.balance = two.balance = 9
+            assert await selected.abulk_update([one, two], ["balance"]) == 1
+            with pytest.raises(TypeError, match="Cannot call delete"):
+                await selected.adelete()
+            with pytest.raises(TypeError, match="slice"):
+                await selected[:1].aupdate(balance=0)
+
+    asyncio.run(write())
+    assert commits == ["saved"]
+    assert list(accounts.values_list("balance", flat=True)) == [9, 2]
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("server_binding", [False, True])
 def test_aatomic_compiled_updates(pg_aliases, monkeypatch, backend, server_binding):
     from django.core.exceptions import FieldError
     from django.db.models.expressions import RawSQL

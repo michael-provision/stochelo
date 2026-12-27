@@ -9757,7 +9757,8 @@ def _materialized_write_query(qs: QuerySet) -> sql.Query | None:
         if reason == "has_joins_or_relations" or _has_compilable_filter(query):
             return query
         if reason == "has_annotations_or_expressions" and any(
-            expr.contains_over_clause for expr in query.annotations.values()
+            expr.contains_over_clause or (qs._fields is not None and expr.contains_aggregate)
+            for expr in query.annotations.values()
         ):
             return query
     return None
