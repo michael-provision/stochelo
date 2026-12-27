@@ -28,7 +28,13 @@ from django.db.models.sql.constants import GET_ITERATOR_CHUNK_SIZE
 from django.utils import timezone
 
 from stochelo._native import NativeQueryPlan, hydrate_models
-from stochelo.bridge import apply_row_converters, resolve_db_params, validate_function_features
+from stochelo.bridge import (
+    apply_row_converters,
+    resolve_db_params,
+    validate_function_features,
+    validate_pg_integer_bindings,
+    validate_pg_write_bindings,
+)
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
     DELETION_SKIP_COLLECTION,
@@ -196,12 +202,16 @@ def supports_native_delete_pk(instance: models.Model) -> bool:
 def _prep_pk_param(pk_spec: FieldSpec, pk: Any, conn: Any) -> Any:
     if (pk_spec.is_fast_int and type(pk) is int) or (pk_spec.is_fast_str and type(pk) is str):
         return pk
+    if pk_spec.is_fast_int and conn.vendor == "postgresql":
+        return pk_spec.field.get_prep_value(pk)
     return pk_spec.field.get_db_prep_value(pk, connection=conn, prepared=False)
 
 
 def _prep_pk_params(pk_spec: FieldSpec, pks: list[Any], conn: Any) -> list[Any]:
     if pk_spec.is_fast_int:
         if all(type(pk) is int for pk in pks):
+            if conn.vendor == "postgresql" and conn.settings_dict["OPTIONS"].get("server_side_binding"):
+                validate_pg_integer_bindings(conn, pk_spec, pks, mark_rollback=False)
             return pks
     elif pk_spec.is_fast_str:
         if all(type(pk) is str for pk in pks):
@@ -1764,6 +1774,7 @@ def try_native_model_delete(
     if ok_del:
         with transaction.mark_for_rollback_on_error(using=db_alias):
             sql_str, pk_params = compile_instance_delete(instance, schema, conn)
+            validate_pg_write_bindings(conn, schema.pk_specs, pk_params, mark_rollback=False)
             wire_ok, wire_res = try_execute_wire_write(conn, sql_str, pk_params)
             if wire_ok and wire_res is not None:
                 deleted = wire_res[0]
