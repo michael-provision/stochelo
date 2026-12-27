@@ -4152,11 +4152,11 @@ def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.
     from django.db.models.aggregates import AggregateOrderBy
     from django.db.models.expressions import CombinedExpression, OrderBy, RawSQL
 
-    from stochelo.bridge import PgArrayAgg
+    from stochelo.bridge import PgArrayAgg, PgJSONBAgg
 
     supported = (
         Count, Sum, Avg, Min, Max, Value, Star, RawSQL, Coalesce, CombinedExpression,
-        PgArrayAgg, AggregateOrderBy, OrderBy,
+        PgArrayAgg, PgJSONBAgg, AggregateOrderBy, OrderBy,
         AggregateFilter, models.Case, models.When,
     )
 

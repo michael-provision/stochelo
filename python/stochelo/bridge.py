@@ -6559,10 +6559,13 @@ def build_native_agg(
         empty_def = None
         def_param = None
         if has_default:
+            field = raw_default._output_field_or_none if type(raw_default) is Value else None
+            if field is not None and (type(field) is not models.JSONField or field.encoder is not None):
+                return None, "has_annotations_or_expressions"
             if not _is_valid_json_value(def_val):
                 return None, "has_annotations_or_expressions"
             def_param = json.dumps(def_val)
-            empty_def = list(def_val) if isinstance(def_val, list) else (dict(def_val) if isinstance(def_val, dict) else def_val)
+            empty_def = expr_empty_result_set_value(agg_obj)
         native_agg = NativeAgg.make(
             alias,
             "jsonb_agg",
