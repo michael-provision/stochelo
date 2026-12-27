@@ -2134,6 +2134,85 @@ def test_reverse_join_predicates_in_conditional_expressions(request, env):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_case_prepares_only_reachable_results(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+    calls = []
+
+    class Pages(int):
+        def __int__(self):
+            calls.append(self)
+            return int.__int__(self) + len(calls)
+
+    def value(n):
+        return Value(Pages(n), output_field=IntegerField())
+
+    expression = Case(
+        When(pk__in=[], then=value(10)),
+        When(pages__lt=0, then=0),
+        When(~Q(pk__in=[]), then=value(20)),
+        When(active=True, then=value(30)),
+        default=value(40),
+    )
+    expected = list(AwpBook.objects.using(stock).annotate(n=expression).values_list("n", flat=True))
+    assert expected and set(expected) == {21}
+    assert calls == [20]
+
+    async def write():
+        async with stochelo.aatomic(using=unified):
+            rows = AwpBook.objects.using(unified)
+            assert await rows.aupdate(pages=expression) == len(expected)
+            assert await stochelo.alist(rows.values_list("pages", flat=True)) == expected
+            raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        calls.clear()
+        with transaction.atomic(using=unified):
+            rows = AwpBook.objects.using(unified)
+            assert rows.update(pages=expression) == len(expected)
+            assert list(rows.values_list("pages", flat=True)) == expected
+            assert calls == [20]
+            transaction.set_rollback(True, using=unified)
+        if env == "pg_env":
+            calls.clear()
+            with pytest.raises(RuntimeError, match="roll back"):
+                asyncio.run(write())
+            assert calls == [20]
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("matches", [True, False])
+def test_collapsed_case_casts_selected_literal(request, env, matches):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def expressions():
+        price = Value(Decimal("1.256"), output_field=DecimalField(max_digits=4, decimal_places=1))
+        text = Value("abcdef", output_field=models.CharField(max_length=3))
+        predicate = ~Q(pk__in=[]) if matches else Q(pk__in=[])
+        return {
+            key: Case(When(predicate, then=value if matches else None), default=None if matches else value)
+            for key, value in (("price", price), ("title", text))
+        }
+
+    def query(alias):
+        values = expressions()
+        rows = AwpBook.objects.using(alias).annotate(amount=values["price"], label=values["title"])
+        return rows.values_list("amount", "label")
+
+    expected = list(query(stock))
+    if env == "pg_env":
+        assert set(expected) == {(Decimal("1.3"), "abc")}
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert list(query(unified)) == expected
+        if env == "pg_env":
+            with transaction.atomic(using=unified):
+                rows = AwpBook.objects.using(unified)
+                assert rows.update(**expressions()) == len(expected)
+                assert list(rows.values_list("price", "title")) == expected
+                transaction.set_rollback(True, using=unified)
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_case_with_reverse_joins(request, env):
     stock, unified, _ = request.getfixturevalue(env)
 

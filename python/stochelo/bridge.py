@@ -5728,6 +5728,13 @@ def build_native_scalar_expr(
             [(wf, m.native_expr) for wf, m in parsed_branches],
             default_meta.native_expr,
         )
+        index = case_expr.constant_case_index()
+        if index is not None:
+            selected = expr.default if index == len(expr.cases) else expr.cases[index].result
+            if isinstance(selected, Value):
+                target = _resolve_cast_target(selected._output_field_or_none)
+                if target is not None:
+                    case_expr = NativeExpr.cast(all_metas[index].native_expr, target[0], target[1])
         if res_kind == "decimal":
             case_expr = NativeExpr.cast_numeric(case_expr)
         merged_ungrouped: list[tuple[str | None, str]] = list(cond_ungrouped_refs)

@@ -1870,6 +1870,30 @@ pub(crate) mod py_bindings {
             })
         }
 
+        fn constant_case_index(&self) -> Option<usize> {
+            let ScalarExpr::Case { branches, .. } = &self.expr else {
+                return None;
+            };
+            if branches.is_empty() {
+                return None;
+            }
+            for (index, (condition, _)) in branches.iter().enumerate() {
+                let simplified;
+                let condition = if condition.needs_simplify() {
+                    simplified = condition.clone().simplify_for_aggregate(None);
+                    &simplified
+                } else {
+                    condition
+                };
+                match condition {
+                    FilterNode::AlwaysFalse => continue,
+                    FilterNode::AlwaysTrue => return Some(index),
+                    _ => return None,
+                }
+            }
+            Some(branches.len())
+        }
+
         fn needs_exact_lookup_validation(&self) -> bool {
             matches!(&self.expr, ScalarExpr::Subquery(plan) if plan.slice.limit() != Some(1))
         }
