@@ -145,6 +145,7 @@ from stochelo.bridge import (
     commit_uncommitted_file_fields,
     expr_empty_result_set_value,
     get_subquery_window_seq,
+    has_typed_literal,
     kwargs_has_uncommitted_file,
     mask_unselected_annotations,
     materialize_annotate_args_kwargs,
@@ -3096,6 +3097,8 @@ def _apply_native_annotate(
     raw_sql_seq_before = get_raw_sql_seq()
 
     for alias, expr in incoming.items():
+        if has_typed_literal(expr):
+            return _fallback("has_annotations_or_expressions")
         if isinstance(expr, FilteredRelation):
             fr_meta, fr_reason = build_native_filtered_relation(
                 schema,
@@ -3843,7 +3846,9 @@ def _patched_aggregate_impl(
                 return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
             agg_kwargs[alias] = arg
 
-    if _aggregate_alias_conflict(all_annotations, agg_kwargs):
+    if _aggregate_alias_conflict(all_annotations, agg_kwargs) or (
+        plan.is_known_empty(aggregate=True) and any(map(has_typed_literal, agg_kwargs.values()))
+    ):
         record_fallback_execution("has_annotations_or_expressions")
         return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
 
@@ -4416,7 +4421,9 @@ def prepare_aggregate_for_async(
 
     agg_kwargs = _async_aggregate_expressions(qs, args, kwargs)
 
-    if _aggregate_alias_conflict(all_annotations, agg_kwargs):
+    if _aggregate_alias_conflict(all_annotations, agg_kwargs) or (
+        plan.is_known_empty(aggregate=True) and any(map(has_typed_literal, agg_kwargs.values()))
+    ):
         return _compiled_async_aggregate(qs, agg_kwargs)
 
     if all_annotations:

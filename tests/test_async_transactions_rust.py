@@ -2464,6 +2464,28 @@ def test_async_create_with_decimal_subclass(pg_aliases, engine):
 
 
 @pytest.mark.parametrize("engine", ["stock", "uni"])
+def test_async_typed_literals_follow_the_selected_projection(pg_aliases, engine):
+    alias = pg_aliases[engine]
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            rows = AsyncTxAccount.objects.using(alias)
+            await rows.acreate(code="pending", created_at=_base_dt())
+            invalid = models.Value("invalid", output_field=models.IntegerField())
+            selected = rows.annotate(n=invalid)
+            assert await selected.values_list("code", flat=True).aget() == "pending"
+            assert await selected.acount() == 1
+            with pytest.raises(ValueError):
+                await selected.values_list("n", flat=True).aget()
+            with pytest.raises(ValueError):
+                await stochelo.alist(rows.none().values(n=invalid))
+            assert await rows.aexists()
+
+    asyncio.run(read())
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("engine", ["stock", "uni"])
 @pytest.mark.parametrize("server_binding", [False, True])
 def test_async_decimal_writes_use_integer_subclass_value(pg_aliases, monkeypatch, engine, server_binding):
     class Price(int):
