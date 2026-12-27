@@ -10360,8 +10360,10 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     if plan is None or schema is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
-            res = _patched_update(recovered, **kwargs)
-            self._for_write = True
+            try:
+                res = _patched_update(recovered, **kwargs)
+            finally:
+                self._for_write = recovered._for_write
             self._result_cache = None
             return res
         if not _is_nested_fallback():
@@ -10375,6 +10377,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
 
     if django.VERSION >= (6, 1) and self._native_distinct_fields:
         raise TypeError("Cannot call update() after .distinct(*fields).")
+    self._for_write = True
     if "pk" in kwargs:
         validate_update_fields(schema, kwargs)
     update_annotations = self._native_annotations
@@ -10410,7 +10413,6 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
                     self._result_cache = None
                     record_native_execution(empty_short_circuit=True)
                     return 0
-                self._for_write = True
                 db_alias_cpk = _resolve_qs_db(self, for_write=True)
                 all_sub_cpk = self._native_subquery_dbs | assign_subquery_dbs_cpk
                 if not (all_sub_cpk and any(sdb != db_alias_cpk for sdb in all_sub_cpk)):
@@ -10520,7 +10522,6 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
 
     fast_save_meta = get_fast_save_meta(schema) if not plan.has_joins() else None
     if fast_save_meta is not None:
-        self._for_write = True
         db_alias_f = _resolve_qs_db(self, for_write=True)
         if not (
             self._native_subquery_dbs
@@ -10570,7 +10571,6 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
         record_native_execution(empty_short_circuit=True)
         return 0
 
-    self._for_write = True
     db_alias = _resolve_qs_db(self, for_write=True)
     all_sub_dbs = self._native_subquery_dbs | assign_subquery_dbs
     if all_sub_dbs and any(sdb != db_alias for sdb in all_sub_dbs):
