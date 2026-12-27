@@ -1558,7 +1558,7 @@ def _prep_scalar_value(
                 and (spec.int_max is None or iv <= spec.int_max)
             ):
                 return True, iv
-            if lookup_name in ("in", "range"):
+            if spec.is_foreign_key or lookup_name in ("in", "range"):
                 return True, DeferredDbPrep(spec.field, iv, "wide_integer")
         return False, None
 

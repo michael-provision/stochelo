@@ -3438,6 +3438,64 @@ def test_async_integer_expression_binding(pg_aliases, monkeypatch, backend, oper
     assert rows.get().note == "outer"
 
 
+@pytest.mark.parametrize("server_binding", [False, True])
+@isolate_apps()
+def test_async_wide_foreign_key_comparisons(pg_aliases, monkeypatch, server_binding):
+    alias = pg_aliases["uni"]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+
+    class Parent(models.Model):
+        id = models.SmallIntegerField(primary_key=True)
+
+        class Meta:
+            app_label = "contenttypes"
+
+    class Child(models.Model):
+        parent = models.ForeignKey(Parent, on_delete=models.DO_NOTHING, db_constraint=False)
+        label = models.CharField(max_length=32)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_tx_related_key"
+
+    value = 2**16 - 5
+    if server_binding:
+        error = type(integer_binding_error(pg_aliases["stock"], Parent._meta.pk, value))
+    rows = Child.objects.using(alias)
+
+    async def compare():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(parent_id=-5, label="original")
+            exact = rows.filter(parent=Parent(pk=value))
+            below = rows.filter(parent_id__lt=str(value))
+            if server_binding:
+                with pytest.raises(error):
+                    await exact.afirst()
+                with pytest.raises(error):
+                    await below.acount()
+                assert await rows.acount() == 1
+                async with stochelo.aatomic(using=alias):
+                    await rows.aupdate(label="pending")
+                    with pytest.raises(error):
+                        await exact.aupdate(label="changed")
+                assert (await rows.aget()).label == "original"
+            else:
+                assert await exact.afirst() is None
+                assert await below.acount() == 1
+                assert await exact.aupdate(label="changed") == 0
+                assert await below.aupdate(label="changed") == 1
+                assert (await rows.aget()).label == "changed"
+
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Child)
+    try:
+        asyncio.run(compare())
+        assert get_async_wire_telemetry().async_wire_fallbacks == 0
+    finally:
+        with connections[alias].schema_editor() as editor:
+            editor.delete_model(Child)
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock", "pgbouncer"])
 @pytest.mark.parametrize("server_binding", [True, False])
 @pytest.mark.parametrize("lookup", ["balance__range", "balance__in"])
