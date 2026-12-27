@@ -3528,6 +3528,74 @@ def test_async_bulk_create_expressions(pg_aliases, monkeypatch, backend, server_
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("shape", ["single", "split", "mixed", "conflict"])
+@isolate_apps()
+def test_bulk_create_address_preparation_order(pg_aliases, monkeypatch, server_binding, shape):
+    alias = pg_aliases["uni"]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+
+    class Endpoint(models.Model):
+        name = models.CharField(max_length=32, unique=True)
+        address = models.GenericIPAddressField()
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_bulk_address_order"
+
+    rows = Endpoint.objects.using(alias)
+    batch_size = 2 if shape in ("split", "conflict") else None
+    error = IntegrityError if shape == "conflict" else ValueError
+
+    def objects():
+        first = Endpoint(name="taken" if shape == "conflict" else "one", address="::1")
+        if shape == "mixed":
+            first.pk = 90
+        return [
+            first,
+            Endpoint(name="two", address="::1"),
+            Endpoint(name="three", address="::1"),
+            Endpoint(name="bad", address="invalid"),
+        ]
+
+    def assert_state(batch):
+        assert batch[0]._state.adding is (shape != "mixed")
+        assert batch[0]._state.db == (alias if shape == "mixed" else None)
+        assert all(obj._state.adding and obj.pk is None for obj in batch[1:])
+
+    async def write():
+        batch = objects()
+        async with stochelo.aatomic(using=alias):
+            await rows.aupdate(address="::2")
+            with pytest.raises(error):
+                await rows.abulk_create(batch, batch_size=batch_size)
+            if shape == "single":
+                assert await rows.acount() == 1
+            else:
+                with pytest.raises(TransactionManagementError):
+                    await rows.acount()
+        assert_state(batch)
+
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Endpoint)
+    try:
+        rows.create(name="taken", address="::1")
+        batch = objects()
+        with transaction.atomic(using=alias):
+            rows.update(address="::2")
+            with pytest.raises(error):
+                rows.bulk_create(batch, batch_size=batch_size)
+            assert transaction.get_rollback(using=alias) is (shape != "single")
+        assert_state(batch)
+        assert rows.get().address == ("::2" if shape == "single" else "::1")
+        rows.update(address="::1")
+        asyncio.run(write())
+        assert rows.get().address == ("::2" if shape == "single" else "::1")
+    finally:
+        with connections[alias].schema_editor() as editor:
+            editor.delete_model(Endpoint)
+
+
 @pytest.mark.parametrize("backend", ["uni", "stock"])
 @pytest.mark.parametrize("shape", ["one", "single_batch", "multiple", "mixed", "conflict"])
 def test_async_bulk_create_conversion_error(pg_aliases, backend, shape):

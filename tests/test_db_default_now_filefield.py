@@ -689,6 +689,40 @@ def test_db_default_now_all_write_paths_sqlite():
             assert snap_naive.fallback_executions == 0, f"Unexpected naive fallbacks: {snap_naive}"
 
 
+@pytest.mark.parametrize("upsert", [False, True])
+@pytest.mark.parametrize("shape", ["single", "split", "mixed"])
+def test_bulk_create_file_preparation_order(upsert, shape):
+    options = (
+        {"update_conflicts": True, "unique_fields": ["id"], "update_fields": ["title"]}
+        if upsert else {}
+    )
+    first = DnfAsset(pk=-1 if shape == "mixed" else None, title="first")
+    second = DnfAsset(title="bad", attachment=ContentFile(b"no-name"))
+    with stochelo.patch_django(), transaction.atomic():
+        DnfAsset.objects.create(title="pending")
+        with pytest.raises(FieldError):
+            DnfAsset.objects.bulk_create(
+                [first, second], batch_size=1 if shape == "split" else None, **options
+            )
+        assert transaction.get_rollback() is (shape != "single")
+    assert first._state.adding is (shape != "mixed")
+    assert second._state.adding
+    assert DnfAsset.objects.count() == int(shape == "single")
+
+
+def test_bulk_create_skips_file_after_failed_batch(monkeypatch):
+    calls = []
+    monkeypatch.setattr(_TEST_STORAGE, "save", lambda name, *args, **kwargs: calls.append(name) or name)
+    with stochelo.patch_django():
+        existing = DnfAsset.objects.create(title="existing")
+        duplicate = DnfAsset(pk=existing.pk, title="duplicate")
+        upload = DnfAsset(title="upload", attachment=ContentFile(b"data", name="unused.txt"))
+        with pytest.raises(IntegrityError):
+            DnfAsset.objects.bulk_create([duplicate, upload])
+    assert calls == []
+    assert not upload.attachment._committed
+
+
 def test_filefield_native_reads_writes_wire_and_uncommitted_fallback():
     with stochelo.patch_django():
         stochelo.reset_telemetry()
