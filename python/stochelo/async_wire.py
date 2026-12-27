@@ -900,6 +900,7 @@ class _AsyncTxState:
     sync_lock: asyncio.Lock | None = None
     sync_atomic_stack: list[Any] = field(default_factory=list)
     sync_mirror_restore: Any = None
+    patch_token: object | None = None
 
     @property
     def requires_rollback(self) -> bool:
@@ -1627,20 +1628,32 @@ class AsyncAtomic:
                 conn, (sync_obs_conn,) if sync_obs_conn is not None else (), prefer_sync_outer=False
             )
         )
+        from stochelo.patch import _release_patch, _retain_patch
+
         begin_sql = f"BEGIN ISOLATION LEVEL {iso_sql}" if iso_sql else "BEGIN"
         start = time.monotonic() if (obs is not None and obs.queries_logged) else 0.0
+        patch_token = _retain_patch()
+        if patch_token is None:
+            raise NotSupportedError("stochelo.aatomic() requires stochelo.install() before use.")
+        tx = None
         try:
-            with conn.wrap_database_errors:
-                tx = await _tx_begin(dsn, iso_sql, prepare_threshold)
-        finally:
-            if obs is not None and obs.queries_logged:
-                _record_async_debug_query(
-                    obs.obs_conn,
-                    obs.log_conns,
-                    begin_sql,
-                    None,
-                    time.monotonic() - start,
-                )
+            try:
+                with conn.wrap_database_errors:
+                    tx = await _tx_begin(dsn, iso_sql, prepare_threshold)
+            finally:
+                if obs is not None and obs.queries_logged:
+                    _record_async_debug_query(
+                        obs.obs_conn,
+                        obs.log_conns,
+                        begin_sql,
+                        None,
+                        time.monotonic() - start,
+                    )
+        except BaseException as exc:
+            _release_patch(patch_token, exc)
+            if tx is not None and not tx.is_closed:
+                tx.discard_sync()
+            raise
 
         tx_state = _AsyncTxState(
             db_alias=db_alias,
@@ -1648,6 +1661,7 @@ class AsyncAtomic:
             conn=conn,
             prepare_threshold=prepare_threshold,
             tx=tx,
+            patch_token=patch_token,
             vendor="postgresql",
             sync_obs_conn=sync_obs_conn,
             has_parent_exec=has_parent_exec,
@@ -1800,8 +1814,11 @@ class AsyncAtomic:
                     )
         finally:
             if is_outer:
+                from stochelo.patch import _release_patch
+
                 tx_state.rollback_exc = None
                 _ACTIVE_ASYNC_TX.reset(cv_token)
+                _release_patch(tx_state.patch_token, exc_value)
             else:
                 tx_state.depth -= 1
                 tx_state.restore_scope(cv_token)
