@@ -1580,6 +1580,8 @@ class AsyncAtomic:
             or pg_requires_cursor(conn)
             or (sync_obs_conn is not None and pg_requires_cursor(sync_obs_conn))
         ):
+            from stochelo.patch import _refresh_async_guards
+
             lock = _get_sync_aatomic_lock(loop, db_alias)
             candidate_conns = (
                 (same_conn, conn) if same_conn is not None else (conn,)
@@ -1638,6 +1640,7 @@ class AsyncAtomic:
                     restore_box[0] = None
 
             try:
+                _refresh_async_guards()
                 await _await_shielded(sync_to_async(_enter_outer_sync, thread_sensitive=True)())
             except BaseException as exc:
                 try:
@@ -1650,6 +1653,7 @@ class AsyncAtomic:
                 finally:
                     _SYNC_WORKER_TRANSACTIONS.pop(key, None)
                     lock.release()
+                    _refresh_async_guards()
                 raise
 
             tx_state.sync_mirror_restore = restore_box[0]
@@ -1771,9 +1775,12 @@ class AsyncAtomic:
                 if is_outer:
                     if cv_token is not None:
                         _ACTIVE_ASYNC_TX.reset(cv_token)
+                    from stochelo.patch import _refresh_async_guards
+
                     _SYNC_WORKER_TRANSACTIONS.pop((tx_state.db_alias, id(tx_state.sync_executor)), None)
                     if tx_state.sync_lock is not None:
                         tx_state.sync_lock.release()
+                    _refresh_async_guards()
                 else:
                     tx_state.depth -= 1
                     if cv_token is not None:

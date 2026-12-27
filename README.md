@@ -113,7 +113,7 @@ async def publish_article(article_id: int):
         await Article.objects.filter(pk=article.pk).aupdate(published=True)
 ```
 
-Call `stochelo.install()` before using `aatomic()`. If a patched async ORM operation would fall back to Django on the transaction's database alias, it raises `django.db.NotSupportedError`. Django's fallback uses a separate connection, so it could miss pending writes or commit changes that survive a rollback. Other aliases keep their usual behavior.
+Call `stochelo.install()` before using `aatomic()` on PostgreSQL. If a patched async ORM operation would fall back to Django on the transaction's database alias, it raises `django.db.NotSupportedError`. Django's fallback uses a separate connection, so it could miss pending writes or commit changes that survive a rollback. Other aliases keep their usual behavior.
 
 `patch_django()` scopes may overlap. If a scope installs the patch, Stochelo restores Django after the last scope and native PostgreSQL transaction have exited. Calling `uninstall()` during either returns immediately and defers restoration until then.
 
@@ -127,7 +127,9 @@ When you enter `aatomic()` from a synchronous transaction on the same alias, `as
 
 If you use `asgiref.sync.ThreadSensitiveContext`, enter it before `aatomic()`. When a transaction uses a synchronous Django connection, switching to a different worker inside the block raises `TransactionManagementError` on the transaction's alias.
 
-Patched async ORM calls from unrelated tasks raise `TransactionManagementError` if they would use a Django worker connection reserved by an active `aatomic()` block. Tasks spawned inside the block inherit the transaction.
+SQLite also supports `aatomic()` without `install()`. While a standalone block is active, Stochelo temporarily guards Django's async ORM calls and prefetch reads. It restores the original methods after the last block exits unless the full patch is installed.
+
+Async ORM calls from unrelated tasks raise `TransactionManagementError` if they would use a Django worker connection reserved by an active `aatomic()` block. Tasks spawned inside the block inherit the transaction.
 
 Nested `aatomic()` blocks on one connection must finish in order. Await a nested block before using its parent transaction again. A sibling task trying to use the parent while a savepoint is active gets `TransactionManagementError`. If the parent exits first, the transaction rolls back. Tasks can still run concurrent reads within the same block or open independent outer transactions.
 

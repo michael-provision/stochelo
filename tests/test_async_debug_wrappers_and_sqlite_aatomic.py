@@ -2550,6 +2550,54 @@ def test_sqlite_worker_transaction_rejects_unrelated_tasks(sqlite_file_alias):
     }
 
 
+@pytest.mark.parametrize("overlap", ["standalone", "install_inside", "uninstall_inside"])
+def test_sqlite_standalone_worker_guards(sqlite_file_alias, overlap):
+    from asgiref.sync import ThreadSensitiveContext
+    from django.db.models import aprefetch_related_objects, base, query
+
+    alias, _, seeded = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    obj = AsyncObsItem.objects.using(alias).get(pk=seeded["items"][0].pk)
+
+    def bindings():
+        return query.sync_to_async, base.sync_to_async, query.BaseIterable.__aiter__, query.QuerySet._fetch_all
+
+    async def unrelated():
+        with pytest.raises(TransactionManagementError):
+            await rows.acreate(code="lost", name="lost")
+        with pytest.raises(TransactionManagementError):
+            await rows.filter(name="pending").aexists()
+        with pytest.raises((TransactionManagementError, NotSupportedError)):
+            await aprefetch_related_objects([obj], "group")
+
+    async def scenario():
+        outside = contextvars.copy_context()
+        if overlap == "uninstall_inside":
+            stochelo.install()
+        async with stochelo.aatomic(using=alias):
+            if overlap == "install_inside":
+                with stochelo.patch_django():
+                    assert stochelo.is_installed()
+            if overlap == "uninstall_inside":
+                stochelo.uninstall()
+            assert not stochelo.is_installed()
+            await rows.filter(pk=obj.group_id).aupdate(name="pending")
+            await asyncio.create_task(unrelated(), context=outside)
+            async with ThreadSensitiveContext():
+                with pytest.raises(TransactionManagementError):
+                    await rows.filter(name="pending").aexists()
+            await aprefetch_related_objects([obj], "group")
+            assert obj.group.name == "pending"
+
+    original = bindings()
+    try:
+        asyncio.run(scenario())
+    finally:
+        stochelo.uninstall()
+    assert bindings() == original
+    assert not rows.filter(code="lost").exists()
+
+
 def test_sqlite_aatomic_blocks_tasks_after_exit(sqlite_file_alias):
     alias, _, _ = sqlite_file_alias
 
