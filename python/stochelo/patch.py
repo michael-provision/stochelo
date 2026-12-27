@@ -467,6 +467,9 @@ _ORIG_ASYNC_BRIDGES: dict[Any, Any] = {}
 _ORIG_ITERABLE_AITER: Any = None
 _LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
 _INSTALLED = False
+_PATCH_LOCK = threading.RLock()
+_PATCH_USERS: set[object] = set()
+_UNINSTALL_PENDING = False
 _INSTALLED_MIGRATIONS_ACCEL = False
 _INSTALLED_POST_MIGRATE_ACCEL = False
 _ADDED_BASE_CONN_UNIFIED_ATTR = False
@@ -11988,11 +11991,27 @@ def _install_lookup_hooks() -> None:
         setattr(RegisterLookupMixin, inst_name, on_instance)
 
 
+def _reset_patch_after_fork() -> None:
+    global _PATCH_LOCK, _UNINSTALL_PENDING
+    _PATCH_LOCK = threading.RLock()
+    _PATCH_USERS.clear()
+    _UNINSTALL_PENDING = False
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_patch_after_fork)
+
+
 def install(
     *,
     accelerate_migrations: bool = True,
     accelerate_post_migrate: bool = True,
 ) -> None:
+    with _PATCH_LOCK:
+        _install(accelerate_migrations, accelerate_post_migrate)
+
+
+def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None:
     global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR, _ORIG_ITERABLE_AITER
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL
     if os.environ.get("STOCHELO_DISABLED") == "1":
@@ -12198,6 +12217,16 @@ def _restore_lazy_queries() -> list[Exception]:
 
 
 def uninstall() -> None:
+    global _UNINSTALL_PENDING
+    with _PATCH_LOCK:
+        if _PATCH_USERS:
+            _UNINSTALL_PENDING = True
+            return
+        _UNINSTALL_PENDING = False
+        _uninstall()
+
+
+def _uninstall() -> None:
     global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR, _ORIG_ITERABLE_AITER
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL, _RUNTIME_ENABLED
     if not _INSTALLED:
@@ -12284,27 +12313,48 @@ def is_installed() -> bool:
     return _INSTALLED
 
 
+def _retain_patch() -> object | None:
+    with _PATCH_LOCK:
+        if not _INSTALLED:
+            return None
+        token = object()
+        _PATCH_USERS.add(token)
+        return token
+
+
+def _release_patch(token: object, error: BaseException | None = None) -> None:
+    with _PATCH_LOCK:
+        _PATCH_USERS.discard(token)
+        if not _PATCH_USERS and _UNINSTALL_PENDING:
+            try:
+                uninstall()
+            except Exception as cleanup_error:
+                if error is None:
+                    raise
+                error.add_note(f"Could not restore all Stochelo queries: {cleanup_error}")
+
+
 @contextmanager
 def patch_django(
     *,
     accelerate_migrations: bool = True,
     accelerate_post_migrate: bool = True,
 ) -> Iterator[None]:
-    was_installed = is_installed()
-    if not was_installed:
-        install(
-            accelerate_migrations=accelerate_migrations,
-            accelerate_post_migrate=accelerate_post_migrate,
-        )
+    global _UNINSTALL_PENDING
+    with _PATCH_LOCK:
+        if not _INSTALLED:
+            install(
+                accelerate_migrations=accelerate_migrations,
+                accelerate_post_migrate=accelerate_post_migrate,
+            )
+            _UNINSTALL_PENDING = _INSTALLED
+        token = _retain_patch()
     try:
         yield
     except BaseException as exc:
-        if not was_installed:
-            try:
-                uninstall()
-            except Exception as cleanup_error:
-                exc.add_note(f"Could not restore all Stochelo queries: {cleanup_error}")
+        if token is not None:
+            _release_patch(token, exc)
         raise
     else:
-        if not was_installed:
-            uninstall()
+        if token is not None:
+            _release_patch(token)

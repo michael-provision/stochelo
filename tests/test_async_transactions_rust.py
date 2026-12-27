@@ -3396,6 +3396,39 @@ def test_async_query_fallback_reuses_sync_transaction(pg_aliases, backend):
     assert not rows.exists()
 
 
+@pytest.mark.parametrize("scope", ["overlap", "transaction", "uninstall"])
+def test_aatomic_keeps_patches_until_rollback(pg_aliases, scope):
+    from contextlib import ExitStack
+
+    alias = pg_aliases["uni"]
+
+    class Rollback(Exception):
+        pass
+
+    async def write():
+        with ExitStack() as first:
+            if scope == "uninstall":
+                stochelo.install()
+                first.callback(stochelo.uninstall)
+            else:
+                first.enter_context(stochelo.patch_django())
+            with stochelo.patch_django() if scope == "overlap" else nullcontext():
+                with pytest.raises(Rollback):
+                    async with stochelo.aatomic(using=alias):
+                        first.close()
+                        await AsyncTxCategory.objects.using(alias).acreate(slug="a", title="pending")
+                        raise Rollback
+                assert stochelo.is_installed() == (scope == "overlap")
+
+    stochelo.uninstall()
+    try:
+        asyncio.run(write())
+        assert not AsyncTxCategory.objects.using(alias).exists()
+        assert not stochelo.is_installed()
+    finally:
+        stochelo.install()
+
+
 def test_aatomic_prevents_fallback_writes_from_committing_elsewhere(pg_aliases):
     alias = pg_aliases["uni"]
 

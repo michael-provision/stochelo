@@ -115,6 +115,8 @@ async def publish_article(article_id: int):
 
 Call `stochelo.install()` before using `aatomic()`. If a patched async ORM operation would fall back to Django on the transaction's database alias, it raises `django.db.NotSupportedError`. Django's fallback uses a separate connection, so it could miss pending writes or commit changes that survive a rollback. Other aliases keep their usual behavior.
 
+`patch_django()` scopes may overlap. If a scope installs the patch, Stochelo restores Django after the last scope and native PostgreSQL transaction have exited. Calling `uninstall()` during either returns immediately and defers restoration until then.
+
 Inside a PostgreSQL `aatomic()` block, many-to-many managers can add, remove, clear and replace links and create or update related objects on the transaction's connection. This path supports Django's standard manager and automatically generated join tables. Custom through models, nonempty `through_defaults` and `m2m_changed` listeners still require Django's fallback and are guarded inside a native transaction.
 
 Standard reverse foreign-key managers can also write through the active PostgreSQL transaction, including individual saves with `bulk=False`. Custom managers, overridden save methods and save signals retain the connection guard.
