@@ -1156,20 +1156,21 @@ def test_sqlite_closed_connection_invalidates_buffered_cursors():
     conn.close()
 
 
-@pytest.mark.parametrize("size", [0, -1, 2, None, 1.5, 2**65])
+@pytest.mark.parametrize("size", [0, -1, 2, None, 1.5, 2**65, 2**65 + 3])
 @pytest.mark.parametrize("default", [False, True])
 def test_sqlite_fetch_size_preserves_remaining_rows(size, default):
     def read(conn):
         cur = conn.execute("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3")
         try:
             if default:
+                cur.arraysize = 2
                 cur.arraysize = size
                 value = cur.fetchmany()
             else:
                 value = cur.fetchmany(size)
         except (ValueError, TypeError, OverflowError) as exc:
             value = type(exc)
-        return value, cur.arraysize, cur.fetchall()
+        return value, cur.arraysize, cur.fetchmany(), cur.fetchall()
 
     with (
         closing(sqlite3.connect(":memory:")) as stock,
