@@ -1720,9 +1720,9 @@ class AsyncAtomic:
         loop = asyncio.get_running_loop()
         sync_obs_conn = same_conn
         has_parent_exec = False
-        if conn.vendor == "postgresql":
-            from stochelo.patch import is_installed
+        from stochelo.patch import _should_bypass_for_write, is_installed
 
+        if conn.vendor == "postgresql":
             if not is_installed():
                 raise NotSupportedError("stochelo.aatomic() requires stochelo.install() before use.")
 
@@ -1737,6 +1737,8 @@ class AsyncAtomic:
         if (
             conn.vendor == "sqlite"
             or parent_transaction
+            or _shadow._SHADOW_ENABLED
+            or _should_bypass_for_write()
             or pg_requires_cursor(conn)
             or (sync_obs_conn is not None and pg_requires_cursor(sync_obs_conn))
         ):
@@ -4741,8 +4743,6 @@ async def _resolve_async_pg_target_for_db(
     if active_tx is not None and active_tx.vendor != "postgresql":
         return None, "non_postgres_vendor"
     if active_tx is not None and active_tx.tx is not None:
-        if _shadow._SHADOW_ENABLED:
-            return None, "shadow_mode_enabled"
         if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
             return None, "cross_db_subquery"
         related_write = active_tx.related_writer is asyncio.current_task()
@@ -4806,6 +4806,9 @@ async def _resolve_async_pg_target_for_db(
             return None, parent_blocker
         if parent_session is not None:
             tx_conn, rust_session = parent_conn, parent_session
+
+    if active_tx is not None and (rust_session is None or tx_conn is not active_tx.sync_connection):
+        return None, "in_atomic_block"
 
     if rust_session is not None and tx_conn is not None:
         write_lock = (
