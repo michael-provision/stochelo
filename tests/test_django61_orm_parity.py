@@ -1597,6 +1597,36 @@ def test_uuid4_uuid7_parity_sqlite(sqlite_aliases, mode):
         assert wire_snap.direct_wire_fallbacks == 0, wire_snap.fallback_reasons
 
 
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
+@pytest.mark.parametrize("use_async", [False, True])
+def test_uuid7_count_exists_validate_retained_expressions(pg_aliases, monkeypatch, use_async):
+    alias, _ = pg_aliases
+    rows = W23UuidRow.objects.using(alias)
+    rows.all().delete()
+    rows.create(label="before")
+    features = type(connections[alias].features)
+    monkeypatch.setattr(features, "supports_uuid7_function", property(lambda self: False))
+
+    async def verify():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(label="pending")
+            assert await rows.values_list(UUID7(), flat=True).acount() == 2
+            assert await rows.order_by(UUID7()).aexists()
+            with pytest.raises(NotSupportedError, match="UUID7 requires PostgreSQL"):
+                await rows.annotate(v=UUID7())[:1].acount()
+            assert await rows.acount() == 2
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if use_async:
+            asyncio.run(verify())
+        else:
+            assert rows.values_list(UUID7(), flat=True).count() == 1
+            assert rows.order_by(UUID7()).exists()
+            with pytest.raises(NotSupportedError, match="UUID7 requires PostgreSQL"):
+                rows.annotate(v=UUID7())[:1].count()
+            assert rows.count() == 1
+
+
 @pytest.mark.skipif(not IS_DJANGO_61 or not PG_AVAILABLE, reason="Django 6.1+ and PG 18 required")
 @pytest.mark.parametrize("mode", ["patch", "direct_driver", "unified_wire"])
 def test_uuid4_uuid7_parity_postgres(pg_aliases, mode):

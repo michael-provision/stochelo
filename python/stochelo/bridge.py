@@ -2764,6 +2764,21 @@ def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan 
     return plan
 
 
+def count_function_flags(qs: QuerySet, plan: NativeQueryPlan) -> int:
+    flags = plan.function_flags()
+    if qs._native_annotations and qs._fields is None and plan.is_sliced():
+        for ann in qs._native_annotations.values():
+            if ann.selected and ann.scalar is not None:
+                flags |= ann.scalar.native_expr.function_flags() & (
+                    FUNCTION_UUID7 | FUNCTION_UUID7_SHIFT
+                )
+    return flags
+
+
+def exists_function_flags(plan: NativeQueryPlan) -> int:
+    return plan.function_flags(plan.is_distinct() and plan.is_sliced(), False)
+
+
 def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
     if (
         qs._fields is None
