@@ -1283,6 +1283,90 @@ def test_bulk_update_reports_first_failing_batch(pg_aliases, monkeypatch, engine
 
 
 @pytest.mark.parametrize("engine", ["stock", "uni"])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_aupdate_conversion_error_rolls_back(pg_aliases, monkeypatch, engine, server_binding):
+    calls = []
+    committed = []
+
+    class Amount(int):
+        def __int__(self):
+            calls.append(self)
+            raise ValueError("invalid amount")
+
+    alias = pg_aliases[engine]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    rows = AsyncTxAccount.objects.using(alias)
+    rows.create(code="a", created_at=_base_dt())
+
+    async def write():
+        literal = models.Value(Amount(1), output_field=models.IntegerField())
+        for target in (rows, rows.none(), rows.filter(pk__in=[])):
+            for value in (Amount(1), literal, models.Case(models.When(code="a", then=literal))):
+                calls.clear()
+                async with stochelo.aatomic(using=alias):
+                    await rows.aupdate(note="discard")
+                    transaction.on_commit(lambda: committed.append(True), using=alias)
+                    with pytest.raises(ValueError):
+                        await target.aupdate(balance=value)
+                    with pytest.raises(TransactionManagementError):
+                        await rows.acount()
+                assert calls == [1]
+                assert committed == []
+                assert (await rows.aget()).note == ""
+
+    asyncio.run(write())
+
+
+@pytest.mark.parametrize("engine", ["stock", "uni"])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_model_write_conversion_runs_once_inside_transaction(pg_aliases, monkeypatch, engine, server_binding):
+    calls = []
+    committed = []
+
+    class Amount(int):
+        def __int__(self):
+            calls.append(self)
+            if self < 0:
+                raise ValueError("invalid amount")
+            return int.__int__(self) + len(calls)
+
+    alias = pg_aliases[engine]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    rows = AsyncTxAccount.objects.using(alias)
+    row = rows.create(code="a", created_at=_base_dt())
+
+    async def write():
+        for method in ("create", "save", "expression"):
+            calls.clear()
+            async with stochelo.aatomic(using=alias):
+                await rows.aupdate(note="discard")
+                transaction.on_commit(lambda: committed.append(True), using=alias)
+                with pytest.raises(ValueError):
+                    if method == "create":
+                        await rows.acreate(code="b", balance=Amount(-1), created_at=_base_dt())
+                    else:
+                        row.balance = Amount(-1) if method == "save" else models.Value(Amount(-1))
+                        await row.asave(using=alias, update_fields=["balance"])
+                with pytest.raises(TransactionManagementError):
+                    await rows.acount()
+            assert calls == [-1]
+            assert committed == []
+            assert (await rows.aget()).note == ""
+
+        calls.clear()
+        async with stochelo.aatomic(using=alias):
+            row.balance = Amount(10)
+            row.note = F("code")
+            await row.asave(using=alias, update_fields=["balance", "note"])
+            other = AsyncTxAccount(code="b", balance=Amount(20), note=models.Value("b"), created_at=_base_dt())
+            await rows.abulk_create([other])
+        assert calls == [10, 20]
+
+    asyncio.run(write())
+    assert list(rows.order_by("code").values_list("balance", "note")) == [(11, "a"), (22, "b")]
+
+
+@pytest.mark.parametrize("engine", ["stock", "uni"])
 def test_bulk_update_expression_failure(pg_aliases, engine):
     rows = AsyncTxAccount.objects.using(pg_aliases[engine])
     a = rows.create(code="a", balance=10, created_at=_base_dt(1))

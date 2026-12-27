@@ -93,6 +93,13 @@ pub(crate) mod py_bindings {
         wire_exec_values_list, wire_rewrite_sql,
     };
 
+    pub(crate) fn uses_builtin_int_conversion(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let py = value.py();
+        let name = pyo3::intern!(py, "__int__");
+        let conversion = value.get_type().getattr(name)?;
+        Ok(conversion.is(&py.get_type::<PyInt>().getattr(name)?))
+    }
+
     fn py_to_sql_param(
         obj: &Bound<'_, PyAny>,
         opaque_values: &mut Vec<Py<PyAny>>,

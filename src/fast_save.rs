@@ -1106,7 +1106,10 @@ pub mod py_fast_save {
                     }
                     return Ok(Some(val.clone().unbind()));
                 }
-                if ffi::PyLong_Check(ptr) != 0 && ffi::PyBool_Check(ptr) == 0 {
+                if ffi::PyLong_Check(ptr) != 0
+                    && ffi::PyBool_Check(ptr) == 0
+                    && crate::py_bindings::uses_builtin_int_conversion(val)?
+                {
                     let mut overflow: std::ffi::c_int = 0;
                     let n = ffi::PyLong_AsLongLongAndOverflow(ptr, &mut overflow);
                     if overflow != 0 {

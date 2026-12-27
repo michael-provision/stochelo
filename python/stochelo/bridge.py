@@ -11479,6 +11479,12 @@ def _prep_write_scalar(
             return True, DeferredDbPrep(spec.field, None, "save", for_save=True), None
         return True, None, None
     if spec.is_fast_int:
+        if type(value) not in (int, str) and issubclass(type(value), (int, str)):
+            conversion = getattr(type(value), "__int__", None)
+            if conversion is not None and conversion is not int.__int__:
+                if for_queryset_update:
+                    return True, DeferredDbPrep(spec.field, value, "save", for_save=True), value
+                return False, None, None
         if type(value) is int or (isinstance(value, int) and not isinstance(value, bool)):
             iv = value if type(value) is int else int(value)
             if I64_MIN <= iv <= I64_MAX:
