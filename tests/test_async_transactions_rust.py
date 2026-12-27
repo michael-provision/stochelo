@@ -2379,6 +2379,34 @@ def test_async_reverse_many_to_many_delete(pg_aliases, backend, instance):
 
 
 @pytest.mark.parametrize("engine", ["stock", "uni"])
+def test_async_reuses_prepared_integer_filter(pg_aliases, engine):
+    calls = []
+
+    class Balance(int):
+        def __int__(self):
+            calls.append(self)
+            return int.__int__(self) + len(calls)
+
+    alias = pg_aliases[engine]
+    rows = AsyncTxAccount.objects.using(alias)
+    rows.create(code="a", balance=10, created_at=_base_dt())
+    rows.create(code="b", balance=11, created_at=_base_dt())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            selected = rows.filter(balance__in=[Balance(9)])
+            assert await selected.acount() == 1
+            assert (await selected.aget()).code == "a"
+            assert await selected.aupdate(note="chosen") == 1
+            assert await selected.aexists()
+
+    asyncio.run(write())
+    assert list(rows.order_by("code").values_list("note", flat=True)) == ["chosen", ""]
+    assert calls == [9]
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("engine", ["stock", "uni"])
 @pytest.mark.parametrize("server_binding", [False, True])
 def test_async_decimal_writes_use_integer_subclass_value(pg_aliases, monkeypatch, engine, server_binding):
     class Price(int):

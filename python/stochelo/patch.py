@@ -7870,7 +7870,7 @@ def _patched_get_impl(
     fallback_args[1] = kwargs
     clone = self.filter(*args, **kwargs)
     if clone._native_plan is None:
-        return _ORIG_METHODS["get"](self, *args, **kwargs)
+        return _ORIG_METHODS["get"](clone)
 
     if not clone._native_plan.is_sliced() and not clone._native_plan.has_distinct_on():
         clone = clone.order_by()

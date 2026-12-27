@@ -1388,6 +1388,48 @@ def test_rust_filter_parity_postgres18_and_unified():
         _unregister_alias("w11_pg_unified")
 
 
+@pytest.mark.parametrize("lookup", ["exact", "in", "range"])
+def test_retained_queryset_reuses_prepared_filter(lookup):
+    calls = []
+
+    class Rank(int):
+        def __int__(self):
+            calls.append(self)
+            return int.__int__(self) + len(calls)
+
+    _clear_tables()
+    rows = W11Organization.objects
+    first = rows.create(name="first", rank=10)
+    second = rows.create(name="second", rank=11)
+    value = Rank(9)
+    rhs = {"exact": value, "in": [value], "range": [value, 10]}[lookup]
+    with stochelo.patch_django():
+        selected = rows.filter(**{f"rank__{lookup}": rhs})
+        assert list(selected.values_list("pk", flat=True)) == [first.pk]
+
+    assert selected.update(name="chosen") == 1
+    assert rows.get(pk=first.pk).name == "chosen"
+    assert rows.get(pk=second.pk).name == "second"
+    assert calls == [9]
+
+
+def test_get_reuses_filter_prepared_by_django():
+    calls = []
+
+    class Rank:
+        def __int__(self):
+            calls.append(1)
+            return 9 + len(calls)
+
+    _clear_tables()
+    rows = W11Organization.objects
+    first = rows.create(name="first", rank=10)
+    rows.create(name="second", rank=11)
+    with stochelo.patch_django():
+        assert rows.get(rank=Rank()).pk == first.pk
+    assert len(calls) == 1
+
+
 def test_integer_subclass_conversion_for_writes_and_filters():
     class Rank(int):
         def __int__(self):

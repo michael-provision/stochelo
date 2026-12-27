@@ -7016,6 +7016,22 @@ def _build_json_exact_filter(
     return NativeFilter.atom(spec.column, "exact", param, join_key), None
 
 
+def _has_custom_integer_conversion(value: Any) -> bool:
+    cls = type(value)
+    if cls in (int, str, bool, float, Decimal):
+        return False
+    conversion = getattr(cls, "__int__", None)
+    return conversion is not None and conversion is not int.__int__
+
+
+def _needs_integer_preparation(lookup: str, value: Any) -> bool:
+    if lookup in ("in", "range"):
+        return isinstance(value, _REUSABLE_IN_ITERABLE_TYPES) and any(
+            _has_custom_integer_conversion(item) for item in value
+        )
+    return lookup in EXPR_CMP_LOOKUPS and _has_custom_integer_conversion(value)
+
+
 def _build_lookup_atom(
     spec: FieldSpec,
     lookup_name: str,
@@ -7037,6 +7053,9 @@ def _build_lookup_atom(
                 spec, value, join_key, guard_col_null=not (value is None and current_negated)
             )
         return None, "has_unsupported_lookup"
+
+    if spec.is_fast_int and _needs_integer_preparation(lookup_name, value):
+        return None, "custom_integer_conversion"
 
     if spec.is_binary and lookup_name not in ("exact", "isnull", "in"):
         return None, "has_unsupported_lookup"
@@ -8587,6 +8606,13 @@ def _build_atom_filter(
             return None, None, None, "has_annotations_or_expressions"
         if len(parts) in (1, 2):
             lookup_name = "exact" if len(parts) == 1 else parts[1]
+            meta = ann.agg if ann.is_agg else ann.scalar
+            if (
+                meta is not None
+                and meta.value_kind == "int"
+                and _needs_integer_preparation(lookup_name, value)
+            ):
+                return None, None, None, "custom_integer_conversion"
             wf_a, hf_a, qf_a, r_a = _build_annotation_filter(
                 schema,
                 ann,
