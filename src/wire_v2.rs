@@ -4644,6 +4644,25 @@ mod py_wire_v2 {
         Ok(obj.bind(py))
     }
 
+    fn pg_time_offset(obj: &Bound<'_, PyAny>) -> PyResult<Option<i32>> {
+        let tzinfo = obj.getattr("tzinfo")?;
+        if tzinfo.is_none() {
+            return Ok(None);
+        }
+        let offset = obj.call_method0("utcoffset")?;
+        if offset.is_none() {
+            return Err(pg_data_error(
+                obj.py(),
+                &format!("cannot calculate the offset of tzinfo '{tzinfo}' without a date"),
+            ));
+        }
+        let delta = offset.cast::<PyDelta>()?;
+        let seconds = delta.get_days() * 86_400 + delta.get_seconds();
+        Ok(Some(
+            seconds + i32::from(seconds < 0 && delta.get_microseconds() != 0),
+        ))
+    }
+
     fn checked_pg_integer_type(obj: &Bound<'_, PyAny>) -> PyResult<Option<PgType>> {
         let Some(ty) = pg_integer_type(obj) else {
             return Ok(None);
@@ -4739,9 +4758,7 @@ mod py_wire_v2 {
             return Ok((PgType::DATE.oid(), false));
         }
         if obj.is_instance_of::<PyTime>() {
-            let tzinfo = obj.getattr("tzinfo")?;
-            let aware = !tzinfo.is_none() && !obj.call_method0("utcoffset")?.is_none();
-            let oid = if aware {
+            let oid = if pg_time_offset(obj)?.is_some() {
                 PgType::TIMETZ.oid()
             } else {
                 PgType::TIME.oid()
@@ -8593,26 +8610,12 @@ mod py_wire_v2 {
             let s = i64::from(t.get_second());
             let us = i64::from(t.get_microsecond());
             let total_us = ((h * 3600) + (m * 60) + s) * 1_000_000 + us;
+            let offset = pg_time_offset(obj)?;
             if *ty == PgType::TIME {
                 return Ok(PgDbapiBoundParam::Time(total_us));
             }
             if *ty == PgType::TIMETZ {
-                let tzinfo = obj.getattr("tzinfo")?;
-                let offset_secs = if tzinfo.is_none() {
-                    0i32
-                } else {
-                    let offset = obj.call_method0("utcoffset")?;
-                    if offset.is_none() {
-                        0i32
-                    } else if let Ok(td) = offset.cast::<PyDelta>() {
-                        td.get_days() * 86_400 + td.get_seconds()
-                    } else {
-                        let days: i32 = offset.getattr("days")?.extract()?;
-                        let secs: i32 = offset.getattr("seconds")?.extract()?;
-                        days * 86_400 + secs
-                    }
-                };
-                return Ok(PgDbapiBoundParam::Timetz(total_us, -offset_secs));
+                return Ok(PgDbapiBoundParam::Timetz(total_us, -offset.unwrap_or(0)));
             }
             let iso: String = obj.call_method0("isoformat")?.extract()?;
             return Ok(bind_text_or_textfmt(ty, iso));
@@ -10258,19 +10261,8 @@ mod py_wire_v2 {
             let s = i64::from(t.get_second());
             let us = i64::from(t.get_microsecond());
             let total_us = ((h * 3600) + (m * 60) + s) * 1_000_000 + us;
-            let tzinfo = obj.getattr("tzinfo")?;
-            if !tzinfo.is_none() {
-                let offset = obj.call_method0("utcoffset")?;
-                if !offset.is_none() {
-                    let offset_secs = if let Ok(td) = offset.cast::<PyDelta>() {
-                        td.get_days() * 86_400 + td.get_seconds()
-                    } else {
-                        let days: i32 = offset.getattr("days")?.extract()?;
-                        let secs: i32 = offset.getattr("seconds")?.extract()?;
-                        days * 86_400 + secs
-                    };
-                    return Ok((PgUnnamedParam::Timetz(total_us, -offset_secs), PgType::TIMETZ));
-                }
+            if let Some(seconds) = pg_time_offset(obj)? {
+                return Ok((PgUnnamedParam::Timetz(total_us, -seconds), PgType::TIMETZ));
             }
             return Ok((PgUnnamedParam::Time(total_us), PgType::TIME));
         }
