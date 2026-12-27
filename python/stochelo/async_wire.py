@@ -9326,7 +9326,11 @@ async def patched_aaggregate_impl(
         coercions_ba[idx] = tag
     coercions_b = bytes(coercions_ba)
 
-    resolved_params = _resolve_wire_params(params, conn)
+    resolved_params = (
+        _PgCursorParams(params)
+        if compiler_query is not None and params
+        else _resolve_wire_params(params, conn)
+    )
     if resolved_params is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return await orig_aaggregate(self, *args, **kwargs)
