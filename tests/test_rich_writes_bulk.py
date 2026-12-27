@@ -6,7 +6,7 @@ import uuid
 import django
 from django.conf import settings
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import connection, models
+from django.db import connection, models, transaction
 from django.db.models import Value
 from django.utils import timezone
 
@@ -124,6 +124,33 @@ def _create_tables():
 def _clean_rows():
     for mdl in reversed(ALL_MODELS):
         mdl.objects.all().delete()
+
+
+def test_update_conversion_error_rolls_back_on_empty_and_matching_querysets():
+    calls = []
+    committed = []
+
+    class Amount(int):
+        def __int__(self):
+            calls.append(self)
+            raise ValueError("invalid amount")
+
+    RwbStandardFields.objects.create(code="a")
+    with stochelo.patch_django():
+        rows = RwbStandardFields.objects.all()
+        for target in (rows, rows.none(), rows.filter(pk__in=[])):
+            for value in (Amount(1), Value(Amount(1), output_field=models.IntegerField())):
+                calls.clear()
+                with transaction.atomic():
+                    rows.update(code="discard")
+                    transaction.on_commit(lambda: committed.append(True))
+                    with pytest.raises(ValueError):
+                        target.update(signed_int=value)
+                    with pytest.raises(transaction.TransactionManagementError):
+                        rows.count()
+                assert calls == [1]
+                assert committed == []
+                assert rows.get().code == "a"
 
 
 def test_jsonfield_tuples_and_custom_encoder_writes_native():

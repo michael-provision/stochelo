@@ -9611,13 +9611,19 @@ async def patched_aupdate_impl(
 
     is_empty, sql_str, params = plan.compile_update("postgresql", assignments)
     if is_empty:
+        if any(type(value) is NativeExpr for _, value in assignments):
+            return await compiled_update("unsupported_filter_or_value")
         source._result_cache = None
         record_native_execution(empty_short_circuit=True)
         _ASYNC_WIRE_TELEMETRY.record_execution()
         record_external_wire_execution()
         return 0
 
-    resolved_params = _resolve_wire_params(params, conn)
+    try:
+        resolved_params = _resolve_wire_params(params, conn)
+    except Exception as exc:
+        target.mark_for_rollback(exc)
+        raise
     if resolved_params is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
         return await orig_aupdate(source, **kwargs)
