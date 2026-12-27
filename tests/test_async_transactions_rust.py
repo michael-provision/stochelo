@@ -3241,6 +3241,36 @@ def test_aatomic_rejects_a_different_sync_worker(pg_aliases, backend):
     assert not rows.exists()
 
 
+def test_worker_transaction_rejects_unrelated_tasks(pg_aliases):
+    import contextvars
+
+    alias = pg_aliases["stock"]
+    rows = AsyncTxCategory.objects.using(alias)
+    block = transaction.atomic(using=alias)
+
+    async def unrelated():
+        with pytest.raises(TransactionManagementError, match="another aatomic"):
+            await rows.acount()
+        with pytest.raises(TransactionManagementError, match="another aatomic"):
+            await rows.acreate(slug="other", title="other")
+        async with ThreadSensitiveContext():
+            assert await rows.acount() == 0
+
+    async def run():
+        outside = contextvars.copy_context()
+        await sync_to_async(block.__enter__)()
+        try:
+            async with stochelo.aatomic(using=alias):
+                await rows.acreate(slug="pending", title="pending")
+                await asyncio.create_task(unrelated(), context=outside)
+                assert await rows.acount() == 1
+        finally:
+            await _rollback_thread_transaction(block, alias)
+        assert await rows.acount() == 0
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("backend", ["stock", "uni"])
 @pytest.mark.parametrize("scoped", [False, True])
 @pytest.mark.parametrize("nested", [False, True])

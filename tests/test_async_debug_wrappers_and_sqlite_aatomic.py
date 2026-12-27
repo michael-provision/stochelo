@@ -2523,6 +2523,33 @@ def test_sqlite_aatomic_rejects_a_different_sync_worker(sqlite_file_alias):
     assert not rows.filter(code="escaped").exists()
 
 
+def test_sqlite_worker_transaction_rejects_unrelated_tasks(sqlite_file_alias):
+    import contextvars
+
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+
+    async def unrelated():
+        with pytest.raises(TransactionManagementError, match="another aatomic"):
+            await rows.acreate(code="lost", name="lost")
+        with pytest.raises(TransactionManagementError, match="another aatomic"):
+            await rows.filter(code="pending").aexists()
+
+    async def scenario():
+        outside = contextvars.copy_context()
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(code="pending", name="pending")
+            await asyncio.create_task(unrelated(), context=outside)
+            await rows.acreate(code="after", name="after")
+        assert await rows.filter(code="after").aexists()
+
+    with stochelo.patch_django():
+        asyncio.run(scenario())
+    assert set(rows.filter(code__in=["lost", "pending", "after"]).values_list("code", flat=True)) == {
+        "pending", "after",
+    }
+
+
 def test_sqlite_aatomic_blocks_tasks_after_exit(sqlite_file_alias):
     alias, _, _ = sqlite_file_alias
 
