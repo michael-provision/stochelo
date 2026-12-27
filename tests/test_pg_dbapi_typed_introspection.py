@@ -2484,6 +2484,46 @@ def test_pg_executemany_preserves_mixed_parameter_types(pg_pair):
             assert cursor.fetchall() == [(1.25, 1.0, 1), (2.5, 2.5, 2), (None, None, None)]
 
 
+@pytest.mark.parametrize("engine", ["django.db.backends.postgresql", "stochelo.backends.postgresql"])
+@pytest.mark.parametrize("mode", ["plain", "explicit_pk", "ignore", "update"])
+@pytest.mark.parametrize("value", [32768, "-32769"])
+def test_server_bound_bulk_create_preserves_pending_work(pg_pair, engine, mode, value):
+    import struct
+
+    alias = "pti_insert_binding"
+    cfg = _pg_cfg(engine)
+    cfg["OPTIONS"] = {"server_side_binding": True}
+    _register_alias(alias, cfg)
+    rows = PtiRecord.objects.using(alias)
+    uid = uuid.uuid4()
+    committed = []
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            pending, invalid = rows.order_by("pk")[:2]
+            pending.pk = None
+            pending.uid = uid
+            invalid.pk = 900000 if mode == "explicit_pk" else None
+            invalid.small_code = value
+            options = {}
+            if mode == "ignore":
+                options = {"ignore_conflicts": True}
+            elif mode == "update":
+                options = {"update_conflicts": True, "unique_fields": ["uid"], "update_fields": ["small_code"]}
+            with transaction.atomic(using=alias):
+                pending.save(using=alias, force_insert=True)
+                transaction.on_commit(lambda: committed.append(uid), using=alias)
+                with pytest.raises((DataError, struct.error, OverflowError)) as failure:
+                    rows.bulk_create([invalid], **options)
+                assert getattr(failure.value.__cause__, "sqlstate", None) is None
+                assert rows.filter(uid=uid).exists()
+            assert committed == [uid]
+            assert rows.filter(uid=uid).exists()
+    finally:
+        rows.filter(uid=uid).delete()
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
 @pytest.mark.parametrize("threshold", [0, None])
 def test_pg_failed_autocommit_batch_rolls_back_earlier_writes(pg_pair, threshold):
     from django.db import IntegrityError
