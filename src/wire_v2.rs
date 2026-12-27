@@ -17971,7 +17971,7 @@ mod py_wire_v2 {
             let shared = Arc::clone(&self.shared);
             let op_id = self.next_op_id();
             self.spawn_tracked(&rt, op_id, async move {
-                let res: Result<(), AsyncPgTxErr> = async {
+                let res: Result<bool, AsyncPgTxErr> = async {
                     let mut state = shared.state.lock().await;
                     if state.closed {
                         shared.clear_op(op_id);
@@ -17999,14 +17999,22 @@ mod py_wire_v2 {
                             "cannot commit broken async PostgreSQL transaction".to_string(),
                         ));
                     }
-                    let cmd = if state.tx_aborted { "ROLLBACK" } else { "COMMIT" };
                     shared.active_wire_op.store(op_id, Ordering::Release);
-                    let exec_res = lease.entry.client.batch_execute(cmd).await;
+                    let exec_res = if state.tx_aborted {
+                        lease
+                            .entry
+                            .client
+                            .batch_execute("ROLLBACK")
+                            .await
+                            .map(|()| false)
+                    } else {
+                        lease.entry.client.commit_confirmed().await
+                    };
                     shared.clear_op(op_id);
                     state.in_tx = false;
                     state.tx_aborted = false;
                     match exec_res {
-                        Ok(()) => {
+                        Ok(committed) => {
                             shared.sync_atomics(&state);
                             drop(state);
                             let AsyncPgTxLease {
@@ -18022,7 +18030,7 @@ mod py_wire_v2 {
                             }
                             drop(_in_use);
                             drop(_permit);
-                            Ok(())
+                            Ok(committed)
                         }
                         Err(e) => {
                             let fatal = is_pg_fatal_or_transport_err(&e);
@@ -18051,7 +18059,13 @@ mod py_wire_v2 {
                 .await;
                 Python::attach(|py| {
                     match res {
-                        Ok(()) => finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, py.None()),
+                        Ok(committed) => {
+                            let value = pyo3::types::PyBool::new(py, committed)
+                                .to_owned()
+                                .into_any()
+                                .unbind();
+                            finish_py_future_ok(py, &py_loop, &py_future, &ok_cb, value);
+                        }
                         Err(tx_err) => {
                             let py_err = async_pg_tx_err_to_py(py, tx_err);
                             finish_py_future_err(py, &py_loop, &py_future, &err_cb, py_err);

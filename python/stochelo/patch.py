@@ -291,6 +291,7 @@ from stochelo.async_wire import (
     _has_sync_pg_session,
     guard_async_fallback,
     guard_iterable_fallback,
+    guard_on_commit,
     guard_query_fallback,
     guard_related_manager_fallback,
     patched_aaggregate_impl,
@@ -466,6 +467,7 @@ _ORIG_SUBQUERY_METHODS: dict[str, Any] = {}
 _ORIG_PREFETCH_FUNCS: dict[str, Any] = {}
 _ORIG_ASYNC_BRIDGES: dict[Any, Any] = {}
 _ORIG_ITERABLE_AITER: Any = None
+_ORIG_ON_COMMIT: Any = None
 _ORIG_STANDALONE_FETCH: Any = None
 _LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
 _INSTALLED = False
@@ -12065,7 +12067,7 @@ def install(
 
 
 def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None:
-    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
+    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR, _ORIG_ON_COMMIT
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL
     if os.environ.get("STOCHELO_DISABLED") == "1":
         return
@@ -12226,6 +12228,8 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
     else:
         _INSTALLED_MIGRATIONS_ACCEL = False
 
+    _ORIG_ON_COMMIT = BaseDatabaseWrapper.on_commit
+    BaseDatabaseWrapper.on_commit = guard_on_commit(_ORIG_ON_COMMIT)
     _INSTALLED = True
     _refresh_async_guards()
 
@@ -12268,7 +12272,7 @@ def uninstall() -> None:
 
 
 def _uninstall() -> None:
-    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
+    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR, _ORIG_ON_COMMIT
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL, _RUNTIME_ENABLED
     if not _INSTALLED:
         return
@@ -12331,6 +12335,8 @@ def _uninstall() -> None:
             delattr(BaseDatabaseWrapper, "_stochelo_is_unified_backend")
         _ADDED_BASE_CONN_UNIFIED_ATTR = False
 
+    BaseDatabaseWrapper.on_commit = _ORIG_ON_COMMIT
+    _ORIG_ON_COMMIT = None
     _ORIG_METHODS.clear()
     _INSTALLED = False
     _refresh_async_guards()

@@ -2765,6 +2765,74 @@ def test_aatomic_warm_update_validates_values_on_the_pinned_connection(pg_aliase
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("backend", ["stock", "uni", "pgbouncer"])
+def test_aatomic_commit_hooks_follow_savepoints(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+    events = []
+
+    def committed():
+        events.append(rows.get().slug)
+
+    def broken():
+        raise ValueError("callback failure")
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="committed", title="first")
+            await sync_to_async(transaction.on_commit)(committed, using=alias)
+            with pytest.raises(ValueError, match="savepoint"):
+                async with stochelo.aatomic(using=alias):
+                    transaction.on_commit(lambda: events.append("discard"), using=alias)
+                    raise ValueError("savepoint")
+            transaction.on_commit(broken, using=alias, robust=True)
+            async with stochelo.aatomic(using=alias):
+                transaction.on_commit(lambda: events.append("nested"), using=alias)
+            transaction.on_commit(broken, using=alias)
+            transaction.on_commit(lambda: events.append("unreachable"), using=alias)
+            assert events == []
+
+    with pytest.raises(ValueError, match="callback failure"):
+        asyncio.run(write())
+    assert events == ["committed", "nested"]
+    assert rows.count() == 1
+
+
+@pytest.mark.parametrize("outcome", ["rollback", "deferred", "cancel_after_commit"])
+def test_aatomic_commit_hooks_require_confirmation(pg_aliases, monkeypatch, outcome):
+    import stochelo.async_wire as wire
+
+    alias = pg_aliases["uni"]
+    rows = AsyncTxAccount.objects.using(alias)
+    events = []
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            transaction.on_commit(lambda: events.append("committed"), using=alias)
+            await rows.acreate(
+                code="account", created_at=_base_dt(),
+                category_id=-1 if outcome == "deferred" else None,
+            )
+            if outcome == "rollback":
+                raise ValueError("rollback")
+            if outcome == "cancel_after_commit":
+                owner = asyncio.current_task()
+                resolve = wire._resolve_future_ok
+
+                def cancel(future, value):
+                    resolve(future, value)
+                    if value is True:
+                        owner.cancel()
+
+                monkeypatch.setattr(wire, "_resolve_future_ok", cancel)
+
+    expected = {"rollback": ValueError, "deferred": IntegrityError, "cancel_after_commit": asyncio.CancelledError}
+    with pytest.raises(expected[outcome]):
+        asyncio.run(write())
+    assert events == (["committed"] if outcome == "cancel_after_commit" else [])
+    assert rows.exists() == (outcome == "cancel_after_commit")
+
+
 def test_aatomic_unhandled_exception_rolls_back_all_writes(pg_aliases):
     alias = pg_aliases["uni"]
 

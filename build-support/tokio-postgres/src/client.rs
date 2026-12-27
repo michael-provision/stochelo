@@ -725,7 +725,17 @@ impl Client {
     /// functionality to safely embed that data in the request. Do not form statements via string concatenation and pass
     /// them to this method!
     pub async fn batch_execute(&self, query: &str) -> Result<(), Error> {
-        simple_query::batch_execute(self.inner(), query).await
+        simple_query::batch_execute(self.inner(), query)
+            .await
+            .map(drop)
+    }
+
+    /// Return true only when PostgreSQL acknowledges the commit.
+    pub async fn commit_confirmed(&self) -> Result<bool, Error> {
+        let command = simple_query::batch_execute(self.inner(), "COMMIT")
+            .await?
+            .ok_or_else(Error::unexpected_message)?;
+        Ok(command.tag().map_err(Error::parse)? == "COMMIT")
     }
 
     /// Returns the backend process ID supplied by the server at connection startup.
