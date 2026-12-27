@@ -4691,6 +4691,10 @@ def build_native_scalar_expr(
             elif isinstance(val, int) and explicit_kind in (None, "int") and type(val).__int__ is int.__int__:
                 val = int(val)
             elif explicit_kind in (None, "int", "float", "str", "decimal"):
+                from stochelo.upserts import _is_nested_fallback
+
+                if _is_nested_fallback():
+                    return None, "has_annotations_or_expressions"
                 field = explicit_out or expr.output_field
                 kind = _output_field_value_kind(field)
                 if kind is None:

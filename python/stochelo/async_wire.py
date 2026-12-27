@@ -236,6 +236,7 @@ from stochelo.upserts import (
     _build_upsert_lookup_plan,
     _bulk_update_row_width,
     _compile_bulk_update_where,
+    _defer_bulk_update_value,
     _extract_instance_params_any,
     _get_exact_lookup_sql,
     _get_pk_update_sql,
@@ -10651,6 +10652,8 @@ def _bulk_update_expression_statements(
                     return None
                 value = obj.__dict__[spec.attname]
                 if not isinstance(value, (BaseExpression, Combinable)):
+                    if not use_compiler and _defer_bulk_update_value(spec, value):
+                        return None
                     value = Value(prepare_scalar(spec, value), output_field=field)
                 branches.append(When(pk=key, then=value))
             updates[spec.attname] = Cast(Case(*branches, output_field=field), output_field=field)
