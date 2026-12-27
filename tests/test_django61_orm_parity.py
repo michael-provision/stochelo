@@ -1764,6 +1764,50 @@ def test_window_uuid_legacy_postgres(pg_aliases, monkeypatch, position):
 
 
 @pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
+@pytest.mark.parametrize("use_async", [False, True])
+def test_delete_function_error_rolls_back_savepoint(pg_aliases, monkeypatch, use_async):
+    alias, _ = pg_aliases
+    features = type(connections[alias].features)
+    monkeypatch.setattr(features, "supports_uuid7_function", property(lambda self: False))
+    rows = W23UuidRow.objects.using(alias)
+    rows.all().delete()
+    commits = []
+
+    def target():
+        transaction.on_commit(lambda: commits.append("lost"), using=alias)
+        return rows.filter(uid__in=rows.values_list(UUID7(), flat=True))
+
+    async def verify():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(label="kept")
+            transaction.on_commit(lambda: commits.append("kept"), using=alias)
+            async with stochelo.aatomic(using=alias):
+                await rows.acreate(label="lost")
+                with pytest.raises(NotSupportedError, match="UUID7"):
+                    await target().adelete()
+                with pytest.raises(transaction.TransactionManagementError):
+                    await rows.acount()
+            assert await rows.filter(label="lost").order_by(UUID7()).adelete() == (0, {})
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        if use_async:
+            asyncio.run(verify())
+        else:
+            with transaction.atomic(using=alias):
+                rows.create(label="kept")
+                transaction.on_commit(lambda: commits.append("kept"), using=alias)
+                with transaction.atomic(using=alias):
+                    rows.create(label="lost")
+                    with pytest.raises(NotSupportedError, match="UUID7"):
+                        target().delete()
+                    with pytest.raises(transaction.TransactionManagementError):
+                        rows.count()
+                assert rows.filter(label="lost").order_by(UUID7()).delete() == (0, {})
+    assert commits == ["kept"]
+    assert rows.get().label == "kept"
+
+
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
 @pytest.mark.parametrize("projection", [False, True])
 @pytest.mark.parametrize("use_async", [False, True])
 def test_update_ignores_discarded_uuid7(pg_aliases, monkeypatch, projection, use_async):

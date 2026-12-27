@@ -1556,17 +1556,17 @@ def _apply_known_related_objects(qs: QuerySet, objs: list[Any]) -> None:
                 setattr(obj, field.name, rel_obj)
 
 
-def _validate_update_functions(flags: int, conn: Any) -> bool:
+def _validate_write_functions(flags: int, conn: Any) -> bool:
     with transaction.mark_for_rollback_on_error(using=conn.alias):
         return validate_function_features(flags, conn)
 
 
 def _prepare_function_plan(
-    exec_plan: NativeQueryPlan, conn: Any, *, for_update: bool = False
+    exec_plan: NativeQueryPlan, conn: Any, *, for_write: bool = False
 ) -> NativeQueryPlan:
-    flags = exec_plan.function_flags(not for_update, not for_update)
+    flags = exec_plan.function_flags(not for_write, not for_write)
     if flags:
-        validate = _validate_update_functions if for_update else validate_function_features
+        validate = _validate_write_functions if for_write else validate_function_features
         if validate(flags, conn):
             return exec_plan.with_pg_legacy_uuid4()
     return exec_plan
@@ -10625,7 +10625,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
                     if wrapped_f is not _EMPTY_SETTING
                     else bool(_django_settings.USE_TZ)
                 )
-                fast_plan = _prepare_function_plan(plan, conn_f, for_update=True)
+                fast_plan = _prepare_function_plan(plan, conn_f, for_write=True)
                 fast_res = fast_save_meta.prepare_fast_update(
                     fast_plan,
                     kwargs,
@@ -10677,7 +10677,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     for _col, val in assignments:
         if type(val) is NativeExpr:
             function_flags |= val.function_flags()
-    if function_flags and _validate_update_functions(function_flags, conn):
+    if function_flags and _validate_write_functions(function_flags, conn):
         plan = plan.with_pg_legacy_uuid4()
         assignments = [
             (col, val.with_pg_legacy_uuid4() if type(val) is NativeExpr else val)
@@ -10736,7 +10736,7 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
     for _col, val in assignments:
         if type(val) is NativeExpr:
             function_flags |= val.function_flags()
-    if function_flags and _validate_update_functions(function_flags, conn):
+    if function_flags and _validate_write_functions(function_flags, conn):
         plan = plan.with_pg_legacy_uuid4()
         assignments = [
             (col, val.with_pg_legacy_uuid4() if type(val) is NativeExpr else val)
@@ -10845,8 +10845,8 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
         with suppress_nested_fallback_telemetry():
             return _ORIG_METHODS["delete"](self)
 
+    plan = _prepare_function_plan(plan, conn, for_write=True)
     if plan.has_joins():
-        plan = _prepare_function_plan(plan, conn)
         if not conn.features.delete_can_self_reference_subquery:
             if not _is_nested_fallback():
                 record_fallback_execution("has_joins_or_relations")
@@ -10854,7 +10854,6 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
                 return _ORIG_METHODS["delete"](self)
         is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
-        plan = _prepare_function_plan(plan, conn)
         is_empty, sql_str, params = plan.compile_delete(conn.vendor)
     if is_empty:
         self._result_cache = None
