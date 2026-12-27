@@ -1100,6 +1100,44 @@ def test_pg_decimal_exponent_limits(pg_pair, threshold):
 
 @pytest.mark.parametrize("threshold", [0, None])
 @pytest.mark.parametrize("server_binding", [False, True])
+def test_pg_time_parameters_require_a_resolvable_offset(pg_pair, threshold, server_binding):
+    from zoneinfo import ZoneInfo
+
+    stock, unified, _ = pg_pair
+    wall = datetime.time(12, 34, 56, 789123)
+    unknown = wall.replace(tzinfo=ZoneInfo("America/Toronto"))
+    fixed = wall.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+    fractional = wall.replace(tzinfo=datetime.timezone(datetime.timedelta(seconds=-150, microseconds=5)))
+
+    def write(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"].update(
+                server_side_binding=server_binding, prepare_threshold=threshold
+            )
+            with conn.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE clocks (v time)")
+                insert = "INSERT INTO clocks VALUES (%s)"
+                cur.execute(insert, [wall])
+                cur.execute(insert, [fixed])
+                with pytest.raises(DataError, match="without a date"):
+                    cur.execute(insert, [unknown])
+                if server_binding:
+                    cur.execute("SELECT %s::timetz::text", [fractional])
+                    offset = cur.fetchone()
+                else:
+                    with pytest.raises(DataError):
+                        cur.execute(insert, [fractional])
+                    offset = None
+                cur.execute("SELECT v FROM clocks")
+                return cur.fetchall(), offset
+
+    expected = write(stock)
+    assert expected[0] == [(wall,), (wall,)]
+    assert write(unified) == expected
+
+
+@pytest.mark.parametrize("threshold", [0, None])
+@pytest.mark.parametrize("server_binding", [False, True])
 def test_pg_text_results_keep_parameter_types(pg_pair, threshold, server_binding):
     stock, unified, _ = pg_pair
 

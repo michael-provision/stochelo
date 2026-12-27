@@ -544,6 +544,8 @@ def _needs_client_side_params(sql_str: str, params: Any, *, many: bool = False) 
                 return True
             if value is None or type(value) is str:
                 has_untyped = True
+            elif type(value) is datetime.time and value.tzinfo is not None:
+                return True
             elif check_sign and is_negative_number(value):
                 return True
     return (
