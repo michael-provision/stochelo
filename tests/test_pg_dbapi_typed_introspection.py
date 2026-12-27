@@ -1616,6 +1616,41 @@ def test_pg_connection_loaders_apply_to_direct_orm_reads(pg_pair):
         conn.close()
 
 
+@pytest.mark.parametrize("wrapper, kind", [(Json, "json"), (Jsonb, "jsonb")])
+@pytest.mark.parametrize("server_binding", [False, True])
+@pytest.mark.parametrize("method", ["single", "many", "named"])
+def test_pg_json_byte_dumper(pg_pair, wrapper, kind, server_binding, method):
+    import json
+
+    def dump(value):
+        return json.dumps({"label": value.upper()}, ensure_ascii=False).encode()
+
+    def read(alias):
+        with closing(connections[alias].copy()) as conn:
+            conn.settings_dict["OPTIONS"]["server_side_binding"] = server_binding
+            conn.force_debug_cursor = True
+            conn.ensure_connection()
+            value = wrapper("l'été", dumps=dump)
+            select = "SELECT pg_typeof(%s)::text, %s ->> 'label'"
+            if method == "named":
+                with conn.connection.cursor(name="json_values", withhold=True) as cur:
+                    cur.execute(select, (value, value))
+                    return cur.fetchall()
+            with conn.cursor() as cur:
+                if method == "many":
+                    cur.execute("CREATE TEMP TABLE json_values (kind text, label text)")
+                    cur.executemany("INSERT INTO json_values " + select, [(value, value)] * 2)
+                    cur.execute("SELECT * FROM json_values")
+                else:
+                    cur.execute(select, (value, value))
+                return cur.fetchall()
+
+    stock, unified, _ = pg_pair
+    expected = read(stock)
+    assert expected == [(kind, "L'ÉTÉ")] * (2 if method == "many" else 1)
+    assert read(unified) == expected
+
+
 @pytest.mark.parametrize("threshold", [0, None])
 def test_pg_json_uses_registered_loader(pg_pair, threshold):
     stock, _, _ = pg_pair
