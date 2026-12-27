@@ -147,6 +147,9 @@ _PG_NO_TZ_UTC_KEY: tuple[Any, ...] = ("postgresql", False, "UTC", None)
 _PG_UTC_TZ_KEY: tuple[Any, ...] = ("postgresql", True, _UTC, "UTC")
 
 _DIRECT_DRIVER_ENABLED = False
+_DRIVER_SCOPE_LOCK = threading.Lock()
+_DRIVER_SCOPES: set[object] = set()
+_DISABLE_ON_EXIT = False
 _PG_DSN_CACHE: dict[tuple[str, ...], str] = {}
 _FORK_HOOK_REGISTERED = False
 _FORK_LEAKED_CONNECTIONS: list[Any] = []
@@ -372,13 +375,21 @@ def is_direct_driver_enabled() -> bool:
 
 @contextmanager
 def direct_driver() -> Iterator[None]:
-    was_enabled = _DIRECT_DRIVER_ENABLED
-    enable_direct_driver()
+    global _DISABLE_ON_EXIT
+    token = object()
+    with _DRIVER_SCOPE_LOCK:
+        if not _DIRECT_DRIVER_ENABLED:
+            enable_direct_driver()
+            _DISABLE_ON_EXIT = True
+        _DRIVER_SCOPES.add(token)
     try:
         yield
     finally:
-        if not was_enabled:
-            disable_direct_driver()
+        with _DRIVER_SCOPE_LOCK:
+            _DRIVER_SCOPES.discard(token)
+            if not _DRIVER_SCOPES and _DISABLE_ON_EXIT:
+                _DISABLE_ON_EXIT = False
+                disable_direct_driver()
 
 
 def close_direct_connections() -> None:
@@ -7145,6 +7156,10 @@ def _detach_connection_wrapper_after_fork(wrapper: Any) -> None:
 
 
 def reset_after_fork() -> None:
+    global _DRIVER_SCOPE_LOCK, _DISABLE_ON_EXIT
+    _DRIVER_SCOPE_LOCK = threading.Lock()
+    _DRIVER_SCOPES.clear()
+    _DISABLE_ON_EXIT = False
     _native_reset_after_fork()
     _PG_DSN_CACHE.clear()
     _WIRE_TELEMETRY._lock = threading.Lock()

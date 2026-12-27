@@ -3073,6 +3073,31 @@ def test_related_manager_fallback_respects_connection_ownership(pg_aliases, back
 
 
 @pytest.mark.parametrize("backend", ["uni", "stock"])
+def test_overlapping_direct_drivers_preserve_rollback(pg_aliases, backend):
+    from contextlib import ExitStack
+
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+    rows.create(slug="seed", title="original")
+    fallback = rows.extra(where=["1=1"])
+    stochelo.disable_direct_driver()
+    try:
+        with ExitStack() as first:
+            first.enter_context(stochelo.direct_driver())
+            with stochelo.direct_driver(), transaction.atomic(using=alias):
+                first.close()
+                with pytest.raises(NotSupportedError, match="separate connection"):
+                    asyncio.run(fallback.aupdate(title="escaped"))
+                assert async_to_sync(fallback.aupdate)(title="pending") == 1
+                assert rows.get().title == "pending"
+                transaction.set_rollback(True, using=alias)
+        assert not stochelo.is_direct_driver_enabled()
+        assert rows.get().title == "original"
+    finally:
+        stochelo.enable_direct_driver()
+
+
+@pytest.mark.parametrize("backend", ["uni", "stock"])
 def test_sync_atomic_blocks_asyncio_run_fallbacks(pg_aliases, backend):
     alias = pg_aliases[backend]
     categories = AsyncTxCategory.objects.using(alias)
