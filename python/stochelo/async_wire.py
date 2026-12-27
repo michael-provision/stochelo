@@ -389,6 +389,7 @@ def _reset_after_fork_python() -> None:
     _EXECUTOR_LOCK = threading.Lock()
     _SYNC_AATOMIC_LOCKS_GUARD = threading.Lock()
     _SYNC_AATOMIC_LOCKS.clear()
+    _SYNC_WORKER_TRANSACTIONS.clear()
     _ASYNC_EXECUTOR = None
     _ASYNC_EXECUTOR_PID = os.getpid()
     _ASYNC_PG_VERSION_CACHE.clear()
@@ -927,19 +928,37 @@ _ACTIVE_ASYNC_TX: contextvars.ContextVar[dict[str, _AsyncTxState] | None] = (
 )
 
 
-def _uses_sync_worker(state: _AsyncTxState) -> bool:
-    worker = state.sync_worker
-    if worker is None:
-        return True
+_SYNC_WORKER_TRANSACTIONS: dict[tuple[str, int], _AsyncTxState] = {}
+
+
+def _worker_identity() -> Any:
     executor = _get_active_current_thread_executor()
-    return executor is not None and (
-        executor is state.sync_executor or getattr(executor, "_work_thread", None) is worker
+    if executor is not None:
+        return getattr(executor, "_work_thread", executor)
+    return SyncToAsync.thread_sensitive_context.get(None) or SyncToAsync.single_thread_executor
+
+
+def _uses_sync_worker(state: _AsyncTxState) -> bool:
+    if state.tx is not None:
+        return True
+    worker = _worker_identity()
+    return (
+        worker is state.sync_executor
+        or worker is state.sync_worker
+        or state.sync_executor is SyncToAsync.thread_sensitive_context.get(None)
     )
 
 
 def _get_active_async_tx(db_alias: str) -> _AsyncTxState | None:
     active = _ACTIVE_ASYNC_TX.get()
     state = active.get(db_alias) if active else None
+    if state is None and _SYNC_WORKER_TRANSACTIONS and any(
+        owner.db_alias == db_alias and _uses_sync_worker(owner)
+        for owner in tuple(_SYNC_WORKER_TRANSACTIONS.values())
+    ):
+        raise TransactionManagementError(
+            "Cannot use a worker connection owned by another aatomic() block."
+        )
     if state is not None and (
         state.local_scope.get() is not state.active_scope
         or (state.tx is None and not state.sync_atomic_stack)
@@ -1187,7 +1206,7 @@ def _fallback_alias(instance: Any, is_write: bool, kwargs: dict[str, Any]) -> st
 def guard_iterable_fallback(method: Any) -> Any:
     @functools.wraps(method)
     def guarded(iterable: Any) -> Any:
-        if _ACTIVE_ASYNC_TX.get() or is_direct_driver_enabled():
+        if _ACTIVE_ASYNC_TX.get() or _SYNC_WORKER_TRANSACTIONS or is_direct_driver_enabled():
             _guard_fallback_alias(iterable.queryset.db, "aiterator")
         return method(iterable)
 
@@ -1197,7 +1216,7 @@ def guard_iterable_fallback(method: Any) -> Any:
 def guard_query_fallback(bridge: Any) -> Any:
     @functools.wraps(bridge)
     def guarded(method: Any = None, *args: Any, **kwargs: Any) -> Any:
-        if _ACTIVE_ASYNC_TX.get() or is_direct_driver_enabled():
+        if _ACTIVE_ASYNC_TX.get() or _SYNC_WORKER_TRANSACTIONS or is_direct_driver_enabled():
             if method is models.prefetch_related_objects and (aliases := _blocked_prefetch_aliases()):
                 prefetch = bridge(method, *args, **kwargs)
                 return lambda *values, **options: _guard_routed_prefetch(prefetch(*values, **options), aliases)
@@ -1244,7 +1263,7 @@ def guard_query_fallback(bridge: Any) -> Any:
 def guard_related_manager_fallback(bridge: Any) -> Any:
     @functools.wraps(bridge)
     def guarded(method: Any = None, *args: Any, **kwargs: Any) -> Any:
-        if _ACTIVE_ASYNC_TX.get() or (
+        if _ACTIVE_ASYNC_TX.get() or _SYNC_WORKER_TRANSACTIONS or (
             is_direct_driver_enabled()
             and any(_has_sync_transaction(_get_same_thread_sync_conn(db)) for db in connections)
         ):
@@ -1343,6 +1362,10 @@ def _blocked_prefetch_aliases() -> frozenset[str]:
         if state.tx is not None or not state.sync_atomic_stack or not _uses_sync_worker(state)
     }
     aliases.update(
+        state.db_alias for state in tuple(_SYNC_WORKER_TRANSACTIONS.values())
+        if state.db_alias not in active and _uses_sync_worker(state)
+    )
+    aliases.update(
         db for db in connections
         if db not in active and _has_sync_transaction(_get_same_thread_sync_conn(db))
     )
@@ -1377,7 +1400,7 @@ def guard_async_fallback(method: Any) -> Any:
     @functools.wraps(method)
     def fallback(instance: Any, /, *args: Any, **kwargs: Any) -> Any:
         active = _ACTIVE_ASYNC_TX.get()
-        if active or is_direct_driver_enabled():
+        if active or _SYNC_WORKER_TRANSACTIONS or is_direct_driver_enabled():
             alias = _fallback_alias(instance, is_write, kwargs)
             _guard_fallback_alias(alias, method.__name__)
             if fetches_rows and isinstance(instance, QuerySet) and instance._prefetch_related_lookups:
@@ -1446,7 +1469,7 @@ class AsyncAtomic:
         db_alias = self.using or DEFAULT_DB_ALIAS
         task_key = id(asyncio.current_task())
         active_map = _ACTIVE_ASYNC_TX.get()
-        existing = _get_active_async_tx(db_alias)
+        existing = _get_active_async_tx(db_alias) if active_map and db_alias in active_map else None
 
         if existing is not None:
             await _wait_for_transaction_write(existing.write_lock, db_alias)
@@ -1561,17 +1584,32 @@ class AsyncAtomic:
             candidate_conns = (
                 (same_conn, conn) if same_conn is not None else (conn,)
             )
+            executor = _worker_identity()
             await lock.acquire()
             outer_atomic = _DjangoAtomic(
                 using=db_alias, savepoint=self.savepoint, durable=self.durable
             )
             entered = [False]
             restore_box: list[Any] = [None]
-            worker = None
+            tx_state = _AsyncTxState(
+                db_alias=db_alias,
+                dsn="",
+                conn=conn,
+                prepare_threshold=None,
+                tx=None,
+                vendor=conn.vendor,
+                sync_obs_conn=sync_obs_conn,
+                sync_lock=lock,
+                sync_executor=executor,
+                sync_atomic_stack=[outer_atomic],
+            )
+            key = (db_alias, id(executor))
+            if _SYNC_WORKER_TRANSACTIONS.setdefault(key, tx_state) is not tx_state:
+                lock.release()
+                raise TransactionManagementError("The worker already has an active aatomic() block.")
 
             def _enter_outer_sync() -> None:
-                nonlocal worker
-                worker = threading.current_thread()
+                tx_state.sync_worker = threading.current_thread()
                 worker_conn = _unwrap_conn(connections[db_alias])
                 if (
                     conn.vendor == "postgresql"
@@ -1610,23 +1648,11 @@ class AsyncAtomic:
                             )
                         )
                 finally:
+                    _SYNC_WORKER_TRANSACTIONS.pop(key, None)
                     lock.release()
                 raise
 
-            tx_state = _AsyncTxState(
-                db_alias=db_alias,
-                dsn="",
-                conn=conn,
-                prepare_threshold=None,
-                tx=None,
-                vendor=conn.vendor,
-                sync_obs_conn=sync_obs_conn,
-                sync_lock=lock,
-                sync_worker=worker,
-                sync_executor=_get_active_current_thread_executor(),
-                sync_atomic_stack=[outer_atomic],
-                sync_mirror_restore=restore_box[0],
-            )
+            tx_state.sync_mirror_restore = restore_box[0]
             new_map = dict(active_map) if active_map else {}
             new_map[db_alias] = tx_state
             cv_token = _ACTIVE_ASYNC_TX.set(new_map)
@@ -1745,6 +1771,7 @@ class AsyncAtomic:
                 if is_outer:
                     if cv_token is not None:
                         _ACTIVE_ASYNC_TX.reset(cv_token)
+                    _SYNC_WORKER_TRANSACTIONS.pop((tx_state.db_alias, id(tx_state.sync_executor)), None)
                     if tx_state.sync_lock is not None:
                         tx_state.sync_lock.release()
                 else:
