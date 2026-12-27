@@ -11955,7 +11955,7 @@ def _invalidate_queryset_getitem_cache() -> None:
 
 
 def _refresh_async_guards() -> None:
-    global _ORIG_ITERABLE_AITER, _ORIG_STANDALONE_FETCH
+    global _ORIG_ITERABLE_AITER, _ORIG_STANDALONE_FETCH, _ORIG_ON_COMMIT
     with _PATCH_LOCK:
         if not _INSTALLED and _SYNC_WORKER_TRANSACTIONS and _ORIG_STANDALONE_FETCH is None:
             fetch = _ORIG_STANDALONE_FETCH = QuerySet._fetch_all
@@ -11975,6 +11975,8 @@ def _refresh_async_guards() -> None:
             from django.db.models import base as django_base
             from django.db.models.fields import related_descriptors as _rel_desc_mod
 
+            _ORIG_ON_COMMIT = BaseDatabaseWrapper.on_commit
+            BaseDatabaseWrapper.on_commit = guard_on_commit(_ORIG_ON_COMMIT)
             _ORIG_ITERABLE_AITER = django_query.BaseIterable.__aiter__
             django_query.BaseIterable.__aiter__ = guard_iterable_fallback(_ORIG_ITERABLE_AITER)
             for module in (django_query, django_base):
@@ -11992,6 +11994,8 @@ def _refresh_async_guards() -> None:
             _ORIG_ASYNC_BRIDGES.clear()
             django_query.BaseIterable.__aiter__ = _ORIG_ITERABLE_AITER
             _ORIG_ITERABLE_AITER = None
+            BaseDatabaseWrapper.on_commit = _ORIG_ON_COMMIT
+            _ORIG_ON_COMMIT = None
             if _ORIG_STANDALONE_FETCH is not None:
                 QuerySet._fetch_all = _ORIG_STANDALONE_FETCH
                 _ORIG_STANDALONE_FETCH = None
@@ -12067,7 +12071,7 @@ def install(
 
 
 def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None:
-    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR, _ORIG_ON_COMMIT
+    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL
     if os.environ.get("STOCHELO_DISABLED") == "1":
         return
@@ -12228,8 +12232,6 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
     else:
         _INSTALLED_MIGRATIONS_ACCEL = False
 
-    _ORIG_ON_COMMIT = BaseDatabaseWrapper.on_commit
-    BaseDatabaseWrapper.on_commit = guard_on_commit(_ORIG_ON_COMMIT)
     _INSTALLED = True
     _refresh_async_guards()
 
@@ -12272,7 +12274,7 @@ def uninstall() -> None:
 
 
 def _uninstall() -> None:
-    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR, _ORIG_ON_COMMIT
+    global _INSTALLED, _ADDED_BASE_CONN_UNIFIED_ATTR
     global _INSTALLED_MIGRATIONS_ACCEL, _INSTALLED_POST_MIGRATE_ACCEL, _RUNTIME_ENABLED
     if not _INSTALLED:
         return
@@ -12335,8 +12337,6 @@ def _uninstall() -> None:
             delattr(BaseDatabaseWrapper, "_stochelo_is_unified_backend")
         _ADDED_BASE_CONN_UNIFIED_ATTR = False
 
-    BaseDatabaseWrapper.on_commit = _ORIG_ON_COMMIT
-    _ORIG_ON_COMMIT = None
     _ORIG_METHODS.clear()
     _INSTALLED = False
     _refresh_async_guards()

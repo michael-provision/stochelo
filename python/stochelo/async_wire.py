@@ -904,6 +904,7 @@ class _AsyncTxState:
     related_writer: asyncio.Task[Any] | None = None
     sync_lock: asyncio.Lock | None = None
     sync_worker: threading.Thread | None = None
+    sync_connection: Any = None
     sync_executor: Any = None
     sync_atomic_stack: list[Any] = field(default_factory=list)
     sync_mirror_restore: Any = None
@@ -999,6 +1000,21 @@ def guard_on_commit(method: Any) -> Any:
     def on_commit(conn: Any, func: Any, robust: bool = False) -> None:
         active = _ACTIVE_ASYNC_TX.get()
         state = active.get(conn.alias) if active else None
+        if _SYNC_WORKER_TRANSACTIONS and any(
+            owner is not state and owner.sync_connection is conn and owner.sync_atomic_stack
+            for owner in tuple(_SYNC_WORKER_TRANSACTIONS.values())
+        ):
+            raise TransactionManagementError(
+                "Cannot register on_commit() on a worker owned by another aatomic() block."
+            )
+        if state is not None and state.tx is None and (
+            state.sync_connection is not conn
+            or state.local_scope.get() is not state.active_scope
+            or not state.sync_atomic_stack
+        ):
+            raise TransactionManagementError(
+                "Register on_commit() on the current aatomic() worker with sync_to_async()."
+            )
         if state is None or state.tx is None or conn.in_atomic_block:
             return method(conn, func, robust=robust)
         if not callable(func):
@@ -1695,6 +1711,7 @@ class AsyncAtomic:
                     _detach_sync_obs_mirrors(worker_conn, restore_box[0])
                     restore_box[0] = None
                     raise
+                tx_state.sync_connection = worker_conn
 
             def _cleanup_outer_sync(
                 exc_t: type[BaseException], exc_v: BaseException, exc_tb: Any
@@ -1867,6 +1884,7 @@ class AsyncAtomic:
                         worker_conn = _unwrap_conn(connections[tx_state.db_alias])
                         _detach_sync_obs_mirrors(worker_conn, tx_state.sync_mirror_restore)
                         tx_state.sync_mirror_restore = None
+                        tx_state.sync_connection = None
 
             try:
                 await _await_shielded(sync_to_async(_exit_sync, thread_sensitive=True)())
