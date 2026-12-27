@@ -2465,6 +2465,30 @@ def test_pg_async_execute_wrappers_single_stacked_combined_and_edge_cases(pg_see
         assert get_pool_stats().in_use_connections == 0
 
 
+@pytest.mark.parametrize("installed", [False, True])
+def test_sqlite_tuple_iterator_uses_transaction_worker(sqlite_file_alias, installed):
+    alias, _, _ = sqlite_file_alias
+    groups = AsyncObsGroup.objects.using(alias)
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            await groups.acreate(code="pending", name="first")
+            await groups.acreate(code="pending2", name="second")
+            pairs = groups.filter(code__startswith="pending").values_list("code", "name")
+            assert [pair async for pair in pairs.aiterator(chunk_size=1)] == [
+                ("pending", "first"), ("pending2", "second"),
+            ]
+            assert pairs._result_cache is None
+            raise ValueError("rollback")
+
+    with ExitStack() as stack:
+        if installed:
+            stack.enter_context(stochelo.patch_django())
+        with pytest.raises(ValueError, match="rollback"):
+            asyncio.run(read())
+    assert not groups.filter(code__startswith="pending").exists()
+
+
 def test_sqlite_sync_atomic_blocks_asyncio_run_fallbacks(sqlite_file_alias):
     alias, _, _ = sqlite_file_alias
     rows = AsyncObsGroup.objects.using(alias)
