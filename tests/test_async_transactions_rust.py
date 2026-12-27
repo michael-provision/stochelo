@@ -2657,6 +2657,85 @@ def test_async_json_array_fields(pg_aliases, monkeypatch, backend, server_bindin
 
 
 @pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("custom_encoder", [False, True])
+@isolate_apps()
+def test_json_encoding_errors_respect_write_boundaries(pg_aliases, backend, custom_encoder):
+    import json
+
+    alias = pg_aliases[backend]
+    calls = []
+    commits = []
+
+    class Encoder(json.JSONEncoder):
+        def default(self, obj):
+            calls.append(obj)
+            return super().default(obj)
+
+    class Item(models.Model):
+        code = models.CharField(max_length=32, unique=True)
+        payload = models.JSONField(null=True, encoder=Encoder if custom_encoder else None)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_async_json_errors"
+
+    rows = Item.objects.using(alias)
+    invalid = object()
+    payload = {"value": invalid}
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            item = await rows.acreate(code="outer")
+            transaction.on_commit(lambda: commits.append("outer"), using=alias)
+            item.payload = payload
+            assert await rows.none().aupdate(payload=payload) == 0
+            assert await rows.none().abulk_update([item], ["payload"]) == 0
+            with pytest.raises(TypeError, match="not JSON serializable"):
+                await rows.abulk_create([Item(code="single", payload=payload)])
+            assert await rows.acount() == 1
+            for operation in ("create", "save", "update", "bulk_create", "bulk_update"):
+                calls.clear()
+                async with stochelo.aatomic(using=alias):
+                    await rows.acreate(code="pending")
+                    transaction.on_commit(lambda: commits.append("pending"), using=alias)
+                    with pytest.raises(TypeError, match="not JSON serializable"):
+                        if operation == "create":
+                            await rows.acreate(code="new", payload=payload)
+                        elif operation == "save":
+                            await item.asave(using=alias, update_fields=["payload"])
+                        elif operation == "update":
+                            await rows.aupdate(payload=payload)
+                        elif operation == "bulk_create":
+                            await rows.abulk_create(
+                                [Item(code="first"), Item(code="last", payload=payload)], batch_size=1
+                            )
+                        else:
+                            await rows.abulk_update([item], ["payload"])
+                    with pytest.raises(TransactionManagementError):
+                        await rows.acount()
+                assert calls == ([invalid] if custom_encoder else [])
+                assert await rows.acount() == 1
+
+            calls.clear()
+            async with stochelo.aatomic(using=alias):
+                with pytest.raises(IntegrityError):
+                    await rows.abulk_create(
+                        [Item(code="outer"), Item(code="last", payload=payload)], batch_size=1
+                    )
+            assert calls == []
+
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Item)
+    try:
+        asyncio.run(write())
+        assert list(rows.values_list("code", "payload")) == [("outer", None)]
+        assert commits == ["outer"]
+    finally:
+        with connections[alias].schema_editor() as editor:
+            editor.delete_model(Item)
+
+
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
 @pytest.mark.parametrize("server_binding", [False, True])
 def test_async_bulk_create_expressions(pg_aliases, monkeypatch, backend, server_binding):
     from django.db.models.expressions import RawSQL

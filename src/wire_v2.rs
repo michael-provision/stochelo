@@ -4618,11 +4618,11 @@ mod py_wire_v2 {
     };
     use crate::plan_exec::rewrite_django_sql_in_place_sqlite;
     use crate::wire_exec::py_wire::{
-        alloc_model_and_state, bind_sqlite_wire_params_py, extract_wire_param_item,
-        extract_pg_wire_params as extract_wire_params, get_cached_decimal_cls, get_cached_json_dumps, pg_integer_type,
-        get_cached_pg_range_cls, get_cached_utc_tz, get_cached_uuid_cls, get_wire_common_keys,
-        hydrate_row_with_relations, populate_model_attrs, OwnedPyPtr, WirePyCache,
-        WireRelationSpec, WireRow,
+        OwnedPyPtr, WirePyCache, WireRelationSpec, WireRow, alloc_model_and_state,
+        bind_sqlite_wire_params_py, extract_pg_wire_params as extract_wire_params,
+        extract_pg_write_params, extract_wire_param_item, get_cached_decimal_cls,
+        get_cached_json_dumps, get_cached_pg_range_cls, get_cached_utc_tz, get_cached_uuid_cls,
+        get_wire_common_keys, hydrate_row_with_relations, pg_integer_type, populate_model_attrs,
     };
     use crate::wire_exec::{
         bind_pg_params, pg_requires_text_input, widen_pg_float4, PgNumeric, WireDialect, WireError,
@@ -14071,7 +14071,7 @@ mod py_wire_v2 {
         ) -> PyResult<Option<(i64, Py<PyAny>)>> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
-            let Ok(wire_params) = extract_wire_params(params) else {
+            let Some(wire_params) = extract_pg_write_params(params)? else {
                 return Ok(None);
             };
             enum WriteOutcome {
@@ -14441,7 +14441,7 @@ mod py_wire_v2 {
         ) -> PyResult<Option<Bound<'py, PyList>>> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
-            let Ok(wire_params) = extract_wire_params(params) else {
+            let Some(wire_params) = extract_pg_write_params(params)? else {
                 return Ok(None);
             };
             enum WriteRetOutcome {
@@ -14757,7 +14757,7 @@ mod py_wire_v2 {
                 let Ok(params_tup) = params_any.cast_into::<PyTuple>() else {
                     return Ok(None);
                 };
-                let Ok(wire_params) = extract_wire_params(&params_tup) else {
+                let Some(wire_params) = extract_pg_write_params(&params_tup)? else {
                     return Ok(None);
                 };
                 let coerc_any = tup.get_item(2)?;
@@ -14862,7 +14862,7 @@ mod py_wire_v2 {
             let upd_spec: Option<(String, Vec<super::WireParam>)> =
                 match (update_sql, update_params_prefix) {
                     (Some(usql), Some(uparms)) => {
-                        let Ok(wp) = extract_wire_params(uparms) else {
+                        let Some(wp) = extract_pg_write_params(uparms)? else {
                             return Ok(None);
                         };
                         Some((usql.to_owned(), wp))
@@ -17068,7 +17068,7 @@ mod py_wire_v2 {
         prepare_threshold: Option<i64>,
     ) -> PyResult<Option<(i64, Py<PyAny>)>> {
         let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
-        let Ok(wire_params) = extract_wire_params(params) else {
+        let Some(wire_params) = extract_pg_write_params(params)? else {
             return Ok(None);
         };
         let dsn_owned = dsn.to_owned();
@@ -17113,7 +17113,7 @@ mod py_wire_v2 {
         prepare_threshold: Option<i64>,
     ) -> PyResult<Option<Bound<'py, PyList>>> {
         let prep_thresh = parse_prepare_threshold(prepare_threshold).map_err(PyValueError::new_err)?;
-        let Ok(wire_params) = extract_wire_params(params) else {
+        let Some(wire_params) = extract_pg_write_params(params)? else {
             return Ok(None);
         };
         let dsn_owned = dsn.to_owned();
@@ -17162,7 +17162,7 @@ mod py_wire_v2 {
             let Ok(params_tup) = params_any.cast_into::<PyTuple>() else {
                 return Ok(None);
             };
-            let Ok(wire_params) = extract_wire_params(&params_tup) else {
+            let Some(wire_params) = extract_pg_write_params(&params_tup)? else {
                 return Ok(None);
             };
             let coerc_any = tup.get_item(2)?;
@@ -17254,16 +17254,17 @@ mod py_wire_v2 {
         let Ok(sel_wire_params) = extract_wire_params(select_params) else {
             return Ok(None);
         };
-        let upd_spec: Option<(String, Vec<super::WireParam>)> = match (update_sql, update_params_prefix) {
-            (Some(usql), Some(uparms)) => {
-                let Ok(wp) = extract_wire_params(uparms) else {
-                    return Ok(None);
-                };
-                Some((usql.to_owned(), wp))
-            }
-            (Some(usql), None) => Some((usql.to_owned(), Vec::new())),
-            (None, _) => None,
-        };
+        let upd_spec: Option<(String, Vec<super::WireParam>)> =
+            match (update_sql, update_params_prefix) {
+                (Some(usql), Some(uparms)) => {
+                    let Some(wp) = extract_pg_write_params(uparms)? else {
+                        return Ok(None);
+                    };
+                    Some((usql.to_owned(), wp))
+                }
+                (Some(usql), None) => Some((usql.to_owned(), Vec::new())),
+                (None, _) => None,
+            };
         let dsn_owned = dsn.to_owned();
         let sel_sql_owned = select_sql.to_owned();
         let outcome = py
@@ -17377,7 +17378,7 @@ mod py_wire_v2 {
     }
 
     fn extract_tx_wire_params(params: &Bound<'_, PyTuple>) -> PyResult<Option<Vec<WireParam>>> {
-        if let Ok(bound) = extract_wire_params(params) {
+        if let Some(bound) = extract_pg_write_params(params)? {
             return Ok(Some(bound));
         }
         for value in params.iter() {
