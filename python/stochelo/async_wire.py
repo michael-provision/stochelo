@@ -117,6 +117,7 @@ from stochelo.bridge import (
     SUPPORTED_AGG_TYPES,
     _group_by_items_to_rust,
     _validate_group_ordering,
+    _is_scalar_subclass,
     _prep_write_scalar,
     apply_row_converters,
     attach_default_ordering_joins,
@@ -11729,7 +11730,7 @@ async def patched_aupdate_or_create_impl(
             if blocked_field is not None:
                 apply_fetch_mode_to_models(probe_rows, self._fetch_mode)
                 getattr(probe_rows[0], blocked_field)
-            if any(_is_save_expression(value) for value in resolved_upd.values()):
+            if any(_requires_save_compiler(value) for value in resolved_upd.values()):
                 return await _save_locked_object(target, _locked_object(probe_rows), resolved_upd.items())
             prepared = _prepare_async_uoc_update(
                 schema, write_meta, resolved_upd, target, preserved, prepare_value=target.prepare_field_value
@@ -11859,10 +11860,6 @@ async def _fetch_deferred_fields(
     else:
         await instance.arefresh_from_db(fields=missing)
     return True
-
-
-def _is_scalar_subclass(value: Any) -> bool:
-    return type(value) not in (str, int, float, bool) and issubclass(type(value), (str, int, float))
 
 
 def _is_save_expression(value: Any) -> bool:

@@ -4118,6 +4118,11 @@ def _build_json_key_annotation_filter(
     return None, "has_annotations_or_expressions"
 
 
+def _is_scalar_subclass(value: Any) -> bool:
+    cls = type(value)
+    return cls not in (str, int, float, bool, Decimal) and issubclass(cls, (str, int, float, Decimal))
+
+
 def build_native_scalar_expr(
     schema: ModelNativeSchema,
     expr: Any,
@@ -4685,9 +4690,11 @@ def build_native_scalar_expr(
                     None,
                 )
             return None, "has_annotations_or_expressions"
-        if type(val) not in (int, float, str) and issubclass(type(val), (int, float, str)):
+        if _is_scalar_subclass(val):
             if isinstance(val, str) and explicit_kind in (None, "str"):
                 val = str.__str__(val)
+            elif isinstance(val, Decimal) and explicit_kind in (None, "decimal"):
+                val = Decimal(val)
             elif isinstance(val, int) and explicit_kind in (None, "int") and type(val).__int__ is int.__int__:
                 val = int(val)
             elif explicit_kind in (None, "int", "float", "str", "decimal"):
@@ -11561,7 +11568,7 @@ def _prep_write_scalar(
     while isinstance(target, models.ForeignKey):
         target = target.target_field
     if spec.is_decimal:
-        if isinstance(value, Decimal) and value.is_finite():
+        if type(value) is Decimal and value.is_finite():
             return True, DeferredDbPrep(target, value, "save", for_save=True), value
         if isinstance(value, int) and not isinstance(value, bool):
             return True, DeferredDbPrep(target, Decimal(value), "save", for_save=True), value

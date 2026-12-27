@@ -565,6 +565,31 @@ def test_native_get_or_create_and_update_or_create():
         assert stochelo.get_telemetry().fallback_executions >= 2
 
 
+def test_save_prepares_subclasses_once_with_an_expression():
+    calls = []
+
+    class Tag(int):
+        def __str__(self):
+            calls.append("tag")
+            return str(42 + calls.count("tag"))
+
+    class Ratio(str):
+        def __float__(self):
+            calls.append("ratio")
+            return 21.25 + calls.count("ratio")
+
+    item = S8Item.objects.create(code="before")
+    item.tag = Tag(5)
+    item.ratio = Ratio("3.5")
+    item.active = F("active")
+    with stochelo.patch_django():
+        item.save(update_fields=["tag", "ratio", "active"])
+
+    assert calls == ["tag", "ratio"]
+    item.refresh_from_db()
+    assert (item.tag, item.ratio, item.active) == ("43", 22.25, True)
+
+
 def test_native_model_save_and_refresh_from_db():
     with stochelo.patch_django():
         owner = S8Owner.objects.create(name="Ada")
