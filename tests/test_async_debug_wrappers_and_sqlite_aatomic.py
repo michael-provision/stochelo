@@ -2622,6 +2622,29 @@ def test_sqlite_aatomic_blocks_tasks_after_exit(sqlite_file_alias):
     assert not AsyncObsGroup.objects.using(alias).filter(code="late").exists()
 
 
+def test_sqlite_independent_worker_transactions_overlap(sqlite_file_alias):
+    from asgiref.sync import ThreadSensitiveContext
+
+    alias, _, seeded = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+
+    async def reader(barrier):
+        async with ThreadSensitiveContext():
+            try:
+                async with stochelo.aatomic(using=alias):
+                    assert await rows.acount() == len(seeded["groups"])
+                    await barrier.wait()
+            finally:
+                await sync_to_async(lambda: connections[alias].close())()
+
+    async def scenario():
+        barrier = asyncio.Barrier(2)
+        await asyncio.wait_for(asyncio.gather(reader(barrier), reader(barrier)), 5)
+
+    with stochelo.patch_django():
+        asyncio.run(scenario())
+
+
 def test_sqlite_aatomic_commit_rollback_savepoints_durable_decorator(sqlite_file_alias):
     alias, _engine, seeded = sqlite_file_alias
     g1 = seeded["groups"][0]

@@ -3211,6 +3211,31 @@ def _rollback_thread_transaction(block, alias):
 
 
 @pytest.mark.parametrize("backend", ["stock", "uni"])
+def test_independent_worker_transactions_overlap(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    rows = AsyncTxCategory.objects.using(alias)
+
+    async def writer(slug, barrier):
+        async with ThreadSensitiveContext():
+            block = transaction.atomic(using=alias)
+            await sync_to_async(block.__enter__)()
+            try:
+                async with stochelo.aatomic(using=alias):
+                    await rows.acreate(slug=slug, title=slug)
+                    await barrier.wait()
+                    assert await rows.acount() == 1
+            finally:
+                await _rollback_thread_transaction(block, alias)
+
+    async def scenario():
+        barrier = asyncio.Barrier(2)
+        await asyncio.wait_for(asyncio.gather(writer("first", barrier), writer("second", barrier)), 5)
+
+    asyncio.run(scenario())
+    assert not rows.exists()
+
+
+@pytest.mark.parametrize("backend", ["stock", "uni"])
 def test_aatomic_rejects_a_different_sync_worker(pg_aliases, backend):
     from django.db.models import Prefetch, aprefetch_related_objects
 
