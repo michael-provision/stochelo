@@ -1807,6 +1807,41 @@ def test_unsupported_any_value_respects_postgres_query_shape(pg_env, monkeypatch
         verify(unified)
 
 
+@pytest.mark.parametrize("raw", [False, True])
+def test_async_truncated_aggregate_dates(pg_env, raw):
+    from zoneinfo import ZoneInfo
+
+    from django.db.models.expressions import RawSQL
+    from django.db.models.functions import TruncDay, TruncMonth
+    from django.test import override_settings
+
+    stock, unified, _ = pg_env
+    zone = ZoneInfo("America/Toronto")
+
+    def metrics():
+        return {
+            "day": TruncDay(Max("published_at"), tzinfo=zone),
+            "month": TruncMonth(Max("pubdate")),
+            "total": Sum(RawSQL("%s", [1], output_field=IntegerField())) if raw else Count("pk"),
+        }
+
+    async def verify(expected):
+        async with stochelo.aatomic(using=unified):
+            books = AwpBook.objects.using(unified)
+            actual = await books.aaggregate(**metrics())
+            assert actual == expected
+            assert actual["day"].tzinfo == zone
+            assert type(actual["month"]) is datetime.date
+            empty = await books.filter(pages__lt=0).aaggregate(**metrics())
+            assert empty == {"day": None, "month": None, "total": None if raw else 0}
+
+    with override_settings(USE_TZ=True, TIME_ZONE="UTC"):
+        expected = AwpBook.objects.using(stock).aggregate(**metrics())
+        assert expected["day"].hour == 0
+        with stochelo.patch_django(), stochelo.direct_driver():
+            asyncio.run(verify(expected))
+
+
 @pytest.mark.parametrize("shape", ["all", "slice", "empty", "none"])
 def test_async_terminal_aggregate_fields(pg_env, shape):
     from django.db.models.expressions import RawSQL
