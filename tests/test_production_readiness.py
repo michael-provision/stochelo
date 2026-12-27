@@ -212,6 +212,8 @@ except ImproperlyConfigured as exc:
 """
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert "stochelo[postgresql]" in proc.stdout
+    assert "libpq" in proc.stdout
+    assert "psycopg>=3.1.12,<4" in proc.stdout
 
 
 def test_django_installed_apps_autowires_stochelo_config():

@@ -22,6 +22,12 @@ For `stochelo.backends.postgresql`, use the PostgreSQL extra to install Psycopg 
 pip install "stochelo[postgresql]"
 ```
 
+If pip can't find a matching `psycopg-binary` wheel, install the PostgreSQL client library (`libpq`) with your system package manager. Then install Stochelo with the Python implementation of Psycopg.
+
+```bash
+pip install stochelo "psycopg>=3.1.12,<4"
+```
+
 The base package works for SQLite and for projects that already provide Psycopg 3.1.12 or later in the 3.x series.
 
 ## Quick Start
