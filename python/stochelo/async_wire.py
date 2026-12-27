@@ -259,6 +259,7 @@ from stochelo.upserts import (
     requires_model_init,
     try_fast_create_instance_and_params,
 )
+from stochelo._transaction_guard import _ACTIVE_ASYNC_TX, _SYNC_WORKER_TRANSACTIONS
 from stochelo.wire import (
     COERCE_JSON,
     COERCE_JSON_KEY,
@@ -881,6 +882,7 @@ def _detach_sync_obs_mirrors(
 
 
 class _WorkerAtomic(_DjangoAtomic):
+    scope: object | None = None
     pending_writes = 0
     cancelled_write = False
 
@@ -935,12 +937,6 @@ class _AsyncTxState:
         self.active_scope = self.local_scope.get()
 
 
-_ACTIVE_ASYNC_TX: contextvars.ContextVar[dict[str, _AsyncTxState] | None] = (
-    contextvars.ContextVar("stochelo_active_async_tx", default=None)
-)
-
-
-_SYNC_WORKER_TRANSACTIONS: dict[tuple[str, int], _AsyncTxState] = {}
 _COMMIT_WORKER: contextvars.ContextVar[tuple[threading.Thread, object] | None] = contextvars.ContextVar(
     "stochelo_commit_worker", default=None
 )
@@ -1604,7 +1600,7 @@ class AsyncAtomic:
                 inner_atomic = _WorkerAtomic(
                     using=db_alias, savepoint=self.savepoint, durable=False
                 )
-                existing.active_scope = object()
+                existing.active_scope = inner_atomic.scope = object()
                 token = existing.local_scope.set(existing.active_scope)
 
                 def _enter_inner() -> None:
@@ -1763,6 +1759,7 @@ class AsyncAtomic:
             def _cleanup_outer_sync(
                 exc_t: type[BaseException], exc_v: BaseException, exc_tb: Any
             ) -> None:
+                tx_state.sync_atomic_stack.clear()
                 worker_conn = _unwrap_conn(connections[db_alias])
                 try:
                     if entered[0]:
@@ -1942,6 +1939,7 @@ class AsyncAtomic:
 
             def _exit_sync() -> None:
                 nonlocal released
+                token = tx_state.local_scope.set(tx_state.active_scope)
                 try:
                     if invalid:
                         stack = ExitStack()
@@ -1960,6 +1958,7 @@ class AsyncAtomic:
                             block.__exit__(exc_type, exc_value, traceback)
                             released = committing and conn.in_atomic_block
                 finally:
+                    tx_state.local_scope.reset(token)
                     if is_outer:
                         worker_conn = _unwrap_conn(connections[tx_state.db_alias])
                         _detach_sync_obs_mirrors(worker_conn, tx_state.sync_mirror_restore)

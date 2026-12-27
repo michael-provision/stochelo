@@ -3464,6 +3464,34 @@ def _rollback_thread_transaction(block, alias):
         connections[alias].close()
 
 
+@pytest.mark.parametrize("operation", ["read", "write", "cursor"])
+def test_native_transaction_rejects_synchronous_queries(pg_aliases, operation):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    other = AsyncTxCategory.objects.using(pg_aliases["stock"])
+
+    def query():
+        if operation == "read":
+            return rows.exists()
+        if operation == "write":
+            return rows.create(slug="escaped", title="escaped")
+        with connections[alias].cursor() as cursor:
+            cursor.execute("INSERT INTO stochelo_async_tx_category (slug, title) VALUES ('raw', 'raw')")
+
+    async def scenario():
+        with pytest.raises(ValueError, match="abort"):
+            async with stochelo.aatomic(using=alias):
+                await rows.acreate(slug="pending", title="pending")
+                with pytest.raises(NotSupportedError, match="native aatomic"):
+                    await sync_to_async(query)()
+                assert await rows.filter(slug="pending").aexists()
+                await sync_to_async(other.create)(slug="independent", title="independent")
+                raise ValueError("abort")
+
+    asyncio.run(scenario())
+    assert list(rows.values_list("slug", flat=True)) == ["independent"]
+
+
 @pytest.mark.parametrize("backend", ["stock", "uni"])
 def test_independent_worker_transactions_overlap(pg_aliases, backend):
     alias = pg_aliases[backend]

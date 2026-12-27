@@ -37,6 +37,7 @@ from django.core.exceptions import (
     ValidationError,
 )
 from django.db import Error as DjangoDbError, NotSupportedError, connections, models, router, transaction
+from django.db.utils import ConnectionHandler
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value, lookups as django_lookups, query as django_query, sql
 from django.db.models.aggregates import AggregateFilter
@@ -284,6 +285,7 @@ from stochelo.upserts import (
     try_pg_direct_bulk_create_all,
     try_pg_unnest_bulk_group,
 )
+from stochelo._transaction_guard import guard_sync_query, worker_owns_connection
 from stochelo.async_wire import (
     _PREFETCH_GUARD,
     _SYNC_WORKER_TRANSACTIONS,
@@ -468,6 +470,9 @@ _ORIG_PREFETCH_FUNCS: dict[str, Any] = {}
 _ORIG_ASYNC_BRIDGES: dict[Any, Any] = {}
 _ORIG_ITERABLE_AITER: Any = None
 _ORIG_ON_COMMIT: Any = None
+_ORIG_VALIDATE_TRANSACTION: Any = None
+_ORIG_CONNECTION_GET: Any = None
+_INHERITED = object()
 _ORIG_STANDALONE_FETCH: Any = None
 _LAZY_SUBQUERIES: WeakSet[Subquery] = WeakSet()
 _INSTALLED = False
@@ -11956,7 +11961,27 @@ def _invalidate_queryset_getitem_cache() -> None:
 
 def _refresh_async_guards() -> None:
     global _ORIG_ITERABLE_AITER, _ORIG_STANDALONE_FETCH, _ORIG_ON_COMMIT
+    global _ORIG_VALIDATE_TRANSACTION, _ORIG_CONNECTION_GET
     with _PATCH_LOCK:
+        if _SYNC_WORKER_TRANSACTIONS and _ORIG_CONNECTION_GET is None:
+            get_connection = ConnectionHandler.__getitem__
+            _ORIG_CONNECTION_GET = ConnectionHandler.__dict__.get("__getitem__", _INHERITED)
+
+            @wraps(get_connection)
+            def guarded_connection(handler: Any, alias: str) -> Any:
+                conn = get_connection(handler, alias)
+                if handler is connections and worker_owns_connection(conn):
+                    guard_sync_query(conn)
+                return conn
+
+            ConnectionHandler.__getitem__ = guarded_connection
+        elif not _SYNC_WORKER_TRANSACTIONS and _ORIG_CONNECTION_GET is not None:
+            if _ORIG_CONNECTION_GET is _INHERITED:
+                del ConnectionHandler.__getitem__
+            else:
+                ConnectionHandler.__getitem__ = _ORIG_CONNECTION_GET
+            _ORIG_CONNECTION_GET = None
+
         if not _INSTALLED and _SYNC_WORKER_TRANSACTIONS and _ORIG_STANDALONE_FETCH is None:
             fetch = _ORIG_STANDALONE_FETCH = QuerySet._fetch_all
 
@@ -11975,6 +12000,14 @@ def _refresh_async_guards() -> None:
             from django.db.models import base as django_base
             from django.db.models.fields import related_descriptors as _rel_desc_mod
 
+            validate = _ORIG_VALIDATE_TRANSACTION = BaseDatabaseWrapper.validate_no_broken_transaction
+
+            @wraps(validate)
+            def guarded_validate(conn: Any) -> None:
+                guard_sync_query(conn)
+                validate(conn)
+
+            BaseDatabaseWrapper.validate_no_broken_transaction = guarded_validate
             _ORIG_ON_COMMIT = BaseDatabaseWrapper.on_commit
             BaseDatabaseWrapper.on_commit = guard_on_commit(_ORIG_ON_COMMIT)
             _ORIG_ITERABLE_AITER = django_query.BaseIterable.__aiter__
@@ -11994,6 +12027,8 @@ def _refresh_async_guards() -> None:
             _ORIG_ASYNC_BRIDGES.clear()
             django_query.BaseIterable.__aiter__ = _ORIG_ITERABLE_AITER
             _ORIG_ITERABLE_AITER = None
+            BaseDatabaseWrapper.validate_no_broken_transaction = _ORIG_VALIDATE_TRANSACTION
+            _ORIG_VALIDATE_TRANSACTION = None
             BaseDatabaseWrapper.on_commit = _ORIG_ON_COMMIT
             _ORIG_ON_COMMIT = None
             if _ORIG_STANDALONE_FETCH is not None:
