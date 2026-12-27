@@ -3002,6 +3002,50 @@ def test_sqlite_aatomic_blocks_tasks_after_exit(sqlite_file_alias):
     assert not AsyncObsGroup.objects.using(alias).filter(code="late").exists()
 
 
+@pytest.mark.parametrize("cancel_first_waiter", [False, True])
+def test_sqlite_worker_transactions_on_separate_loops_take_turns(sqlite_file_alias, cancel_first_waiter):
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    events = []
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            assert not await rows.filter(code="prior").aexists()
+            await rows.acreate(code="next", name="next")
+            await sync_to_async(transaction.on_commit)(lambda: events.append("next"), using=alias)
+
+    async def contender(loop, waiting):
+        try:
+            if cancel_first_waiter:
+                cancelled = asyncio.create_task(write())
+                await asyncio.sleep(0)
+                cancelled.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await cancelled
+            task = asyncio.create_task(write())
+            await asyncio.sleep(0)
+        finally:
+            loop.call_soon_threadsafe(waiting.set)
+        await asyncio.wait_for(task, 5)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        waiting = asyncio.Event()
+        with pytest.raises(ValueError, match="undo"):
+            async with stochelo.aatomic(using=alias):
+                await rows.acreate(code="prior", name="prior")
+                await sync_to_async(transaction.on_commit)(lambda: events.append("prior"), using=alias)
+                other = loop.run_in_executor(None, contextvars.Context().run, asyncio.run, contender(loop, waiting))
+                await asyncio.wait_for(waiting.wait(), 5)
+                raise ValueError("undo")
+        await asyncio.wait_for(other, 5)
+
+    with stochelo.patch_django():
+        asyncio.run(scenario())
+    assert events == ["next"]
+    assert list(rows.filter(code__in=["prior", "next"]).values_list("code", flat=True)) == events
+
+
 def test_sqlite_independent_worker_transactions_overlap(sqlite_file_alias):
     from asgiref.sync import ThreadSensitiveContext
 
