@@ -2242,6 +2242,23 @@ async def _write_scope(target: _AsyncExecTarget) -> AsyncIterator[None]:
             target.writing = False
 
 
+async def _run_session_write(
+    target: _AsyncExecTarget, executor: ThreadPoolExecutor, method: Callable, *args: Any
+) -> Any:
+    job = executor.submit(method, *args)
+    try:
+        return await asyncio.wrap_future(job)
+    except asyncio.CancelledError as cancelled:
+        if not job.cancel():
+            try:
+                await _await_shielded(asyncio.wrap_future(job))
+            except Exception as exc:
+                raise cancelled from exc
+            finally:
+                target.mark_for_rollback()
+        raise
+
+
 def _serialize_transaction_write(operation: Any) -> Any:
     @functools.wraps(operation)
     async def write(target: _AsyncExecTarget, *args: Any, **kwargs: Any) -> Any:
@@ -2604,8 +2621,9 @@ async def _run_async_wrapped_exec(
 
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
-    fut = loop.run_in_executor(_get_async_executor(), ctx.run, _run_in_worker)
-    if cancel_state is not None and cancel_lock is not None:
+    session_write = target.kind == "rust_session" and fetch_mode.startswith("write_")
+    fut = None if session_write else loop.run_in_executor(_get_async_executor(), ctx.run, _run_in_worker)
+    if fut is not None and cancel_state is not None and cancel_lock is not None:
 
         def _on_done(f: asyncio.Future[Any]) -> None:
             if f.cancelled():
@@ -2618,6 +2636,8 @@ async def _run_async_wrapped_exec(
 
         fut.add_done_callback(_on_done)
     try:
+        if fut is None:
+            return await _run_session_write(target, _get_async_executor(), ctx.run, _run_in_worker)
         return await fut
     except Exception as exc:
         if mark_rollback:
@@ -3660,8 +3680,8 @@ async def _target_exec_write(
         executor = _get_async_executor()
         if target.kind == "rust_session":
             with target.conn.wrap_database_errors:
-                return await loop.run_in_executor(
-                    executor,
+                return await _run_session_write(
+                    target, executor,
                     target.rust_session.exec_write,
                     sql_str,
                     params,
@@ -3762,8 +3782,8 @@ async def _target_exec_write_returning(
         executor = _get_async_executor()
         if target.kind == "rust_session":
             with target.conn.wrap_database_errors:
-                return await loop.run_in_executor(
-                    executor,
+                return await _run_session_write(
+                    target, executor,
                     target.rust_session.exec_write_returning,
                     sql_str,
                     params,
@@ -3871,8 +3891,8 @@ async def _target_exec_write_batch(
                 executor = _get_async_executor()
                 if target.kind == "rust_session":
                     with target.conn.wrap_database_errors:
-                        return await loop.run_in_executor(
-                            executor, target.rust_session.exec_write_batch, statements
+                        return await _run_session_write(
+                            target, executor, target.rust_session.exec_write_batch, statements
                         )
                 with target.conn.wrap_database_errors:
                     return await loop.run_in_executor(
@@ -3989,8 +4009,8 @@ async def _target_exec_write_batch(
         executor = _get_async_executor()
         if target.kind == "rust_session":
             with target.conn.wrap_database_errors:
-                res = await loop.run_in_executor(
-                    executor,
+                res = await _run_session_write(
+                    target, executor,
                     target.rust_session.exec_write_batch,
                     statements,
                 )
@@ -4177,8 +4197,8 @@ async def _target_exec_select_for_update_and_write(
         executor = _get_async_executor()
         if target.kind == "rust_session":
             with target.conn.wrap_database_errors:
-                res = await loop.run_in_executor(
-                    executor,
+                res = await _run_session_write(
+                    target, executor,
                     target.rust_session.exec_select_for_update_and_write,
                     select_sql,
                     select_params,
