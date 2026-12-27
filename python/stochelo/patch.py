@@ -124,6 +124,8 @@ from stochelo.bridge import (
     apply_row_converters,
     attach_default_ordering_joins,
     attach_select_related_joins,
+    count_function_flags,
+    exists_function_flags,
     prepare_count_plan,
     prepare_distinct_model_projection,
     prepare_exists_plan,
@@ -7151,7 +7153,6 @@ def _needs_sqlite_annotation_fallback(
 
 
 def _execute_native_count(plan: NativeQueryPlan, conn: Any) -> int:
-    plan = _prepare_function_plan(plan, conn)
     wire_ok, wire_count = try_execute_wire_plan_count(conn, plan)
     if wire_ok:
         record_native_execution(
@@ -7301,6 +7302,14 @@ def _patched_count_impl(self: QuerySet) -> int:
             return _ORIG_METHODS["count"](self)
         exec_plan = projected
     exec_plan = prepare_count_plan(self, exec_plan)
+    flags = count_function_flags(self, exec_plan)
+    if flags:
+        try:
+            if validate_function_features(flags, conn):
+                exec_plan = exec_plan.with_pg_legacy_uuid4()
+        except NotSupportedError:
+            record_fallback_execution("has_annotations_or_expressions")
+            return _ORIG_METHODS["count"](self)
     if self._native_annotations and _needs_sqlite_annotation_fallback(
         self, exec_plan, conn, count=True
     ):
@@ -7355,7 +7364,9 @@ def _patched_count_impl(self: QuerySet) -> int:
 
 
 def _execute_native_exists(exec_plan: NativeQueryPlan, conn: Any) -> bool:
-    exec_plan = _prepare_function_plan(exec_plan, conn)
+    flags = exists_function_flags(exec_plan)
+    if flags and validate_function_features(flags, conn):
+        exec_plan = exec_plan.with_pg_legacy_uuid4()
     wire_ok, wire_exists = try_execute_wire_plan_exists(conn, exec_plan)
     if wire_ok:
         record_native_execution(

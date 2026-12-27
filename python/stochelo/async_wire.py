@@ -120,6 +120,8 @@ from stochelo.bridge import (
     apply_row_converters,
     attach_default_ordering_joins,
     attach_select_related_joins,
+    count_function_flags,
+    exists_function_flags,
     prepare_count_plan,
     prepare_distinct_model_projection,
     prepare_exists_plan,
@@ -8182,13 +8184,22 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         exec_plan = projected
     exec_plan = prepare_count_plan(qs, exec_plan)
 
-    function_flags = exec_plan.function_flags()
+    function_flags = count_function_flags(qs, exec_plan)
     if function_flags & FUNCTION_ANY_VALUE:
-        function_flags = exec_plan.function_flags(
+        retained = exec_plan.function_flags(
             plan.is_distinct(), plan.is_sliced() or django.VERSION >= (6, 1)
         )
-    if function_flags and await _validate_async_function_features(function_flags, target):
-        exec_plan = exec_plan.with_pg_legacy_uuid4()
+        if not retained & FUNCTION_ANY_VALUE:
+            function_flags &= ~FUNCTION_ANY_VALUE
+    try:
+        if function_flags and await _validate_async_function_features(function_flags, target):
+            exec_plan = exec_plan.with_pg_legacy_uuid4()
+    except NotSupportedError:
+        from stochelo.patch import _django_aggregate_query
+
+        query = _django_aggregate_query(qs, {"__count": models.Count("*")})
+        result = await _execute_compiled_aggregate(target, query)
+        return True, result["__count"]
     is_empty, sql_str, params = exec_plan.compile_count("postgresql")
     if is_empty:
         record_native_execution(empty_short_circuit=True)
@@ -8298,9 +8309,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
     if for_update_args is not None:
         fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
         exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
-    function_flags = exec_plan.function_flags()
-    if function_flags & FUNCTION_ANY_VALUE:
-        function_flags = exec_plan.function_flags(plan.is_distinct() and plan.is_sliced(), False)
+    function_flags = exists_function_flags(exec_plan)
     if function_flags and await _validate_async_function_features(function_flags, target):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_exists("postgresql")
