@@ -601,11 +601,15 @@ class DeferredDbPrep:
         value = self.field.get_db_prep_save(self.value, connection=conn)
         if self.lookup_name != "array_save":
             return value
-        from psycopg.adapt import PyFormat, Transformer
+        return _pg_array_text(value, conn)
 
-        with conn.wrap_database_errors:
-            (data,) = Transformer().dump_sequence([value], [PyFormat.TEXT])
-        return bytes(data).decode()
+
+def _pg_array_text(value: list[Any], conn: Any) -> str:
+    from psycopg.adapt import PyFormat, Transformer
+
+    with conn.wrap_database_errors:
+        (data,) = Transformer().dump_sequence([value], [PyFormat.TEXT])
+    return bytes(data).decode()
 
 
 @dataclass(frozen=True, slots=True)
@@ -713,7 +717,10 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
                     RemovedInDjango2028Warning,
                     skip_file_prefixes=(*django_file_prefixes(), os.path.dirname(__file__) + os.sep),
                 )
-            if p.for_save:
+            if p.lookup_name == "array_default":
+                values = [p.field.get_db_prep_value(v, connection=conn, prepared=True) for v in p.value]
+                out.append(_pg_array_text(values, conn))
+            elif p.for_save:
                 out.append(p.prepare_save(conn))
             else:
                 out.append(p.field.get_db_prep_value(p.value, connection=conn, prepared=False))
@@ -6461,49 +6468,56 @@ def build_native_agg(
             src_meta.value_kind == "pg_array" and c_field is not None and has_nested_datetime(c_field)
         ):
             array_kind = "datetime_array"
-        default_pg_cast: str | None = None
-        default_elems: list[Any] | None = None
+        default_pg_cast = None
+        def_param = None
+        default_elems = None
         empty_def = None
         if has_default:
-            if not isinstance(def_val, (list, tuple)):
+            if _PgArrayField is None or not isinstance(def_val, (list, tuple)):
                 return None, "has_annotations_or_expressions"
-            if _PgArrayField is not None and isinstance(explicit_out, _PgArrayField):
-                default_pg_cast = _pg_array_cast_type(explicit_out.base_field)
-            if default_pg_cast is None and c_field is not None:
-                default_pg_cast = _pg_array_cast_type(c_field)
-            if default_pg_cast is None:
-                _vk_to_arr = {
-                    "int": "integer[]",
-                    "float": "double precision[]",
-                    "str": "text[]",
-                    "bool": "boolean[]",
-                    "decimal": "numeric[]",
-                    "uuid": "uuid[]",
-                    "date": "date[]",
-                    "datetime": "timestamp with time zone[]",
-                    "time": "time[]",
-                }
-                default_pg_cast = _vk_to_arr.get(src_meta.value_kind)
-            if default_pg_cast is None:
+            if any(isinstance(el, (BaseExpression, Combinable, QuerySet, DatabaseDefault)) for el in def_val):
                 return None, "has_annotations_or_expressions"
-            default_elems = []
-            for el in def_val:
-                if el is None:
-                    default_elems.append(None)
-                elif isinstance(el, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
+            default_field = raw_default._output_field_or_none if type(raw_default) is Value else None
+            if default_field is None:
+                default_field = explicit_out
+            if default_field is not None:
+                if type(default_field) is not _PgArrayField:
                     return None, "has_annotations_or_expressions"
-                else:
-                    ok_el, p_el = _prep_kind_value(src_meta.value_kind, el)
-                    if not ok_el:
-                        return None, "has_annotations_or_expressions"
-                    default_elems.append(p_el)
-            empty_def = list(def_val)
+                base = default_field.base_field
+            elif c_field is not None:
+                base = c_field
+            else:
+                from django.core.exceptions import FieldError
+                from django.db.models.sql import Query
+
+                try:
+                    base = src0.resolve_expression(Query(schema.model)).output_field
+                except FieldError:
+                    return None, "has_annotations_or_expressions"
+            if type(base) is models.JSONField:
+                default_pg_cast = "jsonb[]"
+            elif type(base) in _AUTO_OUTPUT_FIELD_TYPES:
+                default_pg_cast = {
+                    models.AutoField: "integer[]",
+                    models.BigAutoField: "bigint[]",
+                    models.SmallAutoField: "smallint[]",
+                }[type(base)]
+            else:
+                default_pg_cast = _pg_array_cast_type(base)
+            if default_pg_cast is None:
+                return None, "has_annotations_or_expressions"
+            if def_val:
+                prepared = [base.get_prep_value(el) for el in def_val]
+                def_param = DeferredDbPrep(base, prepared, "array_default")
+            else:
+                default_elems = []
+            empty_def = expr_empty_result_set_value(agg_obj)
         native_agg = NativeAgg.make(
             alias,
             "array_agg",
             src_meta.native_expr,
             is_distinct,
-            None,
+            def_param,
             native_agg_filter,
             None,
             order_by_terms,

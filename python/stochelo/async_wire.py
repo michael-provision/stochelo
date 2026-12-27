@@ -105,6 +105,7 @@ from stochelo._native import (
     reset_async_pool_stats as _native_reset_async_pool_stats,
 )
 from stochelo.bridge import (
+    PgArrayAgg,
     PrepareWriteValue,
     _group_by_items_to_rust,
     _validate_group_ordering,
@@ -6783,7 +6784,7 @@ def _is_compilable_set_branch(query: sql.Query) -> bool:
     return reason in (None, "has_joins_or_relations") or _has_compilable_filter(query)
 
 
-def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
+def _is_compiled_aggregate_projection(qs: QuerySet, *, array_aggregate: bool = False) -> bool:
     query = qs._query
     if type(qs) is not QuerySet or type(query) is not sql.Query or query.extra:
         return False
@@ -6826,7 +6827,13 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
         reason == "has_annotations_or_expressions"
         and not query.combinator
         and (
-            (
+            (array_aggregate and bool(query.annotations))
+            or any(
+                type(node) is PgArrayAgg
+                for expr in query.annotation_select.values()
+                for node in expr.flatten()
+            )
+            or (
                 bool(query.group_by)
                 and any(expr.contains_over_clause for expr in query.annotations.values())
             )
@@ -6876,8 +6883,10 @@ def _is_compiled_aggregate_projection(qs: QuerySet) -> bool:
     )
 
 
-async def _compiled_aggregate_target(qs: QuerySet) -> _AsyncExecTarget | None:
-    if not _is_compiled_aggregate_projection(qs):
+async def _compiled_aggregate_target(
+    qs: QuerySet, *, array_aggregate: bool = False
+) -> _AsyncExecTarget | None:
+    if not _is_compiled_aggregate_projection(qs, array_aggregate=array_aggregate):
         return None
     target, _ = await _resolve_async_pg_target(qs)
     return target if target is not None and target.in_transaction else None
@@ -8688,7 +8697,8 @@ async def patched_aaggregate_impl(
 
     self = _prepare_async_queryset(self, "aggregate")
     if getattr(self, "_native_plan", None) is None:
-        target = await _compiled_aggregate_target(self)
+        array_aggregate = any(type(expr) is PgArrayAgg for expr in (*args, *kwargs.values()))
+        target = await _compiled_aggregate_target(self, array_aggregate=array_aggregate)
         if target is not None:
             from stochelo.patch import _async_aggregate_expressions, _compiled_async_aggregate
 

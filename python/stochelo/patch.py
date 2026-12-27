@@ -4149,10 +4149,14 @@ def _async_aggregate_expressions(
 
 
 def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.Query | None:
-    from django.db.models.expressions import CombinedExpression, RawSQL
+    from django.db.models.aggregates import AggregateOrderBy
+    from django.db.models.expressions import CombinedExpression, OrderBy, RawSQL
+
+    from stochelo.bridge import PgArrayAgg
 
     supported = (
         Count, Sum, Avg, Min, Max, Value, Star, RawSQL, Coalesce, CombinedExpression,
+        PgArrayAgg, AggregateOrderBy, OrderBy,
         AggregateFilter, models.Case, models.When,
     )
 
