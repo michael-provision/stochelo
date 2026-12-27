@@ -5295,6 +5295,58 @@ def test_aatomic_concurrent_8_tasks_strict_isolation(pg_aliases):
     asyncio.run(_run())
 
 
+async def _wait_for_blocked_query(blocker):
+    while not blocker.execute(
+        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
+        "AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+    ).fetchone()[0]:
+        await asyncio.sleep(0.001)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_cancelling_queued_read_keeps_transaction(pg_aliases, monkeypatch, nested):
+    from stochelo.async_wire import RustAsyncPgTx
+
+    cancel_op = RustAsyncPgTx.cancel_op
+    cancelled = []
+
+    def cancel(tx, op_id):
+        cancel_op(tx, op_id)
+        cancelled.append(op_id)
+
+    monkeypatch.setattr(RustAsyncPgTx, "cancel_op", cancel)
+    alias = pg_aliases["uni"]
+    rows = AsyncTxCategory.objects.using(alias)
+    locked = rows.create(slug="locked", title="locked")
+    events = []
+
+    async def scenario():
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(slug="prior", title="prior")
+            transaction.on_commit(lambda: events.append("prior"), using=alias)
+            async with stochelo.aatomic(using=alias) if nested else nullcontext():
+                active = asyncio.create_task(rows.select_for_update().aget(pk=locked.pk))
+                try:
+                    await asyncio.wait_for(_wait_for_blocked_query(blocker), 3)
+                    queued = asyncio.create_task(rows.acount())
+                    await asyncio.sleep(0)
+                    assert queued.cancel("skip count")
+                    assert len(cancelled) == 1
+                    with pytest.raises(asyncio.CancelledError, match="skip count"):
+                        await queued
+                finally:
+                    blocker.rollback()
+                assert await active == locked
+                assert await rows.acount() == 2
+
+    with _open_psycopg_conn() as blocker:
+        blocker.execute("SELECT id FROM stochelo_async_tx_category WHERE id = %s FOR UPDATE", (locked.pk,))
+        asyncio.run(scenario())
+    assert events == ["prior"]
+    assert list(rows.values_list("slug", flat=True)) == ["locked", "prior"]
+    assert get_pool_stats().in_use_connections == 0
+
+
 def test_discarded_transaction_wakes_blocked_queries(pg_aliases):
     alias = pg_aliases["uni"]
     rows = AsyncTxCategory.objects.using(alias)
