@@ -2448,6 +2448,58 @@ def test_async_reuses_prepared_integer_filter(pg_aliases, engine):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("value", [2**31, str(-(2**63) - 1)])
+@pytest.mark.parametrize("field", ["quantity", "note"])
+@isolate_apps()
+def test_save_returning_out_of_range_pk(pg_aliases, monkeypatch, value, field):
+    from django.core.exceptions import EmptyResultSet
+
+    alias = pg_aliases["uni"]
+    monkeypatch.setattr(connections[alias], "rollback_exc", None)
+
+    class Line(models.Model):
+        id = models.IntegerField(primary_key=True)
+        quantity = models.IntegerField()
+        doubled = models.GeneratedField(
+            expression=F("quantity") * 2, output_field=models.IntegerField(), db_persist=True
+        )
+        note = models.CharField(max_length=32)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_tx_returning_key"
+
+    rows = Line.objects.using(alias)
+    missing = Line(pk=value, quantity=3, note=F("note"))
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            await rows.aupdate(note="pending")
+            with pytest.raises(EmptyResultSet) as rejected:
+                await missing.asave(using=alias, update_fields=[field])
+            with pytest.raises(TransactionManagementError) as blocked:
+                await rows.acount()
+            assert blocked.value.__cause__ is rejected.value
+
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Line)
+    try:
+        rows.create(pk=1, quantity=1, note="original")
+        with transaction.atomic(using=alias):
+            rows.update(note="pending")
+            with pytest.raises(EmptyResultSet) as rejected:
+                missing.save(using=alias, update_fields=[field])
+            with pytest.raises(TransactionManagementError) as blocked:
+                rows.count()
+            assert blocked.value.__cause__ is rejected.value
+        assert rows.get().note == "original"
+        asyncio.run(write())
+        assert rows.get().note == "original"
+    finally:
+        with connections[alias].schema_editor() as editor:
+            editor.delete_model(Line)
+
+
 @pytest.mark.parametrize("engine", ["stock", "uni"])
 def test_async_save_prepares_only_written_values(pg_aliases, engine):
     calls = []

@@ -255,6 +255,7 @@ from stochelo.upserts import (
     _prepare_exact_lookup_kwargs,
     _raise_multiple_objects,
     _resolve_upsert_deferred_specs,
+    _save_pk_out_of_range,
     _upsert_returns_supplied_pk,
     apply_bulk_create_results,
     build_insert_returning_sql,
@@ -11885,12 +11886,15 @@ async def _compile_expression_save(
     specs: tuple[FieldSpec, ...],
     data: dict[str, Any],
     update_fields: frozenset[str] | None,
+    generated: tuple[FieldSpec, ...],
 ) -> tuple[str, tuple[Any, ...], tuple[FieldSpec, ...]] | None:
     if any(spec.attname not in data for spec in specs + schema.pk_specs):
         return None
     values = {spec.attname: data[spec.attname] for spec in specs}
     expressions = tuple(spec for spec in specs if _is_save_expression(values[spec.attname]))
-    if not expressions and not any(_is_scalar_subclass(value) for value in values.values()):
+    if not generated and not expressions and not any(
+        _is_scalar_subclass(value) for value in values.values()
+    ):
         return None
     dbs: set[str] = set()
     assignments, reason = prepare_update_assignments(
@@ -11898,12 +11902,17 @@ async def _compile_expression_save(
     )
     if any(db != target.conn.alias for db in dbs):
         return None
-    returning = tuple(
+    returning = generated + tuple(
         spec for spec in expressions if update_fields is None or spec.name in update_fields
     )
-    if reason or not assignments or any(
-        type(value) is NativeExpr and value.function_flags() & ~_VERSION_INDEPENDENT_FUNCTIONS
-        for _, value in assignments
+    if (
+        reason
+        or not assignments
+        or (returning and _save_pk_out_of_range(schema, data, target.conn))
+        or any(
+            type(value) is NativeExpr and value.function_flags() & ~_VERSION_INDEPENDENT_FUNCTIONS
+            for _, value in assignments
+        )
     ):
         if not target.in_transaction:
             return None
@@ -12177,10 +12186,13 @@ async def patched_model_asave_impl(
             prepare_value=target.prepare_write_value,
         )
         pk_count = len(schema.pk_specs)
-        returning = ()
-        if upd_params is None:
+        returning = (
+            _updated_generated_specs(schema, set(upd_attnames[:-pk_count]))
+            if schema.generated_fields else ()
+        )
+        if upd_params is None or (returning and _save_pk_out_of_range(schema, self.__dict__, conn)):
             compiled = await _compile_expression_save(
-                target, schema, upd_specs[:-pk_count], self.__dict__, update_fields_set
+                target, schema, upd_specs[:-pk_count], self.__dict__, update_fields_set, returning
             )
             if compiled is None:
                 return await _fb("unsupported_filter_or_value")
@@ -12197,8 +12209,6 @@ async def patched_model_asave_impl(
             save_fields=update_fields_set or origin._meta._non_pk_concrete_field_names,
             async_tx=target.tx_state,
         )
-        if schema.generated_fields:
-            returning = _updated_generated_specs(schema, set(upd_attnames[:-pk_count])) + returning
         if returning:
             ret_meta = _get_returning_wire_coercions(schema, returning, conn)
             if ret_meta is None:
