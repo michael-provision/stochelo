@@ -1527,7 +1527,6 @@ def _prepare_bulk_update_batches(
     *,
     where_is_empty: bool,
     async_wire: bool = False,
-    async_tx: Any = None,
     prepare_value: PrepareWriteValue | None = None,
 ) -> list[tuple[Any, ...]] | None:
     size = min(batch_size, backend_batch_size) if batch_size else backend_batch_size
@@ -1567,12 +1566,13 @@ def _prepare_bulk_update_batches(
                     keys = params[-count:]
                     if len(pk_specs) > 1:
                         keys = tuple(key[index] for key in keys)
-                    validate_pg_integer_bindings(conn, spec, keys, async_tx=async_tx)
+                    validate_pg_integer_bindings(conn, spec, keys, mark_rollback=not async_wire)
             for i, spec in enumerate(field_specs):
                 if spec.is_fast_int:
                     start = 2 * i * count
                     validate_pg_integer_bindings(
-                        conn, spec, params[start + 1 : start + 2 * count : 2], async_tx=async_tx
+                        conn, spec, params[start + 1 : start + 2 * count : 2],
+                        mark_rollback=not async_wire,
                     )
     if batches is not None and limit < min(size, len(objs)):
         batches = _regroup_bulk_updates(batches, len(field_specs), size, limit)

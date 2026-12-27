@@ -1208,6 +1208,44 @@ def test_text_assignment_uses_database_numeric_format(pg_aliases, backend):
 
 
 @pytest.mark.parametrize("engine", ["stock", "uni"])
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_bulk_update_reports_first_failing_batch(pg_aliases, monkeypatch, engine, server_binding):
+    alias = pg_aliases[engine]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    rows = AsyncTxAccount.objects.using(alias)
+    first = rows.create(code="a", created_at=_base_dt())
+    second = rows.create(code="b", created_at=_base_dt())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            first.code = "b"
+            for invalid in ("bad", 2**45, F("unknown")):
+                second.balance = invalid
+                async with stochelo.aatomic(using=alias):
+                    await rows.aupdate(note="discard")
+                    with pytest.raises(IntegrityError) as failure:
+                        await rows.abulk_update([first, second], ["code", "balance"], batch_size=1)
+                    assert failure.value.__cause__.sqlstate == "23505"
+                    with pytest.raises(TransactionManagementError):
+                        await rows.acount()
+            first.code = F("missing_first")
+            first.balance = "bad"
+            async with stochelo.aatomic(using=alias):
+                with pytest.raises(FieldError, match="missing_first"):
+                    await rows.abulk_update([first], ["code", "balance"])
+            first.code = "c"
+            first.balance = 1
+            async with stochelo.aatomic(using=alias):
+                with pytest.raises(FieldError, match="unknown"):
+                    await rows.abulk_update([first, second], ["code", "balance"], batch_size=1)
+            assert await rows.acount() == 2
+
+    asyncio.run(write())
+    assert list(rows.values_list("code", "balance", "note")) == [("a", 0, ""), ("b", 0, "")]
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("engine", ["stock", "uni"])
 def test_bulk_update_expression_failure(pg_aliases, engine):
     rows = AsyncTxAccount.objects.using(pg_aliases[engine])
     a = rows.create(code="a", balance=10, created_at=_base_dt(1))

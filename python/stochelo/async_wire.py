@@ -10621,7 +10621,10 @@ def _bulk_update_expression_statements(
     def prepare_scalar(spec: FieldSpec, value: Any) -> Any:
         if use_compiler:
             return value
-        ok, prepared = target.prepare_write_value(spec, value)
+        try:
+            ok, prepared = target.prepare_field_value(spec, value)
+        except (TypeError, ValueError, ValidationError, DataError, OverflowError):
+            return value
         return prepared if ok else value
 
     conn = target.conn
@@ -10816,29 +10819,49 @@ async def patched_abulk_update_impl(
                 if spec.attname not in obj.__dict__ and not await _load_deferred_save_fields(obj, (spec,)):
                     return await _fb("deferred_fields")
 
-    batches_params = None if use_compiler else _prepare_bulk_update_batches(
-        conn, objs_list, schema.pk_specs, field_specs, max_batch_size, batch_size, len(extra_where_params),
-        where_is_empty=where_is_empty,
-        async_wire=True,
-        async_tx=target.tx_state,
-        prepare_value=target.prepare_write_value,
-    )
+    split = target.in_transaction and size < len(objs_list)
+    try:
+        batches_params = None if use_compiler else _prepare_bulk_update_batches(
+            conn, objs_list, schema.pk_specs, field_specs, max_batch_size, batch_size, len(extra_where_params),
+            where_is_empty=where_is_empty,
+            async_wire=True,
+            prepare_value=target.prepare_field_value,
+        )
+    except Exception as exc:
+        if not split or not isinstance(exc, (TypeError, ValueError, ValidationError, DataError, OverflowError)):
+            target.mark_for_rollback(exc)
+            raise
+        batches_params = None
+        use_compiler = True
     statements: list[tuple[str, tuple[Any, ...], list[int] | None]] = []
     if batches_params is None:
         use_compiler = use_compiler or (schema.is_composite_pk and plan.has_joins()) or (
             target.in_transaction and any(spec.is_json for spec in field_specs)
         )
-        if use_compiler and target.in_transaction:
-            await _ensure_async_pg_version(target, compiler_connection=conn)
         try:
-            expr_statements = _bulk_update_expression_statements(
-                self, schema, objs_list, field_specs, size, target, use_compiler=use_compiler
+            expr_statements = None if use_compiler else _bulk_update_expression_statements(
+                self, schema, objs_list, field_specs, size, target, use_compiler=False
             )
-            if expr_statements is None and target.in_transaction and not use_compiler:
+            if expr_statements is None and target.in_transaction:
                 await _ensure_async_pg_version(target, compiler_connection=conn)
-                expr_statements = _bulk_update_expression_statements(
-                    self, schema, objs_list, field_specs, size, target, use_compiler=True
-                )
+                rows_updated = 0
+                async with _write_scope(target):
+                    for start in range(0, len(objs_list), size):
+                        batch = objs_list[start : start + size]
+                        compiled = _bulk_update_expression_statements(
+                            self, schema, batch, field_specs, size, target, use_compiler=True
+                        )
+                        if compiled is None:
+                            return await _fb("unsupported_filter_or_value")
+                        for sql, params, _ in compiled:
+                            result = await _target_exec_write(target, sql, params)
+                            if result is None:
+                                if start:
+                                    target.mark_for_rollback()
+                                return await _fb("async_wire_exec_fallback")
+                            rows_updated += max(0, result[0])
+                _record_target_wire_execution(target)
+                return rows_updated
         except Exception as exc:
             target.mark_for_rollback(exc)
             raise
