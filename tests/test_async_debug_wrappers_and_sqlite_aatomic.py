@@ -1740,13 +1740,25 @@ def test_pg_async_wrapper_uses_result_timezone_for_naive_values(pg_seeded, path)
     assert stamp == datetime.datetime(2026, 1, 15, 22, 45)
 
 
-@pytest.mark.parametrize("operation", ["create", "bulk_create", "update", "save", "bulk_update", "upsert"])
-def test_async_json_expression_writes_in_transaction(pg_obs_aliases, operation):
-    from django.db.models.functions import JSONArray, JSONObject
-
+@pytest.fixture
+def pg_json_rows(pg_obs_aliases):
     alias = pg_obs_aliases["uni"]
     conn = connections[alias]
-    rows = AsyncObsJson.objects.using(alias)
+    with conn.schema_editor() as editor:
+        editor.create_model(AsyncObsJson)
+    try:
+        yield AsyncObsJson.objects.using(alias)
+    finally:
+        with conn.schema_editor() as editor:
+            editor.delete_model(AsyncObsJson)
+
+
+@pytest.mark.parametrize("operation", ["create", "bulk_create", "update", "save", "bulk_update", "upsert"])
+def test_async_json_expression_writes_in_transaction(pg_json_rows, operation):
+    from django.db.models.functions import JSONArray, JSONObject
+
+    rows = pg_json_rows
+    alias = rows.db
 
     async def write():
         async with stochelo.aatomic(using=alias):
@@ -1768,16 +1780,41 @@ def test_async_json_expression_writes_in_transaction(pg_obs_aliases, operation):
             assert (await rows.aget(pk=pk)).payload == {"numbers": [2, 3]}
             raise RuntimeError("roll back")
 
-    with conn.schema_editor() as editor:
-        editor.create_model(AsyncObsJson)
-    try:
-        rows.create(pk=1, payload={"old": True})
-        with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(RuntimeError, match="roll back"):
-            asyncio.run(write())
-        assert list(rows.values_list("payload", flat=True)) == [{"old": True}]
-    finally:
-        with conn.schema_editor() as editor:
-            editor.delete_model(AsyncObsJson)
+    rows.create(pk=1, payload={"old": True})
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(RuntimeError, match="roll back"):
+        asyncio.run(write())
+    assert list(rows.values_list("payload", flat=True)) == [{"old": True}]
+
+
+@pytest.mark.parametrize("operation", ["update", "bulk_update", "delete", "subquery_delete"])
+def test_async_json_expression_filters_in_transaction(pg_json_rows, operation):
+    from django.db.models.functions import JSONArray, JSONObject
+
+    rows = pg_json_rows
+    rows.bulk_create([AsyncObsJson(pk=i, payload={"value": i}) for i in (1, 2)])
+
+    async def write():
+        async with stochelo.aatomic(using=rows.db):
+            if operation == "update":
+                match = rows.alias(obj=JSONObject(key="pk")).filter(obj__key=1)
+                assert await match.aupdate(payload={"value": 3}) == 1
+            elif operation == "bulk_update":
+                key = models.Case(models.When(pk=1, then=JSONArray("pk")), default=JSONArray(models.Value(0)))
+                match = rows.alias(items=key).filter(items__0=1)
+                batch = [AsyncObsJson(pk=i, payload={"value": 3}) for i in (1, 2)]
+                assert await match.abulk_update(batch, ["payload"]) == 1
+            else:
+                match = rows.alias(items=JSONArray("pk")).filter(items__0=1)
+                if operation == "subquery_delete":
+                    match = rows.filter(pk__in=match.values("pk"))
+                assert (await match.adelete())[0] == 1
+            expected = [2] if operation.endswith("delete") else [3, 2]
+            assert [v async for v in rows.order_by("pk").values_list("payload__value", flat=True)] == expected
+            raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(RuntimeError, match="roll back"):
+        asyncio.run(write())
+    assert list(rows.order_by("pk").values_list("payload__value", flat=True)) == [1, 2]
 
 
 @pytest.mark.parametrize("path", ["pool", "sync", "async"])
