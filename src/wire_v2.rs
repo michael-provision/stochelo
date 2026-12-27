@@ -17459,6 +17459,7 @@ mod py_wire_v2 {
         event_loop: Py<PyAny>,
         future: Py<PyAny>,
         on_error: Py<PyAny>,
+        started: bool,
     }
 
     impl AsyncPgTxWaiter {
@@ -17472,6 +17473,7 @@ mod py_wire_v2 {
                 event_loop: event_loop.clone_ref(py),
                 future: future.clone_ref(py),
                 on_error: on_error.clone_ref(py),
+                started: false,
             }
         }
     }
@@ -17483,7 +17485,6 @@ mod py_wire_v2 {
         tx_aborted_atomic: AtomicBool,
         broken_atomic: AtomicBool,
         closed_atomic: AtomicBool,
-        active_wire_op: AtomicU64,
         next_op_id: AtomicU64,
         in_flight_ops: Mutex<HashMap<u64, (tokio::task::AbortHandle, AsyncPgTxWaiter)>>,
     }
@@ -17500,14 +17501,19 @@ mod py_wire_v2 {
             self.closed_atomic.store(state.closed, Ordering::Release);
         }
 
+        async fn lock_for_op(
+            &self,
+            op_id: u64,
+        ) -> Result<tokio::sync::MutexGuard<'_, AsyncPgTxState>, AsyncPgTxErr> {
+            let state = self.state.lock().await;
+            let mut ops = self.in_flight_ops.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, waiter) = ops.get_mut(&op_id).ok_or(AsyncPgTxErr::Closed)?;
+            waiter.started = true;
+            Ok(state)
+        }
+
         #[inline]
         fn clear_op(&self, op_id: u64) {
-            let _ = self.active_wire_op.compare_exchange(
-                op_id,
-                0,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            );
             if let Ok(mut ops) = self.in_flight_ops.lock() {
                 ops.remove(&op_id);
             }
@@ -17571,7 +17577,7 @@ mod py_wire_v2 {
         op_id: u64,
         query: impl AsyncFnOnce(&mut super::AsyncPgClientEntry) -> Result<T, super::AsyncPgWriteErr>,
     ) -> Result<T, AsyncPgTxErr> {
-        let mut state = shared.state.lock().await;
+        let mut state = shared.lock_for_op(op_id).await?;
         if state.closed {
             shared.clear_op(op_id);
             return Err(AsyncPgTxErr::Closed);
@@ -17597,7 +17603,6 @@ mod py_wire_v2 {
                 "async PostgreSQL transaction connection closed unexpectedly".to_string(),
             ));
         }
-        shared.active_wire_op.store(op_id, Ordering::Release);
         let res = query(&mut lease.entry).await;
         shared.clear_op(op_id);
         match res {
@@ -17860,7 +17865,6 @@ mod py_wire_v2 {
                     tx_aborted_atomic: AtomicBool::new(false),
                     broken_atomic: AtomicBool::new(false),
                     closed_atomic: AtomicBool::new(false),
-                    active_wire_op: AtomicU64::new(0),
                     next_op_id: AtomicU64::new(0),
                     in_flight_ops: Mutex::new(HashMap::new()),
                 });
@@ -17926,15 +17930,17 @@ mod py_wire_v2 {
             if op_id == 0 {
                 return;
             }
-            let handle = self
+            let mut ops = self
                 .shared
                 .in_flight_ops
                 .lock()
-                .ok()
-                .and_then(|mut ops| ops.remove(&op_id));
-            if let Some((h, _)) = handle {
-                self.shared.broken_atomic.store(true, Ordering::Release);
-                h.abort();
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((handle, waiter)) = ops.remove(&op_id) {
+                if waiter.started {
+                    self.shared.broken_atomic.store(true, Ordering::Release);
+                }
+                drop(ops);
+                handle.abort();
             }
         }
 
@@ -18015,7 +18021,7 @@ mod py_wire_v2 {
             let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
             self.spawn_tracked(&rt, op_id, waiter, async move {
                 let res: Result<bool, AsyncPgTxErr> = async {
-                    let mut state = shared.state.lock().await;
+                    let mut state = shared.lock_for_op(op_id).await?;
                     if state.closed {
                         shared.clear_op(op_id);
                         return Err(AsyncPgTxErr::Closed);
@@ -18042,7 +18048,6 @@ mod py_wire_v2 {
                             "cannot commit broken async PostgreSQL transaction".to_string(),
                         ));
                     }
-                    shared.active_wire_op.store(op_id, Ordering::Release);
                     let exec_res = if state.tx_aborted {
                         lease
                             .entry
@@ -18145,7 +18150,7 @@ mod py_wire_v2 {
             let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
             self.spawn_tracked(&rt, op_id, waiter, async move {
                 let res: Result<(), AsyncPgTxErr> = async {
-                    let mut state = shared.state.lock().await;
+                    let mut state = shared.lock_for_op(op_id).await?;
                     if state.closed {
                         shared.clear_op(op_id);
                         return Ok(());
@@ -18181,7 +18186,6 @@ mod py_wire_v2 {
                         _permit,
                     } = lease;
                     if needs_rb {
-                        shared.active_wire_op.store(op_id, Ordering::Release);
                         let rb_res = entry.client.batch_execute("ROLLBACK").await;
                         shared.clear_op(op_id);
                         if rb_res.is_ok() && !entry.is_broken() {
@@ -18666,7 +18670,7 @@ mod py_wire_v2 {
             let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
             self.spawn_tracked(&rt, op_id, waiter, async move {
                 let res: Result<super::AsyncWriteOutcome, AsyncPgTxErr> = async {
-                    let mut state = shared.state.lock().await;
+                    let mut state = shared.lock_for_op(op_id).await?;
                     if state.closed {
                         shared.clear_op(op_id);
                         return Err(AsyncPgTxErr::Closed);
@@ -18692,7 +18696,6 @@ mod py_wire_v2 {
                             "async PostgreSQL transaction connection closed unexpectedly".to_string(),
                         ));
                     }
-                    shared.active_wire_op.store(op_id, Ordering::Release);
                     let wres = lease
                         .entry
                         .exec_write_in_tx(&sql_owned, &wire_params, returning_single)
@@ -18871,7 +18874,7 @@ mod py_wire_v2 {
             let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
             self.spawn_tracked(&rt, op_id, waiter, async move {
                 let res: Result<Option<Vec<super::AsyncBatchResult>>, AsyncPgTxErr> = async {
-                    let mut state = shared.state.lock().await;
+                    let mut state = shared.lock_for_op(op_id).await?;
                     if state.closed {
                         shared.clear_op(op_id);
                         return Err(AsyncPgTxErr::Closed);
@@ -18897,7 +18900,6 @@ mod py_wire_v2 {
                             "async PostgreSQL transaction connection closed unexpectedly".to_string(),
                         ));
                     }
-                    shared.active_wire_op.store(op_id, Ordering::Release);
                     let bres = lease.entry.exec_write_batch_in_tx(&parsed).await;
                     shared.clear_op(op_id);
                     match bres {
@@ -19052,7 +19054,7 @@ mod py_wire_v2 {
             let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
             self.spawn_tracked(&rt, op_id, waiter, async move {
                 let res: Result<super::AsyncSelectForUpdateOutcome, AsyncPgTxErr> = async {
-                    let mut state = shared.state.lock().await;
+                    let mut state = shared.lock_for_op(op_id).await?;
                     if state.closed {
                         shared.clear_op(op_id);
                         return Err(AsyncPgTxErr::Closed);
@@ -19078,7 +19080,6 @@ mod py_wire_v2 {
                             "async PostgreSQL transaction connection closed unexpectedly".to_string(),
                         ));
                     }
-                    shared.active_wire_op.store(op_id, Ordering::Release);
                     let ures = lease
                         .entry
                         .exec_select_for_update_and_write_in_tx(
@@ -19188,7 +19189,7 @@ mod py_wire_v2 {
             let waiter = AsyncPgTxWaiter::new(py, &py_loop, &py_future, &err_cb);
             self.spawn_tracked(&rt, op_id, waiter, async move {
                 let res: Result<(), AsyncPgTxErr> = async {
-                    let mut state = shared.state.lock().await;
+                    let mut state = shared.lock_for_op(op_id).await?;
                     if state.closed {
                         shared.clear_op(op_id);
                         return Err(AsyncPgTxErr::Closed);
@@ -19214,7 +19215,6 @@ mod py_wire_v2 {
                             "async PostgreSQL transaction connection closed unexpectedly".to_string(),
                         ));
                     }
-                    shared.active_wire_op.store(op_id, Ordering::Release);
                     let cres = lease.entry.client.batch_execute(&sql).await;
                     shared.clear_op(op_id);
                     match cres {

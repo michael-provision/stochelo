@@ -516,19 +516,33 @@ async def _tx_begin(
     return await fut
 
 
+class _TxFuture(asyncio.Future[Any]):
+    __slots__ = ("cancel_op",)
+
+    cancel_op: Callable[[], None]
+
+    def cancel(self, msg: Any = None) -> bool:
+        if not super().cancel(msg):
+            return False
+        self.cancel_op()
+        return True
+
+    def copy_result(self, source: asyncio.Future[Any]) -> None:
+        if source.cancelled():
+            self.cancel()
+        elif (error := source.exception()) is not None:
+            _resolve_future_err(self, error)
+        else:
+            _resolve_future_ok(self, source.result())
+
+
 def _await_tx_op(tx: Any, method_name: str, *args: Any) -> asyncio.Future[Any]:
     loop = asyncio.get_running_loop()
-    fut: asyncio.Future[Any] = loop.create_future()
+    fut = _TxFuture(loop=loop)
     op_id = getattr(tx, method_name)(
         loop, fut, _resolve_future_ok, _resolve_future_err, *args
     )
-    if op_id:
-
-        def _on_done(f: asyncio.Future[Any]) -> None:
-            if f.cancelled():
-                tx.cancel_op(op_id)
-
-        fut.add_done_callback(_on_done)
+    fut.cancel_op = functools.partial(tx.cancel_op, op_id)
     return fut
 
 
@@ -2710,22 +2724,24 @@ async def _run_async_wrapped_exec(
     loop = asyncio.get_running_loop()
     ctx = contextvars.copy_context()
     session_write = target.kind == "rust_session" and fetch_mode.startswith("write_")
-    fut = None if session_write else loop.run_in_executor(_get_async_executor(), ctx.run, _run_in_worker)
-    if fut is not None and cancel_state is not None and cancel_lock is not None:
-
-        def _on_done(f: asyncio.Future[Any]) -> None:
-            if f.cancelled():
-                bridge_to_cancel = None
-                with cancel_lock:
-                    cancel_state[0] = True
-                    bridge_to_cancel = cancel_state[1]
-                if bridge_to_cancel is not None:
-                    bridge_to_cancel.cancel()
-
-        fut.add_done_callback(_on_done)
     try:
-        if fut is None:
+        if session_write:
             return await _run_session_write(target, _get_async_executor(), ctx.run, _run_in_worker)
+        job = loop.run_in_executor(_get_async_executor(), ctx.run, _run_in_worker)
+        if cancel_state is None or cancel_lock is None:
+            return await job
+
+        def cancel_op() -> None:
+            with cancel_lock:
+                cancel_state[0] = True
+                bridge = cancel_state[1]
+            if bridge is not None:
+                bridge.cancel()
+            job.cancel()
+
+        fut = _TxFuture(loop=loop)
+        fut.cancel_op = cancel_op
+        job.add_done_callback(fut.copy_result)
         return await fut
     except Exception as exc:
         if mark_rollback:
