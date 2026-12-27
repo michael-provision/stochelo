@@ -2111,6 +2111,10 @@ fn bind_pg_param_one(p: &WireParam, ty: &Type) -> Result<PgBoundParam, WireError
                 return Ok(PgBoundParam::TextFmt(text));
             }
             let (dims, flat_items) = flatten_nd_wire_array(items)?;
+            if dims.is_empty() && !items.is_empty() {
+                let text = format_pg_array_text_literal_wire(items)?;
+                return Ok(PgBoundParam::TextFmt(text));
+            }
             let mut elems: Vec<Option<Vec<u8>>> = Vec::with_capacity(flat_items.len());
             for el in flat_items {
                 match el {
@@ -7323,6 +7327,31 @@ mod tests {
         assert_eq!(bound[0], PgBoundParam::TextFmt(text.into()));
         let unnamed = encode_wire_params_unnamed(&arrays).unwrap();
         assert!(matches!(&unnamed[0].0, PgUnnamedParam::UntypedText(s) if s == text));
+    }
+
+    #[test]
+    fn pg_array_binding_preserves_nested_empty_arrays() {
+        let empty = WireParam::Array(vec![]);
+        let row = WireParam::Array(vec![WireParam::Int(1)]);
+        let cases = [
+            (vec![empty.clone(), empty.clone()], "{{},{}}"),
+            (vec![WireParam::Array(vec![empty.clone()])], "{{{}}}"),
+            (vec![empty.clone()], "{{}}"),
+        ];
+        for (items, expected) in cases {
+            let param = WireParam::Array(items);
+            assert_eq!(
+                bind_pg_param_one(&param, &Type::INT4_ARRAY).unwrap(),
+                PgBoundParam::TextFmt(expected.into())
+            );
+            let unnamed = encode_wire_params_unnamed(&[param]).unwrap();
+            assert!(matches!(&unnamed[0].0, PgUnnamedParam::UntypedText(s) if s == expected));
+        }
+        let grid = WireParam::Array(vec![row.clone(), row]);
+        for (param, expected) in [(empty, vec![]), (grid, vec![2, 1])] {
+            let bound = bind_pg_param_one(&param, &Type::INT4_ARRAY).unwrap();
+            assert!(matches!(bound, PgBoundParam::Array { dims, .. } if dims == expected));
+        }
     }
 
     #[test]
