@@ -9389,7 +9389,7 @@ async def patched_aupdate_impl(
         schema = get_native_schema(self.model) if retained_query is not None else None
         if retained_query is None or schema is None or schema.is_composite_pk:
             _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
-            return await orig_aupdate(self, **kwargs)
+            return await orig_aupdate(source, **kwargs)
 
     sliced = retained_query.is_sliced if retained_query is not None else plan.is_sliced()
     if sliced:
@@ -9416,7 +9416,7 @@ async def patched_aupdate_impl(
         or getattr(self, "_native_has_outer_ref", False)
     ):
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_update_plan")
-        return await orig_aupdate(self, **kwargs)
+        return await orig_aupdate(source, **kwargs)
 
     if not kwargs and not has_blocking_annotations:
         source._result_cache = None
@@ -9432,14 +9432,14 @@ async def patched_aupdate_impl(
     )
     if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
-        return await orig_aupdate(self, **kwargs)
+        return await orig_aupdate(source, **kwargs)
     conn = target.conn
 
     async def compiled_update(reason: str) -> int:
         result = await _execute_compiled_update(self, target, kwargs)
         if result is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback(reason)
-            return await orig_aupdate(self, **kwargs)
+            return await orig_aupdate(source, **kwargs)
         source._result_cache = None
         return result
 
@@ -9456,7 +9456,7 @@ async def patched_aupdate_impl(
     )
     if assign_subquery_dbs and any(db != db_alias for db in assign_subquery_dbs):
         _ASYNC_WIRE_TELEMETRY.record_fallback("cross_db_subquery")
-        return await orig_aupdate(self, **kwargs)
+        return await orig_aupdate(source, **kwargs)
     if assign_reason is not None or assignments is None:
         return await compiled_update(assign_reason or "unsupported_filter_or_value")
 
@@ -9487,7 +9487,7 @@ async def patched_aupdate_impl(
     resolved_params = _resolve_wire_params(params, conn)
     if resolved_params is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
-        return await orig_aupdate(self, **kwargs)
+        return await orig_aupdate(source, **kwargs)
 
     wire_res = await _target_exec_write(
         target, sql_str, resolved_params,
@@ -9495,7 +9495,7 @@ async def patched_aupdate_impl(
     )
     if wire_res is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
-        return await orig_aupdate(self, **kwargs)
+        return await orig_aupdate(source, **kwargs)
 
     source._result_cache = None
     _record_target_wire_execution(target)
@@ -9672,7 +9672,7 @@ async def patched_adelete_impl(
         schema = get_native_schema(self.model) if retained_query is not None else None
         if retained_query is None or schema is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
-            return await orig_adelete(self)
+            return await orig_adelete(source)
         sliced = retained_query.is_sliced
         distinct_fields = retained_query.distinct_fields
     else:
@@ -9693,7 +9693,7 @@ async def patched_adelete_impl(
     )
     if schema.is_mti or getattr(self, "_native_has_outer_ref", False):
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_delete_plan")
-        return await orig_adelete(self)
+        return await orig_adelete(source)
 
     del_qs = self._chain()
     del_qs._for_write = True
@@ -9703,19 +9703,19 @@ async def patched_adelete_impl(
     )
     if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
-        return await orig_adelete(self)
+        return await orig_adelete(source)
     if annotated and (
         not target.in_transaction or not _has_standard_qs_methods(self, ("_raw_delete",))
     ):
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_delete_plan")
-        return await orig_adelete(self)
+        return await orig_adelete(source)
     ok_del, del_reason = can_native_delete(schema)
     delete_graph = None
     if not ok_del:
         delete_graph = _resolve_async_delete_graph(schema, in_transaction=target.in_transaction)
         if not delete_graph:
             _ASYNC_WIRE_TELEMETRY.record_fallback(del_reason or "has_cascade_or_private_relations")
-            return await orig_adelete(self)
+            return await orig_adelete(source)
 
     conn = target.conn
 
@@ -9735,7 +9735,7 @@ async def patched_adelete_impl(
             else:
                 ok, selected = await try_async_wire_select(lookup)
             if not ok or selected is None:
-                return await orig_adelete(self)
+                return await orig_adelete(source)
             if selected and self._prefetch_related_lookups:
                 lookups = self._prefetch_related_lookups
                 ok, reason = _preflight_async_prefetch_lookups(self.model, schema, lookups, target)
@@ -9743,7 +9743,7 @@ async def patched_adelete_impl(
                     ok, reason = await _run_async_prefetch_related(selected, lookups, db_alias, target)
                 if not ok:
                     _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "prefetch_related")
-                    return await orig_adelete(self)
+                    return await orig_adelete(source)
             pk_vals = [obj.pk for obj in selected]
         else:
             pk_plan = plan.with_order_by([]).with_select_columns([(None, schema.pk_column)])
@@ -9763,19 +9763,19 @@ async def patched_adelete_impl(
             resolved_pk_params = _resolve_wire_params(pk_params, conn)
             if resolved_pk_params is None:
                 _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
-                return await orig_adelete(self)
+                return await orig_adelete(source)
             pk_coercion = _resolve_wire_col_coercion_hybrid(schema, None, schema.pk_column, {}, conn)
             if pk_coercion is None or (
                 pk_coercion[1] is not None and not schema.pk_spec.is_custom_presave_ok
             ):
                 _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
-                return await orig_adelete(self)
+                return await orig_adelete(source)
             pk_vals = await _target_exec_values_list(
                 target, pk_sql, resolved_pk_params, bytes((pk_coercion[0],)), True
             )
             if pk_vals is None:
                 _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
-                return await orig_adelete(self)
+                return await orig_adelete(source)
             if pk_coercion[1] is not None:
                 pk_vals = _convert_pk_values(schema, pk_vals, conn)
         if not pk_vals:
@@ -9788,11 +9788,11 @@ async def patched_adelete_impl(
         resolved_del_pks = _resolve_wire_params(dedup_pks, conn)
         if resolved_del_pks is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
-            return await orig_adelete(self)
+            return await orig_adelete(source)
         result = await _execute_async_related_delete(target, schema, delete_graph, resolved_del_pks)
         if result is None:
             _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
-            return await orig_adelete(self)
+            return await orig_adelete(source)
         source._result_cache = None
         _record_target_wire_execution(target)
         return result
@@ -9828,7 +9828,7 @@ async def patched_adelete_impl(
     resolved_params = _PgCursorParams(params) if annotated else _resolve_wire_params(params, conn)
     if resolved_params is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("non_primitive_or_converter")
-        return await orig_adelete(self)
+        return await orig_adelete(source)
 
     if target.kind == "pool" and target.obs.has_wrappers:
         batch = await _exec_atomic_write_batch(target, [(sql_str, resolved_params, None)])
@@ -9837,7 +9837,7 @@ async def patched_adelete_impl(
         wire_res = await _target_exec_write(target, sql_str, resolved_params, False)
     if wire_res is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
-        return await orig_adelete(self)
+        return await orig_adelete(source)
 
     source._result_cache = None
     _record_target_wire_execution(target)
@@ -10558,16 +10558,17 @@ async def patched_abulk_update_impl(
             self, objs_tuple, [f.name for f in field_objs], batch_size=batch_size
         )
 
+    source = self
+
     def _fb(reason: str) -> Any:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason)
         return orig_abulk_update(
-            self, objs_tuple, [f.name for f in field_objs], batch_size=batch_size
+            source, objs_tuple, [f.name for f in field_objs], batch_size=batch_size
         )
 
     if not _has_standard_qs_methods(self, _BULK_UPDATE_METHODS):
         return await _fb("custom_queryset_method")
 
-    source = self
     self = _prepare_async_queryset(self, "bulk_update", for_write=True)
     plan = getattr(self, "_native_plan", None)
     schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
@@ -11029,14 +11030,15 @@ async def patched_aget_or_create_impl(
     if not _is_async_wire_active():
         return await orig_aget_or_create(self, defaults=defaults, **kwargs)
 
+    source = self
+
     def _fb(reason: str) -> Any:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason)
-        return orig_aget_or_create(self, defaults=defaults, **kwargs)
+        return orig_aget_or_create(source, defaults=defaults, **kwargs)
 
     if not _has_standard_qs_methods(self, _GET_OR_CREATE_METHODS):
         return await _fb("custom_queryset_method")
 
-    source = self
     self = _prepare_async_queryset(self, "get_or_create", for_write=True)
     plan = getattr(self, "_native_plan", None)
     schema = _upsert_lookup_schema(self, plan)
@@ -11326,10 +11328,12 @@ async def patched_aupdate_or_create_impl(
             self, defaults=defaults, create_defaults=create_defaults, **kwargs
         )
 
+    source = self
+
     def _fb(reason: str) -> Any:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason)
         return orig_aupdate_or_create(
-            self, defaults=defaults, create_defaults=create_defaults, **kwargs
+            source, defaults=defaults, create_defaults=create_defaults, **kwargs
         )
 
     if not _has_standard_qs_methods(self, _UPDATE_OR_CREATE_METHODS):
@@ -11338,7 +11342,6 @@ async def patched_aupdate_or_create_impl(
     update_defaults = defaults or {}
     effective_create_defaults = update_defaults if create_defaults is None else create_defaults
 
-    source = self
     self = _prepare_async_queryset(self, "update_or_create", for_write=True)
     plan = getattr(self, "_native_plan", None)
     schema = _upsert_lookup_schema(self, plan)
