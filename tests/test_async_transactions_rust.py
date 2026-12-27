@@ -3509,6 +3509,34 @@ def test_aatomic_uses_sync_parent_savepoints(pg_aliases, backend):
 
 
 @pytest.mark.parametrize("backend", ["stock", "uni"])
+def test_aatomic_cancelled_worker_link_rolls_back(pg_aliases, backend):
+    alias = pg_aliases[backend]
+    account = AsyncTxAccount.objects.using(alias).create(code="a", created_at=_base_dt())
+    tag = AsyncTxTag.objects.using(alias).create(code="t", label="tag")
+    through = AsyncTxAccount.tags.through
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+
+        def cancel(action, **kwargs):
+            if action == "post_add":
+                loop.call_soon_threadsafe(child.cancel)
+
+        async with stochelo.aatomic(using=alias):
+            m2m_changed.connect(cancel, sender=through)
+            try:
+                child = asyncio.create_task(account.tags.aadd(tag))
+                with pytest.raises(asyncio.CancelledError):
+                    await child
+            finally:
+                m2m_changed.disconnect(cancel, sender=through)
+
+    with transaction.atomic(using=alias):
+        async_to_sync(scenario)()
+    assert not account.tags.exists()
+
+
+@pytest.mark.parametrize("backend", ["stock", "uni"])
 def test_aatomic_respects_manual_sync_transaction(pg_aliases, backend):
     alias = pg_aliases[backend]
     rows = AsyncTxCategory.objects.using(alias)

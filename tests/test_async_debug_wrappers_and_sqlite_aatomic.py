@@ -2569,6 +2569,86 @@ def test_sqlite_aatomic_respects_sync_transaction(sqlite_file_alias):
         assert not rows.filter(code__in=["pending", "nested"]).exists()
 
 
+@pytest.mark.parametrize("save", [False, True])
+def test_sqlite_cancelled_worker_write_rolls_back_its_savepoint(sqlite_file_alias, save):
+    from django.db.models.signals import post_save
+
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    committed = []
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+
+        def cancel(**kwargs):
+            loop.call_soon_threadsafe(child.cancel)
+
+        async with stochelo.aatomic(using=alias):
+            await rows.acreate(code="kept", name="kept")
+            async with stochelo.aatomic(using=alias):
+                await sync_to_async(transaction.on_commit)(lambda: committed.append("child"), using=alias)
+                post_save.connect(cancel, sender=AsyncObsGroup)
+                try:
+                    if save:
+                        operation = AsyncObsGroup(code="child", name="child").asave(using=alias)
+                    else:
+                        operation = rows.acreate(code="child", name="child")
+                    child = asyncio.create_task(operation)
+                    with pytest.raises(asyncio.CancelledError):
+                        await child
+                finally:
+                    post_save.disconnect(cancel, sender=AsyncObsGroup)
+            assert not await rows.filter(code="child").aexists()
+
+    asyncio.run(scenario())
+    assert rows.filter(code="kept").exists()
+    assert not rows.filter(code="child").exists()
+    assert committed == []
+
+
+@pytest.mark.parametrize("next_savepoint", [False, True])
+def test_sqlite_cancellation_stays_with_the_original_block(sqlite_file_alias, next_savepoint):
+    from contextlib import nullcontext
+    import threading
+
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    release = threading.Event()
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def pause(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            return result
+
+        child = None
+        try:
+            error = pytest.raises(TransactionManagementError, match="write was still in progress")
+            with nullcontext() if next_savepoint else error:
+                async with stochelo.aatomic(using=alias) as state:
+                    with state.sync_connection.execute_wrapper(pause):
+                        child = asyncio.create_task(rows.acreate(code="late", name="late"))
+                        child.add_done_callback(lambda _: started.set())
+                        await started.wait()
+                        assert child.cancel()
+                        release.set()
+                    if next_savepoint:
+                        async with stochelo.aatomic(using=alias):
+                            with pytest.raises(asyncio.CancelledError):
+                                await child
+        finally:
+            release.set()
+            if child is not None:
+                await asyncio.gather(child, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert not rows.filter(code="late").exists()
+
+
 def test_sqlite_aatomic_rejects_a_different_sync_worker(sqlite_file_alias):
     from asgiref.sync import ThreadSensitiveContext
 

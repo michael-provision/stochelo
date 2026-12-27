@@ -880,6 +880,11 @@ def _detach_sync_obs_mirrors(
         worker_conn.execute_wrappers = orig_wrappers
 
 
+class _WorkerAtomic(_DjangoAtomic):
+    pending_writes = 0
+    cancelled_write = False
+
+
 @dataclass
 class _AsyncTxState:
     db_alias: str
@@ -906,7 +911,7 @@ class _AsyncTxState:
     sync_worker: threading.Thread | None = None
     sync_connection: Any = None
     sync_executor: Any = None
-    sync_atomic_stack: list[Any] = field(default_factory=list)
+    sync_atomic_stack: list[_WorkerAtomic] = field(default_factory=list)
     sync_mirror_restore: Any = None
     patch_token: object | None = None
     commit_hooks: list[tuple[Callable, bool]] = field(default_factory=list)
@@ -1048,7 +1053,7 @@ def _has_sync_transaction(conn: Any) -> bool:
     )
 
 
-def _guard_fallback_alias(alias: str, name: str) -> None:
+def _guard_fallback_alias(alias: str, name: str) -> _AsyncTxState | None:
     active_state = _get_active_async_tx(alias)
     if active_state is not None and active_state.tx is not None:
         raise NotSupportedError(
@@ -1063,6 +1068,7 @@ def _guard_fallback_alias(alias: str, name: str) -> None:
                 f"inside a synchronous transaction on {alias!r}. Use async_to_sync() "
                 "so Django can reuse this connection."
             )
+    return active_state
 
 
 _RELATED_CREATE_METHODS = ("create", "get_or_create", "update_or_create")
@@ -1284,6 +1290,42 @@ def guard_iterable_fallback(method: Any) -> Any:
     return guarded
 
 
+def _worker_bridge(
+    state: _AsyncTxState | None, bridge: Any, method: Any, *args: Any, **kwargs: Any
+) -> Any:
+    if state is None or not getattr(method, "alters_data", False):
+        return bridge(method, *args, **kwargs)
+
+    async def invoke(*values: Any, **options: Any) -> Any:
+        started = cancelled = False
+
+        def execute() -> Any:
+            nonlocal started
+            started = True
+            if not cancelled:
+                return method(*values, **options)
+
+        def rollback() -> None:
+            if state.sync_atomic_stack and state.sync_atomic_stack[-1] is block:
+                state.sync_connection.set_rollback(True)
+            else:
+                block.cancelled_write = True
+
+        block = state.sync_atomic_stack[-1]
+        block.pending_writes += 1
+        try:
+            return await bridge(execute, *args, **kwargs)()
+        except asyncio.CancelledError:
+            cancelled = True
+            if started:
+                await _await_shielded(sync_to_async(rollback)())
+            raise
+        finally:
+            block.pending_writes -= 1
+
+    return invoke
+
+
 def guard_query_fallback(bridge: Any) -> Any:
     @functools.wraps(bridge)
     def guarded(method: Any = None, *args: Any, **kwargs: Any) -> Any:
@@ -1302,12 +1344,13 @@ def guard_query_fallback(bridge: Any) -> Any:
                         fetch = bridge(method, *args, **kwargs)
                         return lambda: _guard_routed_prefetch(fetch(), blocked)
             elif isinstance(qs, QuerySet):
+                state = None
                 name = "__aiter__" if method.__name__ == "_fetch_all" else "a" + method.__name__
                 if qs._result_cache is None or name not in (
                     "__aiter__", "acount", "aexists", "acontains",
                 ):
                     alias = _fallback_alias(qs, getattr(method, "alters_data", False), {})
-                    _guard_fallback_alias(alias, name)
+                    state = _guard_fallback_alias(alias, name)
                 if (
                     name in _ASYNC_ROW_METHODS and qs._prefetch_related_lookups
                     and (name != "__aiter__" or not qs._prefetch_done)
@@ -1315,15 +1358,15 @@ def guard_query_fallback(bridge: Any) -> Any:
                     if name == "__aiter__":
                         _guard_fallback_alias(qs.db, "prefetch_related")
                     if blocked := _guard_prefetch_fallback(qs):
-                        fetch = bridge(method, *args, **kwargs)
+                        fetch = _worker_bridge(state, bridge, method, *args, **kwargs)
                         return lambda *a, **kw: _guard_routed_prefetch(fetch(*a, **kw), blocked)
+                return _worker_bridge(state, bridge, method, *args, **kwargs)
             elif isinstance(qs, models.Model):
-                invoke = bridge(method, *args, **kwargs)
 
                 def call(*values: Any, **options: Any) -> Any:
                     alias = _fallback_alias(qs, method.__name__ != "refresh_from_db", options)
-                    _guard_fallback_alias(alias, "a" + method.__name__)
-                    return invoke(*values, **options)
+                    state = _guard_fallback_alias(alias, "a" + method.__name__)
+                    return _worker_bridge(state, bridge, method, *args, **kwargs)(*values, **options)
 
                 return call
         return bridge(method, *args, **kwargs)
@@ -1373,6 +1416,7 @@ def guard_related_manager_fallback(bridge: Any) -> Any:
                     ):
                         return functools.partial(_async_fk_write, manager, state, name)
                 _guard_fallback_alias(alias, "a" + name)
+                return _worker_bridge(state, bridge, method, *args, **kwargs)
         return bridge(method, *args, **kwargs)
 
     return guarded
@@ -1558,7 +1602,7 @@ class AsyncAtomic:
                     "A durable atomic block cannot be nested within another atomic block."
                 )
             if existing.tx is None:
-                inner_atomic = _DjangoAtomic(
+                inner_atomic = _WorkerAtomic(
                     using=db_alias, savepoint=self.savepoint, durable=False
                 )
                 existing.active_scope = object()
@@ -1670,7 +1714,7 @@ class AsyncAtomic:
             executor = _worker_identity()
             lock = _get_sync_aatomic_lock(loop, db_alias, executor)
             await lock.acquire()
-            outer_atomic = _DjangoAtomic(
+            outer_atomic = _WorkerAtomic(
                 using=db_alias, savepoint=self.savepoint, durable=self.durable
             )
             entered = [False]
@@ -1865,7 +1909,9 @@ class AsyncAtomic:
                 tx_state.local_scope.get() is not tx_state.active_scope
                 or not tx_state.sync_atomic_stack
             )
-            unfinished_write = tx_state.write_lock.locked()
+            unfinished_write = tx_state.write_lock.locked() or (
+                not invalid and tx_state.sync_atomic_stack[-1].pending_writes > 0
+            )
             error = None
             if invalid:
                 error = TransactionManagementError("Nested aatomic() blocks must exit in order.")
@@ -1883,6 +1929,8 @@ class AsyncAtomic:
                         stack.__exit__(type(error), error, None)
                     else:
                         block = tx_state.sync_atomic_stack.pop()
+                        if block.cancelled_write:
+                            tx_state.sync_connection.set_rollback(True)
                         if error is not None:
                             block.__exit__(type(error), error, None)
                         else:

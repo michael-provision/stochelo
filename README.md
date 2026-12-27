@@ -131,6 +131,8 @@ If you use `asgiref.sync.ThreadSensitiveContext`, enter it before `aatomic()`. W
 
 For a transaction on a Django worker, use `await sync_to_async(transaction.on_commit)(func, using=alias)` to register a callback on the owning connection. Registering it on another worker or from an unrelated task sharing the transaction's worker raises `TransactionManagementError`.
 
+On Django workers, cancelling an async ORM write that has started marks its `aatomic()` block for rollback. Await child writes before leaving the block. Exiting normally with a write still pending rolls back that block and raises `TransactionManagementError`.
+
 SQLite also supports `aatomic()` without `install()`. While a standalone block is active, Stochelo temporarily guards Django's async ORM calls and prefetch reads. It restores the original methods after the last block exits unless the full patch is installed.
 
 Async ORM calls from unrelated tasks raise `TransactionManagementError` if they would use a Django worker connection reserved by an active `aatomic()` block. Tasks spawned inside the block inherit the transaction.
