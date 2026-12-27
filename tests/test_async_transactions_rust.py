@@ -2500,6 +2500,32 @@ def test_save_returning_out_of_range_pk(pg_aliases, monkeypatch, value, field):
             editor.delete_model(Line)
 
 
+def test_async_expression_save_prepares_integer_pk(pg_aliases):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxAccount.objects.using(alias)
+    row = rows.create(code="original", balance=4, created_at=_base_dt())
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            item = AsyncTxAccount(pk=Decimal(row.pk), balance=F("balance") + 1)
+            await item.asave(using=alias, update_fields=["balance"])
+            assert item.balance == 5
+            async with stochelo.aatomic(using=alias):
+                await rows.aupdate(balance=12)
+                item.pk = "invalid"
+                item.balance = F("balance") + 1
+                with pytest.raises(ValueError) as rejected:
+                    await item.asave(using=alias, update_fields=["balance"])
+                with pytest.raises(TransactionManagementError) as blocked:
+                    await rows.acount()
+                assert blocked.value.__cause__ is rejected.value
+            assert (await rows.aget()).balance == 5
+
+    asyncio.run(write())
+    assert rows.get().balance == 5
+    assert get_async_wire_telemetry().async_wire_fallbacks == 0
+
+
 @pytest.mark.parametrize("engine", ["stock", "uni"])
 def test_async_save_prepares_only_written_values(pg_aliases, engine):
     calls = []

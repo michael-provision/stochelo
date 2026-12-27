@@ -255,7 +255,7 @@ from stochelo.upserts import (
     _prepare_exact_lookup_kwargs,
     _raise_multiple_objects,
     _resolve_upsert_deferred_specs,
-    _save_pk_out_of_range,
+    _save_pk_needs_compiler,
     _upsert_returns_supplied_pk,
     apply_bulk_create_results,
     build_insert_returning_sql,
@@ -11908,7 +11908,7 @@ async def _compile_expression_save(
     if (
         reason
         or not assignments
-        or (returning and _save_pk_out_of_range(schema, data, target.conn))
+        or (returning and _save_pk_needs_compiler(schema, data, target.conn))
         or any(
             type(value) is NativeExpr and value.function_flags() & ~_VERSION_INDEPENDENT_FUNCTIONS
             for _, value in assignments
@@ -12190,7 +12190,7 @@ async def patched_model_asave_impl(
             _updated_generated_specs(schema, set(upd_attnames[:-pk_count]))
             if schema.generated_fields else ()
         )
-        if upd_params is None or (returning and _save_pk_out_of_range(schema, self.__dict__, conn)):
+        if upd_params is None or (returning and _save_pk_needs_compiler(schema, self.__dict__, conn)):
             compiled = await _compile_expression_save(
                 target, schema, upd_specs[:-pk_count], self.__dict__, update_fields_set, returning
             )
