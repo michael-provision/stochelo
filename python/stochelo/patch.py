@@ -234,6 +234,7 @@ from stochelo.schema import (
     get_fast_save_meta,
     get_native_schema,
     get_rust_schema_meta,
+    has_standard_manager,
     has_standard_save_internals,
     hydrate_models_from_db,
     is_standard_base_manager,
@@ -6699,10 +6700,68 @@ def _patched_fetch_all(self: QuerySet) -> None:
             _release_read_probe_if_held()
 
 
+def _can_shadow_selection(model: type[models.Model] | None, related: Any = None) -> bool:
+    schema = get_native_schema(model)
+    if schema is None or not can_hydrate_model_natively(schema) or related is True:
+        return False
+    if related:
+        for name, nested in related.items():
+            try:
+                target = model._meta.get_field(name).related_model
+            except FieldDoesNotExist:
+                return False
+            if not _can_shadow_selection(target, nested):
+                return False
+    return True
+
+
+def _can_shadow_model_fetch(qs: QuerySet) -> bool:
+    query = qs._query
+    related = query.select_related if query is not None and not is_tracked_query(query) else None
+    if not _can_shadow_selection(qs.model, related):
+        return False
+    for edge in getattr(qs, "_native_related_joins", {}).values():
+        if not can_hydrate_model_natively(edge.target_schema):
+            return False
+    aliases = {}
+    for lookup in qs._prefetch_related_lookups:
+        if isinstance(lookup, Prefetch):
+            if lookup.queryset is not None and not _can_shadow_model_fetch(lookup.queryset):
+                return False
+            path = lookup.prefetch_through
+        else:
+            path = lookup
+        if not isinstance(path, str):
+            return False
+        model = qs.model
+        prefix = ()
+        for part in path.split("__"):
+            prefix += (part,)
+            if prefix in aliases:
+                model = aliases[prefix]
+                continue
+            try:
+                model = model._meta.get_field(part).related_model
+            except FieldDoesNotExist:
+                return False
+            if not _can_shadow_selection(model) or not has_standard_manager(model):
+                return False
+        if isinstance(lookup, Prefetch) and lookup.to_attr:
+            aliases[tuple(lookup.prefetch_to.split("__"))] = model
+    return True
+
+
+def _shadow_fetch_action(qs: QuerySet) -> str:
+    action = _shadow.decide_shadow_action()
+    if action == "sample" and qs._iterable_class is ModelIterable and not _can_shadow_model_fetch(qs):
+        return "stock_only"
+    return action
+
+
 def _patched_fetch_all_impl(self: QuerySet) -> None:
     if _ensure_native_combinator_plan(self) is not None:
         if _shadow._SHADOW_ENABLED:
-            action = _shadow.decide_shadow_action()
+            action = _shadow_fetch_action(self)
             if action == "stock_only":
                 stock_qs = self._clone()
                 with _shadow.force_stock_context():
@@ -6859,7 +6918,7 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
         return
 
     if _shadow._SHADOW_ENABLED:
-        action = _shadow.decide_shadow_action()
+        action = _shadow_fetch_action(self)
         if action == "stock_only":
             stock_qs = self._clone()
             with _shadow.force_stock_context():

@@ -176,6 +176,8 @@ STOCHELO = {
 }
 ```
 
+Shadow mode runs a model query once through Django if loading the results could replay `pre_init`, `post_init`, a custom `__init__()` or `from_db()`. This includes related objects. It also skips comparisons when a prefetch target cannot be determined or uses a custom manager. These reads do not increment the shadow comparison count. Projections such as `values()` can still be compared.
+
 Inspect live coverage, circuit-breaker state, and pool metrics with `stochelo.get_telemetry()`, `stochelo.get_sync_pool_stats()`, and `stochelo.get_pool_stats()`.
 
 ## What's Supported

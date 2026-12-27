@@ -282,6 +282,56 @@ print(json.dumps({
     }
 
 
+@pytest.mark.parametrize("return_native", [False, True])
+@pytest.mark.parametrize("path", ["direct", "joined", "prefetched", "prebuilt", "combined", "custom"])
+def test_shadow_executes_model_hooks_once(monkeypatch, path, return_native):
+    from django.db import transaction
+    from django.db.models.signals import post_init
+
+    audit = ProdBook.objects.filter(title="Orphan Chart")
+    initial = audit.values_list("pages", flat=True).get()
+    books = ProdBook.objects.filter(title="Minor Swing").select_related("author__profile")
+    sender = ProdProfile if path == "prebuilt" else ProdAuthor
+
+    def record(**kwargs):
+        audit.update(pages=F("pages") + 1)
+
+    if path == "custom":
+        original = sender.from_db
+
+        def from_db(cls, db, field_names, values, **kwargs):
+            record()
+            return original(db, field_names, values, **kwargs)
+
+        monkeypatch.setattr(sender, "from_db", classmethod(from_db))
+    else:
+        post_init.connect(record, sender=sender)
+
+    try:
+        with transaction.atomic():
+            with stochelo.patch_django(), stochelo.shadow_check(
+                sample_rate=1.0, on_mismatch="raise", return_native=return_native
+            ):
+                authors = ProdAuthor.objects.filter(name="Django")
+                book = ProdBook.objects.filter(title="Minor Swing")
+                if path == "joined":
+                    book.select_related("author").get()
+                elif path == "prefetched":
+                    book.prefetch_related("author").get()
+                elif path == "prebuilt":
+                    authors.prefetch_related(Prefetch("books", queryset=books)).get()
+                elif path == "combined":
+                    list(authors.order_by().union(ProdAuthor.objects.filter(pk=-1).order_by()))
+                else:
+                    authors.get()
+                assert list(authors.values_list("name", flat=True)) == ["Django"]
+            assert audit.values_list("pages", flat=True).get() == initial + 1
+            assert stochelo.get_shadow_telemetry().checked == 1
+            transaction.set_rollback(True)
+    finally:
+        post_init.disconnect(record, sender=sender)
+
+
 def test_shadow_mode_full_read_parity_and_no_double_counting():
     with stochelo.patch_django(), stochelo.shadow_check(sample_rate=1.0, on_mismatch="raise"):
         stochelo.reset_telemetry()
