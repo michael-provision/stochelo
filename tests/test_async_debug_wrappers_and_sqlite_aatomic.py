@@ -2666,6 +2666,32 @@ def test_sqlite_standalone_worker_guards(sqlite_file_alias, overlap):
     assert not rows.filter(code="lost").exists()
 
 
+def test_sqlite_aatomic_blocks_child_writes_during_savepoint_rollback(sqlite_file_alias):
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+
+    async def scenario():
+        ready = asyncio.Event()
+
+        async def late_write():
+            await ready.wait()
+            await rows.acreate(code="late", name="late")
+
+        async with stochelo.aatomic(using=alias):
+            with pytest.raises(ValueError, match="undo"):
+                async with stochelo.aatomic(using=alias):
+                    child = asyncio.create_task(late_write())
+                    asyncio.get_running_loop().call_soon(ready.set)
+                    raise ValueError("undo")
+            with pytest.raises(TransactionManagementError):
+                await child
+            await rows.acreate(code="kept", name="kept")
+
+    asyncio.run(scenario())
+    assert not rows.filter(code="late").exists()
+    assert rows.filter(code="kept").exists()
+
+
 def test_sqlite_aatomic_blocks_tasks_after_exit(sqlite_file_alias):
     alias, _, _ = sqlite_file_alias
 
