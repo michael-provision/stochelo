@@ -125,6 +125,8 @@ Standard reverse foreign-key managers can also write through the active PostgreS
 
 Inside a synchronous transaction, use `asgiref.sync.async_to_sync()` to call async code that may fall back to Django. With the direct driver enabled, `asyncio.run()` can reuse a supported Rust session, but Django's synchronous fallback would use a different connection. Stochelo raises `NotSupportedError` for that fallback so writes cannot escape a rollback and reads cannot miss pending changes.
 
+When an async write borrows a direct PostgreSQL session inside Django's `transaction.atomic()`, cancellation waits for any running database write to finish before rolling back its scope. A blocked query can therefore delay cancellation. A write still queued for a worker can be cancelled before it starts.
+
 When you enter `aatomic()` from a synchronous transaction on the same alias, `async_to_sync()` lets the block share the caller's connection and savepoints. Entering via `asyncio.run()` raises `NotSupportedError` because the block cannot reach that connection. An independent database alias still gets its own transaction.
 
 If you use `asgiref.sync.ThreadSensitiveContext`, enter it before `aatomic()`. When a transaction uses a synchronous Django connection, switching to a different worker inside the block raises `TransactionManagementError` on the transaction's alias.

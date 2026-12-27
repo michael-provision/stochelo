@@ -5119,6 +5119,83 @@ def test_async_upserts_reuse_sync_transaction(pg_aliases, method, lookup):
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("bridge", [False, True])
+def test_sync_atomic_waits_for_a_cancelled_rust_write(pg_aliases, bridge):
+    import threading
+
+    alias = pg_aliases["uni"]
+    rows = AsyncTxTag.objects.using(alias)
+    release = threading.Event()
+    committed = []
+
+    async def write():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def pause(execute, sql, params, many, context):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            return execute(sql, params, many, context)
+
+        with connections[alias].execute_wrapper(pause):
+            child = asyncio.create_task(rows.acreate(code="child", label="child"))
+            child.add_done_callback(lambda _: started.set())
+            await started.wait()
+            assert child.cancel()
+            try:
+                await asyncio.sleep(0)
+                finished_early = child.done()
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await child
+            assert not finished_early
+
+    with transaction.atomic(using=alias):
+        rows.create(code="prior", label="prior")
+        with transaction.atomic(using=alias):
+            transaction.on_commit(lambda: committed.append("child"), using=alias)
+            if bridge:
+                async_to_sync(write)()
+            else:
+                asyncio.run(write())
+
+    assert list(rows.values_list("code", flat=True)) == ["prior"]
+    assert committed == []
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_sync_atomic_rolls_back_when_cancelled_on_write_completion(pg_aliases, monkeypatch, bulk):
+    import stochelo.async_wire as wire
+
+    alias = pg_aliases["uni"]
+    rows = AsyncTxTag.objects.using(alias)
+
+    async def write():
+        loop = asyncio.get_running_loop()
+        executor = wire._get_async_executor()
+        submit = executor.submit
+
+        def cancel_on_completion(method, *args):
+            job = submit(method, *args)
+            if method.__name__ in ("exec_write", "exec_write_batch"):
+                job.add_done_callback(lambda _: loop.call_soon_threadsafe(child.cancel))
+            return job
+
+        monkeypatch.setattr(executor, "submit", cancel_on_completion)
+        if bulk:
+            operation = rows.abulk_create([AsyncTxTag(code="b", label="b")])
+        else:
+            operation = rows.acreate(code="a", label="a")
+        child = asyncio.create_task(operation)
+        with pytest.raises(asyncio.CancelledError):
+            await child
+
+    with transaction.atomic(using=alias):
+        asyncio.run(write())
+    assert not rows.exists()
+
+
 def test_sync_atomic_select_for_update_holds_live_lock_on_rust_session(pg_aliases):
     uni = pg_aliases["uni"]
     a1 = AsyncTxAccount.objects.using(uni).create(
