@@ -3067,6 +3067,25 @@ def test_aatomic_reverse_fk_set_preserves_children_on_error(pg_aliases, clear):
     assert list(owner.accounts.values_list("code", flat=True)) == ["keep", "next"]
 
 
+@pytest.mark.parametrize("method", ["acreate", "aget_or_create", "aupdate_or_create"])
+def test_aatomic_read_waits_for_many_to_many_creation(pg_aliases, method):
+    alias = pg_aliases["uni"]
+    account = AsyncTxAccount.objects.using(alias).create(code="owner", created_at=_base_dt())
+    tags = AsyncTxTag.objects.using(alias)
+
+    async def write():
+        async with stochelo.aatomic(using=alias):
+            create = getattr(account.tags, method)
+            _, owner = await asyncio.gather(
+                create(code="new", label="new"),
+                tags.values_list("accounts__code", flat=True).aget(code="new"),
+            )
+            assert owner == account.code
+
+    asyncio.run(write())
+    assert account.tags.get().code == "new"
+
+
 def test_aatomic_concurrent_many_to_many_writes(pg_aliases):
     alias = pg_aliases["uni"]
     account = AsyncTxAccount.objects.using(alias).create(code="a", created_at=_base_dt())
