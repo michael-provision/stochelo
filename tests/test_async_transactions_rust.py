@@ -5048,6 +5048,37 @@ def test_aatomic_pgbouncer_prepare_threshold_none_and_isolation_level(pg_aliases
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("operation", ["create", "save", "update"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_sync_atomic_rolls_back_caught_async_write_errors(pg_aliases, operation, nested):
+    alias = pg_aliases["uni"]
+    rows = AsyncTxTag.objects.using(alias)
+    rows.create(code="taken", label="original")
+    committed = []
+
+    async def fail():
+        if operation == "create":
+            await rows.acreate(code="taken", label="new")
+        elif operation == "save":
+            await AsyncTxTag(code="taken", label="new").asave(using=alias)
+        else:
+            await rows.filter(code="prior").aupdate(code="taken")
+
+    with transaction.atomic(using=alias):
+        rows.create(code="prior", label="prior")
+        transaction.on_commit(lambda: committed.append("prior"), using=alias)
+        with transaction.atomic(using=alias) if nested else nullcontext():
+            transaction.on_commit(lambda: committed.append("scope"), using=alias)
+            with pytest.raises(IntegrityError):
+                asyncio.run(fail())
+            assert transaction.get_rollback(using=alias)
+        if nested:
+            assert rows.count() == 2
+
+    assert rows.filter(code="prior").exists() == nested
+    assert committed == (["prior"] if nested else [])
+
+
 def test_sync_atomic_on_rust_backend_executes_async_orm_natively(pg_aliases):
     uni = pg_aliases["uni"]
 
