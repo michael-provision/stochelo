@@ -3781,6 +3781,14 @@ def _patched_aggregate_impl(
                 record_fallback_execution("cross_db_subquery")
                 return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
             exec_plan = plan if updated_plan is None else updated_plan
+            if _FAIL_OPEN_ENABLED and (
+                not _can_repeat_query_sql(self) or any(
+                    (value if kind == "agg" else value[1]).function_flags() & FUNCTION_RAW_SQL
+                    for kind, value in rust_items
+                )
+            ):
+                with _stock_read(self) as stock_qs:
+                    return _ORIG_METHODS["aggregate"](stock_qs, *args, **kwargs)
             fast_agg_res = _execute_fast_native_aggregate(
                 conn,
                 exec_plan,
@@ -4030,13 +4038,10 @@ def _patched_aggregate_impl(
         record_fallback_execution("cross_db_subquery")
         return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
 
-    if _shadow._SHADOW_ENABLED:
-        action = _shadow_read_action(self, agg_metas)
+    if _shadow._SHADOW_ENABLED or _FAIL_OPEN_ENABLED:
+        action = _read_action(self, agg_metas)
         if action == "stock_only":
-            stock_qs = self._clone()
-            with _shadow.force_stock_context():
-                if stock_qs._query is None:
-                    _materialize_django_query(stock_qs, "shadow_check")
+            with _stock_read(self) as stock_qs:
                 return _ORIG_METHODS["aggregate"](stock_qs, *args, **kwargs)
         if action == "sample":
             stock_qs = self._clone()
@@ -6701,7 +6706,7 @@ def _patched_fetch_all(self: QuerySet) -> None:
             _release_read_probe_if_held()
 
 
-def _can_shadow_selection(model: type[models.Model] | None, related: Any = None) -> bool:
+def _can_repeat_selection(model: type[models.Model] | None, related: Any = None) -> bool:
     schema = get_native_schema(model)
     if schema is None or not can_hydrate_model_natively(schema) or related is True:
         return False
@@ -6711,15 +6716,15 @@ def _can_shadow_selection(model: type[models.Model] | None, related: Any = None)
                 target = model._meta.get_field(name).related_model
             except FieldDoesNotExist:
                 return False
-            if not _can_shadow_selection(target, nested):
+            if not _can_repeat_selection(target, nested):
                 return False
     return True
 
 
-def _can_shadow_model_fetch(qs: QuerySet) -> bool:
+def _can_repeat_model_fetch(qs: QuerySet) -> bool:
     query = qs._query
     related = query.select_related if query is not None and not is_tracked_query(query) else None
-    if not _can_shadow_selection(qs.model, related):
+    if not _can_repeat_selection(qs.model, related):
         return False
     for edge in getattr(qs, "_native_related_joins", {}).values():
         if not can_hydrate_model_natively(edge.target_schema):
@@ -6728,7 +6733,7 @@ def _can_shadow_model_fetch(qs: QuerySet) -> bool:
     for lookup in qs._prefetch_related_lookups:
         if isinstance(lookup, Prefetch):
             if lookup.queryset is not None and (
-                not _can_shadow_query_sql(lookup.queryset) or not _can_shadow_model_fetch(lookup.queryset)
+                not _can_repeat_query_sql(lookup.queryset) or not _can_repeat_model_fetch(lookup.queryset)
             ):
                 return False
             path = lookup.prefetch_through
@@ -6747,14 +6752,14 @@ def _can_shadow_model_fetch(qs: QuerySet) -> bool:
                 model = model._meta.get_field(part).related_model
             except FieldDoesNotExist:
                 return False
-            if not _can_shadow_selection(model) or not has_standard_manager(model):
+            if not _can_repeat_selection(model) or not has_standard_manager(model):
                 return False
         if isinstance(lookup, Prefetch) and lookup.to_attr:
             aliases[tuple(lookup.prefetch_to.split("__"))] = model
     return True
 
 
-def _can_shadow_query_sql(qs: QuerySet) -> bool:
+def _can_repeat_query_sql(qs: QuerySet) -> bool:
     plan = qs._native_combinator_plan or qs._native_plan
     if plan is None or (qs._query is not None and not is_tracked_query(qs._query)):
         return can_recover_queryset(qs, allow_cached=True) is not None
@@ -6768,11 +6773,17 @@ def _can_shadow_query_sql(qs: QuerySet) -> bool:
     return True
 
 
-def _shadow_read_action(qs: QuerySet, aggregates: Sequence[AggregateItemMeta] = ()) -> str:
+def _can_repeat_fetch(qs: QuerySet) -> bool:
+    return _can_repeat_query_sql(qs) and (
+        qs._iterable_class is not ModelIterable or _can_repeat_model_fetch(qs)
+    )
+
+
+def _read_action(qs: QuerySet, aggregates: Sequence[AggregateItemMeta] = (), *, fetch: bool = False) -> str:
     action = _shadow.decide_shadow_action()
-    if action != "sample":
+    if action == "stock_only" or (action == "native_only" and not _FAIL_OPEN_ENABLED):
         return action
-    if not _can_shadow_query_sql(qs):
+    if not (_can_repeat_fetch(qs) if fetch else _can_repeat_query_sql(qs)):
         return "stock_only"
     for item in aggregates:
         expr = item.native_agg if item.kind == "agg" else item.native_expr
@@ -6781,22 +6792,25 @@ def _shadow_read_action(qs: QuerySet, aggregates: Sequence[AggregateItemMeta] = 
     return action
 
 
-def _shadow_fetch_action(qs: QuerySet) -> str:
-    action = _shadow_read_action(qs)
-    if action == "sample" and qs._iterable_class is ModelIterable and not _can_shadow_model_fetch(qs):
-        return "stock_only"
-    return action
+@contextmanager
+def _stock_read(qs: QuerySet) -> Iterator[QuerySet]:
+    if not _shadow._SHADOW_ENABLED:
+        with _fail_open_stock_context():
+            yield _build_stock_queryset_for_read(qs, "fail_open")
+        return
+    stock_qs = qs._clone()
+    with _shadow.force_stock_context():
+        if stock_qs._query is None:
+            _materialize_django_query(stock_qs, "shadow_check")
+        yield stock_qs
 
 
 def _patched_fetch_all_impl(self: QuerySet) -> None:
     if _ensure_native_combinator_plan(self) is not None:
-        if _shadow._SHADOW_ENABLED:
-            action = _shadow_fetch_action(self)
+        if _shadow._SHADOW_ENABLED or _FAIL_OPEN_ENABLED:
+            action = _read_action(self, fetch=True)
             if action == "stock_only":
-                stock_qs = self._clone()
-                with _shadow.force_stock_context():
-                    if stock_qs._query is None:
-                        _materialize_django_query(stock_qs, "shadow_check")
+                with _stock_read(self) as stock_qs:
                     _ORIG_METHODS["_fetch_all"](stock_qs)
                 self._result_cache = stock_qs._result_cache
                 self._prefetch_done = stock_qs._prefetch_done
@@ -6947,13 +6961,10 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
         _ORIG_METHODS["_fetch_all"](self)
         return
 
-    if _shadow._SHADOW_ENABLED:
-        action = _shadow_fetch_action(self)
+    if _shadow._SHADOW_ENABLED or _FAIL_OPEN_ENABLED:
+        action = _read_action(self, fetch=True)
         if action == "stock_only":
-            stock_qs = self._clone()
-            with _shadow.force_stock_context():
-                if stock_qs._query is None:
-                    _materialize_django_query(stock_qs, "shadow_check")
+            with _stock_read(self) as stock_qs:
                 _ORIG_METHODS["_fetch_all"](stock_qs)
             self._result_cache = stock_qs._result_cache
             self._prefetch_done = stock_qs._prefetch_done
@@ -7132,13 +7143,10 @@ def _patched_count(self: QuerySet) -> int:
 
 def _patched_count_impl(self: QuerySet) -> int:
     if _ensure_native_combinator_plan(self) is not None:
-        if _shadow._SHADOW_ENABLED:
-            action = _shadow_read_action(self)
+        if _shadow._SHADOW_ENABLED or _FAIL_OPEN_ENABLED:
+            action = _read_action(self)
             if action == "stock_only":
-                stock_qs = self._clone()
-                with _shadow.force_stock_context():
-                    if stock_qs._query is None:
-                        _materialize_django_query(stock_qs, "shadow_check")
+                with _stock_read(self) as stock_qs:
                     return _ORIG_METHODS["count"](stock_qs)
             if action == "sample":
                 native_qs = self._clone()
@@ -7230,13 +7238,10 @@ def _patched_count_impl(self: QuerySet) -> int:
         record_fallback_execution("has_annotations_or_expressions")
         return _ORIG_METHODS["count"](self)
 
-    if _shadow._SHADOW_ENABLED:
-        action = _shadow_read_action(self)
+    if _shadow._SHADOW_ENABLED or _FAIL_OPEN_ENABLED:
+        action = _read_action(self)
         if action == "stock_only":
-            stock_qs = self._clone()
-            with _shadow.force_stock_context():
-                if stock_qs._query is None:
-                    _materialize_django_query(stock_qs, "shadow_check")
+            with _stock_read(self) as stock_qs:
                 return _ORIG_METHODS["count"](stock_qs)
         if action == "sample":
             stock_qs = self._clone()
@@ -7342,13 +7347,10 @@ def _patched_exists(self: QuerySet) -> bool:
 
 def _patched_exists_impl(self: QuerySet) -> bool:
     if _ensure_native_combinator_plan(self) is not None:
-        if _shadow._SHADOW_ENABLED:
-            action = _shadow_read_action(self)
+        if _shadow._SHADOW_ENABLED or _FAIL_OPEN_ENABLED:
+            action = _read_action(self)
             if action == "stock_only":
-                stock_qs = self._clone()
-                with _shadow.force_stock_context():
-                    if stock_qs._query is None:
-                        _materialize_django_query(stock_qs, "shadow_check")
+                with _stock_read(self) as stock_qs:
                     return _ORIG_METHODS["exists"](stock_qs)
             if action == "sample":
                 native_qs = self._clone()
@@ -7445,13 +7447,10 @@ def _patched_exists_impl(self: QuerySet) -> bool:
             fu_nowait, fu_skip, fu_nokey, fu_of = fu_args
             exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
 
-    if _shadow._SHADOW_ENABLED:
-        action = _shadow_read_action(self)
+    if _shadow._SHADOW_ENABLED or _FAIL_OPEN_ENABLED:
+        action = _read_action(self)
         if action == "stock_only":
-            stock_qs = self._clone()
-            with _shadow.force_stock_context():
-                if stock_qs._query is None:
-                    _materialize_django_query(stock_qs, "shadow_check")
+            with _stock_read(self) as stock_qs:
                 return _ORIG_METHODS["exists"](stock_qs)
         if action == "sample":
             stock_qs = self._clone()
@@ -7553,6 +7552,7 @@ def _patched_get_impl(
     if (
         type(self) is QuerySet
         and not _shadow._SHADOW_ENABLED
+        and (not _FAIL_OPEN_ENABLED or _can_repeat_fetch(self))
         and not plan.is_sliced()
         and not args
         and len(kwargs) == 1
@@ -7818,6 +7818,7 @@ def _try_direct_first_or_last(
     if (
         self._result_cache is not None
         or _shadow._SHADOW_ENABLED
+        or (_FAIL_OPEN_ENABLED and not _can_repeat_fetch(self))
         or has_non_shadow_query(self)
         or self._native_combinator_plan is not None
         or self._prefetch_related_lookups
@@ -8476,11 +8477,8 @@ def _patched_explain_impl(
     self: QuerySet, format: str | None, options: dict[str, Any]
 ) -> str:
     if _ensure_native_combinator_plan(self) is not None:
-        if _shadow._SHADOW_ENABLED and _shadow.decide_shadow_action() == "stock_only":
-            stock_qs = self._clone()
-            with _shadow.force_stock_context():
-                if stock_qs._query is None:
-                    _materialize_django_query(stock_qs, "shadow_check")
+        if (_shadow._SHADOW_ENABLED or _FAIL_OPEN_ENABLED) and _read_action(self) == "stock_only":
+            with _stock_read(self) as stock_qs:
                 return _ORIG_METHODS["explain"](stock_qs, format=format, **options)
         comb_exp = execute_combinator_explain(self, _ORIG_METHODS["explain"], format, options)
         if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
@@ -8566,11 +8564,8 @@ def _patched_explain_impl(
         record_fallback_execution(reason or "direct_query_access")
         return _ORIG_METHODS["explain"](self, format=format, **options)
 
-    if _shadow._SHADOW_ENABLED and _shadow.decide_shadow_action() == "stock_only":
-        stock_qs = self._clone()
-        with _shadow.force_stock_context():
-            if stock_qs._query is None:
-                _materialize_django_query(stock_qs, "shadow_check")
+    if (_shadow._SHADOW_ENABLED or _FAIL_OPEN_ENABLED) and _read_action(self) == "stock_only":
+        with _stock_read(self) as stock_qs:
             return _ORIG_METHODS["explain"](stock_qs, format=format, **options)
 
     exp_res = _execute_native_explain(
@@ -8777,6 +8772,7 @@ def _patched_in_bulk_impl(
     can_direct_dict = (
         ok
         and not _shadow._SHADOW_ENABLED
+        and (not _FAIL_OPEN_ENABLED or _can_repeat_query_sql(self))
         and field_spec is not None
         and (not field_spec.is_foreign_key or field_name == field_spec.attname)
         and can_hydrate_model_natively(schema)
