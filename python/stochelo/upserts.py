@@ -821,6 +821,20 @@ def _prep_upsert_write_scalar(
     return False, None
 
 
+def _save_pk_needs_compiler(schema: ModelNativeSchema, data: dict[str, Any], conn: Any) -> bool:
+    spec = schema.pk_spec
+    if schema.is_composite_pk or not spec.is_fast_int or spec.is_foreign_key:
+        return False
+    value = data.get(spec.attname)
+    if type(value) not in (int, str, bool, float, Decimal, bytes, bytearray, memoryview):
+        return False
+    ok, key, _ = _prep_write_scalar(spec, value)
+    if not ok:
+        return True
+    low, high = conn.ops.integer_field_range(spec.field.get_internal_type())
+    return (low is not None and key < low) or (high is not None and key > high)
+
+
 def _extract_instance_params_any(
     instance: models.Model,
     specs: tuple[FieldSpec, ...],
@@ -3754,6 +3768,10 @@ def native_model_save(
             load_deferred=True,
             pending_defaults=pending_upd_defaults,
         )
+        if (upd_params is None or gen_ret_specs) and _save_pk_needs_compiler(
+            schema, instance.__dict__, conn
+        ):
+            return _fallback_after_pre_save("unsupported_filter_or_value")
         if upd_params is None or any(p is None for p in upd_params[-pk_count:]):
             if (
                 upd_params is None
