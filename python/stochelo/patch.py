@@ -1,6 +1,6 @@
 from collections import Counter
 from collections.abc import Callable, Sequence
-from contextlib import aclosing, contextmanager, nullcontext
+from contextlib import aclosing, closing, contextmanager, nullcontext
 import copy
 import datetime
 from dataclasses import replace
@@ -5899,8 +5899,9 @@ def _patched_prefetch_related(self: QuerySet, *lookups) -> QuerySet:
 
 
 def _patched_prefetch_related_objects(self: QuerySet) -> None:
-    if _shadow.is_in_shadow_stock_eval():
-        _ORIG_METHODS["_prefetch_related_objects"](self)
+    if _shadow.use_stock_for_single_read():
+        with _shadow.force_stock_context():
+            _ORIG_METHODS["_prefetch_related_objects"](self)
         return
     if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
         _ORIG_METHODS["_prefetch_related_objects"](self)
@@ -5925,10 +5926,11 @@ def _patched_prefetch_related_objects(self: QuerySet) -> None:
 
 
 def _patched_prefetch_related_objects_fn(model_instances, *related_lookups) -> None:
-    if _PREFETCH_GUARD.get() or _shadow.is_in_shadow_stock_eval():
-        _ORIG_PREFETCH_FUNCS["query"](model_instances, *related_lookups)
+    if _shadow.use_stock_for_single_read():
+        with _shadow.force_stock_context():
+            _ORIG_PREFETCH_FUNCS["query"](model_instances, *related_lookups)
         return
-    if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
+    if _PREFETCH_GUARD.get() or (not _FAST_NATIVE_OK and _should_bypass_unprobed_read()):
         _ORIG_PREFETCH_FUNCS["query"](model_instances, *related_lookups)
         return
     native_prefetch_related_objects(model_instances, *related_lookups)
@@ -7098,11 +7100,20 @@ def _iterate_queryset(self: QuerySet, chunk_size: int | None, orig_iterator: Any
     if not is_installed():
         yield from orig_iterator(self, chunk_size=chunk_size)
         return
-    if _shadow.is_in_shadow_stock_eval():
+    if _shadow.use_stock_for_single_read():
         if self._query is None or is_tracked_query(self._query):
             _materialize_django_query(self, "shadow_check")
-        yield from orig_iterator(self, chunk_size=chunk_size)
-        return
+        stream = orig_iterator(self, chunk_size=chunk_size)
+        if not self._prefetch_related_lookups:
+            yield from stream
+            return
+        with closing(stream):
+            while True:
+                with _shadow.force_stock_context():
+                    item = next(stream, _UNSET)
+                if item is _UNSET:
+                    return
+                yield item
 
     if not _FAST_NATIVE_OK and _should_bypass_unprobed_read():
         target = (

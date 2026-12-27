@@ -522,6 +522,45 @@ def test_shadow_read_keeps_the_policy_that_sampled_it(return_native):
             ProdBook.objects.count()
 
 
+@pytest.mark.parametrize("sample_rate", [0.0, 1.0])
+@pytest.mark.parametrize("return_native", [False, True])
+def test_shadow_stream_respects_return_policy(sample_rate, return_native):
+    with (
+        stochelo.patch_django(),
+        mock.patch.object(stochelo_patch, "native_queryset_iterator", return_value=iter([999])),
+    ):
+        stream = ProdBook.objects.filter(pages=120).values_list("pages", flat=True).iterator()
+        with stochelo.shadow_check(sample_rate=sample_rate, return_native=return_native):
+            assert list(stream) == ([999] if return_native else [120])
+            assert stochelo.get_shadow_telemetry().checked == 0
+
+
+@pytest.mark.parametrize("path", ["direct", "stream"])
+def test_shadow_prefetch_respects_return_policy_between_batches(path):
+    def wrong_author(rows, *args):
+        for row in rows:
+            row.author = ProdAuthor(name="wrong author")
+
+    with (
+        stochelo.patch_django(),
+        mock.patch.object(stochelo_patch, "native_prefetch_related_objects", wrong_author),
+        mock.patch.object(stochelo_patch, "run_native_prefetch_related", wrong_author),
+    ):
+        books = ProdBook.objects.filter(pages__in=[120, 200]).order_by("pages")
+        if path == "direct":
+            rows = list(books)
+            with stochelo.shadow_check(return_native=False):
+                models.prefetch_related_objects(rows, "author")
+            assert [book.author.name for book in rows] == ["Django", "Django"]
+        else:
+            stream = books.prefetch_related("author").iterator(chunk_size=1)
+            with stochelo.shadow_check(return_native=False):
+                first = next(stream)
+                assert first.author.name == "Django"
+                assert not stochelo_patch._shadow.is_in_shadow_stock_eval()
+            assert [book.author.name for book in stream] == ["Django"]
+
+
 @pytest.mark.parametrize("failure", [False, True])
 def test_shadow_prefetch_stays_on_django_after_disable(failure):
     mismatches = []
