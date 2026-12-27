@@ -456,6 +456,7 @@ class FieldSpec:
     expr_db_default_kind: str | None = None
     field_class_lookups_fn: Any = None
     field_dict: dict[str, Any] | None = None
+    has_custom_converter: bool = False
 
     @property
     def has_standard_exact_lookup(self) -> bool:
@@ -702,6 +703,7 @@ class ModelNativeSchema:
     pk_indices: tuple[int, ...] = ()
     allowed_db_returning_field_objs: frozenset[Any] = frozenset()
     has_custom_descriptor: bool = False
+    custom_converter_columns: frozenset[str] = frozenset()
     all_fields_with_pk_fast: bool = False
     all_fields_without_pk_fast: bool = False
     all_fields_with_pk_rich_ok: bool = False
@@ -1754,6 +1756,17 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         is_generated=is_generated,
         is_rich=is_rich,
         is_custom_presave_ok=is_custom_presave_ok,
+        has_custom_converter=(
+            type(target).get_db_converters not in (
+                models.Field.get_db_converters,
+                models.DurationField.get_db_converters,
+            )
+            or (
+                hasattr(target, "from_db_value")
+                and not is_pg_array
+                and not (type(target) is models.JSONField and target.decoder is None)
+            )
+        ),
         int_min=int_min,
         int_max=int_max,
         parent_join_key=parent_join_key,
@@ -2484,6 +2497,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         pk_indices=pk_indices,
         allowed_db_returning_field_objs=allowed_db_returning_field_objs,
         has_custom_descriptor=has_custom_descriptor,
+        custom_converter_columns=frozenset(spec.column for spec in specs if spec.has_custom_converter),
         all_fields_with_pk_fast=all_fields_with_pk_fast,
         all_fields_without_pk_fast=all_fields_without_pk_fast,
         all_fields_with_pk_rich_ok=all_fields_with_pk_rich_ok,

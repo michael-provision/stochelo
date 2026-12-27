@@ -112,8 +112,10 @@ class W22CustomFromDbModel(models.Model):
 
 class W22ExplodingField(models.CharField):
     fail_convert = False
+    conversions = 0
 
     def from_db_value(self, value, expression, connection):
+        type(self).conversions += 1
         if type(self).fail_convert:
             raise RuntimeError("user from_db_value failure")
         return value
@@ -537,6 +539,38 @@ def test_fail_open_does_not_repeat_read_side_effects(operation):
     finally:
         post_init.disconnect(probe, sender=sender)
         connection.connection.create_function("stochelo_read_probe", 0, None)
+
+
+@pytest.mark.parametrize("mode", ["shadow", "fail_open"])
+@pytest.mark.parametrize("shape", ["model", "flat", "alias", "bulk"])
+def test_read_replay_does_not_repeat_field_converters(monkeypatch, mode, shape):
+    monkeypatch.setattr(W22ExplodingField, "conversions", 0)
+    with stochelo.patch_django():
+        if mode == "shadow":
+            stochelo.enable_shadow_check(on_mismatch="raise")
+        else:
+            stochelo.configure_fail_open(enabled=True, threshold=0)
+            monkeypatch.setattr(
+                stochelo_patch, "record_native_execution", mock.Mock(side_effect=RuntimeError("after read"))
+            )
+        rows = W22CustomFieldModel.objects.all()
+        if shape == "model":
+            assert rows.get().code == "gamma"
+        elif shape == "bulk":
+            assert [row.code for row in rows.in_bulk().values()] == ["gamma"]
+        elif shape == "flat":
+            assert list(rows.values_list("code", flat=True)) == ["gamma"]
+        else:
+            assert list(rows.annotate(label=models.F("code")).values("label")) == [{"label": "gamma"}]
+
+        assert W22ExplodingField.conversions == 1
+        assert stochelo.get_telemetry().fail_open_recoveries == 0
+        assert stochelo.get_shadow_telemetry().checked == 0
+        assert len(list(rows.values("pk"))) == 1
+        if mode == "shadow":
+            assert stochelo.get_shadow_telemetry().checked == 1
+        else:
+            assert stochelo.get_telemetry().fail_open_recoveries == 1
 
 
 def test_fail_open_never_retries_or_double_executes_writes():

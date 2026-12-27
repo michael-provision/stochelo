@@ -6707,7 +6707,12 @@ def _patched_fetch_all(self: QuerySet) -> None:
 
 def _can_repeat_selection(model: type[models.Model] | None, related: Any = None) -> bool:
     schema = get_native_schema(model)
-    if schema is None or not can_hydrate_model_natively(schema) or related is True:
+    if (
+        schema is None
+        or schema.custom_converter_columns
+        or not can_hydrate_model_natively(schema)
+        or related is True
+    ):
         return False
     if related:
         for name, nested in related.items():
@@ -6726,7 +6731,7 @@ def _can_repeat_model_fetch(qs: QuerySet) -> bool:
     if not _can_repeat_selection(qs.model, related):
         return False
     for edge in getattr(qs, "_native_related_joins", {}).values():
-        if not can_hydrate_model_natively(edge.target_schema):
+        if edge.target_schema.custom_converter_columns or not can_hydrate_model_natively(edge.target_schema):
             return False
     aliases = {}
     for lookup in qs._prefetch_related_lookups:
@@ -6772,10 +6777,36 @@ def _can_repeat_query_sql(qs: QuerySet) -> bool:
     return True
 
 
+def _selected_column_refs(qs: QuerySet) -> Iterator[tuple[str | None, str]]:
+    if qs._iterable_class is ModelIterable:
+        for annotation in qs._native_annotations.values():
+            scalar = annotation.scalar
+            if annotation.selected and scalar is not None and scalar.col_ref is not None:
+                yield scalar.col_ref
+        return
+    for kind, payload in qs._native_select_items:
+        if kind == "col":
+            yield payload
+        elif kind == "expr" and payload[1].col_ref is not None:
+            yield payload[1].col_ref
+
+
 def _can_repeat_fetch(qs: QuerySet) -> bool:
-    return _can_repeat_query_sql(qs) and (
-        qs._iterable_class is not ModelIterable or _can_repeat_model_fetch(qs)
-    )
+    if not _can_repeat_query_sql(qs):
+        return False
+    if qs._iterable_class is ModelIterable and not _can_repeat_model_fetch(qs):
+        return False
+    schema = qs._native_schema
+    if schema is None:
+        return False
+    joins = qs._native_joins
+    if not schema.custom_converter_columns and not joins:
+        return True
+    for key, column in _selected_column_refs(qs):
+        target = schema if key is None else joins[key].target_schema
+        if column in target.custom_converter_columns:
+            return False
+    return True
 
 
 def _read_action(
@@ -8779,7 +8810,7 @@ def _patched_in_bulk_impl(
     can_direct_dict = (
         ok
         and not _shadow._SHADOW_ENABLED
-        and (not _FAIL_OPEN_ENABLED or _can_repeat_query_sql(self))
+        and (not _FAIL_OPEN_ENABLED or _can_repeat_fetch(self))
         and field_spec is not None
         and (not field_spec.is_foreign_key or field_name == field_spec.attname)
         and can_hydrate_model_natively(schema)
