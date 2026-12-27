@@ -590,6 +590,30 @@ def test_save_prepares_subclasses_once_with_an_expression():
     assert (item.tag, item.ratio, item.active) == ("43", 22.25, True)
 
 
+@pytest.mark.parametrize("savepoint", [True, False])
+@pytest.mark.parametrize("force_update", [True, False])
+@pytest.mark.parametrize("expression", [True, False])
+def test_caught_not_updated_rolls_back_current_scope(savepoint, force_update, expression):
+    callbacks = []
+    missing = S8ManualPk(id=42, score=F("score") + 1 if expression else 1)
+    options = {"force_update": True} if force_update else {"update_fields": ["score"]}
+    with stochelo.patch_django():
+        with transaction.atomic():
+            S8ManualPk.objects.create(id=7)
+            transaction.on_commit(lambda: callbacks.append("outer"))
+            with transaction.atomic(savepoint=savepoint):
+                S8ManualPk.objects.create(id=1)
+                transaction.on_commit(lambda: callbacks.append("inner"))
+                with pytest.raises(S8ManualPk.NotUpdated) as caught:
+                    missing.save(**options)
+                with pytest.raises(transaction.TransactionManagementError) as blocked:
+                    S8ManualPk.objects.count()
+                assert blocked.value.__cause__ is caught.value
+
+    assert list(S8ManualPk.objects.values_list("id", flat=True)) == ([7] if savepoint else [])
+    assert callbacks == (["outer"] if savepoint else [])
+
+
 def test_native_model_save_and_refresh_from_db():
     with stochelo.patch_django():
         owner = S8Owner.objects.create(name="Ada")

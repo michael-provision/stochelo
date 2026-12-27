@@ -3347,6 +3347,13 @@ def native_update_or_create(
         return obj, False
 
 
+def _raise_not_updated(instance: models.Model, using: str, force_update: bool) -> None:
+    with transaction.mark_for_rollback_on_error(using=using):
+        if force_update:
+            raise instance.NotUpdated("Forced update did not affect any rows.")
+        raise instance.NotUpdated("Save with update_fields did not affect any rows.")
+
+
 def native_model_save(
     instance: models.Model,
     *,
@@ -3498,12 +3505,8 @@ def native_model_save(
                                 using=db_alias,
                             )
                         return
-                    if force_update:
-                        raise instance.NotUpdated("Forced update did not affect any rows.")
-                    if update_fields is not None:
-                        raise instance.NotUpdated(
-                            "Save with update_fields did not affect any rows."
-                        )
+                    if force_update or update_fields is not None:
+                        _raise_not_updated(instance, db_alias, force_update)
                     effective_force_insert = force_insert = True
 
         if (not pk_set or effective_force_insert) and not force_update and update_fields is None:
@@ -3838,14 +3841,8 @@ def native_model_save(
                                                 using=db_alias,
                                             )
                                         return
-                                    if force_update:
-                                        raise instance.NotUpdated(
-                                            "Forced update did not affect any rows."
-                                        )
-                                    if update_fields_set:
-                                        raise instance.NotUpdated(
-                                            "Save with update_fields did not affect any rows."
-                                        )
+                                    if force_update or update_fields_set:
+                                        _raise_not_updated(instance, db_alias, force_update)
             return _fallback_after_pre_save("unsupported_filter_or_value")
 
         gen_returned_vals: list[tuple[FieldSpec, Any]] = []
@@ -3910,10 +3907,8 @@ def native_model_save(
                     using=db_alias,
                 )
             return
-        if force_update:
-            raise instance.NotUpdated("Forced update did not affect any rows.")
-        if update_fields_set:
-            raise instance.NotUpdated("Save with update_fields did not affect any rows.")
+        if force_update or update_fields_set:
+            _raise_not_updated(instance, db_alias, force_update)
 
     if not updated:
         if schema.auto_now_or_add_fields:
