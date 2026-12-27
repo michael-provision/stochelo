@@ -4093,15 +4093,18 @@ def _resolve_async_for_update(
     return True, (nowait, skip_locked, no_key, of_join_keys), None
 
 
-async def _ensure_async_pg_version(target: _AsyncExecTarget) -> None:
-    conn = target.conn
+async def _ensure_async_pg_version(
+    target: _AsyncExecTarget, *, compiler_connection: Any = None
+) -> None:
+    conn = target.conn if compiler_connection is None else compiler_connection
     if conn.vendor != "postgresql":
         return
     if "pg_version" in conn.__dict__:
         return
     feats_dict = getattr(conn.features, "__dict__", {})
     if (
-        "is_postgresql_18" in feats_dict
+        compiler_connection is None
+        and "is_postgresql_18" in feats_dict
         and "supports_uuid7_function" in feats_dict
         and "supports_uuid7_function_shift" in feats_dict
     ):
@@ -6911,6 +6914,7 @@ async def _execute_compiled_projection(
     *,
     record_execution: bool = True,
 ) -> tuple[bool, list[Any] | None]:
+    await _ensure_async_pg_version(target, compiler_connection=target.conn)
     compiler = query.get_compiler(connection=_async_compiler_connection(query, target))
     try:
         statement, params = compiler.as_sql()
@@ -7703,6 +7707,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         target = await _compiled_aggregate_target(qs)
         if target is not None:
             query = qs._query.exists()
+            await _ensure_async_pg_version(target, compiler_connection=target.conn)
             try:
                 conn = _async_compiler_connection(query, target)
                 statement, params = query.get_compiler(connection=conn).as_sql()
@@ -8663,6 +8668,7 @@ async def _execute_compiled_aggregate(target: _AsyncExecTarget, query: sql.Query
     defaults = tuple(expr.empty_result_set_value for expr in columns.values())
     elide_empty = all(value is not NotImplemented for value in defaults)
     compiler = query.get_compiler(using=target.conn.alias, elide_empty=elide_empty)
+    await _ensure_async_pg_version(target, compiler_connection=compiler.connection)
     try:
         statement, params = compiler.as_sql()
     except EmptyResultSet:
@@ -8763,8 +8769,10 @@ async def patched_aaggregate_impl(
         return dict(zip(aliases, empty_defaults))
 
     if compiler_query is not None:
+        compiler = compiler_query.get_compiler(using=conn.alias, elide_empty=elide_empty)
+        await _ensure_async_pg_version(target, compiler_connection=compiler.connection)
         try:
-            sql_str, params = compiler_query.get_compiler(using=conn.alias, elide_empty=elide_empty).as_sql()
+            sql_str, params = compiler.as_sql()
         except EmptyResultSet:
             is_empty = True
         else:

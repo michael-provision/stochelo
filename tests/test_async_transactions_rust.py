@@ -566,6 +566,43 @@ def test_async_queryset_operators_use_pending_rows(pg_aliases, operation):
     assert list(accounts.filter(note="matched").values_list("code", flat=True)) == ["b", "c"]
 
 
+@pytest.mark.parametrize("operation", ["slice", "union", "count", "exists"])
+@pytest.mark.parametrize("outer", ["async", "sync"])
+def test_compiled_json_reads_with_cold_postgres_features(pg_aliases, operation, outer):
+    from django.db.models.functions import JSONArray, JSONObject
+
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias).order_by()
+
+    async def read():
+        if operation == "slice":
+            return await accounts.order_by("pk")[:1].aaggregate(data=JSONObject(total=Sum("balance")))
+        values = accounts.annotate(data=JSONArray("balance"))
+        if operation == "exists":
+            shared = values.intersection(values.filter(code="two")).order_by()
+            return await shared.values_list("data", flat=True).aexists()
+        combined = values.filter(code="one").union(values.filter(code="two")).order_by()
+        projected = combined.values_list("pk", "data")
+        if operation == "count":
+            return await projected.acount()
+        return sorted([data async for _, data in projected])
+
+    async def pending():
+        async with stochelo.aatomic(using=alias):
+            await accounts.acreate(code="one", balance=7, created_at=_base_dt())
+            await accounts.acreate(code="two", balance=13, created_at=_base_dt())
+            return await read()
+
+    expected = {"slice": {"data": {"total": 7}}, "union": [[7], [13]], "count": 2, "exists": True}
+    if outer == "async":
+        assert asyncio.run(pending()) == expected[operation]
+    else:
+        with transaction.atomic(using=alias):
+            accounts.create(code="one", balance=7, created_at=_base_dt())
+            accounts.create(code="two", balance=13, created_at=_base_dt())
+            assert async_to_sync(read)() == expected[operation]
+
+
 @pytest.mark.parametrize(
     "operation, expected", [("union", 3), ("all", 4), ("intersection", 1), ("difference", 1)]
 )
