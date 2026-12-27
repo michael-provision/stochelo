@@ -1097,6 +1097,44 @@ def test_empty_filter_in_having_preserves_matched_groups(request, env):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_expressions_wrapping_empty_filtered_aggregates(request, env):
+    stock, unified, seed = request.getfixturevalue(env)
+    never = Q(pk__in=[])
+    first = seed["books"][0].pk
+
+    def grouped(alias):
+        return (
+            AwpBook.objects.using(alias)
+            .order_by("pk")
+            .values("pk")
+            .annotate(
+                value=Case(When(pk=first, then=Count("pk", filter=never)), default=Value(7)),
+                count=Count("pk", filter=never),
+                maximum=Greatest(Count("pk", filter=never) + 1, Value(3)),
+            )
+            .annotate(adjusted=F("count") + 1)
+        )
+
+    fields = ("value", "adjusted", "maximum")
+    expected = list(grouped(stock).values_list(*fields))
+    assert expected == [(7, 0, 0)] * len(seed["books"])
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            grouped_books = grouped(unified)
+            pairs = grouped_books.values_list(*fields)
+            assert [row async for row in pairs] == expected
+            selected = grouped_books.filter(value=0).values("pk")
+            reviews = AwpReview.objects.using(unified).filter(book_id__in=selected)
+            assert await reviews.aupdate(verified=False) == 0
+            assert await reviews.adelete() == (0, {})
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert list(grouped(unified).values_list(*fields)) == expected
+        asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 def test_empty_aggregate_filter_skips_its_argument(request, env):
     from django.db.models.expressions import RawSQL
 

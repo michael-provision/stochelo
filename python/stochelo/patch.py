@@ -3153,7 +3153,7 @@ def _apply_native_annotate(
                 allow_empty_subquery=select,
                 allow_multi_valued=True,
                 subquery_dbs=subquery_dbs,
-                allow_aggregates=True,
+                allow_aggregates="annotation",
                 filter_annotations=merged_annotations,
                 filtered_relations=merged_filtered_relations,
             )

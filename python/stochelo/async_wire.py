@@ -108,6 +108,7 @@ from stochelo.bridge import (
     PgArrayAgg,
     PgJSONBAgg,
     PrepareWriteValue,
+    SUPPORTED_AGG_TYPES,
     _group_by_items_to_rust,
     _validate_group_ordering,
     _prep_write_scalar,
@@ -6834,6 +6835,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet, *, collection_aggregate: boo
             (collection_aggregate and bool(query.annotations))
             or any(
                 type(node) in (PgArrayAgg, PgJSONBAgg)
+                or (type(node) in SUPPORTED_AGG_TYPES and node.filter is not None)
                 for expr in query.annotation_select.values()
                 for node in expr.flatten()
             )
