@@ -332,6 +332,51 @@ def test_shadow_executes_model_hooks_once(monkeypatch, path, return_native):
         post_init.disconnect(record, sender=sender)
 
 
+@pytest.mark.parametrize("operation", ["fetch", "count", "exists", "sum", "union", "subquery", "prefetch"])
+def test_shadow_does_not_replay_raw_sql(operation):
+    from django.db.models.expressions import RawSQL
+
+    calls = []
+
+    def next_value():
+        calls.append(1)
+        return 120
+
+    connection.ensure_connection()
+    connection.connection.create_function("stochelo_probe", 0, next_value)
+    try:
+        raw = RawSQL("stochelo_probe()", (), output_field=models.IntegerField())
+        books = ProdBook.objects.filter(title="Minor Swing")
+        prepared = books.annotate(probe=raw)
+        with stochelo.patch_django(), stochelo.shadow_check(sample_rate=1.0, on_mismatch="raise"):
+            rows = ProdBook.objects.filter(title="Minor Swing")
+            if operation == "fetch":
+                assert rows.annotate(probe=raw).get().probe == 120
+            elif operation == "count":
+                assert rows.filter(pages=raw).count() == 1
+            elif operation == "exists":
+                assert rows.filter(pages=raw).exists()
+            elif operation == "sum":
+                assert rows.aggregate(total=Sum(raw)) == {"total": 120}
+            elif operation == "union":
+                combined = rows.filter(pages=raw).order_by().union(rows.order_by())
+                assert len(list(combined)) == 1
+            elif operation == "subquery":
+                sub = rows.annotate(probe=raw).values("probe")[:1]
+                assert rows.annotate(probe=models.Subquery(sub)).get().probe == 120
+            else:
+                author = ProdAuthor.objects.prefetch_related(
+                    Prefetch("books", queryset=prepared, to_attr="loaded")
+                ).get(name="Django")
+                assert author.loaded[0].probe == 120
+            assert calls == [1]
+            assert stochelo.get_shadow_telemetry().checked == 0
+            assert rows.count() == 1
+            assert stochelo.get_shadow_telemetry().checked == 1
+    finally:
+        connection.connection.create_function("stochelo_probe", 0, None)
+
+
 def test_shadow_mode_full_read_parity_and_no_double_counting():
     with stochelo.patch_django(), stochelo.shadow_check(sample_rate=1.0, on_mismatch="raise"):
         stochelo.reset_telemetry()
