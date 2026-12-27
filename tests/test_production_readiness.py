@@ -478,6 +478,29 @@ def test_shadow_mode_full_read_parity_and_no_double_counting():
         assert snap.recent_mismatches == ()
 
 
+@pytest.mark.parametrize("return_native", [False, True])
+def test_shadow_read_keeps_the_policy_that_sampled_it(return_native):
+    mismatches = []
+    telemetry = []
+
+    def native_count(*args):
+        stochelo.enable_shadow_check(on_mismatch="raise", return_native=not return_native)
+        return 999
+
+    with (
+        stochelo.patch_django(),
+        mock.patch.object(stochelo_patch, "_execute_native_count", native_count),
+        stochelo.shadow_check(
+            on_mismatch=mismatches.append, return_native=return_native, telemetry_hook=telemetry.append
+        ),
+    ):
+        assert ProdBook.objects.count() == (999 if return_native else 5)
+        assert [event["operation"] for event in mismatches] == ["count"]
+        assert [event["return_native"] for event in telemetry] == [return_native]
+        with pytest.raises(ShadowMismatchError):
+            ProdBook.objects.count()
+
+
 def test_shadow_forced_mismatch_modes_and_canary_safety(caplog):
     with stochelo.patch_django():
         # 1. Forced count mismatch with default safe canary (on_mismatch="log", return_native=False)

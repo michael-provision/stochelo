@@ -4041,7 +4041,7 @@ def _patched_aggregate_impl(
         if action == "stock_only":
             with _stock_read(self) as stock_qs:
                 return _ORIG_METHODS["aggregate"](stock_qs, *args, **kwargs)
-        if action == "sample":
+        if isinstance(action, _shadow._ShadowConfig):
             stock_qs = self._clone()
             native_res: Any = None
             native_err: BaseException | None = None
@@ -4067,6 +4067,7 @@ def _patched_aggregate_impl(
                         stock_err = exc
                     stock_us = (time.perf_counter_ns() - s0) / 1000.0
             chosen, _ = _shadow.record_and_select_result(
+                cfg=action,
                 operation="aggregate",
                 model_label=self.model._meta.label,
                 stock_result=stock_res,
@@ -6777,7 +6778,9 @@ def _can_repeat_fetch(qs: QuerySet) -> bool:
     )
 
 
-def _read_action(qs: QuerySet, aggregates: Sequence[AggregateItemMeta] = (), *, fetch: bool = False) -> str:
+def _read_action(
+    qs: QuerySet, aggregates: Sequence[AggregateItemMeta] = (), *, fetch: bool = False
+) -> str | _shadow._ShadowConfig:
     action = _shadow.decide_shadow_action()
     if action == "stock_only" or (action == "native_only" and not _FAIL_OPEN_ENABLED):
         return action
@@ -6813,7 +6816,7 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
                 self._result_cache = stock_qs._result_cache
                 self._prefetch_done = stock_qs._prefetch_done
                 return
-            if action == "sample":
+            if isinstance(action, _shadow._ShadowConfig):
                 native_qs = self._clone()
                 stock_qs = self._clone()
                 native_res: Any = None
@@ -6846,6 +6849,7 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
                             stock_err = exc
                         stock_us = (time.perf_counter_ns() - s0) / 1000.0
                 chosen, use_native = _shadow.record_and_select_result(
+                    cfg=action,
                     operation="_fetch_all",
                     model_label=self.model._meta.label,
                     stock_result=stock_res,
@@ -6967,7 +6971,7 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
             self._result_cache = stock_qs._result_cache
             self._prefetch_done = stock_qs._prefetch_done
             return
-        if action == "sample":
+        if isinstance(action, _shadow._ShadowConfig):
             native_qs = self._clone()
             stock_qs = self._clone()
             native_res = None
@@ -7005,6 +7009,7 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
                         stock_err = exc
                     stock_us = (time.perf_counter_ns() - s0) / 1000.0
             chosen, use_native = _shadow.record_and_select_result(
+                cfg=action,
                 operation="_fetch_all",
                 model_label=self.model._meta.label,
                 stock_result=stock_res,
@@ -7146,7 +7151,7 @@ def _patched_count_impl(self: QuerySet) -> int:
             if action == "stock_only":
                 with _stock_read(self) as stock_qs:
                     return _ORIG_METHODS["count"](stock_qs)
-            if action == "sample":
+            if isinstance(action, _shadow._ShadowConfig):
                 native_qs = self._clone()
                 stock_qs = self._clone()
                 native_res: Any = None
@@ -7171,6 +7176,7 @@ def _patched_count_impl(self: QuerySet) -> int:
                             stock_err = exc
                         stock_us = (time.perf_counter_ns() - s0) / 1000.0
                 chosen, _ = _shadow.record_and_select_result(
+                    cfg=action,
                     operation="count",
                     model_label=self.model._meta.label,
                     stock_result=stock_res,
@@ -7241,7 +7247,7 @@ def _patched_count_impl(self: QuerySet) -> int:
         if action == "stock_only":
             with _stock_read(self) as stock_qs:
                 return _ORIG_METHODS["count"](stock_qs)
-        if action == "sample":
+        if isinstance(action, _shadow._ShadowConfig):
             stock_qs = self._clone()
             native_res = None
             native_err = None
@@ -7265,6 +7271,7 @@ def _patched_count_impl(self: QuerySet) -> int:
                         stock_err = exc
                     stock_us = (time.perf_counter_ns() - s0) / 1000.0
             chosen, _ = _shadow.record_and_select_result(
+                cfg=action,
                 operation="count",
                 model_label=self.model._meta.label,
                 stock_result=stock_res,
@@ -7350,7 +7357,7 @@ def _patched_exists_impl(self: QuerySet) -> bool:
             if action == "stock_only":
                 with _stock_read(self) as stock_qs:
                     return _ORIG_METHODS["exists"](stock_qs)
-            if action == "sample":
+            if isinstance(action, _shadow._ShadowConfig):
                 native_qs = self._clone()
                 stock_qs = self._clone()
                 native_res: Any = None
@@ -7375,6 +7382,7 @@ def _patched_exists_impl(self: QuerySet) -> bool:
                             stock_err = exc
                         stock_us = (time.perf_counter_ns() - s0) / 1000.0
                 chosen, _ = _shadow.record_and_select_result(
+                    cfg=action,
                     operation="exists",
                     model_label=self.model._meta.label,
                     stock_result=stock_res,
@@ -7450,7 +7458,7 @@ def _patched_exists_impl(self: QuerySet) -> bool:
         if action == "stock_only":
             with _stock_read(self) as stock_qs:
                 return _ORIG_METHODS["exists"](stock_qs)
-        if action == "sample":
+        if isinstance(action, _shadow._ShadowConfig):
             stock_qs = self._clone()
             native_res = None
             native_err = None
@@ -7474,6 +7482,7 @@ def _patched_exists_impl(self: QuerySet) -> bool:
                         stock_err = exc
                     stock_us = (time.perf_counter_ns() - s0) / 1000.0
             chosen, _ = _shadow.record_and_select_result(
+                cfg=action,
                 operation="exists",
                 model_label=self.model._meta.label,
                 stock_result=stock_res,

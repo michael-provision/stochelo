@@ -301,16 +301,14 @@ def force_stock_context() -> Iterator[None]:
             _SHADOW_LOCAL.force_stock_depth = depth
 
 
-def decide_shadow_action() -> str:
+def decide_shadow_action() -> str | _ShadowConfig:
     if not _SHADOW_ENABLED:
         return "native_only"
     if getattr(_SHADOW_LOCAL, "in_shadow_depth", 0) > 0:
         return "native_only"
     cfg = _CONFIG
-    if cfg.sample_rate >= 1.0:
-        return "sample"
-    if cfg.sample_rate > 0.0 and random.random() < cfg.sample_rate:
-        return "sample"
+    if cfg.sample_rate >= 1.0 or (cfg.sample_rate > 0.0 and random.random() < cfg.sample_rate):
+        return cfg
     return "native_only" if cfg.return_native else "stock_only"
 
 
@@ -405,6 +403,7 @@ def _safe_preview(val: Any, limit: int = 240) -> str:
 
 def record_and_select_result(
     *,
+    cfg: _ShadowConfig,
     operation: str,
     model_label: str,
     stock_result: Any,
@@ -414,8 +413,6 @@ def record_and_select_result(
     stock_us: float,
     native_us: float,
 ) -> tuple[Any, bool]:
-    cfg = _CONFIG
-
     if stock_error is not None:
         matched = native_error is not None and type(native_error) is type(stock_error)
         mismatch_record = None
