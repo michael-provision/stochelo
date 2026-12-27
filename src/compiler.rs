@@ -1715,6 +1715,14 @@ pub(crate) fn render_agg_expr_ctx(
         } else if matches!(agg.func, AggFunc::JSONBAgg { .. }) && dialect == Dialect::Postgres {
             out.push_str("(%s)::jsonb");
             params.push(def_val.clone());
+        } else if let AggFunc::ArrayAgg {
+            default_pg_cast: Some(cast),
+            ..
+        } = &agg.func
+        {
+            out.push_str("%s::");
+            out.push_str(cast);
+            params.push(def_val.clone());
         } else {
             out.push_str("%s");
             params.push(def_val.clone());
@@ -5373,6 +5381,36 @@ mod tests {
             );
             assert!(query.sql.ends_with(r#"GROUP BY "items"."author_id""#));
         }
+    }
+
+    #[test]
+    fn array_agg_default_is_one_typed_parameter() {
+        let value = SqlParam::Str("{1,NULL,-2}".to_string());
+        let agg = AggSpec {
+            alias: "ids".to_string(),
+            func: AggFunc::ArrayAgg {
+                expr: Box::new(ScalarExpr::Col(ColRef::base("id"))),
+                distinct: false,
+                order_by: vec![],
+                default_pg_cast: Some("integer[]".to_string()),
+                default_elems: None,
+            },
+            default_val: Some(value.clone()),
+            filter: None,
+        };
+        let result = compile_aggregate(
+            &sample_schema(),
+            &[],
+            Dialect::Postgres,
+            &[agg],
+            &FilterNode::AlwaysTrue,
+            false,
+        );
+        assert_eq!(
+            result.sql,
+            r#"SELECT COALESCE(ARRAY_AGG("items"."id"), %s::integer[]) AS "ids" FROM "items""#
+        );
+        assert_eq!(result.params, vec![value]);
     }
 
     #[test]

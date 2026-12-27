@@ -623,6 +623,72 @@ def test_naive_wire_results_follow_session_timezone(pg_unified_db):
         transaction.set_rollback(True, using=alias)
 
 
+@pytest.mark.parametrize("server_binding", [False, True])
+def test_array_aggregate_defaults_follow_field_preparation(pg_unified_db, monkeypatch, server_binding):
+    from django.contrib.postgres.aggregates import ArrayAgg
+    from django.contrib.postgres.fields import ArrayField
+
+    alias, _ = pg_unified_db
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+    rows = WrtLedgerEntry.objects.using(alias).filter(label="array-default")
+    documents = [{"qty": 1}, ["null", False], "true", None]
+    aggregates = {
+        "ids": ArrayAgg("pk", default=[1.9, None, -2.9]),
+        "amounts": ArrayAgg(
+            models.Case(models.When(active=True, then="amount")),
+            default=[Decimal("12.345")],
+        ),
+        "docs": ArrayAgg("payload", default=documents),
+    }
+    expected = {"ids": [1, None, -2], "amounts": [Decimal("12.35")], "docs": documents}
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            assert await rows.aaggregate(**aggregates) == expected
+            assert await rows.none().aaggregate(ids=ArrayAgg("pk", default=(1.9,))) == {"ids": (1.9,)}
+            with pytest.raises(ValueError):
+                await rows.none().aaggregate(ids=ArrayAgg("pk", default=["invalid"]))
+            await rows.acreate(label="array-default")
+            grouped = rows.values("label").annotate(
+                docs=ArrayAgg("payload", filter=models.Q(pk__lt=0), default=documents)
+            )
+            assert (await grouped.aget())["docs"] == documents
+            incompatible = Value(["x"], output_field=ArrayField(models.TextField()))
+            with pytest.raises(django.db.ProgrammingError):
+                async with stochelo.aatomic(using=alias):
+                    await rows.aaggregate(ids=ArrayAgg("pk", default=incompatible))
+            assert (await rows.adelete())[0] == 1
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert rows.aggregate(**aggregates) == expected
+        asyncio.run(read())
+
+
+def test_array_aggregate_keeps_transaction_annotations(pg_unified_db):
+    from django.contrib.postgres.aggregates import ArrayAgg
+
+    alias, _ = pg_unified_db
+    rows = WrtLedgerEntry.objects.using(alias).filter(label="array-annotations")
+    selected = models.Case(models.When(active=True, then="payload"))
+    data = [{"value": 1}, ["null", True]]
+
+    async def read():
+        async with stochelo.aatomic(using=alias):
+            for payload in data:
+                await rows.acreate(label="array-annotations", payload=payload)
+            tagged = rows.annotate(chosen=selected)
+            result = await tagged.aaggregate(docs=ArrayAgg("chosen", order_by="pk"))
+            assert result == {"docs": data}
+            grouped = rows.values("label").annotate(docs=ArrayAgg(selected, order_by="-pk"))
+            assert (await grouped.aget())["docs"] == list(reversed(data))
+            running = rows.annotate(docs=models.Window(ArrayAgg("payload"), order_by="pk"))
+            assert [r.docs async for r in running.order_by("pk")] == [data[:1], data]
+            assert (await rows.adelete())[0] == 2
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
+
+
 @override_settings(USE_TZ=False, TIME_ZONE="UTC")
 def test_async_aggregate_follows_transaction_timezone(pg_unified_db):
     from asgiref.sync import async_to_sync
