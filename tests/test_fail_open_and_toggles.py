@@ -494,6 +494,51 @@ def test_fail_open_never_swallows_django_db_shadow_or_user_errors():
         assert stochelo.is_circuit_breaker_open() is False
 
 
+@pytest.mark.parametrize("operation", ["get", "first", "related", "count", "exists", "sum", "bulk"])
+def test_fail_open_does_not_repeat_read_side_effects(operation):
+    from django.db.models.expressions import RawSQL
+
+    calls = []
+
+    def probe(**kwargs):
+        calls.append(1)
+        return 120
+
+    sender = W22Author if operation == "related" else W22Book
+    connection.ensure_connection()
+    connection.connection.create_function("stochelo_read_probe", 0, probe)
+    post_init.connect(probe, sender=sender)
+    try:
+        with stochelo.patch_django(), mock.patch.object(
+            stochelo_patch, "record_native_execution", side_effect=RuntimeError("after read")
+        ):
+            stochelo.configure_fail_open(enabled=True, threshold=0)
+            raw = RawSQL("stochelo_read_probe()", (), output_field=models.IntegerField())
+            books = W22Book.objects.filter(title="Minor Swing")
+            if operation == "get":
+                assert W22Book.objects.get(title="Minor Swing").pages == 120
+            elif operation == "first":
+                assert books.first().pages == 120
+            elif operation == "related":
+                assert books.select_related("author").get().author.name == "Django"
+            elif operation == "count":
+                assert books.filter(pages=raw).count() == 1
+            elif operation == "exists":
+                assert books.filter(pages=raw).exists()
+            elif operation == "sum":
+                assert books.aggregate(total=Sum(raw)) == {"total": 120}
+            else:
+                assert len(books.in_bulk()) == 1
+            assert calls == [1]
+            assert stochelo.get_telemetry().fail_open_recoveries == 0
+            assert W22Book.objects.filter(title="Minor Swing").count() == 1
+            assert stochelo.get_telemetry().fail_open_recoveries == 1
+            assert calls == [1]
+    finally:
+        post_init.disconnect(probe, sender=sender)
+        connection.connection.create_function("stochelo_read_probe", 0, None)
+
+
 def test_fail_open_never_retries_or_double_executes_writes():
     with stochelo.patch_django():
         stochelo.configure_fail_open(enabled=True, threshold=2, cooldown=60.0)
