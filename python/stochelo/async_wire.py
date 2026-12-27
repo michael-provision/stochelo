@@ -8891,7 +8891,10 @@ async def patched_aaggregate_impl(
         aliases,
         coercions_b,
         empty_defaults,
-        coerce_kinds=tuple(ck for ck, _vk in coerce_value_pairs),
+        coerce_kinds=tuple(
+            "none" if isinstance(ck, tuple) and ck[0] == "trunc_datetime" else ck
+            for ck, _vk in coerce_value_pairs
+        ),
         use_cursor=bool(function_flags & FUNCTION_RAW_SQL) or any(
             vk in ("str", "bool") and ck in ("float", "int", "decimal") for ck, vk in coerce_value_pairs
         ),

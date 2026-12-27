@@ -2565,6 +2565,16 @@ def _pg_datetime_result_coercion(
             return COERCE_DATETIME_UTC, _pg_datetime_converter(tz_key)
         if kind == "datetime_array":
             return COERCE_ARRAY, _pg_datetime_array_converter(tz_key or _wire_tz_cache_key(conn))
+        if isinstance(kind, tuple) and kind[0] == "trunc_datetime":
+            return COERCE_DATETIME_UTC, _make_trunc_datetime_converter(kind[1])
+        if isinstance(kind, tuple) and kind[0] == "trunc_date":
+            to_datetime = _pg_datetime_converter(tz_key or _wire_tz_cache_key(conn))
+
+            def to_date(value: Any, expr: Any, connection: Any) -> Any:
+                value = to_datetime(value, expr, connection)
+                return value.date() if isinstance(value, datetime.datetime) else value
+
+            return COERCE_DATETIME_UTC, to_date
     return None
 
 
