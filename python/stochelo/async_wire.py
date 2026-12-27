@@ -1865,16 +1865,17 @@ class AsyncAtomic:
                 tx_state.local_scope.get() is not tx_state.active_scope
                 or not tx_state.sync_atomic_stack
             )
-            error = (
-                TransactionManagementError("Nested aatomic() blocks must exit in order.")
-                if invalid else None
-            )
-            if is_outer or invalid:
-                tx_state.active_scope = object()
+            unfinished_write = tx_state.write_lock.locked()
+            error = None
+            if invalid:
+                error = TransactionManagementError("Nested aatomic() blocks must exit in order.")
+            elif unfinished_write and exc_type is None:
+                error = TransactionManagementError("An aatomic() block exited while a write was still in progress.")
+            tx_state.active_scope = object()
 
             def _exit_sync() -> None:
                 try:
-                    if error is not None:
+                    if invalid:
                         stack = ExitStack()
                         for block in tx_state.sync_atomic_stack:
                             stack.push(block)
@@ -1882,7 +1883,10 @@ class AsyncAtomic:
                         stack.__exit__(type(error), error, None)
                     else:
                         block = tx_state.sync_atomic_stack.pop()
-                        block.__exit__(exc_type, exc_value, traceback)
+                        if error is not None:
+                            block.__exit__(type(error), error, None)
+                        else:
+                            block.__exit__(exc_type, exc_value, traceback)
                 finally:
                     if is_outer:
                         worker_conn = _unwrap_conn(connections[tx_state.db_alias])
@@ -1890,8 +1894,12 @@ class AsyncAtomic:
                         tx_state.sync_mirror_restore = None
                         tx_state.sync_connection = None
 
+            async def finish() -> None:
+                async with tx_state.write_lock:
+                    await sync_to_async(_exit_sync, thread_sensitive=True)()
+
             try:
-                await _await_shielded(sync_to_async(_exit_sync, thread_sensitive=True)())
+                await _await_shielded(finish())
             finally:
                 if is_outer:
                     if cv_token is not None:

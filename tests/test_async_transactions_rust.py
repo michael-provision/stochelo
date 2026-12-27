@@ -3544,6 +3544,46 @@ def test_aatomic_rejects_unreachable_sync_transaction(pg_aliases, backend):
     assert AsyncTxCategory.objects.using(alias).get().slug == "nested"
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_aatomic_sync_parent_waits_for_unfinished_writes(pg_aliases, nested):
+    import threading
+
+    alias = pg_aliases["uni"]
+    rows = AsyncTxTag.objects.using(alias)
+    release = threading.Event()
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def pause(execute, sql, params, many, context):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            return execute(sql, params, many, context)
+
+        async with stochelo.aatomic(using=alias) if nested else nullcontext():
+            child = None
+            try:
+                with pytest.raises(TransactionManagementError, match="write was still in progress"):
+                    async with stochelo.aatomic(using=alias):
+                        with connections[alias].execute_wrapper(pause):
+                            child = asyncio.create_task(rows.acreate(code="child", label="child"))
+                            child.add_done_callback(lambda _: started.set())
+                            await started.wait()
+                            assert not child.done()
+                            loop.call_soon(release.set)
+            finally:
+                release.set()
+                if child is not None:
+                    await asyncio.gather(child, return_exceptions=True)
+
+    with transaction.atomic(using=alias):
+        rows.create(code="prior", label="prior")
+        async_to_sync(scenario)()
+        rows.create(code="later", label="later")
+    assert list(rows.order_by("pk").values_list("code", flat=True)) == ["prior", "later"]
+
+
 @pytest.mark.parametrize("backend", ["stock", "uni"])
 def test_aatomic_sync_parent_rolls_back_out_of_order_blocks(pg_aliases, backend):
     alias = pg_aliases[backend]
