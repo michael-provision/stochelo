@@ -39,7 +39,7 @@ from django.db.models.fields.related_descriptors import (
     ReverseManyToOneDescriptor,
     ReverseOneToOneDescriptor,
 )
-from django.db.models.functions import Cast, Extract, TruncDate, TruncTime
+from django.db.models.functions import Cast, Extract, JSONArray, JSONObject, TruncDate, TruncTime
 from django.db.models.lookups import Exact, In, Lookup
 from django.db.models.manager import BaseManager
 from django.db.models.query import (
@@ -6713,12 +6713,16 @@ def _is_custom_field_lookup(lookup: Lookup) -> bool:
     )
 
 
-def _is_pg_field_column(expr: Any) -> bool:
+def _is_compilable_pg_expression(expr: Any) -> bool:
     while type(expr) in (KeyTransform, KeyTextTransform) or (
         isinstance(expr, models.Transform)
         and type(expr).__module__.startswith("django.contrib.postgres.fields.")
     ):
         expr = expr.lhs
+    if type(expr) in (JSONArray, JSONObject) or (
+        type(expr) is models.Case and type(expr._output_field_or_none) is models.JSONField
+    ):
+        return True
     if type(expr) is not Col:
         return False
     field = expr.target
@@ -6752,14 +6756,14 @@ def _is_compilable_field_lookup(lookup: Any) -> bool:
             type(lookup.lhs).__module__ == "django.db.models.functions.datetime"
             and lookup.rhs_is_direct_value()
         )
-    if not _is_pg_field_column(lookup.lhs):
+    if not _is_compilable_pg_expression(lookup.lhs):
         return False
     rhs = lookup.rhs
     return (
         lookup.rhs_is_direct_value()
         or type(rhs) in (Value, Col, Cast, models.ExpressionList, models.Subquery, sql.Query)
         or (type(rhs) is models.Func and rhs.extra.get("function") == "ARRAY")
-        or _is_pg_field_column(rhs)
+        or _is_compilable_pg_expression(rhs)
     )
 
 
@@ -9384,6 +9388,7 @@ async def patched_adelete_impl(
         query.select_for_update = False
         query.select_related = False
         query.clear_ordering(force=True)
+        await _ensure_async_pg_version(target, compiler_connection=conn)
         try:
             sql_str, params = query.get_compiler(connection=conn).as_sql()
             is_empty = False
