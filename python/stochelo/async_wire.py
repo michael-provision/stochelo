@@ -11,6 +11,7 @@ from decimal import Decimal
 import functools
 from inspect import CO_ASYNC_GENERATOR
 import itertools
+import logging
 import math
 import operator
 import os
@@ -907,6 +908,8 @@ class _AsyncTxState:
     sync_atomic_stack: list[Any] = field(default_factory=list)
     sync_mirror_restore: Any = None
     patch_token: object | None = None
+    commit_hooks: list[tuple[Callable, bool]] = field(default_factory=list)
+    savepoint_hook_counts: list[int] = field(default_factory=list)
 
     @property
     def requires_rollback(self) -> bool:
@@ -989,6 +992,36 @@ def _get_active_async_tx(db_alias: str) -> _AsyncTxState | None:
             "Cannot use this transaction on a different worker from its aatomic() block."
         )
     return state
+
+
+def guard_on_commit(method: Any) -> Any:
+    @functools.wraps(method)
+    def on_commit(conn: Any, func: Any, robust: bool = False) -> None:
+        active = _ACTIVE_ASYNC_TX.get()
+        state = active.get(conn.alias) if active else None
+        if state is None or state.tx is None or conn.in_atomic_block:
+            return method(conn, func, robust=robust)
+        if not callable(func):
+            raise TypeError("on_commit()'s callback must be a callable.")
+        _get_active_async_tx(conn.alias)
+        if state.tx.is_closed:
+            raise TransactionManagementError("Cannot register a callback on a closed transaction.")
+        state.commit_hooks.append((func, robust))
+
+    return on_commit
+
+
+def _run_commit_hooks(hooks: list[tuple[Callable, bool]]) -> None:
+    for func, robust in hooks:
+        try:
+            func()
+        except Exception as exc:
+            if not robust:
+                raise
+            logging.getLogger("django.db.backends.base").exception(
+                "Error calling %s in on_commit() during transaction (%s).",
+                getattr(func, "__qualname__", func), exc,
+            )
 
 
 def _has_sync_transaction(conn: Any) -> bool:
@@ -1565,6 +1598,8 @@ class AsyncAtomic:
                 existing.restore_scope(token)
                 raise
             existing.depth += 1
+            if sid is not None:
+                existing.savepoint_hook_counts.append(len(existing.commit_hooks))
             self._task_frames.setdefault(task_key, []).append((False, sid, existing, token))
             return existing
 
@@ -1859,6 +1894,8 @@ class AsyncAtomic:
         invalid_scope = tx_state.local_scope.get() is not tx_state.active_scope or (
             not is_outer and tx_state.tx.is_closed
         )
+        committed = False
+        tx_state.active_scope = object()
         try:
             if not is_outer and not invalid_scope:
                 return await self._exit_savepoint(tx_state, sid, exc_type, obs, log_tx)
@@ -1872,7 +1909,14 @@ class AsyncAtomic:
                 c_start = time.monotonic() if log_tx else 0.0
                 try:
                     with tx_state.conn.wrap_database_errors:
-                        await _await_tx_op(tx_state.tx, "commit_async")
+                        if tx_state.commit_hooks:
+                            async def commit() -> None:
+                                nonlocal committed
+                                committed = await _await_tx_op(tx_state.tx, "commit_async")
+
+                            await _await_shielded(commit())
+                        else:
+                            await _await_tx_op(tx_state.tx, "commit_async")
                 except BaseException:
                     if log_tx and obs is not None:
                         _record_async_debug_query(
@@ -1940,7 +1984,12 @@ class AsyncAtomic:
 
                 tx_state.rollback_exc = None
                 _ACTIVE_ASYNC_TX.reset(cv_token)
-                _release_patch(tx_state.patch_token, exc_value)
+                try:
+                    if committed and tx_state.commit_hooks:
+                        await _await_shielded(sync_to_async(_run_commit_hooks)(tx_state.commit_hooks))
+                finally:
+                    tx_state.commit_hooks.clear()
+                    _release_patch(tx_state.patch_token, exc_value)
             else:
                 tx_state.depth -= 1
                 tx_state.restore_scope(cv_token)
@@ -1956,6 +2005,7 @@ class AsyncAtomic:
     ) -> bool:
         if sid is not None:
             tx_state.pending_upsert_release = None
+            hook_count = tx_state.savepoint_hook_counts.pop()
         if exc_type is None and not tx_state.needs_rollback:
             if sid is not None:
                 start = time.monotonic() if log_tx else 0.0
@@ -1963,6 +2013,7 @@ class AsyncAtomic:
                     with tx_state.conn.wrap_database_errors:
                         await _await_tx_op(tx_state.tx, "release_savepoint_async", sid)
                 except Exception:
+                    del tx_state.commit_hooks[hook_count:]
                     if log_tx and obs is not None:
                         _record_async_debug_query(
                             obs.obs_conn,
@@ -2007,6 +2058,8 @@ class AsyncAtomic:
                         )
         else:
             tx_state.needs_rollback = False
+            if sid is not None:
+                del tx_state.commit_hooks[hook_count:]
             if sid is None:
                 tx_state.needs_rollback = True
             elif tx_state.tx.is_broken or tx_state.tx.is_closed:

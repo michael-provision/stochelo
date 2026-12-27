@@ -117,6 +117,8 @@ Call `stochelo.install()` before using `aatomic()` on PostgreSQL. If a patched a
 
 `patch_django()` scopes may overlap. If a scope installs the patch, Stochelo restores Django after the last scope and native PostgreSQL transaction have exited. Calling `uninstall()` during either returns immediately and defers restoration until then.
 
+With Stochelo installed, `transaction.on_commit(func, using=alias)` inside a native PostgreSQL `aatomic()` block runs the synchronous callback on Django's thread-sensitive worker after PostgreSQL confirms the commit. Rolling back a savepoint drops callbacks registered inside it. If a callback fails after commit, the database changes are already permanent. Use `robust=True` to log the exception and continue with later callbacks.
+
 Inside a PostgreSQL `aatomic()` block, many-to-many managers can add, remove, clear and replace links and create or update related objects on the transaction's connection. This path supports Django's standard manager and automatically generated join tables. Custom through models, nonempty `through_defaults` and `m2m_changed` listeners still require Django's fallback and are guarded inside a native transaction.
 
 Standard reverse foreign-key managers can also write through the active PostgreSQL transaction, including individual saves with `bulk=False`. Custom managers, overridden save methods and save signals retain the connection guard.

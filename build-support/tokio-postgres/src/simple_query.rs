@@ -8,7 +8,7 @@ use fallible_iterator::FallibleIterator;
 use futures_util::Stream;
 use log::debug;
 use pin_project_lite::pin_project;
-use postgres_protocol::message::backend::Message;
+use postgres_protocol::message::backend::{CommandCompleteBody, Message};
 use postgres_protocol::message::frontend;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -52,19 +52,21 @@ pub async fn simple_query(client: &InnerClient, query: &str) -> Result<SimpleQue
     })
 }
 
-pub async fn batch_execute(client: &InnerClient, query: &str) -> Result<(), Error> {
+pub async fn batch_execute(
+    client: &InnerClient,
+    query: &str,
+) -> Result<Option<CommandCompleteBody>, Error> {
     debug!("executing statement batch: {query}");
 
     let buf = encode(client, query)?;
     let mut responses = client.send(RequestMessages::Single(FrontendMessage::Raw(buf)))?;
 
+    let mut command = None;
     loop {
         match responses.next().await? {
-            Message::ReadyForQuery(_) => return Ok(()),
-            Message::CommandComplete(_)
-            | Message::EmptyQueryResponse
-            | Message::RowDescription(_)
-            | Message::DataRow(_) => {}
+            Message::ReadyForQuery(_) => return Ok(command),
+            Message::CommandComplete(body) => command = Some(body),
+            Message::EmptyQueryResponse | Message::RowDescription(_) | Message::DataRow(_) => {}
             _ => return Err(Error::unexpected_message()),
         }
     }
