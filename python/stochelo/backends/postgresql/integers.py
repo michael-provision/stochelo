@@ -1,6 +1,7 @@
+from functools import wraps
 from typing import Any
 
-from psycopg import DataError, postgres, pq
+from psycopg import DataError, ServerCursor, postgres, pq
 from psycopg._queries import PostgresQuery
 from psycopg.adapt import AdaptersMap, PyFormat
 from psycopg.pq import Format
@@ -68,7 +69,12 @@ def _convert_query(self, query, params=None):
     return statement
 
 
-def guard_server_cursor(cursor):
+class _CheckedServerCursor(ServerCursor):
+    __slots__ = ()
+    _convert_query = _convert_query
+
+
+def guard_server_cursor(cursor, backend):
     """Guard Django fallbacks, including Psycopg 3.1 cursors without a query class hook."""
     if ServerQuery is PostgresQuery:
         return None
@@ -82,7 +88,28 @@ def guard_server_cursor(cursor):
         return None
     setattr(cursor, name, replacement)
 
+    create = backend.create_cursor
+
+    @wraps(create)
+    def create_cursor(self, name=None):
+        connection = self.connection
+        if (
+            not name
+            or getattr(connection, "cursor_factory", None) is not cursor
+            or getattr(connection, "server_cursor_factory", None) is not ServerCursor
+        ):
+            return create(self, name=name)
+        connection.server_cursor_factory = _CheckedServerCursor
+        try:
+            return create(self, name=name)
+        finally:
+            connection.server_cursor_factory = ServerCursor
+
+    backend.create_cursor = create_cursor
+
     def restore():
+        if backend.create_cursor is create_cursor:
+            backend.create_cursor = create
         if vars(cursor).get(name) is replacement:
             delattr(cursor, name)
 
