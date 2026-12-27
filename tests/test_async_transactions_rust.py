@@ -2218,6 +2218,63 @@ def test_aatomic_compiled_updates(pg_aliases, monkeypatch, backend, server_bindi
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("backend", ["uni", "pgbouncer"])
+@pytest.mark.parametrize("server_binding", [False, True])
+@isolate_apps()
+def test_async_array_field_write_preparation(pg_aliases, monkeypatch, backend, server_binding):
+    from uuid import UUID
+
+    from django.contrib.postgres.fields import ArrayField
+
+    alias = pg_aliases[backend]
+    monkeypatch.setitem(connections.databases[alias]["OPTIONS"], "server_side_binding", server_binding)
+
+    class Measurement(models.Model):
+        flags = ArrayField(models.BooleanField(null=True))
+        counts = ArrayField(models.IntegerField())
+        samples = ArrayField(ArrayField(models.FloatField()))
+        keys = ArrayField(models.UUIDField())
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_async_measurement"
+
+    async def write():
+        rows = Measurement.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            row = await rows.acreate(
+                flags=["False", 1, None],
+                counts=[Decimal("2.25"), -1.8],
+                samples=[["1.5", "2.25"]],
+                keys=[1, 2],
+            )
+            assert row.flags == ["False", 1, None]
+            saved = await rows.aget()
+            assert saved.flags == [False, True, None]
+            assert saved.counts == [2, -1]
+            assert saved.samples == [[1.5, 2.25]]
+            assert saved.keys == [UUID(int=1), UUID(int=2)]
+            row.flags = ["t", "0"]
+            assert await rows.abulk_update([row], ["flags"]) == 1
+            assert (await rows.aget()).flags == [True, False]
+            with pytest.raises(ValueError):
+                async with stochelo.aatomic(using=alias):
+                    await rows.acreate(flags=[], counts=["invalid"], samples=[], keys=[])
+            for counts, samples in (([2**75], []), ([], [[1.0], [2.0, 3.0]])):
+                with pytest.raises(DataError):
+                    async with stochelo.aatomic(using=alias):
+                        await rows.acreate(flags=[], counts=counts, samples=samples, keys=[])
+            assert await rows.acount() == 1
+
+    with connections[alias].schema_editor() as editor:
+        editor.create_model(Measurement)
+    try:
+        asyncio.run(write())
+    finally:
+        with connections[alias].schema_editor() as editor:
+            editor.delete_model(Measurement)
+
+
 def test_distinct_update_validation(pg_aliases):
     alias = pg_aliases["uni"]
     rows = AsyncTxCategory.objects.using(alias)
