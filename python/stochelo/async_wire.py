@@ -2115,6 +2115,10 @@ class AsyncAtomic:
                     raise TransactionManagementError(
                         "An aatomic() block exited while a nested task was still active."
                     )
+                if exc_type is None and tx_state.tx.is_broken:
+                    raise TransactionManagementError(
+                        "The aatomic() transaction was rolled back because its connection was lost."
+                    )
         finally:
             if is_outer:
                 from stochelo.patch import _release_patch
