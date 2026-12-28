@@ -769,6 +769,28 @@ def test_nested_in_validates_each_scope_before_execution():
             W12Membership.objects.filter(Exists(roles))
 
 
+@pytest.mark.parametrize("method", ["alias", "annotate"])
+@pytest.mark.parametrize(
+    "predicate, expected",
+    [
+        (Q(org__score=50), ["Data"]),
+        (Q(org__score__gte=50), ["Core", "Data"]),
+        (Q(org__score__isnull=True), ["Ops"]),
+        (Q(budget=F("org__score")), ["Core", "Data"]),
+    ],
+)
+def test_compound_annotation_filter_precedes_related_field(method, predicate, expected):
+    _seed_dataset()
+
+    def names():
+        teams = getattr(W12Team.objects, method)(**{"org__score": F("budget")})
+        return list(teams.filter(predicate).order_by("name").values_list("name", flat=True))
+
+    assert names() == expected
+    with stochelo.patch_django():
+        assert names() == expected
+
+
 def test_fast_filter_zero_python_build_native_filter_bypass():
     data = _seed_dataset("default")
     o1 = data["orgs"][0]
