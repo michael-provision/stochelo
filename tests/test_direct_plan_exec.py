@@ -555,6 +555,31 @@ def test_direct_get_pk_and_guards_parity(dual_backend):
     assert W11Book.objects.using(stock_alias).get(pk=pub_book.pk).title == pub_book.title
 
 
+def test_sqlite_primary_key_sql_uses_schema_columns_and_fresh_values():
+    from contextlib import closing
+
+    from stochelo._native import NativeSchema
+    from stochelo.wire import COERCE_NONE, RustSqliteSession
+
+    table = "book shelf"
+    columns = [("book id", False), ("title", False)]
+    schema = NativeSchema(table, columns, [], "book id")
+    reversed_schema = NativeSchema(table, columns[::-1], [], "book id")
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.exec_write('CREATE TABLE "book shelf" ("book id" INTEGER PRIMARY KEY, title TEXT)', ())
+        session.exec_write('INSERT INTO "book shelf" VALUES (1, %s), (2, %s)', ("first", "second"))
+
+        def read(projection, key, pk="book id"):
+            return session.exec_plan_get_pk_rows(table, pk, projection, key, bytes([COERCE_NONE] * 2))
+
+        assert read(schema, 1) == [(1, "first")]
+        assert read(schema, 2) == [(2, "second")]
+        assert read(reversed_schema, 1) == [("first", 1)]
+        assert read(schema, 3) == []
+        assert read(schema, 1, pk="title") is None
+        assert read(("title", "book id"), 2) == [("second", 2)]
+
+
 def test_direct_rust_session_exec_plan_methods_and_fallbacks(dual_backend):
     backend, _stock_alias, uni_alias, data = dual_backend
     pub_book = data["books"][0]

@@ -6710,7 +6710,7 @@ def try_execute_wire_get_pk(
         )
         if not eligible:
             return False, None
-        select_cols = schema.columns
+        select_cols = schema.native_schema if is_sqlite and pk_val is not None else schema.columns
         attnames = schema.attnames
     else:
         exec_items = tuple(("col", (None, s.column)) for s in selected_specs)
@@ -6825,7 +6825,7 @@ def try_execute_wire_get_pk_rows(
         )
         if not eligible:
             return False, None
-        select_cols = schema.columns
+        select_cols = schema.native_schema if is_sqlite and pk_val is not None else schema.columns
     else:
         exec_items = tuple(("col", (None, s.column)) for s in target_specs)
         v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(

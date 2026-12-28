@@ -34,7 +34,7 @@ pub(crate) use py_bindings::{
 pub(crate) mod py_bindings {
     use std::borrow::Cow;
     use std::collections::{HashMap, HashSet};
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
@@ -515,6 +515,27 @@ pub(crate) mod py_bindings {
     pub struct NativeSchema {
         inner: Arc<TableSchema>,
         group_by_pk: bool,
+        sqlite_pk_sql: OnceLock<String>,
+    }
+
+    impl NativeSchema {
+        pub(crate) fn sqlite_pk_sql(&self, table: &str, pk_col: &str) -> Option<&str> {
+            let schema = &self.inner;
+            if schema.table != table || schema.pk_column != pk_col || schema.default_columns.is_empty()
+            {
+                return None;
+            }
+            Some(self.sqlite_pk_sql.get_or_init(|| {
+                let columns: Vec<_> = schema.default_columns.iter().map(String::as_str).collect();
+                crate::plan_exec::build_get_pk_sql(
+                    table,
+                    pk_col,
+                    &columns,
+                    crate::wire_exec::WireDialect::Sqlite,
+                    false,
+                )
+            }))
+        }
     }
 
     #[pymethods]
@@ -555,6 +576,7 @@ pub(crate) mod py_bindings {
                 .collect();
             Self {
                 group_by_pk,
+                sqlite_pk_sql: OnceLock::new(),
                 inner: Arc::new(TableSchema {
                     table,
                     nullable_by_col,
