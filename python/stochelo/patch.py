@@ -346,6 +346,7 @@ from stochelo.wire import (
     is_debug_or_logged,
     is_direct_driver_enabled,
     is_supported_native_vendor,
+    record_wire_fallback,
     register_fork_handler,
     try_execute_wire_aggregate,
     try_execute_wire_count,
@@ -6493,6 +6494,7 @@ def _execute_native_fetch_results(
         )
 
     tuple_packs = self._native_tuple_packs
+    wire_fallback = None
     if tuple_packs is None:
         if iterable_cls is FlatValuesListIterable or iterable_cls is ValuesListIterable:
             wire_ok, wire_result = try_execute_wire_plan_values_list(
@@ -6523,6 +6525,7 @@ def _execute_native_fetch_results(
                 empty_short_circuit=(not wire_result and exec_plan.is_known_empty())
             )
             return wire_result
+        wire_fallback = wire_result
 
     if limit_one_spec is not None:
         is_empty, sql_str, params = exec_plan.compile_select_limit_one(
@@ -6534,7 +6537,9 @@ def _execute_native_fetch_results(
         record_native_execution(empty_short_circuit=True)
         return []
 
-    if tuple_packs is None:
+    if wire_fallback is not None:
+        record_wire_fallback(wire_fallback)
+    elif tuple_packs is None:
         wire_ok, wire_result = try_execute_wire_select(
             self,
             conn,
@@ -7737,6 +7742,7 @@ def _get_compiled_model(
     fetch_mode: Any,
     *,
     qs: QuerySet | None = None,
+    wire_fallback: str | None = None,
 ) -> Any:
     empty, sql_str, params = plan.compile_select(conn.vendor)
     if empty:
@@ -7747,7 +7753,9 @@ def _get_compiled_model(
             f"{schema.model._meta.object_name} matching query does not exist."
         )
     joins = qs._native_joins if qs is not None else _EMPTY_DICT
-    if qs is not None:
+    if wire_fallback is not None:
+        record_wire_fallback(wire_fallback)
+    elif qs is not None:
         ok, results = try_execute_wire_select(
             qs, conn, schema, ModelIterable, sql_str, params, (), joins, (), [],
             can_hydrate_natively=use_rust_hydrate, is_deferred_active=False,
@@ -7799,26 +7807,29 @@ def _manager_get(manager: Manager, kwargs: dict[str, Any]) -> Any:
             ):
                 alias = manager._db if manager._db is not None else _DEFAULT_DB_ALIAS
                 conn = connections[alias]
-                if not is_direct_driver_enabled():
-                    if is_supported_native_vendor(conn):
-                        use_rust_hydrate = can_hydrate_model_natively(schema)
-                        plan = _exact_get_plan(
-                            schema._base_native_plan, schema.pk_spec, value,
-                            clear_ordering=bool(schema.default_ordering),
-                        )
-                        return _get_compiled_model(
-                            schema, conn, alias, _prepare_function_plan(plan, conn), use_rust_hydrate,
-                            DEFAULT_FETCH_MODE if HAS_FETCH_MODES else None,
-                        )
-                elif getattr(conn, "_stochelo_is_unified_backend", False) and is_supported_native_vendor(conn):
-                    ok, rows = try_execute_wire_get_pk(
-                        conn, schema, value, alias,
-                        fetch_mode=DEFAULT_FETCH_MODE if HAS_FETCH_MODES else None,
+                direct = is_direct_driver_enabled()
+                if (
+                    not direct or getattr(conn, "_stochelo_is_unified_backend", False)
+                ) and is_supported_native_vendor(conn):
+                    fetch_mode = DEFAULT_FETCH_MODE if HAS_FETCH_MODES else None
+                    fallback = None
+                    if direct:
+                        ok, result = try_execute_wire_get_pk(conn, schema, value, alias, fetch_mode=fetch_mode)
+                        if ok:
+                            return _get_single_result(manager.model, result)
+                        if result is None:
+                            return _patched_get_impl(
+                                manager.get_queryset(), (), kwargs, [(), kwargs], tried_pk=True
+                            )
+                        fallback = result
+                    use_rust_hydrate = can_hydrate_model_natively(schema)
+                    plan = _exact_get_plan(
+                        schema._base_native_plan, schema.pk_spec, value,
+                        clear_ordering=bool(schema.default_ordering),
                     )
-                    if ok:
-                        return _get_single_result(manager.model, rows)
-                    return _patched_get_impl(
-                        manager.get_queryset(), (), kwargs, [(), kwargs], tried_pk=True
+                    return _get_compiled_model(
+                        schema, conn, alias, _prepare_function_plan(plan, conn), use_rust_hydrate,
+                        fetch_mode, wire_fallback=fallback,
                     )
     return manager.get_queryset().get(**kwargs)
 
@@ -7925,6 +7936,7 @@ def _patched_get_impl(
                     if is_supported_native_vendor(conn):
                         use_rust_hydrate = can_hydrate_model_natively(schema)
                         get_fetch_mode = getattr(self, "_fetch_mode", None) if HAS_FETCH_MODES else None
+                        pk_results = None
                         if (
                             not tried_pk
                             and is_clean_base
@@ -7946,6 +7958,11 @@ def _patched_get_impl(
                             clear_ordering=not is_clean_base or bool(schema.default_ordering),
                         )
                         exec_plan = _prepare_function_plan(exec_plan, conn)
+                        if pk_results is not None:
+                            return _get_compiled_model(
+                                schema, conn, db_alias, exec_plan, use_rust_hydrate, get_fetch_mode,
+                                qs=self, wire_fallback=pk_results,
+                            )
                         wire_ok, wire_result = try_execute_wire_plan_select(
                             self,
                             conn,
@@ -7972,7 +7989,8 @@ def _patched_get_impl(
                                 )
                         else:
                             return _get_compiled_model(
-                                schema, conn, db_alias, exec_plan, use_rust_hydrate, get_fetch_mode, qs=self,
+                                schema, conn, db_alias, exec_plan, use_rust_hydrate, get_fetch_mode,
+                                qs=self, wire_fallback=wire_result,
                             )
                         return _get_single_result(self.model, results)
                 clear_ordering = not plan.has_distinct_on()

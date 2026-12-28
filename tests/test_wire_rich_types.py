@@ -857,6 +857,54 @@ def test_sqlite_timezone_for_bound_datetimes_and_returned_columns(monkeypatch):
         _unregister_alias(alias)
 
 
+def test_sqlite_converter_decline_is_local_to_each_read(sqlite_unified_db, monkeypatch):
+    import stochelo.wire as wire
+
+    alias, data = sqlite_unified_db
+    manager = WrtLedgerEntry.objects.db_manager(alias)
+    event, _, blank, _ = data["entries"]
+    dt = event.recorded_at.replace(tzinfo=datetime.timezone.utc)
+    calls = []
+    original = wire._wire_tz_cache_key
+
+    def track_timezone(connection):
+        calls.append(connection.alias)
+        return original(connection)
+
+    monkeypatch.setattr(wire, "_wire_tz_cache_key", track_timezone)
+    with (
+        override_settings(USE_TZ=True, TIME_ZONE="UTC"),
+        timezone.override("America/Toronto"),
+        stochelo.patch_django(),
+        stochelo.direct_driver(),
+    ):
+        events = manager.all()
+        stochelo.reset_wire_telemetry()
+        assert manager.get(pk=event.pk).recorded_at == dt
+        assert events.get(pk=blank.pk).recorded_at is None
+        assert events.filter(label=event.label).get(pk=event.pk).recorded_at == dt
+        assert events.values_list("recorded_at", flat=True).get(pk=event.pk) == dt
+        assert events.values("recorded_at").get(pk=blank.pk) == {"recorded_at": None}
+        joined = events.select_related("account").get(pk=event.pk)
+        assert joined.recorded_at == dt
+        assert joined.account.name == event.account.name
+        with pytest.raises(WrtLedgerEntry.DoesNotExist):
+            manager.get(pk=-1)
+        assert calls == [alias] * 7
+        assert list(events.filter(pk__in=[])) == []
+        assert list(events.none().values_list("recorded_at")) == []
+        snapshot = stochelo.get_wire_telemetry()
+        assert snapshot.direct_wire_executions == 0
+        assert snapshot.fallback_reasons == {"non_primitive_or_converter": 7}
+
+        with timezone.override("UTC"):
+            assert manager.get(pk=event.pk).recorded_at == dt
+            assert events.values_list("recorded_at", flat=True).get(pk=blank.pk) is None
+            snapshot = stochelo.get_wire_telemetry()
+            assert snapshot.direct_wire_executions == 2
+            assert snapshot.direct_wire_fallbacks == 7
+
+
 def test_use_tz_naive_utc_non_utc_fallback_and_cache_invalidation(tmp_path):
     sq_alias = "wrt_tz_sqlite"
     db_file = tmp_path / "wrt_tz.sqlite3"
