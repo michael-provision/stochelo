@@ -412,6 +412,31 @@ def test_concrete_mti_reads_and_safe_write_fallback_sqlite():
     assert not S12Place.objects.filter(pk=pk).exists()
 
 
+def test_selected_aggregate_order_survives_reprojection_and_reordering():
+    _reset_data()
+    S12Event.objects.bulk_create(
+        [
+            S12Event(bucket="x", amount=Decimal("1.00")),
+            S12Event(bucket="y", amount=Decimal("3.00")),
+            S12Event(bucket="x", amount=Decimal("4.00")),
+        ]
+    )
+
+    def rows():
+        grouped = S12Event.objects.values("bucket").annotate(total=Sum("amount"))
+        ranked = grouped.order_by("-total")
+        return (
+            list(ranked),
+            list(ranked.order_by("total")),
+            list(ranked.values_list("bucket", flat=True)),
+            list(grouped.values("bucket").order_by("-total")),
+            list(ranked.order_by("-bucket")),
+            list(grouped.order_by("bucket")),
+        )
+
+    _compare_stock_vs_native(rows)
+
+
 def test_iterator_chunk_size_expr_wrapper_q_and_decimal_having_sqlite():
     _reset_data()
     o1 = S12Owner.objects.create(handle="owner1")

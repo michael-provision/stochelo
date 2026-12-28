@@ -4759,6 +4759,24 @@ def _local_order_plan(
     return plan.with_order_by(terms)
 
 
+def _selected_aggregate_order(
+    qs: QuerySet, plan: NativeQueryPlan, name: Any
+) -> NativeQueryPlan | None:
+    if type(name) is not str:
+        return None
+    alias = name.removeprefix("-")
+    ann = qs._native_annotations.get(alias)
+    if ann is None or not ann.selected or ann.agg is None:
+        return None
+    if qs._fields is not None:
+        for kind, payload in qs._native_select_items:
+            if kind == "agg" and payload is ann.agg:
+                break
+        else:
+            return None
+    return plan.with_order_by_items([("alias", alias, name.startswith("-"))])
+
+
 def _clear_ordering_dependencies(qs: QuerySet) -> None:
     if qs._native_order_joins:
         qs._native_order_joins = _EMPTY_DICT
@@ -4786,21 +4804,27 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
         )
 
     next_plan = None
+    aggregate_order = False
     if not field_names:
         if not self._native_has_outer_ref:
             next_plan = plan.with_order_by([])
     elif (
         not (self._native_state_mask & _MASK_LOCAL_ORDER_DISQUALIFY)
-        and not plan.has_group_by()
         and (self._fields is None or not self._native_multi_valued_joins)
     ):
-        next_plan = _local_order_plan(plan, self._native_schema, field_names, self._native_annotations)
+        if not plan.has_group_by():
+            next_plan = _local_order_plan(plan, self._native_schema, field_names, self._native_annotations)
+        elif self._native_has_agg_annotations and len(field_names) == 1:
+            next_plan = _selected_aggregate_order(self, plan, field_names[0])
+            aggregate_order = next_plan is not None
     if next_plan is not None:
         clone = _clone_native_queryset(
             self, next_plan, _push_op(self._native_ops, "order_by", field_names)
         )
         clone._native_order_explicit = True
         _clear_ordering_dependencies(clone)
+        if aggregate_order:
+            clone._native_has_expr_order = True
         return clone
 
     annotations: dict[str, AnnotationMeta] = self._native_annotations
