@@ -438,6 +438,42 @@ def test_hydration_rejects_short_database_rows():
     assert item.pk is None and item._state.adding
 
 
+@pytest.mark.parametrize("flat", [True, False])
+def test_values_list_hydration_owns_values_and_releases_partial_results(flat):
+    import gc
+    from weakref import ref
+
+    class Value:
+        pass
+
+    class InvalidBoolean:
+        def __eq__(self, other):
+            raise ValueError("bad boolean")
+
+    def hydrate(rows, mask):
+        return stochelo._native.hydrate_values_list(mask, flat, rows)
+
+    assert hydrate([], [False]) == []
+    value = Value()
+    live = ref(value)
+    rows = [(value, 1), (value, 2)]
+    result = hydrate(rows, [False])
+    del value, rows
+    assert live() is not None
+    assert result == ([live(), live()] if flat else [(live(),), (live(),)])
+    del result
+    gc.collect()
+    assert live() is None
+
+    value = Value()
+    live = ref(value)
+    with pytest.raises(ValueError, match="bad boolean"):
+        hydrate([(value,), (InvalidBoolean(),), (None,)], [True])
+    del value
+    gc.collect()
+    assert live() is None
+
+
 def test_hydration_accepts_extra_ordering_columns():
     from collections import namedtuple
 
