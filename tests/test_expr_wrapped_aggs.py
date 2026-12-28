@@ -909,3 +909,23 @@ def test_native_expr_from_agg_and_neg_ir():
     assert not empty_sq
     assert sql_sq == 'SELECT COALESCE((-(SUM("ledger"."amount"))), %s) AS "net" FROM "ledger" WHERE 1 = 0'
     assert params_sq == (0,)
+
+
+@pytest.mark.parametrize("vendor", ["sqlite", "postgresql"])
+def test_grouped_ordering_keeps_sibling_projections_intact(vendor):
+    schema = NativeSchema(
+        "ledger", [("id", False), ("category", False), ("amount", True)], [], "id"
+    )
+    projected = NativeQueryPlan(schema).with_select_columns([(None, "category")])
+    ordered = projected.with_order_by([(None, "amount", False)]).with_distinct()
+    sibling = ordered.with_order_by([])
+    before = sibling.compile_select(vendor)
+
+    grouped = ordered.with_ordering_columns_in_group_by().with_order_by([])
+    assert grouped.compile_select(vendor)[1].startswith(
+        'SELECT DISTINCT "ledger"."category", "ledger"."amount" FROM "ledger"'
+    )
+    assert before == (False, 'SELECT DISTINCT "ledger"."category" FROM "ledger"', ())
+    assert sibling.compile_select(vendor) == before
+    assert ordered.with_order_by([]).compile_select(vendor) == before
+    assert projected.compile_select(vendor) == (False, 'SELECT "ledger"."category" FROM "ledger"', ())
