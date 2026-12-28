@@ -169,12 +169,25 @@ def test_sqlite_column_metadata_survives_statement_reuse():
         assert empty == []
         expected = [("café", "TEXT"), ("score", "INTEGER"), ("calculated", None)]
         assert metadata == expected
+        first_pair = metadata[0]
         metadata.clear()
         session.dbapi_execute("INSERT INTO t VALUES ('First', 1)", None)
         rows, populated, _, _ = session.dbapi_execute(sql, None)
         assert rows == [("First", 1, 2)]
         assert populated == expected
+        assert populated[0] is first_pair
+        shorter = session.dbapi_execute('SELECT title AS "café" FROM t', None)[1]
+        assert shorter == expected[:1]
+        assert shorter[0] is first_pair
+        extended = session.dbapi_execute('SELECT title AS "café", title AS more FROM t', None)[1]
+        assert extended == [first_pair, ("more", "TEXT")]
+        assert extended[0] is first_pair
+        renamed = session.dbapi_execute("SELECT title, score, score + 1 AS calculated FROM t", None)
+        assert renamed[1] == [("title", "TEXT"), *expected[1:]]
+        assert session.dbapi_execute(sql, None)[1] == expected
         session.dbapi_execute("DROP TABLE t", None)
+        session.dbapi_execute("CREATE TABLE t (title BLOB, score INTEGER)", None)
+        assert session.dbapi_execute(sql, None)[1] == [("café", "BLOB"), *expected[1:]]
         assert populated == expected
 
 

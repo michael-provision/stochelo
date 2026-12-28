@@ -6286,6 +6286,7 @@ mod py_wire_v2 {
     }
 
     struct SqliteSessionState {
+        column_pairs: std::cell::RefCell<Option<Py<PyTuple>>>,
         core: std::cell::RefCell<SqliteSessionCore>,
         in_hook: Arc<AtomicBool>,
         deferred_closes: std::cell::RefCell<Vec<u64>>,
@@ -6324,6 +6325,48 @@ mod py_wire_v2 {
     }
 
     impl SqliteSessionState {
+        fn dbapi_columns(
+            &self,
+            py: Python<'_>,
+            stmt: &rusqlite::Statement<'_>,
+        ) -> PyResult<SqliteColumns> {
+            let columns = stmt.columns();
+            let previous = self
+                .column_pairs
+                .borrow()
+                .as_ref()
+                .map(|pairs| pairs.clone_ref(py));
+            let mut reused = None;
+            if let Some(previous) = previous {
+                let previous = previous.bind(py);
+                let prefix = columns
+                    .iter()
+                    .zip(previous.as_slice())
+                    .take_while(|(c, pair)| {
+                        pair.extract::<(&str, Option<&str>)>()
+                            .is_ok_and(|old| old == (c.name(), c.decl_type()))
+                    })
+                    .count();
+                if prefix == columns.len() && prefix == previous.len() {
+                    return Ok(previous.to_list().unbind());
+                }
+                if prefix != 0 {
+                    let pairs = previous.get_slice(0, prefix).to_list();
+                    for column in &columns[prefix..] {
+                        pairs.append((column.name(), column.decl_type()))?;
+                    }
+                    reused = Some(pairs);
+                }
+            }
+            let pairs = match reused {
+                Some(pairs) => pairs,
+                None => PyList::new(py, columns.iter().map(|c| (c.name(), c.decl_type())))?,
+            };
+            let snapshot = pairs.to_tuple().unbind();
+            *self.column_pairs.borrow_mut() = Some(snapshot);
+            Ok(pairs.unbind())
+        }
+
         fn access<G: Deref<Target = SqliteSessionCore>>(&self, core: G) -> SqliteAccess<'_, G> {
             SqliteAccess {
                 core,
@@ -6502,17 +6545,13 @@ mod py_wire_v2 {
                 .collect()
         }
 
-        fn dbapi_columns(py: Python<'_>, stmt: &rusqlite::Statement<'_>) -> PyResult<SqliteColumns> {
-            let columns = stmt.columns();
-            PyList::new(py, columns.iter().map(|c| (c.name(), c.decl_type()))).map(Bound::unbind)
-        }
-
         fn recompiled_returning_rows<'py>(
+            state: &SqliteSessionState,
             py: Python<'py>,
             rows: &mut rusqlite::Rows<'_>,
         ) -> PyResult<Bound<'py, SqliteRecompiledRows>> {
             let invalid_text = PyDict::new(py);
-            let chunk = Self::read_dbapi_rows(py, rows, Some(&invalid_text), None, true, true)?;
+            let chunk = Self::read_dbapi_rows(py, rows, Some(&invalid_text), None, Some(state), true)?;
             Bound::new(
                 py,
                 SqliteRecompiledRows {
@@ -6528,7 +6567,7 @@ mod py_wire_v2 {
             rows: &mut rusqlite::Rows<'_>,
             invalid_text: Option<&Bound<'py, PyDict>>,
             limit: Option<usize>,
-            describe: bool,
+            describe: Option<&SqliteSessionState>,
             include_current: bool,
         ) -> PyResult<SqliteChunk<'py>> {
             use rusqlite::fallible_streaming_iterator::FallibleStreamingIterator;
@@ -6543,8 +6582,8 @@ mod py_wire_v2 {
             while let Some(row) = rows.get() {
                 if width == 0 {
                     width = row.as_ref().column_count();
-                    if describe {
-                        col_meta = Some(Self::dbapi_columns(py, row.as_ref())?);
+                    if let Some(state) = describe {
+                        col_meta = Some(state.dbapi_columns(py, row.as_ref())?);
                     }
                 }
                 let tup_ptr = unsafe { ffi::PyTuple_New(width as isize) };
@@ -6595,7 +6634,7 @@ mod py_wire_v2 {
             key: u64,
             invalid_text: Option<&Bound<'py, PyDict>>,
             limit: usize,
-            describe: bool,
+            describe: Option<&SqliteSessionState>,
         ) -> PyResult<SqliteChunk<'py>> {
             db.advance(key, |rows| {
                 let chunk =
@@ -6668,6 +6707,7 @@ mod py_wire_v2 {
                         core: std::cell::RefCell::new(core),
                         in_hook: Arc::default(),
                         deferred_closes: Default::default(),
+                        column_pairs: Default::default(),
                     }),
                 },
             })
@@ -7166,7 +7206,7 @@ mod py_wire_v2 {
             let state = self.dbapi_guard(py)?;
             let guard = state.read(py)?;
             let conn = Self::dbapi_connection(py, &guard)?;
-            let chunk = Self::next_cursor_rows(py, conn, key, Some(invalid_text), size, false)?;
+            let chunk = Self::next_cursor_rows(py, conn, key, Some(invalid_text), size, None)?;
             let changes = (!chunk.more).then(|| conn.changes() as i64);
             Ok((chunk.rows, changes))
         }
@@ -7241,11 +7281,12 @@ mod py_wire_v2 {
                 }
 
                 let mut rows = stmt.raw_query();
-                let chunk = Self::read_dbapi_rows(py, &mut rows, invalid_text, None, true, false)?;
+                let chunk =
+                    Self::read_dbapi_rows(py, &mut rows, invalid_text, None, Some(&state), false)?;
                 drop(rows);
                 let col_meta = match chunk.columns {
                     Some(columns) => columns,
-                    None => Self::dbapi_columns(py, stmt)?,
+                    None => state.dbapi_columns(py, stmt)?,
                 };
                 let rowcount = if is_dml_keyword(kw) {
                     conn.changes() as i64
@@ -7275,12 +7316,12 @@ mod py_wire_v2 {
                     |stmt| {
                         bind(stmt)?;
                         if !cache && stmt.column_count() != 0 {
-                            columns = Some(Self::dbapi_columns(py, stmt)?);
+                            columns = Some(state.dbapi_columns(py, stmt)?);
                         }
                         Ok(())
                     },
                 )?;
-                let chunk = Self::next_cursor_rows(py, conn, key, invalid_text, 1, true)?;
+                let chunk = Self::next_cursor_rows(py, conn, key, invalid_text, 1, Some(&state))?;
                 if let Some(meta) = chunk.columns {
                     if let Err(err) = cursor.call_method1("_start_rows", (key,)) {
                         conn.discard(key);
@@ -7289,7 +7330,7 @@ mod py_wire_v2 {
                     columns = Some(meta);
                 } else if cache {
                     let stmt = conn.prepare_cached(sql).map_err(|e| sqlite_err_to_py(py, e))?;
-                    columns = Some(Self::dbapi_columns(py, &stmt)?);
+                    columns = Some(state.dbapi_columns(py, &stmt)?);
                 }
                 let affected = if !is_dml_keyword(kw) {
                     -1
@@ -7373,7 +7414,9 @@ mod py_wire_v2 {
                             )?,
                         };
                         let invalid = PyDict::new(py);
-                        let chunk = Self::next_cursor_rows(py, conn, key, Some(&invalid), 1, last.is_none())?;
+                        let chunk = Self::next_cursor_rows(
+                            py, conn, key, Some(&invalid), 1, last.is_none().then_some(&state),
+                        )?;
                         active = chunk.more.then_some(key);
                         if !chunk.more {
                             total += conn.changes() as i64;
@@ -7384,7 +7427,7 @@ mod py_wire_v2 {
                                 None => {
                                     let stmt = conn.prepare_cached(sql)
                                         .map_err(|e| sqlite_err_to_py(py, e))?;
-                                    Self::dbapi_columns(py, &stmt)?
+                                    state.dbapi_columns(py, &stmt)?
                                 }
                             };
                             cursor.call_method1("_set_columns", (columns,))?;
@@ -7405,7 +7448,7 @@ mod py_wire_v2 {
                         let state = self.dbapi_guard(py)?;
                         let guard = state.read(py)?;
                         let conn = Self::dbapi_connection(py, &guard)?;
-                        Self::next_cursor_rows(py, conn, key, None, 0, false)?;
+                        Self::next_cursor_rows(py, conn, key, None, 0, None)?;
                         total = conn.changes() as i64;
                     }
                 }
@@ -7868,7 +7911,7 @@ mod py_wire_v2 {
                             row.as_ref(),
                             &[COERCE_NONE],
                         ) {
-                            let raw = Self::recompiled_returning_rows(py, &mut rows)?;
+                            let raw = Self::recompiled_returning_rows(&state, py, &mut rows)?;
                             let count = raw.get().rows.bind(py).len() as i64;
                             return Ok(Some((count, raw.into_any().unbind())));
                         }
@@ -7943,7 +7986,7 @@ mod py_wire_v2 {
                 if result.is_empty()
                     && crate::wire_exec::sqlite_recompiled_converter(row.as_ref(), col_coercions)
                 {
-                    let raw = Self::recompiled_returning_rows(py, &mut rows)?;
+                    let raw = Self::recompiled_returning_rows(&state, py, &mut rows)?;
                     return Ok(Some(raw.into_any()));
                 }
                 unsafe {
