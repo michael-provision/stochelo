@@ -1669,16 +1669,11 @@ impl SqliteSessionCore {
     }
 
     #[cfg(feature = "python")]
-    fn with_wire_rows_py<T, F>(
+    fn prepare_django_read(
         &self,
         django_sql: &str,
-        params: &pyo3::Bound<'_, pyo3::types::PyTuple>,
-        coercions: &[u8],
-        mut f: F,
-    ) -> Result<T, WireError>
-    where
-        F: FnMut(&mut rusqlite::Rows<'_>) -> Result<T, WireError>,
-    {
+        param_count: usize,
+    ) -> Result<rusqlite::CachedStatement<'_>, WireError> {
         let Self {
             conn, sql_cache, ..
         } = self;
@@ -1691,13 +1686,24 @@ impl SqliteSessionCore {
         } else {
             Self::rewrite_cached(&mut cache, django_sql)
         };
-        if *expected_params != params.len() {
+        if *expected_params != param_count {
             return Err(WireError::ParamCountMismatch);
         }
-        let mut stmt = conn
-            .prepare_cached(sqlite_sql)
-            .map_err(map_sqlite_wire_err)?;
-        drop(cache);
+        conn.prepare_cached(sqlite_sql).map_err(map_sqlite_wire_err)
+    }
+
+    #[cfg(feature = "python")]
+    fn with_wire_rows_py<T, F>(
+        &self,
+        django_sql: &str,
+        params: &pyo3::Bound<'_, pyo3::types::PyTuple>,
+        coercions: &[u8],
+        mut f: F,
+    ) -> Result<T, WireError>
+    where
+        F: FnMut(&mut rusqlite::Rows<'_>) -> Result<T, WireError>,
+    {
+        let mut stmt = self.prepare_django_read(django_sql, params.len())?;
         if !params.is_empty() {
             crate::wire_exec::py_wire::bind_sqlite_wire_params_py(&mut stmt, params)?;
         }
@@ -1710,8 +1716,7 @@ impl SqliteSessionCore {
     fn with_direct_sqlite_rows_sql_params<T, F>(
         &self,
         py: pyo3::Python<'_>,
-        sqlite_sql: &str,
-        expected_params: usize,
+        django_sql: &str,
         sql_params: &[crate::ir::SqlParam],
         opaque_values: &[pyo3::Py<pyo3::PyAny>],
         sqlite_tz_is_utc: bool,
@@ -1721,16 +1726,7 @@ impl SqliteSessionCore {
     where
         F: FnMut(&mut rusqlite::Rows<'_>) -> Result<T, WireError>,
     {
-        if expected_params != sql_params.len() {
-            return Err(WireError::ParamCountMismatch);
-        }
-        let conn = self
-            .conn
-            .as_ref()
-            .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
-        let mut stmt = conn
-            .prepare_cached(sqlite_sql)
-            .map_err(map_sqlite_wire_err)?;
+        let mut stmt = self.prepare_django_read(django_sql, sql_params.len())?;
         if !sql_params.is_empty() {
             crate::plan_exec::py_plan_exec::bind_sqlite_sql_params(
                 py,
@@ -4650,7 +4646,6 @@ mod py_wire_v2 {
     use crate::plan_exec::py_plan_exec::{
         build_get_pk_sql_from_py, py_pk_to_wire_param_pg, sql_params_to_wire_params,
     };
-    use crate::plan_exec::rewrite_django_sql_in_place_sqlite;
     use crate::wire_exec::py_wire::{
         OwnedPyPtr, WirePyCache, WireRelationSpec, WireRow, alloc_model_and_state,
         bind_sqlite_wire_params_py, extract_pg_wire_params as extract_wire_params,
@@ -7946,13 +7941,11 @@ mod py_wire_v2 {
             if compiled.empty_result_set {
                 return Ok(Some(PyList::empty(py)));
             }
-            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
             let run_res = guard.with_direct_sqlite_rows_sql_params(
                 py,
-                &sqlite_sql,
-                expected_params,
+                &compiled.sql,
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
@@ -8004,13 +7997,11 @@ mod py_wire_v2 {
             if compiled.empty_result_set {
                 return Ok(Some(PyList::empty(py)));
             }
-            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
             let run_res = guard.with_direct_sqlite_rows_sql_params(
                 py,
-                &sqlite_sql,
-                expected_params,
+                &compiled.sql,
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
@@ -8057,13 +8048,11 @@ mod py_wire_v2 {
             if compiled.empty_result_set {
                 return Ok(Some(PyList::empty(py)));
             }
-            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
             let run_res = guard.with_direct_sqlite_rows_sql_params(
                 py,
-                &sqlite_sql,
-                expected_params,
+                &compiled.sql,
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
@@ -8098,13 +8087,11 @@ mod py_wire_v2 {
             if compiled.empty_result_set {
                 return Ok(Some(PyList::empty(py)));
             }
-            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
             let run_res = guard.with_direct_sqlite_rows_sql_params(
                 py,
-                &sqlite_sql,
-                expected_params,
+                &compiled.sql,
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
@@ -8129,13 +8116,11 @@ mod py_wire_v2 {
             if compiled.empty_result_set {
                 return Ok(Some(0));
             }
-            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
             let res = guard.with_direct_sqlite_rows_sql_params(
                 py,
-                &sqlite_sql,
-                expected_params,
+                &compiled.sql,
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
@@ -8167,13 +8152,11 @@ mod py_wire_v2 {
             if compiled.empty_result_set {
                 return Ok(Some(false));
             }
-            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
             let res = guard.with_direct_sqlite_rows_sql_params(
                 py,
-                &sqlite_sql,
-                expected_params,
+                &compiled.sql,
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
@@ -8228,14 +8211,12 @@ mod py_wire_v2 {
                 }
                 return Ok(Some(out_dict));
             }
-            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
             let mut cache = WirePyCache::new(py)?;
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
             let run_res = guard.with_direct_sqlite_rows_sql_params(
                 py,
-                &sqlite_sql,
-                expected_params,
+                &compiled.sql,
                 &compiled.params,
                 opaque.as_slice(),
                 sqlite_tz_is_utc,
@@ -8312,13 +8293,11 @@ mod py_wire_v2 {
             if compiled.empty_result_set {
                 return Ok(Some(PyList::empty(py)));
             }
-            let (sqlite_sql, expected_params) = rewrite_django_sql_in_place_sqlite(compiled.sql);
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
             let run_res = guard.with_direct_sqlite_rows_sql_params(
                 py,
-                &sqlite_sql,
-                expected_params,
+                &compiled.sql,
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
