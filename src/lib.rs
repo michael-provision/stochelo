@@ -4577,6 +4577,32 @@ pub(crate) mod py_bindings {
             !self.group_by.is_empty()
         }
 
+        fn has_simple_group_projection(&self) -> bool {
+            fn aggregate_or_literal(expr: &ScalarExpr) -> bool {
+                match expr {
+                    ScalarExpr::Agg(_) | ScalarExpr::Lit(_) => true,
+                    ScalarExpr::Coalesce(args) => args.iter().all(aggregate_or_literal),
+                    ScalarExpr::Neg(arg)
+                    | ScalarExpr::CastNumeric(arg)
+                    | ScalarExpr::Unaliased(arg) => aggregate_or_literal(arg),
+                    ScalarExpr::BinOp { left, right, .. } => {
+                        aggregate_or_literal(left) && aggregate_or_literal(right)
+                    }
+                    ScalarExpr::CoverageExt(ext) => match ext.as_ref() {
+                        CoverageExtExpr::PgTypeCast { expr, .. } => aggregate_or_literal(expr),
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+
+            matches!(*self.having, FilterNode::AlwaysTrue)
+                && self.select_items.iter().all(|item| match item {
+                    SelectItem::Col(_) | SelectItem::Agg(_) => true,
+                    SelectItem::Expr { expr, .. } => aggregate_or_literal(expr),
+                })
+        }
+
         fn qualify_matches_all(&self) -> bool {
             self.has_qualify()
                 && self.qualify.needs_simplify()
