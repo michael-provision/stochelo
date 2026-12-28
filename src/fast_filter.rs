@@ -980,10 +980,10 @@ pub mod py_fast_filter {
                 allow_outer_ref: false,
                 allow_subquery_dbs,
             };
-            match ctx.compile_q(q_obj, 0, false, false)? {
+            match ctx.compile_q(q_obj, 0, false, false, None)? {
                 QCompileResult::Fallback => Ok(None),
                 QCompileResult::Empty => Ok(Some((None, None, None, false))),
-                QCompileResult::Node(node, _) => {
+                QCompileResult::Node(node) => {
                     let added_join_edges = ctx.build_added_join_edges()?;
                     let subquery_dbs = ctx.build_subquery_dbs_frozenset()?;
                     let nf = crate::NativeFilter::from_parts(node, ctx.new_opaque_values);
@@ -1142,8 +1142,8 @@ pub mod py_fast_filter {
         pub(crate) allow_subquery_dbs: bool,
     }
 
-    pub(crate) enum QCompileResult<'py> {
-        Node(FilterNode, Bound<'py, PyAny>),
+    pub(crate) enum QCompileResult {
+        Node(FilterNode),
         Empty,
         Fallback,
     }
@@ -3876,7 +3876,8 @@ pub mod py_fast_filter {
             depth: usize,
             under_negation: bool,
             current_negated: bool,
-        ) -> PyResult<QCompileResult<'py>> {
+            snapshots: Option<&mut Vec<Bound<'py, PyAny>>>,
+        ) -> PyResult<QCompileResult> {
             if depth > MAX_Q_DEPTH || q_obj.get_type_ptr() as usize != self.types.q_type_addr {
                 return Ok(QCompileResult::Fallback);
             }
@@ -3894,64 +3895,69 @@ pub mod py_fast_filter {
             let child_cur_negated = current_negated ^ negated;
             let children_any = q_obj.getattr(intern!(self.py, "children"))?;
 
-            let mut compiled_nodes: Vec<FilterNode> = Vec::new();
-            let mut snap_children = Vec::new();
-
-            if let Ok(children_list) = children_any.cast::<PyList>() {
-                let len = children_list.len();
-                compiled_nodes.reserve(len);
-                snap_children.reserve(len);
-                for idx in 0..len {
-                    let child = children_list.get_item(idx)?;
-                    let c_addr = child.get_type_ptr() as usize;
-                    if c_addr == self.types.q_type_addr {
-                        match self.compile_q(&child, depth + 1, child_negated, child_cur_negated)? {
-                            QCompileResult::Fallback => return Ok(QCompileResult::Fallback),
-                            QCompileResult::Empty => {}
-                            QCompileResult::Node(sub_node, snap_sub) => {
-                                compiled_nodes.push(sub_node);
-                                snap_children.push(snap_sub);
-                            }
-                        }
-                    } else if c_addr == self.types.exists_type_addr {
-                        let Some(ex_node) = self.compile_exists(&child, false)? else {
-                            return Ok(QCompileResult::Fallback);
-                        };
-                        compiled_nodes.push(ex_node);
-                        snap_children.push(child.call_method0(intern!(self.py, "copy"))?);
-                    } else if c_addr == self.types.negated_expr_type_addr {
-                        let inner_expr = child.getattr(intern!(self.py, "expression"))?;
-                        let Some(ex_node) = self.compile_exists(&inner_expr, true)? else {
-                            return Ok(QCompileResult::Fallback);
-                        };
-                        compiled_nodes.push(ex_node);
-                        snap_children.push(self.snapshot_negated_exists(&inner_expr)?);
-                    } else if let Ok(pair) = child.cast::<PyTuple>() {
-                        if pair.len() != 2 {
-                            return Ok(QCompileResult::Fallback);
-                        }
-                        let k_obj = pair.get_item(0)?;
-                        if k_obj.get_type_ptr() as usize != self.types.str_type_addr {
-                            return Ok(QCompileResult::Fallback);
-                        }
-                        let k_str = k_obj.cast::<PyString>()?.to_str()?;
-                        let v_obj = pair.get_item(1)?;
-                        match self.compile_atom(k_str, &v_obj, child_negated, child_cur_negated)? {
-                            AtomCompileResult::Fallback => return Ok(QCompileResult::Fallback),
-                            AtomCompileResult::Node(atom_node, snap_val) => {
-                                compiled_nodes.push(atom_node);
-                                snap_children.push(match snap_val {
+            let Ok(children_list) = children_any.cast::<PyList>() else {
+                return Ok(QCompileResult::Fallback);
+            };
+            let len = children_list.len();
+            let mut compiled_nodes = Vec::with_capacity(len);
+            let mut snap_children = snapshots.as_ref().map(|_| Vec::with_capacity(len));
+            for idx in 0..len {
+                let child = children_list.get_item(idx)?;
+                let c_addr = child.get_type_ptr() as usize;
+                if c_addr == self.types.q_type_addr {
+                    match self.compile_q(
+                        &child,
+                        depth + 1,
+                        child_negated,
+                        child_cur_negated,
+                        snap_children.as_mut(),
+                    )? {
+                        QCompileResult::Fallback => return Ok(QCompileResult::Fallback),
+                        QCompileResult::Empty => {}
+                        QCompileResult::Node(sub_node) => compiled_nodes.push(sub_node),
+                    }
+                } else if c_addr == self.types.exists_type_addr {
+                    let Some(ex_node) = self.compile_exists(&child, false)? else {
+                        return Ok(QCompileResult::Fallback);
+                    };
+                    compiled_nodes.push(ex_node);
+                    if let Some(items) = &mut snap_children {
+                        items.push(child.call_method0(intern!(self.py, "copy"))?);
+                    }
+                } else if c_addr == self.types.negated_expr_type_addr {
+                    let inner_expr = child.getattr(intern!(self.py, "expression"))?;
+                    let Some(ex_node) = self.compile_exists(&inner_expr, true)? else {
+                        return Ok(QCompileResult::Fallback);
+                    };
+                    compiled_nodes.push(ex_node);
+                    if let Some(items) = &mut snap_children {
+                        items.push(self.snapshot_negated_exists(&inner_expr)?);
+                    }
+                } else if let Ok(pair) = child.cast::<PyTuple>() {
+                    if pair.len() != 2 {
+                        return Ok(QCompileResult::Fallback);
+                    }
+                    let k_obj = pair.get_item(0)?;
+                    if k_obj.get_type_ptr() as usize != self.types.str_type_addr {
+                        return Ok(QCompileResult::Fallback);
+                    }
+                    let k_str = k_obj.cast::<PyString>()?.to_str()?;
+                    let v_obj = pair.get_item(1)?;
+                    match self.compile_atom(k_str, &v_obj, child_negated, child_cur_negated)? {
+                        AtomCompileResult::Fallback => return Ok(QCompileResult::Fallback),
+                        AtomCompileResult::Node(atom_node, snap_val) => {
+                            compiled_nodes.push(atom_node);
+                            if let Some(items) = &mut snap_children {
+                                items.push(match snap_val {
                                     Some(sv) => PyTuple::new(self.py, [&k_obj, &sv])?.into_any(),
                                     None => child,
                                 });
                             }
                         }
-                    } else {
-                        return Ok(QCompileResult::Fallback);
                     }
+                } else {
+                    return Ok(QCompileResult::Fallback);
                 }
-            } else {
-                return Ok(QCompileResult::Fallback);
             }
 
             let Some(mut combined) = fold_filter_nodes(compiled_nodes, is_or) else {
@@ -3961,11 +3967,15 @@ pub mod py_fast_filter {
                 combined = FilterNode::Not(Box::new(combined));
             }
 
-            let snap_q = self.types.q_cls.bind(self.py).call_method1(
-                intern!(self.py, "create"),
-                (snap_children, connector_obj, negated),
-            )?;
-            Ok(QCompileResult::Node(combined, snap_q))
+            if let (Some(output), Some(children)) = (snapshots, snap_children) {
+                let cls = self.types.q_cls.bind(self.py);
+                let snap_q = cls.call_method1(intern!(self.py, "__new__"), (cls,))?;
+                snap_q.setattr(intern!(self.py, "children"), children)?;
+                snap_q.setattr(intern!(self.py, "connector"), connector_obj)?;
+                snap_q.setattr(intern!(self.py, "negated"), negated)?;
+                output.push(snap_q);
+            }
+            Ok(QCompileResult::Node(combined))
         }
 
         fn build_added_join_edges(&self) -> PyResult<Option<Bound<'py, PyDict>>> {
@@ -4105,13 +4115,10 @@ pub mod py_fast_filter {
             let arg = args_tup.get_item(idx)?;
             let a_addr = arg.get_type_ptr() as usize;
             if a_addr == types.q_type_addr {
-                match ctx.compile_q(&arg, 0, negate, negate)? {
+                match ctx.compile_q(&arg, 0, negate, negate, Some(&mut snap_args))? {
                     QCompileResult::Fallback => return Ok(None),
                     QCompileResult::Empty => {}
-                    QCompileResult::Node(q_node, snap_q) => {
-                        top_nodes.push(q_node);
-                        snap_args.push(snap_q);
-                    }
+                    QCompileResult::Node(q_node) => top_nodes.push(q_node),
                 }
             } else if a_addr == types.exists_type_addr {
                 let Some(ex_node) = ctx.compile_exists(&arg, false)? else {
