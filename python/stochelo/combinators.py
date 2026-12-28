@@ -570,45 +570,35 @@ def _init_combinator_queryset(
     qs._fields = primary._fields
     qs._defer_next_filter = False
     qs._deferred_filter = None
-    qs._native_plan = None
-    qs._native_ops = _OPS_EMPTY
     qs._native_schema = primary._native_schema
     qs._native_select_keys = primary._native_select_keys
     qs._native_select_refs = primary._native_select_refs
     qs._native_tuple_packs = primary._native_tuple_packs
+    qs._native_select_items = primary._native_select_items
     if primary._iterable_class is ModelIterable and primary._native_schema is not None:
         _, p_ann_items = _selected_model_ann_items(primary)
         if p_ann_items:
             qs._native_select_items = (
                 tuple(("col", ref) for ref in primary._native_select_refs) + p_ann_items
             )
-            qs._native_annotations = dict(getattr(primary, "_native_annotations", {}))
-        else:
-            qs._native_select_items = primary._native_select_items
-            qs._native_annotations = {}
-    else:
-        qs._native_select_items = primary._native_select_items
-        qs._native_annotations = {}
-    qs._native_joins = dict(getattr(primary, "_native_joins", {}))
-    qs._native_order_joins = {}
-    qs._native_filtered_relations = dict(getattr(primary, "_native_filtered_relations", {}))
-    qs._native_multi_valued_joins = frozenset()
-    qs._native_select_related = primary._native_select_related
-    if qs._native_select_related:
+            qs._native_annotations = primary._native_annotations.copy()
+    if primary._native_filtered_relations:
+        qs._native_filtered_relations = primary._native_filtered_relations.copy()
+    if primary._native_select_related:
+        qs._native_select_related = primary._native_select_related
         qs._native_related_joins = primary._native_related_joins
-        qs._native_joins = primary._native_related_joins | qs._native_joins
-    qs._native_has_agg_annotations = False
-    qs._native_has_expr_order = False
-    qs._native_has_outer_ref = False
-    qs._native_order_explicit = bool(ops) and any(op == "order_by" for op, _ in ops)
-    qs._native_deferred = primary._native_deferred if primary._fields is None else (frozenset(), True)
-    qs._native_for_update = None
-    qs._native_distinct_fields = ()
-    qs._native_fallback_reason = None
-    qs._native_subquery_dbs = frozenset().union(
-        getattr(primary, "_native_subquery_dbs", frozenset()),
-        *(getattr(b, "_native_subquery_dbs", frozenset()) for b in branches),
-    )
+        qs._native_joins = primary._native_related_joins | primary._native_joins
+    elif primary._native_joins:
+        qs._native_joins = primary._native_joins.copy()
+    if ops:
+        qs._native_order_explicit = any(op == "order_by" for op, _ in ops)
+    if primary._fields is None:
+        qs._native_deferred = primary._native_deferred
+    subquery_dbs = primary._native_subquery_dbs
+    for branch in branches:
+        if branch._native_subquery_dbs:
+            subquery_dbs = subquery_dbs | branch._native_subquery_dbs
+    qs._native_subquery_dbs = subquery_dbs
     qs._native_combinator_plan = comb_plan
     qs._native_combinator_op = comb_op
     qs._native_combinator_all = comb_all

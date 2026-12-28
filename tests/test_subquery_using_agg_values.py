@@ -440,6 +440,27 @@ class TestSubqueryUsingDb:
             )
         )
 
+    @pytest.mark.parametrize("alias", ["default", "other"])
+    def test_projected_union_preserves_subquery_aliases_from_later_branches(self, seeded, alias):
+        def combined():
+            runs = SavRun.objects.using("default").order_by()
+            matches = SavSnapshot.objects.using(alias).filter(run_id=OuterRef("pk"))
+            return (
+                runs.filter(pk=0)
+                .union(runs.filter(pk=-1), runs.filter(Exists(matches)))
+                .values_list("code", flat=True)
+                .order_by("code")[:2]
+            )
+
+        expected = list(combined())
+        with stochelo.patch_django():
+            qs = combined()
+            assert qs._native_combinator_plan is not None
+            assert qs._native_subquery_dbs == frozenset({alias})
+            stochelo.reset_telemetry()
+            assert list(qs) == expected
+            assert stochelo.get_telemetry().fallback_executions == int(alias != "default")
+
     def test_terminals_combinators_and_order_by_with_using_subquery(self, seeded):
         assert_equiv(
             lambda: SavRun.objects.using("default")
