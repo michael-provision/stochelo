@@ -4608,7 +4608,13 @@ pub(crate) mod py_bindings {
             matches!(*self.having, FilterNode::AlwaysTrue)
                 && self.select_items.iter().all(|item| match item {
                     SelectItem::Col(_) | SelectItem::Agg(_) => true,
-                    SelectItem::Expr { expr, .. } => aggregate_or_literal(expr),
+                    SelectItem::Expr { expr, .. } => {
+                        aggregate_or_literal(expr)
+                            || (expr.subquery_depth() == 0
+                                && self.group_by.iter().any(
+                                    |term| matches!(term, GroupByTerm::Expr(group) if group == expr),
+                                ))
+                    }
                 })
         }
 
