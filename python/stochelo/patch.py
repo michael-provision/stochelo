@@ -126,7 +126,6 @@ from stochelo.bridge import (
     attach_default_ordering_joins,
     attach_select_related_joins,
     count_function_flags,
-    exists_function_flags,
     prepare_count_plan,
     prepare_distinct_model_projection,
     prepare_exists_plan,
@@ -7359,40 +7358,42 @@ def _patched_count_impl(self: QuerySet) -> int:
 
     plan: NativeQueryPlan = self._native_plan
     validate_deferred_fields(self)
-    has_distinct_on = plan.has_distinct_on()
-    if has_distinct_on:
-        validate_distinct_projection(self, exists=False)
-        if plan.is_known_empty():
-            record_native_execution(empty_short_circuit=True)
-            if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
-                _on_native_read_success()
-            return 0
-        if not conn.features.can_distinct_on_fields:
-            raise NotSupportedError(
-                "DISTINCT ON fields is not supported by this database backend"
-            )
-        if plan.has_group_by() or self._native_has_agg_annotations:
-            _raise_django_api_error(
-                NotImplementedError("annotate() + distinct(fields) is not implemented.")
-            )
-
     exec_plan = plan
-    if has_distinct_on and self._fields is None:
-        ann_select_items: list[tuple[str, Any]] = []
-        for alias in plan.distinct_on_aliases():
-            ann = self._native_annotations.get(alias)
-            if ann is not None and ann.scalar is not None:
-                ann_select_items.append(("expr", (alias, ann.scalar)))
-        if ann_select_items:
-            exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(ann_select_items)))
-    elif self._fields is None and plan.is_distinct():
-        projected = prepare_distinct_model_projection(self, exec_plan, exists=False)
-        if projected is None:
-            record_fallback_execution("has_unsupported_lookup")
-            return _ORIG_METHODS["count"](self)
-        exec_plan = projected
-    exec_plan = prepare_count_plan(self, exec_plan)
-    flags = count_function_flags(self, exec_plan)
+    flags = plan.simple_count_flags()
+    if flags is None:
+        has_distinct_on = plan.has_distinct_on()
+        if has_distinct_on:
+            validate_distinct_projection(self, exists=False)
+            if plan.is_known_empty():
+                record_native_execution(empty_short_circuit=True)
+                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                    _on_native_read_success()
+                return 0
+            if not conn.features.can_distinct_on_fields:
+                raise NotSupportedError(
+                    "DISTINCT ON fields is not supported by this database backend"
+                )
+            if plan.has_group_by() or self._native_has_agg_annotations:
+                _raise_django_api_error(
+                    NotImplementedError("annotate() + distinct(fields) is not implemented.")
+                )
+
+        if has_distinct_on and self._fields is None:
+            ann_select_items: list[tuple[str, Any]] = []
+            for alias in plan.distinct_on_aliases():
+                ann = self._native_annotations.get(alias)
+                if ann is not None and ann.scalar is not None:
+                    ann_select_items.append(("expr", (alias, ann.scalar)))
+            if ann_select_items:
+                exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(ann_select_items)))
+        elif self._fields is None and plan.is_distinct():
+            projected = prepare_distinct_model_projection(self, exec_plan, exists=False)
+            if projected is None:
+                record_fallback_execution("has_unsupported_lookup")
+                return _ORIG_METHODS["count"](self)
+            exec_plan = projected
+        exec_plan = prepare_count_plan(self, exec_plan)
+        flags = count_function_flags(self, exec_plan)
     if flags:
         try:
             if validate_function_features(flags, conn):
@@ -7454,7 +7455,7 @@ def _patched_count_impl(self: QuerySet) -> int:
 
 
 def _execute_native_exists(exec_plan: NativeQueryPlan, conn: Any) -> bool:
-    flags = exists_function_flags(exec_plan)
+    flags = exec_plan.exists_function_flags()
     if flags and validate_function_features(flags, conn):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     wire_ok, wire_exists = try_execute_wire_plan_exists(conn, exec_plan)
@@ -7594,7 +7595,9 @@ def _patched_exists_impl(self: QuerySet) -> bool:
             )
 
     for_update = self._native_for_update
-    exec_plan = prepare_exists_plan(self, plan)
+    exec_plan = plan
+    if self._native_distinct_fields or self._native_group_by or plan.is_distinct():
+        exec_plan = prepare_exists_plan(self, plan)
     if exec_plan is None:
         record_fallback_execution("has_unsupported_lookup")
         return _ORIG_METHODS["exists"](self)

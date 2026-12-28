@@ -359,6 +359,42 @@ def _clean_default_tables():
     stochelo.reset_wire_telemetry()
 
 
+def test_counts_prepare_only_modified_projections(monkeypatch):
+    from stochelo import patch
+
+    _seed_library("default")
+    prepared = []
+    count_plan = patch.prepare_count_plan
+    exists_plan = patch.prepare_exists_plan
+
+    def prepare_count(qs, plan):
+        prepared.append("count")
+        return count_plan(qs, plan)
+
+    def prepare_exists(qs, plan):
+        prepared.append("exists")
+        return exists_plan(qs, plan)
+
+    with stochelo.patch_django():
+        monkeypatch.setattr(patch, "prepare_count_plan", prepare_count)
+        monkeypatch.setattr(patch, "prepare_exists_plan", prepare_exists)
+        authors = HdaAuthor.objects.filter(rank__gt=0)
+        assert authors.count() == 3
+        assert authors.exists()
+        assert not prepared
+        assert authors[1:2].count() == 1
+        assert prepared == ["count"]
+        prepared.clear()
+        groups = authors.order_by().values("org_id").annotate(n=models.Count("id"))
+        owners = authors.order_by().values("org_id").distinct()
+        for qs in (groups, owners):
+            assert qs.count() == 2
+            assert qs.exists()
+            assert not qs[2:3].exists()
+            assert prepared == ["count", "exists", "exists"]
+            prepared.clear()
+
+
 def test_lock_free_telemetry_reset_hooks_suppression_and_concurrency():
     stochelo.set_telemetry_hook(None)
     stochelo.reset_telemetry()
