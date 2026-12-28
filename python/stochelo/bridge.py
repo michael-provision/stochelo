@@ -90,7 +90,7 @@ from django.db.models.functions import (
     Upper,
 )
 from django.db.models.query import FlatValuesListIterable, QuerySet
-from django.db.models.query_utils import FilteredRelation, RegisterLookupMixin
+from django.db.models.query_utils import FilteredRelation, RegisterLookupMixin, refs_expression
 from django.db.models.sql.query import FORBIDDEN_ALIAS_PATTERN
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime, parse_time
@@ -8745,6 +8745,10 @@ def _build_atom_filter(
 
     is_subq_rhs = isinstance(value, (QuerySet, Subquery))
     parts = key.split("__")
+    if annotations and len(parts) > 1:
+        alias, lookups = refs_expression(parts, annotations)
+        if alias is not None:
+            parts = [alias, *lookups]
 
     if annotations and parts[0] in annotations:
         ann = annotations[parts[0]]

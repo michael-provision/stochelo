@@ -1482,11 +1482,16 @@ pub mod py_fast_filter {
         }
 
         #[inline]
-        fn is_annotated_name(&self, name: &str) -> PyResult<bool> {
-            match self.annotations {
-                Some(ann) => ann.contains(name),
-                None => Ok(false),
+        fn references_annotation(&self, name: &str) -> PyResult<bool> {
+            let Some(annotations) = self.annotations else {
+                return Ok(false);
+            };
+            for (end, _) in name.match_indices("__") {
+                if annotations.contains(&name[..end])? {
+                    return Ok(true);
+                }
             }
+            annotations.contains(name)
         }
 
         fn push_subquery_db(&mut self, db: String) {
@@ -2383,13 +2388,13 @@ pub mod py_fast_filter {
                     return Ok(AtomCompileResult::Fallback);
                 }
                 let f_name = name_any.cast::<PyString>()?.to_str()?;
-                if f_name.is_empty() || self.references_aggregate(f_name) {
+                if f_name.is_empty()
+                    || self.references_aggregate(f_name)
+                    || self.references_annotation(f_name)?
+                {
                     return Ok(AtomCompileResult::Fallback);
                 }
                 if !f_name.contains("__") {
-                    if self.is_annotated_name(f_name)? {
-                        return Ok(AtomCompileResult::Fallback);
-                    }
                     let Some(rhs_field) = self.base_schema.get_field(f_name) else {
                         return Ok(AtomCompileResult::Fallback);
                     };
@@ -2416,9 +2421,6 @@ pub mod py_fast_filter {
 
                 let f_parts: Vec<&str> = f_name.split("__").collect();
                 if f_parts.iter().any(|p| p.is_empty()) {
-                    return Ok(AtomCompileResult::Fallback);
-                }
-                if self.is_annotated_name(f_parts[0])? {
                     return Ok(AtomCompileResult::Fallback);
                 }
                 let Some((mut rhs_hops, rhs_target_meta, rhs_join_key)) =
@@ -3039,7 +3041,7 @@ pub mod py_fast_filter {
         ) -> PyResult<Option<ColRef>> {
             let name = &reference.name;
             if reference.nested.is_some()
-                || self.is_annotated_name(name)?
+                || self.references_annotation(name)?
                 || self.references_aggregate(name)
             {
                 return Ok(None);
@@ -3056,7 +3058,7 @@ pub mod py_fast_filter {
                 );
             }
             let parts: Vec<_> = name.split("__").collect();
-            if parts.contains(&"") || self.is_annotated_name(parts[0])? {
+            if parts.contains(&"") {
                 return Ok(None);
             }
             let Some((mut hops, target, key)) =
@@ -3752,14 +3754,15 @@ pub mod py_fast_filter {
             under_negation: bool,
             current_negated: bool,
         ) -> PyResult<AtomCompileResult<'py>> {
-            if key.is_empty() || is_prohibited_filter_kwarg(key) || self.references_aggregate(key) {
+            if key.is_empty()
+                || is_prohibited_filter_kwarg(key)
+                || self.references_aggregate(key)
+                || self.references_annotation(key)?
+            {
                 return Ok(AtomCompileResult::Fallback);
             }
 
             if !key.contains("__") {
-                if self.is_annotated_name(key)? {
-                    return Ok(AtomCompileResult::Fallback);
-                }
                 if let Some(field) = self.base_schema.get_field(key) {
                     return self.build_atom_from_resolved(
                         self.base_schema,
@@ -3790,9 +3793,6 @@ pub mod py_fast_filter {
 
             let parts: Vec<&str> = key.split("__").collect();
             if parts.iter().any(|p| p.is_empty()) {
-                return Ok(AtomCompileResult::Fallback);
-            }
-            if self.is_annotated_name(parts[0])? {
                 return Ok(AtomCompileResult::Fallback);
             }
 
