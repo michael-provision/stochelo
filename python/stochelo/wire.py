@@ -1920,7 +1920,7 @@ def _wire_tz_cache_key(conn: Any) -> tuple[Any, ...]:
                 return ("postgresql", True, _UTC, "UTC", session.parameter_status("TimeZone"))
         cur_tz_name = "UTC"
     elif active_tz is None:
-        cur_tz_name = timezone.get_current_timezone_name()
+        cur_tz_name = timezone.get_default_timezone_name()
     else:
         cur_tz_name = active_tz.tzname(None) or str(active_tz)
 
