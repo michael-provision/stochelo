@@ -829,6 +829,32 @@ def test_multiple_column_ordering_preserves_joined_and_expression_terms(monkeypa
     assert [author.name for author in local.all()] == ["Grace", "Ada", "Linus"]
 
 
+def test_annotated_ordering_preserves_shadowed_columns(monkeypatch):
+    from stochelo import patch
+
+    _seed_library("default")
+    authors = HdaAuthor.objects
+    expected = list(authors.values("name").annotate(rank=F("rank") * -1).order_by("-rank", "name"))
+    resolved = []
+    original = patch.build_native_order_by
+
+    def observe(schema, terms, *args, **kwargs):
+        resolved.append(terms)
+        return original(schema, terms, *args, **kwargs)
+
+    with stochelo.patch_django():
+        base = authors.annotate(score=F("rank") + 1).order_by("org__name")
+        shadowed = authors.values("name").annotate(rank=F("rank") * -1)
+        monkeypatch.setattr(patch, "build_native_order_by", observe)
+        ordered = base.order_by("org_id", "-rank", "pk")
+        assert not resolved
+        assert base._native_order_joins and not ordered._native_order_joins
+        assert [obj.name for obj in ordered] == ["Grace", "Ada", "Linus"]
+        assert list(shadowed.order_by("-rank", "name")) == expected
+        assert ("-rank", "name") in resolved
+    assert [obj.name for obj in ordered.all()] == ["Grace", "Ada", "Linus"]
+
+
 def test_local_projection_keeps_order_without_reading_query_history(monkeypatch):
     from stochelo import patch
 

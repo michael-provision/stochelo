@@ -477,7 +477,8 @@ _MASK_CLONE_MUTABLE = (
     | _MASK_STICKY_FILTER
     | _MASK_STICKY_MV
 )
-_MASK_LOCAL_FIELDS_DISQUALIFY = _MASK_ANNOTATIONS | _MASK_FILTERED_RELS | _MASK_OUTER_REF
+_MASK_LOCAL_ORDER_DISQUALIFY = _MASK_FILTERED_RELS | _MASK_OUTER_REF
+_MASK_LOCAL_FIELDS_DISQUALIFY = _MASK_ANNOTATIONS | _MASK_LOCAL_ORDER_DISQUALIFY
 
 _ORIG_METHODS: dict[str, Any] = {}
 _ORIG_LOOKUP_METHODS: dict[tuple[type, str], Any] = {}
@@ -4720,7 +4721,10 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
 
 
 def _local_order_plan(
-    plan: NativeQueryPlan, schema: ModelNativeSchema, fields: tuple[Any, ...]
+    plan: NativeQueryPlan,
+    schema: ModelNativeSchema,
+    fields: tuple[Any, ...],
+    annotations: dict[str, AnnotationMeta],
 ) -> NativeQueryPlan | None:
     lookup = schema.fields_by_lookup_name
     terms = None if len(fields) == 1 else []
@@ -4729,6 +4733,8 @@ def _local_order_plan(
             return None
         desc = field[0] == "-"
         raw = field[1:] if desc else field
+        if annotations and raw in annotations:
+            return None
         spec = lookup.get(raw)
         if spec is None or (spec.is_foreign_key and raw == spec.name):
             return None
@@ -4760,11 +4766,11 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
         if not self._native_has_outer_ref:
             next_plan = plan.with_order_by([])
     elif (
-        not (self._native_state_mask & _MASK_LOCAL_FIELDS_DISQUALIFY)
+        not (self._native_state_mask & _MASK_LOCAL_ORDER_DISQUALIFY)
         and not plan.has_group_by()
         and (self._fields is None or not self._native_multi_valued_joins)
     ):
-        next_plan = _local_order_plan(plan, self._native_schema, field_names)
+        next_plan = _local_order_plan(plan, self._native_schema, field_names, self._native_annotations)
     if next_plan is not None:
         clone = _clone_native_queryset(
             self, next_plan, _push_op(self._native_ops, "order_by", field_names)
@@ -4779,8 +4785,8 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
         return clone
 
     annotations: dict[str, AnnotationMeta] = self._native_annotations
-    if self._native_has_outer_ref:
-        selected_agg_aliases = frozenset()
+    if not self._native_has_agg_annotations or self._native_has_outer_ref:
+        selected_agg_aliases = _EMPTY_FROZENSET
     elif self._fields is None:
         selected_agg_aliases = frozenset(
             alias for alias, ann in annotations.items() if ann.is_agg and ann.selected
