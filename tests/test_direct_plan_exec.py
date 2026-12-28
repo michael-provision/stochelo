@@ -514,6 +514,45 @@ def test_manager_pk_keeps_cursor_semantics_without_creating_a_queryset(dual_back
             W11Book.published_only.db_manager(stock).get(pk=hidden.pk)
 
 
+def test_direct_manager_get_on_standard_backends(dual_backend, monkeypatch):
+    from django.db import transaction
+    from stochelo import patch
+
+    _, stock, _, data = dual_backend
+    manager = W11Book.objects.db_manager(stock)
+    conn = connections[stock]
+    book = data["books"][0]
+    item = data["uuids"][0]
+    created = []
+    track = patch.track_queryset
+
+    def observe(qs):
+        created.append(type(qs))
+        return track(qs)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        monkeypatch.setattr(patch, "track_queryset", observe)
+        stochelo.reset_wire_telemetry()
+        loaded = manager.get(pk=book.pk)
+        assert loaded._state.db == stock
+        assert (loaded.rating, loaded.created_at) == (book.rating, book.created_at)
+        assert W11UuidItem.objects.db_manager(stock).get(id=item.pk) == item
+        with pytest.raises(W11Book.DoesNotExist):
+            manager.get(pk=-1)
+        assert stochelo.get_wire_telemetry().direct_wire_executions == 3
+        assert not created
+        with CaptureQueriesContext(conn) as queries:
+            assert manager.get(id=book.pk) == book
+        assert len(queries) == 1
+        with transaction.atomic(using=stock):
+            manager.filter(pk=book.pk).update(title="uncommitted")
+            stochelo.reset_wire_telemetry()
+            assert manager.get(pk=book.pk).title == "uncommitted"
+            assert stochelo.get_wire_telemetry().direct_wire_fallbacks == 1
+            transaction.set_rollback(True, using=stock)
+        assert manager.get(pk=book.pk).title == book.title
+
+
 def test_default_manager_pk_skips_unused_queryset(dual_backend, monkeypatch):
     from django.db import transaction
     from django.db.transaction import TransactionManagementError
