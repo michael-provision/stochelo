@@ -3,69 +3,69 @@
   "workloads": {
     "filter_exclude_order_100_models": {
       "django_stock": {
-        "median_us": 479.59,
-        "ops_per_sec": 2085.1
+        "median_us": 396.11,
+        "ops_per_sec": 2524.5
       },
       "strangler_native": {
-        "median_us": 223.75,
-        "ops_per_sec": 4469.3
+        "median_us": 160.28,
+        "ops_per_sec": 6238.9
       },
-      "speedup_x": 2.14
+      "speedup_x": 2.47
     },
     "complex_q_values_list_flat_100": {
       "django_stock": {
-        "median_us": 262.55,
-        "ops_per_sec": 3808.8
+        "median_us": 247.76,
+        "ops_per_sec": 4036.2
       },
       "strangler_native": {
-        "median_us": 163.57,
-        "ops_per_sec": 6113.7
+        "median_us": 137.12,
+        "ops_per_sec": 7292.8
       },
-      "speedup_x": 1.61
+      "speedup_x": 1.81
     },
     "get_by_pk_single_model": {
       "django_stock": {
-        "median_us": 130.03,
-        "ops_per_sec": 7690.6
+        "median_us": 117.44,
+        "ops_per_sec": 8515.2
       },
       "strangler_native": {
-        "median_us": 70.39,
-        "ops_per_sec": 14206.1
+        "median_us": 58.26,
+        "ops_per_sec": 17165.9
       },
-      "speedup_x": 1.85
+      "speedup_x": 2.02
     },
     "count_filtered": {
       "django_stock": {
-        "median_us": 208.83,
-        "ops_per_sec": 4788.7
+        "median_us": 205.97,
+        "ops_per_sec": 4855.1
       },
       "strangler_native": {
-        "median_us": 105.83,
-        "ops_per_sec": 9449.4
+        "median_us": 93.99,
+        "ops_per_sec": 10639.2
       },
-      "speedup_x": 1.97
+      "speedup_x": 2.19
     },
     "exists_filtered": {
       "django_stock": {
-        "median_us": 139.59,
-        "ops_per_sec": 7163.9
+        "median_us": 137.36,
+        "ops_per_sec": 7280.1
       },
       "strangler_native": {
-        "median_us": 76.2,
-        "ops_per_sec": 13123.7
+        "median_us": 55.72,
+        "ops_per_sec": 17946.7
       },
-      "speedup_x": 1.83
+      "speedup_x": 2.47
     },
     "empty_in_short_circuit": {
       "django_stock": {
-        "median_us": 49.24,
-        "ops_per_sec": 20308.9
+        "median_us": 44.99,
+        "ops_per_sec": 22227.9
       },
       "strangler_native": {
-        "median_us": 10.84,
-        "ops_per_sec": 92262.8
+        "median_us": 6.32,
+        "ops_per_sec": 158197.6
       },
-      "speedup_x": 4.54
+      "speedup_x": 7.12
     }
   }
 }

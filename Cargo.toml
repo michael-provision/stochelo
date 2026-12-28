@@ -1,8 +1,8 @@
 [package]
 name = "stochelo"
-version = "0.1.25"
+version = "1.0.0"
 edition = "2024"
-description = "A faster, drop-in Rust engine for the Django ORM."
+description = "Speed up Django ORM queries on PostgreSQL and SQLite with Rust."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/michael-provision/stochelo"
