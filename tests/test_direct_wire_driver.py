@@ -563,6 +563,62 @@ def test_direct_driver_public_api_lifecycle():
 
 
 @pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
+def test_sqlite_date_subclass_adapters_only_affect_matching_parameters(tmp_path, monkeypatch, engine):
+    import sqlite3
+
+    from stochelo.schema import get_native_schema
+    from stochelo.wire import try_execute_wire_rows
+
+    class Day(datetime.date):
+        pass
+
+    class Timestamp(datetime.datetime):
+        pass
+
+    alias = "s11_dates"
+    _register_db_alias(alias, {"ENGINE": engine, "NAME": str(tmp_path / "dates.sqlite3")})
+    conn = connections[alias]
+    seen = []
+
+    def adapt(value):
+        seen.append(value)
+        return "custom"
+
+    try:
+        with conn.schema_editor() as editor:
+            editor.create_model(S11Org)
+        orgs = S11Org.objects.using(alias)
+        org = orgs.create(name="custom")
+        for cls in (Day, Timestamp):
+            monkeypatch.setitem(sqlite3.adapters, (cls, sqlite3.PrepareProtocol), adapt)
+        monkeypatch.setattr(stochelo.wire, "_SQLITE_DEFAULT_TYPES", None)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            stochelo.reset_wire_telemetry()
+            with monkeypatch.context() as clock:
+                clock.setattr(datetime, "date", Day)
+                clock.setattr(datetime, "datetime", Timestamp)
+                assert orgs.values_list("name", flat=True).get(pk=org.pk) == "custom"
+            assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+            assert not seen
+            sql = "SELECT id, name, region, verified FROM stochelo_s11_org WHERE name = %s"
+            schema = get_native_schema(S11Org)
+            for day in (Day(2024, 2, 29), Timestamp(2024, 2, 29, 12)):
+                result = try_execute_wire_rows(conn, schema, (), sql, (day,), is_full=True)
+                assert result == (False, None)
+                assert orgs.filter(name=Value(day, output_field=models.Field())).count() == 1
+                assert seen.pop() is day
+            assert not seen
+            monkeypatch.setitem(
+                sqlite3.adapters, (bool, sqlite3.PrepareProtocol), lambda value: int(not value)
+            )
+            created = orgs.create(name="second", verified=True)
+            assert orgs.values_list("verified", flat=True).get(pk=created.pk) is False
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_db_alias(alias)
+
+
+@pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
 def test_sqlite_direct_driver_respects_live_type_registrations(tmp_path, monkeypatch, engine):
     import sqlite3
 

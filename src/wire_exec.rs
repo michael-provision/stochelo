@@ -5271,6 +5271,12 @@ pub mod py_wire {
         }
     }
 
+    fn is_date_subclass(item: &Bound<'_, PyAny>) -> bool {
+        item.is_instance_of::<PyDate>()
+            && !item.is_exact_instance_of::<PyDate>()
+            && !item.is_exact_instance_of::<PyDateTime>()
+    }
+
     fn extract_wire_params(
         params: &Bound<'_, PyTuple>,
         dialect: WireDialect,
@@ -5282,6 +5288,9 @@ pub mod py_wire {
             let item = params
                 .get_item(idx)
                 .map_err(|_| WireError::UnsupportedParam)?;
+            if dialect == WireDialect::Sqlite && is_date_subclass(&item) {
+                return Err(ParamError::Unsupported);
+            }
             out.push(extract_wire_param_item_depth(
                 py,
                 &item,
@@ -5333,6 +5342,8 @@ pub mod py_wire {
             let b = unsafe { py_ba.as_bytes() };
             stmt.raw_bind_parameter(bind_idx, b)
                 .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+        } else if is_date_subclass(item) {
+            return Err(WireError::UnsupportedParam);
         } else if let Ok(dt) = item.cast::<PyDateTime>() {
             let year = dt.get_year();
             let month = dt.get_month();

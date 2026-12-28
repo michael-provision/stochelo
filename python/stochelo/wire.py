@@ -584,6 +584,7 @@ def _is_async_unsafe_active() -> bool:
     return not os.environ.get("DJANGO_ALLOW_ASYNC_UNSAFE")
 
 
+_SQLITE_DATE_TYPES = (datetime.date, datetime.datetime)
 _SQLITE_DEFAULT_TYPES: tuple[Any, int, dict, dict] | None = None
 
 
@@ -608,8 +609,8 @@ def _sqlite_requires_cursor(conn: Any) -> bool:
                 return True
         adapters = {
             (Decimal, db.PrepareProtocol): str,
-            (datetime.date, db.PrepareProtocol): base.adapt_date,
-            (datetime.datetime, db.PrepareProtocol): base.adapt_datetime,
+            (_SQLITE_DATE_TYPES[0], db.PrepareProtocol): base.adapt_date,
+            (_SQLITE_DATE_TYPES[1], db.PrepareProtocol): base.adapt_datetime,
         }
         _SQLITE_DEFAULT_TYPES = db, db.PARSE_DECLTYPES | db.PARSE_COLNAMES, adapters, converters
 
@@ -621,9 +622,16 @@ def _sqlite_requires_cursor(conn: Any) -> bool:
         return True
     if getattr(conn.connection, "row_factory", None) is not None:
         return True
+    if len(db.converters) != len(converters):
+        return True
+    if len(db.adapters) != len(adapters):
+        date_type = _SQLITE_DATE_TYPES[0]
+        for key in db.adapters.keys() - adapters.keys():
+            if type(key) is not tuple or len(key) != 2 or key[1] is not db.PrepareProtocol:
+                return True
+            if not isinstance(key[0], type) or date_type not in key[0].__mro__[1:]:
+                return True
     for live, expected in ((db.adapters, adapters), (db.converters, converters)):
-        if len(live) != len(expected):
-            return True
         for key, callback in expected.items():
             if live.get(key) is not callback:
                 return True
