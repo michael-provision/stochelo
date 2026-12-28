@@ -7718,15 +7718,14 @@ def _get_single_result(model: type, results: list[Any]) -> Any:
 
 
 def _exact_get_plan(
-    plan: NativeQueryPlan, spec: FieldSpec, value: Any, conn: Any, *, clear_ordering: bool,
+    plan: NativeQueryPlan, spec: FieldSpec, value: Any, *, clear_ordering: bool,
 ) -> NativeQueryPlan:
     if spec.is_uuid and value is not None:
         field = spec.field.target_field if spec.is_foreign_key else spec.field
         value = DeferredDbPrep(field, value, "exact")
-    plan = plan.with_simple_eq_filter(spec.parent_join_key, spec.column, value, False)
-    if clear_ordering:
-        plan = plan.with_order_by([])
-    return _prepare_function_plan(plan.with_slice(0, MAX_GET_RESULTS), conn)
+    return plan.with_exact_get(
+        spec.parent_join_key, spec.column, value, clear_ordering, MAX_GET_RESULTS
+    )
 
 
 def _get_compiled_model(
@@ -7804,11 +7803,11 @@ def _manager_get(manager: Manager, kwargs: dict[str, Any]) -> Any:
                     if is_supported_native_vendor(conn):
                         use_rust_hydrate = can_hydrate_model_natively(schema)
                         plan = _exact_get_plan(
-                            schema._base_native_plan, schema.pk_spec, value, conn,
+                            schema._base_native_plan, schema.pk_spec, value,
                             clear_ordering=bool(schema.default_ordering),
                         )
                         return _get_compiled_model(
-                            schema, conn, alias, plan, use_rust_hydrate,
+                            schema, conn, alias, _prepare_function_plan(plan, conn), use_rust_hydrate,
                             DEFAULT_FETCH_MODE if HAS_FETCH_MODES else None,
                         )
                 elif getattr(conn, "_stochelo_is_unified_backend", False) and is_supported_native_vendor(conn):
@@ -7943,9 +7942,10 @@ def _patched_get_impl(
                             if pk_ok:
                                 return _get_single_result(self.model, pk_results)
                         exec_plan = _exact_get_plan(
-                            plan, spec, eq_val, conn,
+                            plan, spec, eq_val,
                             clear_ordering=not is_clean_base or bool(schema.default_ordering),
                         )
+                        exec_plan = _prepare_function_plan(exec_plan, conn)
                         wire_ok, wire_result = try_execute_wire_plan_select(
                             self,
                             conn,
@@ -7975,26 +7975,14 @@ def _patched_get_impl(
                                 schema, conn, db_alias, exec_plan, use_rust_hydrate, get_fetch_mode, qs=self,
                             )
                         return _get_single_result(self.model, results)
-                plan_eq_val = (
-                    DeferredDbPrep(
-                        spec.field.target_field if spec.is_foreign_key else spec.field,
-                        eq_val,
-                        "exact",
-                    )
-                    if spec.is_uuid and eq_val is not None
-                    else eq_val
-                )
-                next_plan = plan.with_simple_eq_filter(
-                    spec.parent_join_key, spec.column, plan_eq_val, False
-                )
+                clear_ordering = not plan.has_distinct_on()
+                next_plan = _exact_get_plan(plan, spec, eq_val, clear_ordering=clear_ordering)
                 next_ops = _push_op(self._native_ops, "filter", (False, args, kwargs))
-                if not next_plan.has_distinct_on():
-                    next_plan = next_plan.with_order_by([])
+                if clear_ordering:
                     next_ops = _push_op(next_ops, "order_by", ())
-                next_plan = next_plan.with_slice(0, MAX_GET_RESULTS)
                 next_ops = _push_op(next_ops, "slice", (0, MAX_GET_RESULTS))
                 clone = _clone_native_queryset(self, next_plan, next_ops)
-                if not next_plan.has_distinct_on():
+                if clear_ordering:
                     clone._native_order_explicit = True
                     if self._native_has_expr_order:
                         clone._native_has_expr_order = False

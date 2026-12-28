@@ -3410,6 +3410,11 @@ pub(crate) mod py_bindings {
     }
 
     impl NativeQueryPlan {
+        fn apply_slice(&mut self, start: usize, stop: Option<usize>) {
+            self.slice = self.slice.compose(SliceSpec { start, stop });
+            self.force_empty |= self.slice.is_empty();
+        }
+
         fn clone_with_py(&self, py: Python<'_>) -> Self {
             Self {
                 join_history: self.join_history.clone(),
@@ -4939,6 +4944,25 @@ pub(crate) mod py_bindings {
             Ok(next)
         }
 
+        #[pyo3(signature = (join_key, col, val, clear_ordering, limit))]
+        fn with_exact_get(
+            &self,
+            py: Python<'_>,
+            join_key: Option<String>,
+            col: String,
+            val: &Bound<'_, PyAny>,
+            clear_ordering: bool,
+            limit: usize,
+        ) -> PyResult<Self> {
+            let mut next = self.with_simple_eq_filter(py, join_key, col, val, false)?;
+            if clear_ordering {
+                next.order_by = Default::default();
+                next.order_by_explicit = true;
+            }
+            next.apply_slice(0, Some(limit));
+            Ok(next)
+        }
+
         #[pyo3(signature = (join_key, col, op, val, negate))]
         fn with_simple_atom_filter(
             &self,
@@ -5632,12 +5656,7 @@ pub(crate) mod py_bindings {
 
         fn with_slice(&self, py: Python<'_>, start: Option<usize>, stop: Option<usize>) -> Self {
             let mut next = self.clone_with_py(py);
-            let inner = SliceSpec {
-                start: start.unwrap_or(0),
-                stop,
-            };
-            next.slice = next.slice.compose(inner);
-            next.force_empty |= next.slice.is_empty();
+            next.apply_slice(start.unwrap_or(0), stop);
             next
         }
 

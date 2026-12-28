@@ -602,6 +602,44 @@ def test_manager_pk_respects_routing_and_custom_lookups(dual_backend, monkeypatc
             manager.get(pk=book.pk)
 
 
+def test_exact_get_composes_filter_ordering_and_limit(dual_backend):
+    backend, _, alias, _ = dual_backend
+    with stochelo.patch_django():
+        books = W11Book.objects.using(alias).filter(pages__gt=50).order_by("-pages", "id")
+        plan = books.values_list("title", flat=True)[1:4]._native_plan
+        original = plan.compile_select(backend)
+        for clear, limit in ((True, 2), (False, 10), (True, 0)):
+            filtered = plan.with_simple_eq_filter(None, "published", True, False)
+            if clear:
+                filtered = filtered.with_order_by([])
+            expected = filtered.with_slice(0, limit)
+            result = plan.with_exact_get(None, "published", True, clear, limit)
+            assert result.compile_select(backend) == expected.compile_select(backend)
+            assert result.is_known_empty() == expected.is_known_empty()
+            assert plan.compile_select(backend) == original
+
+
+def test_exact_get_preserves_a_reusable_projection(dual_backend):
+    _, _, alias, data = dual_backend
+    expected = [book.title for book in sorted(data["books"], key=lambda book: -book.pages)]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        books = W11Book.objects.using(alias).filter(pages__gt=50).order_by("-pages")
+        titles = books.values_list("title", flat=True)
+        item = data["uuids"][0]
+        stochelo.reset_wire_telemetry()
+        assert titles.get(published=False) == data["books"][1].title
+        with pytest.raises(W11Book.DoesNotExist):
+            titles.get(pk=None)
+        with pytest.raises(W11Book.MultipleObjectsReturned):
+            titles.get(published=True)
+        names = W11UuidItem.objects.using(alias).values("name")
+        assert names.get(pk=item.pk) == {"name": item.name}
+        assert list(titles) == expected
+        stats = stochelo.get_wire_telemetry()
+        assert stats.direct_wire_executions == 5
+        assert stats.direct_wire_fallbacks == 0
+
+
 def test_direct_get_pk_and_guards_parity(dual_backend):
     _backend, stock_alias, uni_alias, data = dual_backend
     pub_book = data["books"][0]
