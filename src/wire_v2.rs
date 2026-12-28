@@ -1767,19 +1767,28 @@ impl SqliteSessionCore {
         let conn = conn
             .as_ref()
             .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
-        let mut scratch_sql = scratch_sql.try_borrow_mut().map_err(|_| WireError::CoercionFailed)?;
-        crate::plan_exec::py_plan_exec::build_get_pk_sql_from_py(
-            &mut scratch_sql,
-            table,
-            pk_col,
-            select_cols,
-            WireDialect::Sqlite,
-            pk_is_null,
-        )?;
-        let mut stmt = conn
-            .prepare_cached(scratch_sql.as_str())
-            .map_err(map_sqlite_wire_err)?;
-        drop(scratch_sql);
+        let mut stmt = if let Ok(schema) = select_cols.cast::<crate::py_bindings::NativeSchema>() {
+            if pk_is_null {
+                return Err(WireError::UnsupportedParam);
+            }
+            let sql = schema
+                .get()
+                .sqlite_pk_sql(table, pk_col)
+                .ok_or(WireError::UnsupportedParam)?;
+            conn.prepare_cached(sql)
+        } else {
+            let mut scratch_sql = scratch_sql.try_borrow_mut().map_err(|_| WireError::CoercionFailed)?;
+            crate::plan_exec::py_plan_exec::build_get_pk_sql_from_py(
+                &mut scratch_sql,
+                table,
+                pk_col,
+                select_cols,
+                WireDialect::Sqlite,
+                pk_is_null,
+            )?;
+            conn.prepare_cached(scratch_sql.as_str())
+        }
+        .map_err(map_sqlite_wire_err)?;
         if !pk_is_null {
             crate::plan_exec::py_plan_exec::bind_sqlite_plan_param_one(
                 py,
