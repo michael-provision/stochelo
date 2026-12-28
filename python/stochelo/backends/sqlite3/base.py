@@ -216,12 +216,14 @@ class _RustSqliteDbapiCursor:
         return result
 
     def _clear_result(self) -> None:
-        self._finish_rows()
+        if self._result_key is not None:
+            self._finish_rows()
         self._metadata = None
         self.description = None
         self._converters.clear()
         self._invalid_text.clear()
-        self._rows = []
+        if self._rows:
+            self._rows = []
         self._rowcount = -1
 
     def convert_query(self, query: str, *, param_names: list[str] | None = None) -> str:
@@ -239,27 +241,26 @@ class _RustSqliteDbapiCursor:
     def execute(self, query: str, params: Any = None) -> "_RustSqliteDbapiCursor":
         self._check_open()
         if params is not None:
-            param_names = list(params) if isinstance(params, Mapping) else None
-            query = self.convert_query(query, param_names=param_names)
+            if type(params) is not tuple and type(params) is not list and isinstance(params, Mapping):
+                query = self.convert_query(query, param_names=list(params))
+            else:
+                query = self.convert_query(query)
         self._clear_result()
         self._executing = True
         try:
-            return self._execute(query, params)
+            rows, col_meta, rowcount, lastrowid = self._session.dbapi_execute(
+                query, params, invalid_text=self._invalid_text, cursor=self
+            )
+            self._rowcount = rowcount
+            if lastrowid is not None:
+                self.lastrowid = lastrowid
+
+            if col_meta is not None:
+                self._set_columns(col_meta)
+            self._rows = rows
+            return self
         finally:
             self._executing = False
-
-    def _execute(self, query: str, params: Any) -> "_RustSqliteDbapiCursor":
-        rows, col_meta, rowcount, lastrowid = self._session.dbapi_execute(
-            query, params, invalid_text=self._invalid_text, cursor=self
-        )
-        self._rowcount = rowcount
-        if lastrowid is not None:
-            self.lastrowid = lastrowid
-
-        if col_meta is not None:
-            self._set_columns(col_meta)
-        self._rows = rows
-        return self
 
     def _set_columns(self, col_meta: list[tuple[str, str | None]]) -> None:
         description, lookups = _column_plan(tuple(col_meta), self.connection._detect_types)
