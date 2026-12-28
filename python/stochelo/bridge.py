@@ -8054,7 +8054,6 @@ def _build_col_range_expr_filter(
 def _build_col_in_subquery_filter(
     schema: ModelNativeSchema,
     spec: FieldSpec,
-    field_lookup_name: str,
     value: Any,
     join_key: str | None,
     annotations: dict[str, AnnotationMeta],
@@ -8065,14 +8064,11 @@ def _build_col_in_subquery_filter(
 ) -> tuple[NativeFilter | None, str | None]:
     if not _lookup_class_is_standard(spec.field, "in"):
         return None, "has_unsupported_lookup"
-    if (
-        spec.is_foreign_key
-        and field_lookup_name == spec.name
-        and isinstance(value, QuerySet)
-        and value._fields is None
-        and not issubclass(value.model, spec.field.related_model)
-    ):
-        return None, "has_joins_or_relations"
+    in_target_column = None
+    if spec.is_foreign_key and isinstance(value, QuerySet) and value._fields is None:
+        if not issubclass(value.model, spec.field.related_model):
+            return None, "has_joins_or_relations"
+        in_target_column = spec.field.target_field.column
     lhs_kind = _field_value_kind(spec)
     if lhs_kind == "other":
         return None, "has_annotations_or_expressions"
@@ -8080,14 +8076,6 @@ def _build_col_in_subquery_filter(
         return _build_combinator_in_subquery_filter(
             spec.column, lhs_kind, value, join_key, subquery_dbs
         )
-    in_target_column: str | None = None
-    if (
-        spec.is_foreign_key
-        and isinstance(value, QuerySet)
-        and value._fields is None
-        and issubclass(value.model, spec.field.related_model)
-    ):
-        in_target_column = spec.field.target_field.column
     sub_plan, column, reason = build_native_subquery_plan(
         value,
         schema,
@@ -8797,7 +8785,6 @@ def _build_atom_filter(
 
     def _build_field_filter(
         target_spec: FieldSpec,
-        field_lookup_name: str,
         lookup_name: str,
         jk: str | None,
         *,
@@ -8809,7 +8796,6 @@ def _build_atom_filter(
             return _build_col_in_subquery_filter(
                 schema,
                 target_spec,
-                field_lookup_name,
                 value,
                 jk,
                 annotations,
@@ -9028,7 +9014,7 @@ def _build_atom_filter(
     ) -> tuple[NativeFilter | None, NativeFilter | None, None, str | None]:
         aggregate_rhs = allow_having and is_expr_rhs and lookup in EXPR_CMP_LOOKUPS
         wf, reason = _build_field_filter(
-            spec, name, lookup, spec.parent_join_key, allow_aggregates=aggregate_rhs
+            spec, lookup, spec.parent_join_key, allow_aggregates=aggregate_rhs
         )
         if wf is not None and spec.is_foreign_key and spec.name in schema.forward_fks_by_name:
             wf = wf.with_trimmed_join(spec.name, _is_null_lookup(lookup, value))
@@ -9106,7 +9092,6 @@ def _build_atom_filter(
             lookup,
             lambda jk: _build_field_filter(
                 field,
-                field.name,
                 lookup,
                 jk,
                 in_cur_neg=False if has_mv and not for_join_on and under_negation else eff_cur_neg,
@@ -9220,7 +9205,6 @@ def _build_atom_filter(
                 eff_fk_jk = resolve_mti_join_key(fk_jk, target_spec.parent_join_key)
                 wf, reason = _build_field_filter(
                     target_spec,
-                    part1,
                     "exact",
                     eff_fk_jk,
                     path_nullable=any(e.nullable for e in edges_fk),
@@ -9281,7 +9265,6 @@ def _build_atom_filter(
                     eff_fo_jk = resolve_mti_join_key(fo_jk, target_spec_fo.parent_join_key)
                     wf, reason = _build_field_filter(
                         target_spec_fo,
-                        part1,
                         "exact",
                         eff_fo_jk,
                         path_nullable=any(e.nullable for e in edges_fo),
@@ -9439,7 +9422,6 @@ def _build_atom_filter(
             "exact",
             lambda jk: _build_field_filter(
                 target_spec,
-                parts[-1],
                 "exact",
                 resolve_mti_join_key(jk, target_spec.parent_join_key),
             ),
@@ -9623,7 +9605,6 @@ def _build_atom_filter(
                     lookup_name,
                     lambda jk, ia=in_antijoin2, pn=path_null2: _build_field_filter(
                         target_spec,
-                        target_field_name,
                         lookup_name,
                         resolve_mti_join_key(jk, target_spec.parent_join_key),
                         in_cur_neg=(False if ia else eff_cur_neg),

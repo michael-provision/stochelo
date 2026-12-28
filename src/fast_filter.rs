@@ -2592,11 +2592,9 @@ pub mod py_fast_filter {
             Ok(None)
         }
 
-        #[allow(clippy::too_many_arguments)]
         fn compile_in_subquery(
             &mut self,
             lhs_field: &FastFieldMeta,
-            field_lookup_name: &str,
             is_reverse_rel: bool,
             reverse_target_model: Option<&Py<PyAny>>,
             col_ref: ColRef,
@@ -2694,13 +2692,10 @@ pub mod py_fast_filter {
                     let Ok(inner_type) = inner_model.cast::<pyo3::types::PyType>() else {
                         return Ok(AtomCompileResult::Fallback);
                     };
-                    let is_sub = inner_type.is_subclass(rel_model.bind(self.py))?;
-                    if field_lookup_name == lhs_field.field_name && !is_sub {
+                    if !inner_type.is_subclass(rel_model.bind(self.py))? {
                         return Ok(AtomCompileResult::Fallback);
                     }
-                    if is_sub {
-                        in_target_column = lhs_field.fk_target_col.as_deref();
-                    }
+                    in_target_column = lhs_field.fk_target_col.as_deref();
                 }
             }
 
@@ -3152,7 +3147,6 @@ pub mod py_fast_filter {
                 }
                 let result = self.build_column_atom(
                     field,
-                    &field.field_name,
                     lookup,
                     column,
                     field.nullable,
@@ -3229,7 +3223,6 @@ pub mod py_fast_filter {
                     if self.is_queryset(val)? {
                         return self.compile_in_subquery(
                             pk_field,
-                            "pk",
                             true,
                             Some(&target_meta.model),
                             ColRef {
@@ -3333,7 +3326,6 @@ pub mod py_fast_filter {
             &mut self,
             owner_schema: &RustSchemaMeta,
             field: &FastFieldMeta,
-            field_lookup_name: &str,
             lookup: StdLookup,
             owner_join_key: Option<&str>,
             mut hops: Vec<ResolvedHop<'py>>,
@@ -3359,7 +3351,6 @@ pub mod py_fast_filter {
             let trimmed = relation.or(trimmed);
             let result = self.build_column_atom(
                 field,
-                field_lookup_name,
                 lookup,
                 col_ref,
                 nullable,
@@ -3397,7 +3388,6 @@ pub mod py_fast_filter {
         fn build_column_atom(
             &mut self,
             field: &FastFieldMeta,
-            field_lookup_name: &str,
             lookup: StdLookup,
             col_ref: ColRef,
             nullable: bool,
@@ -3484,7 +3474,6 @@ pub mod py_fast_filter {
                         } else if self.is_queryset(val)? {
                             return self.compile_in_subquery(
                                 field,
-                                field_lookup_name,
                                 false,
                                 None,
                                 col_ref,
@@ -3668,7 +3657,6 @@ pub mod py_fast_filter {
                     return self.build_atom_from_resolved(
                         self.base_schema,
                         field,
-                        key,
                         StdLookup::Exact,
                         None,
                         Vec::new(),
@@ -3744,7 +3732,6 @@ pub mod py_fast_filter {
                                 return self.build_atom_from_resolved(
                                     target_ref,
                                     target_field,
-                                    part1,
                                     StdLookup::Exact,
                                     Some(part0),
                                     hops,
@@ -3763,7 +3750,6 @@ pub mod py_fast_filter {
                         return self.build_atom_from_resolved(
                             self.base_schema,
                             local_field,
-                            part0,
                             lookup,
                             None,
                             Vec::new(),
@@ -3780,7 +3766,6 @@ pub mod py_fast_filter {
                     return self.build_atom_from_resolved(
                         self.base_schema,
                         local_field,
-                        part0,
                         lookup,
                         None,
                         Vec::new(),
@@ -3800,7 +3785,6 @@ pub mod py_fast_filter {
                     return self.build_atom_from_resolved(
                         target_ref,
                         target_field,
-                        last,
                         StdLookup::Exact,
                         Some(&join_key),
                         hops,
@@ -3841,7 +3825,6 @@ pub mod py_fast_filter {
                     return self.build_atom_from_resolved(
                         target_ref,
                         field,
-                        penult,
                         lookup,
                         Some(&join_key),
                         hops,
