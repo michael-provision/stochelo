@@ -4567,7 +4567,7 @@ mod py_wire_v2 {
     use pyo3::types::{
         PyBool, PyByteArray, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDelta, PyDeltaAccess,
         PyDict, PyFloat, PyInt, PyList, PyMapping, PySequence, PyString, PyTime, PyTimeAccess,
-        PyTuple,
+        PyTuple, PyType,
     };
     use rusqlite::functions::{Aggregate, Context as SqliteFuncContext, FunctionFlags};
     use rusqlite::types::{Value as SqliteValue, ValueRef as SqliteValueRef};
@@ -5933,6 +5933,52 @@ mod py_wire_v2 {
             Ok(value) => PyErr::from_value(value),
             Err(err) => err,
         }
+    }
+
+    #[pyfunction]
+    fn sqlite_types_require_cursor(
+        py: Python<'_>,
+        adapters: &Bound<'_, PyDict>,
+        converters: &Bound<'_, PyDict>,
+        standard_adapters: &Bound<'_, PyDict>,
+        standard_converters: &Bound<'_, PyDict>,
+        protocol: &Bound<'_, PyAny>,
+        decimal: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if converters.len() != standard_converters.len() + 1
+            || !converters.contains(pyo3::intern!(py, "TIMESTAMP"))?
+            || adapters.len() < standard_adapters.len()
+        {
+            return Ok(true);
+        }
+        for (live, standard) in [
+            (adapters, standard_adapters),
+            (converters, standard_converters),
+        ] {
+            for (key, expected) in standard {
+                if live.get_item(key)?.is_none_or(|value| !value.is(&expected)) {
+                    return Ok(true);
+                }
+            }
+        }
+        if adapters.len() == standard_adapters.len() {
+            return Ok(false);
+        }
+        for (key, _) in adapters {
+            let Ok(pair) = key.cast_exact::<PyTuple>() else {
+                return Ok(true);
+            };
+            if pair.len() != 2 || !pair.get_item(1)?.is(protocol) {
+                return Ok(true);
+            }
+            let Ok(ty) = pair.get_item(0)?.cast_into::<PyType>() else {
+                return Ok(true);
+            };
+            if !ty.is(decimal) && !ty.is_subclass_of::<PyDate>()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     struct SqliteAdapters {
@@ -19349,6 +19395,7 @@ mod py_wire_v2 {
     }
 
     pub fn register_wire_v2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_function(wrap_pyfunction!(sqlite_types_require_cursor, m)?)?;
         m.add_class::<RustSqliteSession>()?;
         m.add_class::<PgDumpedParam>()?;
         m.add_class::<RustPgSession>()?;

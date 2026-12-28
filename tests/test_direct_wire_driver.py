@@ -699,6 +699,42 @@ def test_sqlite_cached_read_rechecks_timestamp_after_table_replacement(tmp_path,
         _unregister_db_alias(alias)
 
 
+def test_sqlite_registry_changes_preserve_all_required_defaults(sqlite_file_db, monkeypatch):
+    import sqlite3
+
+    from stochelo.wire import _sqlite_requires_cursor
+
+    class Day(datetime.date):
+        pass
+
+    class OtherDay(datetime.date):
+        pass
+
+    alias, _ = sqlite_file_db
+    conn = connections[alias]
+    protocol = sqlite3.PrepareProtocol
+    assert not _sqlite_requires_cursor(conn)
+    for cls in (Day, OtherDay):
+        monkeypatch.setitem(sqlite3.adapters, (cls, protocol), str)
+    assert not _sqlite_requires_cursor(conn)
+
+    with monkeypatch.context() as patches:
+        patches.delitem(sqlite3.adapters, (datetime.date, protocol))
+        assert _sqlite_requires_cursor(conn)
+    with monkeypatch.context() as patches:
+        patches.setitem(sqlite3.adapters, (datetime.datetime, protocol), str)
+        assert _sqlite_requires_cursor(conn)
+    with monkeypatch.context() as patches:
+        patches.delitem(sqlite3.converters, "DATE")
+        patches.setitem(sqlite3.converters, "VARCHAR", bytes.upper)
+        assert _sqlite_requires_cursor(conn)
+    for key in (str, (str,), (Day, None), ("date", protocol), (int, protocol)):
+        with monkeypatch.context() as patches:
+            patches.setitem(sqlite3.adapters, key, str)
+            assert _sqlite_requires_cursor(conn)
+    assert not _sqlite_requires_cursor(conn)
+
+
 @pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
 def test_sqlite_direct_driver_respects_live_type_registrations(tmp_path, monkeypatch, engine):
     import sqlite3

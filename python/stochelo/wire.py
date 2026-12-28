@@ -56,6 +56,7 @@ from stochelo._native import (
     hydrate_models,
     hydrate_models_with_relations,
     reset_after_fork as _native_reset_after_fork,
+    sqlite_types_require_cursor,
     wire_close_connections,
     wire_exec_aggregate,
     wire_exec_count,
@@ -623,20 +624,9 @@ def _sqlite_requires_cursor(conn: Any) -> bool:
         return True
     if getattr(conn.connection, "row_factory", None) is not None:
         return True
-    if len(db.converters) != 5 or "TIMESTAMP" not in db.converters:
-        return True
-    if len(db.adapters) != len(adapters):
-        date_type = _SQLITE_DATE_TYPES[0]
-        for key in db.adapters.keys() - adapters.keys():
-            if type(key) is not tuple or len(key) != 2 or key[1] is not db.PrepareProtocol:
-                return True
-            if not isinstance(key[0], type) or date_type not in key[0].__mro__[1:]:
-                return True
-    for live, expected in ((db.adapters, adapters), (db.converters, converters)):
-        for key, callback in expected.items():
-            if live.get(key) is not callback:
-                return True
-    return False
+    return sqlite_types_require_cursor(
+        db.adapters, db.converters, adapters, converters, db.PrepareProtocol, Decimal
+    )
 
 
 def _session_fallback_reason(session: Any, conn: Any) -> str | None:
