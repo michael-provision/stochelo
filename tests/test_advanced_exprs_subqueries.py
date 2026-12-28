@@ -227,6 +227,47 @@ def test_case_compiles_supported_conditions_and_replays_xor(monkeypatch):
         assert snap.fallback_executions == 0
 
 
+def test_filtered_aggregate_replay_preserves_sources_and_predicate():
+    source = F("entries__score")
+    thresholds = [80, 95]
+    predicate = Q(entries__score__in=thresholds)
+    aggregate = models.Sum(source, filter=predicate)
+    with stochelo.patch_django():
+        qs = S6Member.objects.annotate(total=aggregate).order_by("id").values_list("total", flat=True)
+        pending = qs.all()
+        source.name = "points"
+        thresholds.clear()
+        predicate.negate()
+        aggregate.source_expressions.clear()
+        aggregate.filter = None
+        stochelo.reset_telemetry()
+        assert list(qs) == [175, None, None, None]
+        assert stochelo.get_telemetry().native_executions == 1
+
+    assert list(pending) == [175, None, None, None]
+
+
+def test_aggregate_snapshots_keep_default_and_ordering_separate():
+    from stochelo.bridge import has_typed_literal, snapshot_query_args
+
+    class ScaledInt(int):
+        def __int__(self):
+            return 2 * super().__int__()
+
+    fallback = Value(10)
+    sort = F("points")
+    expr = models.Sum("points", default=fallback)
+    ordered = models.StringAgg("name", Value(","), order_by=sort.desc())
+    _, saved = snapshot_query_args((), {"total": expr, "names": ordered})
+    fallback.value = 40
+    sort.name = "id"
+    assert saved["total"].default.value == 10
+    assert saved["names"].order_by.source_expressions[0].expression.name == "points"
+    assert not has_typed_literal(expr)
+    assert has_typed_literal(models.Sum(Value(ScaledInt(2))))
+    assert has_typed_literal(models.Count("id", filter=Q(points=Value(ScaledInt(3)))))
+
+
 def test_function_snapshots_preserve_custom_copy_and_nested_state(monkeypatch):
     import copy
 
