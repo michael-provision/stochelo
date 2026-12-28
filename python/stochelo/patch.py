@@ -151,6 +151,7 @@ from stochelo.bridge import (
     materialize_annotate_args_kwargs,
     materialize_filter_args_kwargs,
     snapshot_filter_payload,
+    snapshot_nested_in,
     snapshot_query_args,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
@@ -413,6 +414,7 @@ _FAST_FILTER_TYPES = FastFilterTypes(
     _flush_deferred_filter_for_rust,
     django.VERSION >= (6, 1),
     _can_use_combined_in_ordering,
+    snapshot_nested_in,
 )
 _FAST_AGG_TYPES = FastAggTypes(
     Count,

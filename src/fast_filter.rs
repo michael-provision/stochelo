@@ -379,6 +379,7 @@ pub mod py_fast_filter {
         pub decimal_cls: Py<PyAny>,
         pub flush_deferred_filter_fn: Option<Py<PyAny>>,
         pub can_use_combined_in_ordering: Option<Py<PyAny>>,
+        pub snapshot_nested_in: Option<Py<PyAny>>,
         pub exists_default_template: String,
         pub in_none_excludes_null: bool,
         pub int_type_addr: usize,
@@ -407,7 +408,7 @@ pub mod py_fast_filter {
     impl FastFilterTypes {
         #[new]
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (deferred_db_prep_cls, q_cls, model_cls, queryset_cls, exists_cls, negated_expr_cls, f_cls, outer_ref_cls, uuid_cls, datetime_cls, date_cls, decimal_cls, flush_deferred_filter_fn=None, in_none_excludes_null=false, can_use_combined_in_ordering=None))]
+        #[pyo3(signature = (deferred_db_prep_cls, q_cls, model_cls, queryset_cls, exists_cls, negated_expr_cls, f_cls, outer_ref_cls, uuid_cls, datetime_cls, date_cls, decimal_cls, flush_deferred_filter_fn=None, in_none_excludes_null=false, can_use_combined_in_ordering=None, snapshot_nested_in=None))]
         fn new(
             py: Python<'_>,
             deferred_db_prep_cls: Bound<'_, PyAny>,
@@ -425,6 +426,7 @@ pub mod py_fast_filter {
             flush_deferred_filter_fn: Option<Bound<'_, PyAny>>,
             in_none_excludes_null: bool,
             can_use_combined_in_ordering: Option<Bound<'_, PyAny>>,
+            snapshot_nested_in: Option<Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
             let exists_default_template: String = exists_cls
                 .getattr(intern!(py, "template"))?
@@ -471,6 +473,7 @@ pub mod py_fast_filter {
                 decimal_cls: decimal_cls.unbind(),
                 flush_deferred_filter_fn: flush_deferred_filter_fn.map(Bound::unbind),
                 can_use_combined_in_ordering: can_use_combined_in_ordering.map(Bound::unbind),
+                snapshot_nested_in: snapshot_nested_in.map(Bound::unbind),
                 exists_default_template,
                 in_none_excludes_null,
             })
@@ -1083,13 +1086,20 @@ pub mod py_fast_filter {
         }
     }
 
+    #[derive(Clone)]
+    pub(crate) struct UnboundOuterRef {
+        name: String,
+        lhs_kind: u8,
+        depth: usize,
+    }
+
     pub struct FastFilterOutput<'py> {
         pub filter_node: Option<FilterNode>,
         pub added_joins: Vec<JoinSpec>,
         pub added_join_edges: Option<Bound<'py, PyDict>>,
         pub added_mv_entries: Option<Bound<'py, PyFrozenSet>>,
         pub subquery_dbs: Option<Bound<'py, PyFrozenSet>>,
-        pub unbound_outer_refs: Vec<(String, u8)>,
+        pub(crate) unbound_outer_refs: Vec<UnboundOuterRef>,
         pub has_window: bool,
         pub new_opaque_values: Vec<Py<PyAny>>,
         pub snap_args: Option<Bound<'py, PyTuple>>,
@@ -1131,7 +1141,7 @@ pub mod py_fast_filter {
         pub(crate) added_mv_sigs: Vec<MvJoinSig>,
         pub(crate) new_opaque_values: Vec<Py<PyAny>>,
         pub(crate) subquery_dbs: Vec<String>,
-        pub(crate) unbound_outer_refs: Vec<(String, u8)>,
+        pub(crate) unbound_outer_refs: Vec<UnboundOuterRef>,
         pub(crate) has_window: bool,
         pub(crate) types: &'a FastFilterTypes,
         pub(crate) annotations: Option<&'a Bound<'py, PyDict>>,
@@ -2446,15 +2456,25 @@ pub mod py_fast_filter {
                 if !self.allow_outer_ref {
                     return Ok(AtomCompileResult::Fallback);
                 }
-                let name_any = val.getattr(intern!(self.py, "name"))?;
-                if name_any.get_type_ptr() as usize != self.types.str_type_addr {
+                let mut name = val.getattr(intern!(self.py, "name"))?;
+                let depth = if name.get_type_ptr() as usize == self.types.outer_ref_type_addr {
+                    name = name.getattr(intern!(self.py, "name"))?;
+                    2
+                } else {
+                    1
+                };
+                if name.get_type_ptr() as usize != self.types.str_type_addr {
                     return Ok(AtomCompileResult::Fallback);
                 }
-                let ref_name = name_any.cast::<PyString>()?.to_str()?;
-                if ref_name.is_empty() || ref_name.contains("__") {
+                let ref_name = name.cast::<PyString>()?.to_str()?;
+                if ref_name.is_empty() || (depth == 1 && ref_name.contains("__")) {
                     return Ok(AtomCompileResult::Fallback);
                 }
-                self.unbound_outer_refs.push((ref_name.to_owned(), lhs_kind));
+                self.unbound_outer_refs.push(UnboundOuterRef {
+                    name: ref_name.to_owned(),
+                    lhs_kind,
+                    depth,
+                });
                 self.commit_hops(hops);
                 return Ok(AtomCompileResult::Node(
                     FilterNode::ExprCmp {
@@ -2465,7 +2485,7 @@ pub mod py_fast_filter {
                                 join_key: None,
                                 col: ref_name.to_owned(),
                             },
-                            depth: 1,
+                            depth,
                         }),
                         guard_lhs_null: true,
                         guard_rhs_null: false,
@@ -2642,12 +2662,9 @@ pub mod py_fast_filter {
             let Ok(inner_plan_bound) = plan_any.cast::<crate::NativeQueryPlan>() else {
                 return Ok(AtomCompileResult::Fallback);
             };
-            if inner_qs
+            let inner_has_outer = inner_qs
                 .getattr(intern!(self.py, "_native_has_outer_ref"))?
-                .is_truthy()?
-            {
-                return Ok(AtomCompileResult::Fallback);
-            }
+                .is_truthy()?;
             let inner_schema = inner_qs.getattr(intern!(self.py, "_native_schema"))?;
             if inner_schema.is_none() {
                 return Ok(AtomCompileResult::Fallback);
@@ -2711,6 +2728,27 @@ pub mod py_fast_filter {
             };
             let inner_rm_ref = inner_rust_meta.get();
 
+            let inner_mask: u64 = inner_qs
+                .getattr(intern!(self.py, "_native_state_mask"))?
+                .extract()?;
+            if inner_has_outer {
+                let refs = inner_plan.plan_unbound_outer_refs();
+                if !self.allow_outer_ref
+                    || inner_mask & MASK_OUTER_REF_DEFERRED != 0
+                    || inner_plan.plan_subquery_depth() != 0
+                    || inner_plan.plan_has_group_by()
+                    || refs.is_empty()
+                    || refs.iter().any(|r| r.depth != 2)
+                {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                self.unbound_outer_refs
+                    .extend(refs.iter().map(|r| UnboundOuterRef {
+                        name: r.name.clone(),
+                        lhs_kind: r.lhs_kind,
+                        depth: 1,
+                    }));
+            }
             let (mut subq, sub_opaque) = inner_plan.to_subquery_plan(self.py);
             let inner_is_sliced = inner_plan.plan_is_sliced();
             drop(inner_plan);
@@ -2796,14 +2834,18 @@ pub mod py_fast_filter {
             if !self.collect_qs_subquery_dbs(inner_qs)? {
                 return Ok(AtomCompileResult::Fallback);
             }
-            let inner_mask: u64 = inner_qs
-                .getattr(intern!(self.py, "_native_state_mask"))?
-                .extract()
-                .unwrap_or(0);
             if (inner_mask & MASK_HAS_WINDOW) != 0 {
                 self.has_window = true;
             }
 
+            let snapshot = if inner_has_outer {
+                let Some(save) = &self.types.snapshot_nested_in else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                save.bind(self.py).call1((inner_qs,))?
+            } else {
+                self.snapshot_queryset(inner_qs)?
+            };
             self.commit_hops(hops);
             if subq.is_statically_empty()
                 && crate::coverage_ext::function_flags_in_subquery(&subq)
@@ -2812,7 +2854,7 @@ pub mod py_fast_filter {
             {
                 return Ok(AtomCompileResult::Node(
                     FilterNode::AlwaysFalse,
-                    Some(self.snapshot_queryset(inner_qs)?),
+                    Some(snapshot),
                 ));
             }
 
@@ -2824,7 +2866,7 @@ pub mod py_fast_filter {
                     col_ref,
                     subq: Box::new(subq),
                 },
-                Some(self.snapshot_queryset(inner_qs)?),
+                Some(snapshot),
             ))
         }
 
@@ -3085,8 +3127,10 @@ pub mod py_fast_filter {
                     return Ok(None);
                 }
                 let mut mapping: HashMap<String, ColRef> = HashMap::with_capacity(unbound.len());
-                for (ref_name, lhs_kind) in unbound {
-                    if ref_name.contains("__")
+                for reference in unbound {
+                    let ref_name = &reference.name;
+                    if reference.depth != 1
+                        || ref_name.contains("__")
                         || self.is_annotated_name(ref_name)?
                         || self.references_aggregate(ref_name)
                     {
@@ -3095,7 +3139,7 @@ pub mod py_fast_filter {
                     let Some(outer_field) = self.base_schema.get_field(ref_name) else {
                         return Ok(None);
                     };
-                    if !kinds_comparable(*lhs_kind, outer_field.value_kind()) {
+                    if !kinds_comparable(reference.lhs_kind, outer_field.value_kind()) {
                         return Ok(None);
                     }
                     mapping.entry(ref_name.clone()).or_insert_with(|| ColRef {

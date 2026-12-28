@@ -19,6 +19,7 @@ if not settings.configured:
     )
     django.setup()
 
+from django.core.exceptions import FieldError
 from django.db import connection, connections, models
 from django.db.models import Avg, Count, Exists, F, OuterRef, Q, Sum, Value, Window
 from django.db.models.functions import RowNumber
@@ -578,9 +579,12 @@ def test_fast_filter_direct_contract_and_staleness():
             item_rm, (), {"org_id": OuterRef("pk")}, False, sp._FAST_FILTER_TYPES, None, None
         )
         assert r_outer is not None and r_outer[0] is not None and r_outer[4] is True
-        # Nested OuterRef(OuterRef("pk")) falls back cleanly.
-        assert base_item_plan.apply_filter_fast(
+        r_nested = base_item_plan.apply_filter_fast(
             item_rm, (), {"org_id": OuterRef(OuterRef("pk"))}, False, sp._FAST_FILTER_TYPES, None, None
+        )
+        assert r_nested is not None and r_nested[4] is True
+        assert base_item_plan.apply_filter_fast(
+            item_rm, (), {"org_id": OuterRef(OuterRef(OuterRef("pk")))}, False, sp._FAST_FILTER_TYPES
         ) is None
 
         # Shadowed annotation triggers fallback, unshadowed field succeeds.
@@ -636,6 +640,40 @@ def test_nested_in_freezes_reference_when_parent_filter_is_built(grouped, positi
 
     assert query("default") == ["Alice", "Alice"]
     _assert_parity(query)
+
+
+@pytest.mark.parametrize("name", ["member_id", "member__pk"])
+def test_nested_in_resolves_at_grandparent(name, monkeypatch):
+    _seed_dataset()
+
+    def query():
+        members = W12Member.objects.filter(pk=OuterRef(OuterRef(name)), active=True)
+        roles = W12Role.objects.filter(Q(level=4) | Q(pk__in=members.values("roles")))
+        match = Exists(roles.filter(name="admin"))
+        return W12Membership.objects.annotate(matched=match).order_by("pk").values_list("matched", flat=True)
+
+    expected = list(query())
+    assert expected == [True, True, False, False]
+    with stochelo.patch_django():
+        with monkeypatch.context() as guard:
+            guard.setattr(sp, "_validated_outer_ops", lambda *args: pytest.fail("unexpected Django replay"))
+            result = query()
+        assert result._native_plan is not None
+        assert list(result) == expected
+        retained = result.all()
+    assert list(retained) == expected
+
+
+def test_nested_in_validates_each_scope_before_execution():
+    with stochelo.patch_django():
+        members = W12Member.objects.filter(pk=OuterRef(OuterRef("missing")))
+        with pytest.raises(FieldError, match="missing"):
+            W12Role.objects.filter(pk__in=members.filter(team_id=OuterRef("missing")).values("roles"))
+        with pytest.raises(ValueError, match="selected fields"):
+            W12Role.objects.filter(pk__in=members.values("roles", "name"))
+        roles = W12Role.objects.filter(pk__in=members.values("roles"))
+        with pytest.raises(FieldError, match="missing"):
+            W12Membership.objects.filter(Exists(roles))
 
 
 def test_fast_filter_zero_python_build_native_filter_bypass():
