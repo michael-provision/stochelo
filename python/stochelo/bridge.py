@@ -3710,6 +3710,15 @@ def build_native_subquery_plan(
         )
         if reason is not None or inner_plan is None or inner_select_items is None:
             return None, None, reason or "has_annotations_or_expressions"
+        if not for_exists and (not for_in or inner_plan.is_sliced()):
+            ordering = inner_order_joins.values() if order_explicit else inner_schema.default_ordering_edges
+            if ordering and any(
+                edge.target_schema.table == outer_schema.table
+                and edge.join_key not in inner_joins
+                and not inner_plan.has_trimmed_join(edge.join_key)
+                for edge in ordering
+            ):
+                return None, None, "has_joins_or_relations"
         _record_edges(outer_required_joins, list(local_outer_joins.values()))
     else:
         inner_plan = inner_plan.clone_plan()
