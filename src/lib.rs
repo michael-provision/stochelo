@@ -3363,10 +3363,10 @@ pub(crate) mod py_bindings {
         group_by_pk: bool,
         joins: Vec<JoinSpec>,
         select_items: Arc<Vec<SelectItem>>,
-        filter: FilterNode,
+        filter: Arc<FilterNode>,
         group_by: Vec<GroupByTerm>,
-        having: FilterNode,
-        qualify: FilterNode,
+        having: Arc<FilterNode>,
+        qualify: Arc<FilterNode>,
         qualify_exprs: Vec<(String, ScalarExpr)>,
         opaque_values: Vec<Py<PyAny>>,
         order_by: Vec<OrderTerm>,
@@ -3380,6 +3380,13 @@ pub(crate) mod py_bindings {
         unbound_outer_refs: Vec<(String, u8)>,
     }
 
+    fn append_predicate(prior: Arc<FilterNode>, node: FilterNode) -> Arc<FilterNode> {
+        Arc::new(match Arc::unwrap_or_clone(prior) {
+            FilterNode::AlwaysTrue => node,
+            existing => FilterNode::And(Box::new(existing), Box::new(node)),
+        })
+    }
+
     impl NativeQueryPlan {
         fn clone_with_py(&self, py: Python<'_>) -> Self {
             Self {
@@ -3388,10 +3395,10 @@ pub(crate) mod py_bindings {
                 group_by_pk: self.group_by_pk,
                 joins: self.joins.clone(),
                 select_items: Arc::clone(&self.select_items),
-                filter: self.filter.clone(),
+                filter: Arc::clone(&self.filter),
                 group_by: self.group_by.clone(),
-                having: self.having.clone(),
-                qualify: self.qualify.clone(),
+                having: Arc::clone(&self.having),
+                qualify: Arc::clone(&self.qualify),
                 qualify_exprs: self.qualify_exprs.clone(),
                 opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
                 order_by: self.order_by.clone(),
@@ -3533,10 +3540,7 @@ pub(crate) mod py_bindings {
                 },
                 lookup,
             };
-            next.filter = match next.filter {
-                FilterNode::AlwaysTrue => atom,
-                existing => FilterNode::And(Box::new(existing), Box::new(atom)),
-            };
+            next.filter = append_predicate(next.filter, atom);
             Ok(next)
         }
 
@@ -3549,9 +3553,9 @@ pub(crate) mod py_bindings {
                 schema: (*self.schema).clone(),
                 joins: self.joins.clone(),
                 select_items: self.select_items.as_ref().clone(),
-                filter: self.filter.clone(),
+                filter: self.filter.as_ref().clone(),
                 group_by,
-                having: self.having.clone(),
+                having: self.having.as_ref().clone(),
                 order_by: self.effective_ordering().to_vec(),
                 reversed: self.reversed,
                 distinct: self.distinct,
@@ -3569,7 +3573,7 @@ pub(crate) mod py_bindings {
 
         #[inline]
         pub(crate) fn plan_has_qualify(&self) -> bool {
-            !matches!(self.qualify, FilterNode::AlwaysTrue)
+            !matches!(*self.qualify, FilterNode::AlwaysTrue)
         }
 
         #[inline]
@@ -3615,8 +3619,8 @@ pub(crate) mod py_bindings {
         }
 
         fn add_filter(&mut self, node: FilterNode) {
-            if matches!(self.filter, FilterNode::AlwaysTrue) {
-                self.filter = node;
+            if matches!(*self.filter, FilterNode::AlwaysTrue) {
+                self.filter = Arc::new(node);
                 return;
             }
             for (key, state) in &mut self.join_history.0 {
@@ -3633,8 +3637,10 @@ pub(crate) mod py_bindings {
                     self.join_history.entry(key).reused_inner = true;
                 }
             });
-            let prior = std::mem::replace(&mut self.filter, FilterNode::AlwaysTrue);
-            self.filter = FilterNode::And(Box::new(prior), Box::new(node));
+            self.filter = Arc::new(FilterNode::And(
+                Box::new(self.filter.as_ref().clone()),
+                Box::new(node),
+            ));
         }
 
         fn add_join(&mut self, mut join: JoinSpec) {
@@ -3686,7 +3692,7 @@ pub(crate) mod py_bindings {
                     required.insert(key.clone());
                 }
             }
-            for filter in [&self.filter, right] {
+            for filter in [self.filter.as_ref(), right] {
                 filter.visit_trimmed_joins(&mut |key| {
                     if let Some((parent, _)) = key.rsplit_once("__")
                         && (both_require(parent) || required.contains(parent))
@@ -3840,7 +3846,7 @@ pub(crate) mod py_bindings {
 
         pub(crate) fn compile_select_compiled(&self, dialect: Dialect) -> CompiledQuery {
             let (items, groups) = self.select_grouping(dialect, true);
-            if matches!(self.qualify, FilterNode::AlwaysTrue)
+            if matches!(*self.qualify, FilterNode::AlwaysTrue)
                 && let Some(cached) = crate::plan_cache::compile_select_cached(
                     &self.schema,
                     &self.joins,
@@ -3863,7 +3869,7 @@ pub(crate) mod py_bindings {
             if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
                 return Self::sqlite_sentinel_compiled();
             }
-            if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+            if !matches!(*self.qualify, FilterNode::AlwaysTrue) {
                 self.compile_filtered_window(
                     dialect,
                     &items,
@@ -3922,7 +3928,7 @@ pub(crate) mod py_bindings {
                 start: 0,
                 stop: Some(1),
             });
-            if matches!(self.qualify, FilterNode::AlwaysTrue)
+            if matches!(*self.qualify, FilterNode::AlwaysTrue)
                 && let Some(cached) = crate::plan_cache::compile_select_cached(
                     &self.schema,
                     &self.joins,
@@ -3945,7 +3951,7 @@ pub(crate) mod py_bindings {
             if dialect == Dialect::Sqlite && self.find_sqlite_compile_error().is_some() {
                 return Self::sqlite_sentinel_compiled();
             }
-            if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+            if !matches!(*self.qualify, FilterNode::AlwaysTrue) {
                 self.compile_filtered_window(
                     dialect,
                     &items,
@@ -3987,7 +3993,7 @@ pub(crate) mod py_bindings {
 
         pub(crate) fn compile_count_compiled(&self, dialect: Dialect) -> CompiledQuery {
             let (items, groups) = self.select_grouping(dialect, self.slice.is_sliced());
-            if matches!(self.qualify, FilterNode::AlwaysTrue)
+            if matches!(*self.qualify, FilterNode::AlwaysTrue)
                 && let Some(cached) = crate::plan_cache::compile_count_cached(
                     &self.schema,
                     &self.joins,
@@ -4009,7 +4015,7 @@ pub(crate) mod py_bindings {
             if dialect == Dialect::Sqlite && self.find_sqlite_count_error().is_some() {
                 return Self::sqlite_sentinel_compiled();
             }
-            if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+            if !matches!(*self.qualify, FilterNode::AlwaysTrue) {
                 if self.distinct {
                     let ordering = if self.slice.is_sliced() { self.effective_ordering() } else { &[] };
                     let mut inner = self.compile_filtered_window(
@@ -4060,7 +4066,7 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn compile_exists_compiled(&self, dialect: Dialect) -> CompiledQuery {
-            if matches!(self.qualify, FilterNode::AlwaysTrue)
+            if matches!(*self.qualify, FilterNode::AlwaysTrue)
                 && let Some(cached) = crate::plan_cache::compile_exists_cached(
                     &self.schema,
                     &self.joins,
@@ -4083,7 +4089,7 @@ pub(crate) mod py_bindings {
             if dialect == Dialect::Sqlite && self.find_sqlite_exists_error().is_some() {
                 return Self::sqlite_sentinel_compiled();
             }
-            if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+            if !matches!(*self.qualify, FilterNode::AlwaysTrue) {
                 if self.distinct && self.slice.is_sliced() {
                     return self.compile_filtered_window(
                         dialect,
@@ -4263,16 +4269,17 @@ pub(crate) mod py_bindings {
                 .iter()
                 .map(|c| SelectItem::Col(ColRef::base(c)))
                 .collect();
+            let unfiltered = Arc::new(FilterNode::AlwaysTrue);
             Self {
                 join_history: JoinHistory::default(),
                 schema: Arc::clone(&schema.inner),
                 group_by_pk: schema.group_by_pk,
                 joins: Vec::new(),
                 select_items: Arc::new(select_items),
-                filter: FilterNode::AlwaysTrue,
+                filter: Arc::clone(&unfiltered),
                 group_by: Vec::new(),
-                having: FilterNode::AlwaysTrue,
-                qualify: FilterNode::AlwaysTrue,
+                having: Arc::clone(&unfiltered),
+                qualify: unfiltered,
                 qualify_exprs: Vec::new(),
                 opaque_values: Vec::new(),
                 order_by: Vec::new(),
@@ -4319,7 +4326,8 @@ pub(crate) mod py_bindings {
             let offset = next.opaque_values.len();
 
             let mut rhs_joins = other.joins.clone();
-            let mut rhs_filter = other.filter.clone();
+            let mut lhs_filter = Arc::unwrap_or_clone(next.filter);
+            let mut rhs_filter = other.filter.as_ref().clone();
             let mut rhs_order_by = other.order_by.clone();
             if offset > 0 {
                 for j in &mut rhs_joins {
@@ -4341,7 +4349,7 @@ pub(crate) mod py_bindings {
 
             let mut combined_joins = combine_joins(
                 &next.joins,
-                &next.filter,
+                &lhs_filter,
                 &rhs_joins,
                 &rhs_filter,
                 bitwise_op,
@@ -4362,13 +4370,13 @@ pub(crate) mod py_bindings {
                     for join in &rhs_joins {
                         next.join_history.split(&join.fk_name);
                     }
-                    next.filter.retain_trimmed_joins(&mut |key| {
+                    lhs_filter.retain_trimmed_joins(&mut |key| {
                         self.joins.iter().any(|j| j.fk_name == key)
                             || !next.join_history.get(join_root(key)).split
                     });
                 }
                 BitwiseOp::Xor => {
-                    next.filter.retain_trimmed_joins(&mut |key| {
+                    lhs_filter.retain_trimmed_joins(&mut |key| {
                         if self.filter.join_strict(key) && !xor_inner.iter().any(|k| k == key) {
                             xor_inner.push(key.to_owned());
                         }
@@ -4386,15 +4394,16 @@ pub(crate) mod py_bindings {
                 }
             }
             next.joins = combined_joins.joins;
-            next.filter = combine_filters(next.filter, rhs_filter, bitwise_op);
+            let mut combined = combine_filters(lhs_filter, rhs_filter, bitwise_op);
             for key in xor_inner {
-                next.filter = FilterNode::TrimmedJoin {
+                combined = FilterNode::TrimmedJoin {
                     key,
                     is_null: Some(false),
-                    inner: Box::new(next.filter),
+                    inner: Box::new(combined),
                 };
             }
 
+            next.filter = Arc::new(combined);
             if other.order_by_explicit && !rhs_order_by.is_empty() {
                 next.order_by = rhs_order_by;
                 next.order_by_explicit = true;
@@ -4408,7 +4417,7 @@ pub(crate) mod py_bindings {
             self.force_empty
                 || self.slice.is_empty()
                 || if self.filter.needs_simplify() {
-                    let filter = self.filter.clone();
+                    let filter = self.filter.as_ref().clone();
                     let simplified = if aggregate {
                         filter.simplify_for_aggregate(None)
                     } else {
@@ -4416,17 +4425,17 @@ pub(crate) mod py_bindings {
                     };
                     matches!(simplified, FilterNode::AlwaysFalse)
                 } else {
-                    matches!(self.filter, FilterNode::AlwaysFalse)
+                    matches!(*self.filter, FilterNode::AlwaysFalse)
                 }
                 || if self.having.needs_simplify() {
-                    matches!(self.having.clone().simplify(), FilterNode::AlwaysFalse)
+                    matches!(self.having.as_ref().clone().simplify(), FilterNode::AlwaysFalse)
                 } else {
-                    matches!(self.having, FilterNode::AlwaysFalse)
+                    matches!(*self.having, FilterNode::AlwaysFalse)
                 }
                 || if self.qualify.needs_simplify() {
-                    matches!(self.qualify.clone().simplify(), FilterNode::AlwaysFalse)
+                    matches!(self.qualify.as_ref().clone().simplify(), FilterNode::AlwaysFalse)
                 } else {
-                    matches!(self.qualify, FilterNode::AlwaysFalse)
+                    matches!(*self.qualify, FilterNode::AlwaysFalse)
                 }
         }
 
@@ -4481,9 +4490,9 @@ pub(crate) mod py_bindings {
             for join in &mut next.joins {
                 rename_join_keys_in_join_spec(join, &remap);
             }
-            rename_join_keys_in_filter(&mut next.filter, &remap, 0);
-            rename_join_keys_in_filter(&mut next.having, &remap, 0);
-            rename_join_keys_in_filter(&mut next.qualify, &remap, 0);
+            rename_join_keys_in_filter(Arc::make_mut(&mut next.filter), &remap, 0);
+            rename_join_keys_in_filter(Arc::make_mut(&mut next.having), &remap, 0);
+            rename_join_keys_in_filter(Arc::make_mut(&mut next.qualify), &remap, 0);
             for (_, expr) in &mut next.qualify_exprs {
                 rename_join_keys_in_scalar(expr, &remap, 0);
             }
@@ -4545,19 +4554,19 @@ pub(crate) mod py_bindings {
         fn qualify_matches_all(&self) -> bool {
             self.has_qualify()
                 && self.qualify.needs_simplify()
-                && matches!(self.qualify.clone().simplify(), FilterNode::AlwaysTrue)
+                && matches!(self.qualify.as_ref().clone().simplify(), FilterNode::AlwaysTrue)
                 && !self.is_known_empty(false)
         }
 
         fn has_qualify(&self) -> bool {
-            !matches!(self.qualify, FilterNode::AlwaysTrue)
+            !matches!(*self.qualify, FilterNode::AlwaysTrue)
         }
 
         fn has_filters(&self) -> bool {
             self.force_empty
-                || !matches!(self.filter, FilterNode::AlwaysTrue)
-                || !matches!(self.having, FilterNode::AlwaysTrue)
-                || !matches!(self.qualify, FilterNode::AlwaysTrue)
+                || !matches!(*self.filter, FilterNode::AlwaysTrue)
+                || !matches!(*self.having, FilterNode::AlwaysTrue)
+                || !matches!(*self.qualify, FilterNode::AlwaysTrue)
         }
 
         fn subquery_depth(&self) -> usize {
@@ -4711,9 +4720,9 @@ pub(crate) mod py_bindings {
 
         fn with_pg_legacy_uuid4(&self, py: Python<'_>) -> Self {
             let mut next = self.clone_with_py(py);
-            crate::coverage_ext::rewrite_uuid4_pg_legacy_in_filter(&mut next.filter);
-            crate::coverage_ext::rewrite_uuid4_pg_legacy_in_filter(&mut next.having);
-            crate::coverage_ext::rewrite_uuid4_pg_legacy_in_filter(&mut next.qualify);
+            crate::coverage_ext::rewrite_uuid4_pg_legacy_in_filter(Arc::make_mut(&mut next.filter));
+            crate::coverage_ext::rewrite_uuid4_pg_legacy_in_filter(Arc::make_mut(&mut next.having));
+            crate::coverage_ext::rewrite_uuid4_pg_legacy_in_filter(Arc::make_mut(&mut next.qualify));
             for (_, e) in &mut next.qualify_exprs {
                 crate::coverage_ext::rewrite_uuid4_pg_legacy_in_scalar(e);
             }
@@ -4924,10 +4933,7 @@ pub(crate) mod py_bindings {
                 } else {
                     conj
                 };
-                next.filter = match next.filter {
-                    FilterNode::AlwaysTrue => node,
-                    existing => FilterNode::And(Box::new(existing), Box::new(node)),
-                };
+                next.filter = append_predicate(next.filter, node);
             }
             Ok(next)
         }
@@ -5047,10 +5053,7 @@ pub(crate) mod py_bindings {
                 } else {
                     conj
                 };
-                next.filter = match next.filter {
-                    FilterNode::AlwaysTrue => node,
-                    existing => FilterNode::And(Box::new(existing), Box::new(node)),
-                };
+                next.filter = append_predicate(next.filter, node);
             }
             Ok(next)
         }
@@ -5137,10 +5140,7 @@ pub(crate) mod py_bindings {
             } else {
                 added.node
             };
-            next.having = match next.having {
-                FilterNode::AlwaysTrue => node,
-                existing => FilterNode::And(Box::new(existing), Box::new(node)),
-            };
+            next.having = append_predicate(next.having, node);
             next
         }
 
@@ -5170,10 +5170,7 @@ pub(crate) mod py_bindings {
             } else {
                 added.node
             };
-            next.qualify = match next.qualify {
-                FilterNode::AlwaysTrue => node,
-                existing => FilterNode::And(Box::new(existing), Box::new(node)),
-            };
+            next.qualify = append_predicate(next.qualify, node);
             next
         }
 
@@ -5729,7 +5726,7 @@ pub(crate) mod py_bindings {
             sql.push_str(" FROM (");
             sql.push_str(&inner.sql);
             sql.push_str(") subquery");
-            if !matches!(self.qualify, FilterNode::AlwaysTrue) {
+            if !matches!(*self.qualify, FilterNode::AlwaysTrue) {
                 sql.push('(');
                 for (i, item) in self.select_items.iter().enumerate() {
                     if i > 0 {

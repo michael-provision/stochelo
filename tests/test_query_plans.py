@@ -1118,6 +1118,28 @@ def test_w9p29_post_slice_annotate_postgres_unified(pg_unified_db):
     _run_post_slice_annotate_suite(alias, stock_alias=stock_alias, use_direct_driver=True)
 
 
+def test_filtering_a_clone_preserves_the_original_predicates(sqlite_db, sqlite_unified_db):
+    def branches(alias):
+        items = W9Item.objects.using(alias).filter(group__tier__gte=1).order_by("id")
+        groups = (
+            items.values("group_id")
+            .annotate(total=Count("id"))
+            .filter(total__gte=1)
+            .order_by("group_id")
+        )
+        ranked = items.annotate(rank=Window(RowNumber(), order_by=["id"])).filter(rank__lte=3)
+        return (
+            list(items.filter(group__tier=1).values_list("id", flat=True)),
+            list(groups.filter(total__gte=2)),
+            list(ranked.filter(rank__gt=1).values_list("id", "rank")),
+            list(items.values_list("id", flat=True)),
+            list(groups),
+            list(ranked.values_list("id", "rank")),
+        )
+
+    _assert_parity(sqlite_unified_db, branches, stock_alias=sqlite_db, use_direct_driver=True)
+
+
 def test_w9p29_post_qualify_scalar_sqlite(sqlite_db):
     _run_post_qualify_scalar_suite(sqlite_db, use_direct_driver=False)
 
