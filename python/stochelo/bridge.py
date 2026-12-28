@@ -3084,6 +3084,27 @@ def post_agg_projection_fallback(
     return None
 
 
+def _can_reuse_exists_plan(qs: QuerySet, payload: Any) -> bool:
+    """Only the first filter may still need binding to the enclosing query."""
+    if (
+        not qs._native_annotations
+        or qs._native_multi_valued_joins
+        or qs._native_filtered_relations
+        or qs._native_has_agg_annotations
+        or qs._native_state_mask & 64
+        or qs._native_plan.has_group_by()
+        or qs._native_plan.has_qualify()
+    ):
+        return False
+    node = qs._native_ops
+    while node is not None and node[1] in ("filter", "annotate", "alias", "values", "slice"):
+        node = node[0]
+    if node is None or node[1] != "validated":
+        return False
+    first = node[0]
+    return first[0] is None and first[1] == "filter" and first[2] is payload
+
+
 def _replay_inner_ops_with_outer(
     inner_qs: QuerySet,
     inner_schema: ModelNativeSchema,
@@ -3144,6 +3165,15 @@ def _replay_inner_ops_with_outer(
                 reason = "has_joins_or_relations"
             if reason is not None:
                 return None, None, {}, {}, False, False, False, reason
+            if (
+                for_exists and not is_empty and wf is not None and hf is None and not req_joins
+                and _can_reuse_exists_plan(inner_qs, payload)
+            ):
+                bound = inner_qs._native_plan.with_filter(wf, negate, prepend=True)
+                return (
+                    bound, inner_qs._native_select_items, inner_qs._native_joins, {},
+                    inner_qs._fields is not None, False, False, None,
+                )
             if not is_empty:
                 if mv_joins and req_joins and not cur_sticky_mv:
                     retire_res = retire_overlapping_mv_joins(
