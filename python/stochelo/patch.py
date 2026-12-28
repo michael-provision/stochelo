@@ -3030,8 +3030,8 @@ def _with_correlated_groups(qs: QuerySet, previous: NativeQueryPlan) -> QuerySet
     plan = qs._native_plan
     if qs._fields is None or not qs._native_group_by:
         return qs
-    if not plan.has_subquery():
-        if previous.has_subquery():
+    if not plan.subquery_depth_outside_where():
+        if previous.subquery_depth_outside_where():
             qs._native_plan = plan.with_group_by_items(_group_by_items_to_rust(qs._native_group_by))
         return qs
 
