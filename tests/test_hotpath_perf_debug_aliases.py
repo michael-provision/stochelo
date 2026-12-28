@@ -1168,7 +1168,7 @@ def _assert_debug_aliases_parity(alias: str) -> None:
         (
             "values_list_1hop",
             lambda: list(HdaBook.objects.using(alias).values_list("id", "author__name").order_by("id")),
-            ['AS "author__name"'],
+            ['"stochelo_hda_author"."name" AS "author__name"'],
         ),
         (
             "values_list_2hop",
@@ -1177,7 +1177,10 @@ def _assert_debug_aliases_parity(alias: str) -> None:
                 .values_list("id", "author__name", "author__org__name")
                 .order_by("id")
             ),
-            ['AS "author__name"', 'AS "author__org__name"'],
+            [
+                '"stochelo_hda_author"."name" AS "author__name"',
+                '"stochelo_hda_org"."name" AS "author__org__name"',
+            ],
         ),
         (
             "values_dict_2hop",
@@ -1186,7 +1189,10 @@ def _assert_debug_aliases_parity(alias: str) -> None:
                 .values("id", "title", "author__name", "author__org__name")
                 .order_by("id")
             ),
-            ['AS "author__name"', 'AS "author__org__name"'],
+            [
+                '"stochelo_hda_author"."name" AS "author__name"',
+                '"stochelo_hda_org"."name" AS "author__org__name"',
+            ],
         ),
         (
             "values_list_flat_joined",
@@ -1195,7 +1201,7 @@ def _assert_debug_aliases_parity(alias: str) -> None:
                 .values_list("author__name", flat=True)
                 .order_by("id")
             ),
-            ['AS "author__name"'],
+            ['"stochelo_hda_author"."name" AS "author__name"'],
         ),
         (
             "values_list_named_joined",
@@ -1204,7 +1210,7 @@ def _assert_debug_aliases_parity(alias: str) -> None:
                 .values_list("id", "author__name", named=True)
                 .order_by("id")
             ),
-            ['AS "author__name"'],
+            ['"stochelo_hda_author"."name" AS "author__name"'],
         ),
         (
             "values_list_reverse_fk",
@@ -1214,7 +1220,7 @@ def _assert_debug_aliases_parity(alias: str) -> None:
                 .order_by("id"),
                 key=lambda row: (row[0], "" if row[1] is None else row[1]),
             ),
-            ['AS "books__title"'],
+            ['"stochelo_hda_book"."title" AS "books__title"'],
         ),
         (
             "values_list_reverse_fk_pk",
@@ -1234,7 +1240,7 @@ def _assert_debug_aliases_parity(alias: str) -> None:
                 .order_by("id"),
                 key=lambda row: (row[0], "" if row[1] is None else row[1]),
             ),
-            ['AS "tags__label"'],
+            ['"stochelo_hda_tag"."label" AS "tags__label"'],
         ),
         (
             "values_joined_group_by_agg",
@@ -1244,7 +1250,7 @@ def _assert_debug_aliases_parity(alias: str) -> None:
                 .annotate(book_count=Count("id"))
                 .order_by("author__name")
             ),
-            ['AS "author__name"', 'AS "book_count"'],
+            ['"stochelo_hda_author"."name" AS "author__name"', 'AS "book_count"'],
         ),
         (
             "values_list_joined_distinct",
@@ -1254,7 +1260,7 @@ def _assert_debug_aliases_parity(alias: str) -> None:
                 .distinct()
                 .order_by("author__name")
             ),
-            ['AS "author__name"'],
+            ['"stochelo_hda_author"."name" AS "author__name"'],
         ),
     ]
 
@@ -1289,7 +1295,7 @@ def _assert_debug_aliases_parity(alias: str) -> None:
                 HdaBook.objects.using(alias).values_list("id", "author__name").order_by("id")
             )
             assert dbg_rows == stock_results["values_list_1hop"][0]
-            assert 'AS "author__name"' in conn.queries[-1]["sql"]
+            assert '"stochelo_hda_author"."name" AS "author__name"' in conn.queries[-1]["sql"]
 
         # Production path (not debug cursor, DEBUG=False): direct wire executes cleanly with identical rows
         stochelo.reset_wire_telemetry()
