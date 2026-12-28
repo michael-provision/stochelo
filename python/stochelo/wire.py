@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 import types
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Literal
 import uuid
 import weakref
 import zoneinfo
@@ -397,6 +397,10 @@ def direct_driver() -> Iterator[None]:
 def close_direct_connections() -> None:
     wire_close_connections()
     async_wire_close_pools()
+
+
+def record_wire_fallback(reason: str) -> None:
+    _WIRE_TELEMETRY.record_fallback(reason)
 
 
 def record_external_wire_execution() -> None:
@@ -5718,6 +5722,17 @@ def _plan_limit_one(
     return col, bool(desc)
 
 
+_PlanRead = tuple[Literal[True], list[Any]] | tuple[Literal[False], str | None]
+_CONVERTER_FALLBACK: _PlanRead = (False, "non_primitive_or_converter")
+
+
+def _column_decline(is_sqlite: bool, exec_plan: Any) -> _PlanRead:
+    """Skip the SQL retry only when the same conversion applies and no parameters need adapting."""
+    if is_sqlite and not exec_plan.has_opaque_params():
+        return _CONVERTER_FALLBACK
+    return False, None
+
+
 def try_execute_wire_plan_select(
     qs: Any,
     conn: Any,
@@ -5734,7 +5749,7 @@ def try_execute_wire_plan_select(
     db_alias: str | None = None,
     limit_one_spec: tuple[tuple[str | None, str, bool] | None, bool] | None = None,
     fetch_mode: Any = None,
-) -> tuple[bool, Any]:
+) -> _PlanRead:
     if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
         return False, None
     if HAS_FETCH_MODES and fetch_mode is None:
@@ -5776,7 +5791,7 @@ def try_execute_wire_plan_select(
             schema, conn, tz_key
         )
         if not eligible:
-            return False, None
+            return _column_decline(is_sqlite, exec_plan)
         can_native = (
             can_hydrate_model_natively(schema)
             if can_hydrate_natively is None
@@ -5890,7 +5905,7 @@ def try_execute_wire_plan_select(
                 sr_converters,
             ) = sr_meta
             if not sr_eligible:
-                return False, None
+                return _column_decline(is_sqlite, exec_plan)
             if can_hydrate_natively is not None:
                 all_native_hydrate = can_hydrate_natively
             else:
@@ -6079,7 +6094,7 @@ def try_execute_wire_plan_select(
         schema, exec_items, joins_by_key, conn, tz_key
     )
     if not v_eligible:
-        return False, None
+        return _column_decline(is_sqlite, exec_plan)
 
     sqlite_tz = is_sqlite and exec_plan.has_opaque_params() and _sqlite_tz_is_utc(conn, tz_key)
 
@@ -6609,7 +6624,7 @@ def try_execute_wire_plan_values_list(
     exec_plan: Any,
     flat: bool,
     limit_one_spec: tuple[tuple[str | None, str, bool] | None, bool] | None = None,
-) -> tuple[bool, list[Any] | None]:
+) -> _PlanRead:
     if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
         return False, None
     unified_session = _get_unified_session_fast(conn)
@@ -6628,7 +6643,7 @@ def try_execute_wire_plan_values_list(
         schema, exec_items, joins_by_key, conn, tz_key
     )
     if not v_eligible:
-        return False, None
+        return _column_decline(is_sqlite, exec_plan)
 
     sqlite_tz = is_sqlite and exec_plan.has_opaque_params() and _sqlite_tz_is_utc(conn, tz_key)
     try:
@@ -6662,7 +6677,7 @@ def try_execute_wire_get_pk(
     can_hydrate_natively: bool | None = None,
     selected_specs: tuple[FieldSpec, ...] | None = None,
     fetch_mode: Any = None,
-) -> tuple[bool, list[Any] | None]:
+) -> _PlanRead:
     if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
         return False, None
     unified_session = _get_unified_session_fast(conn)
@@ -6676,6 +6691,8 @@ def try_execute_wire_get_pk(
             schema, conn, tz_key
         )
         if not eligible:
+            if is_sqlite and (type(pk_val) in (int, str) or pk_val is None):
+                return _CONVERTER_FALLBACK
             return False, None
         select_cols = schema.native_schema if is_sqlite and pk_val is not None else schema.columns
         attnames = schema.attnames
