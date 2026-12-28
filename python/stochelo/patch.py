@@ -228,6 +228,7 @@ from stochelo import shadow as _shadow
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
     HAS_FETCH_MODES,
+    FieldSpec,
     JoinEdge,
     ModelNativeSchema,
     _field_supports_native_insert,
@@ -2901,8 +2902,7 @@ def _manager_query(original, get_queryset, name, method):
     @wraps(original)
     def apply(self, *args, **kwargs):
         if name == "get" and type(self) is Manager and (
-            args or len(kwargs) != 1 or not is_direct_driver_enabled()
-            or ("pk" not in kwargs and "id" not in kwargs)
+            args or len(kwargs) != 1 or ("pk" not in kwargs and "id" not in kwargs)
         ):
             return self.get_queryset().get(*args, **kwargs)
         if (
@@ -7699,6 +7699,64 @@ def _get_single_result(model: type, results: list[Any]) -> Any:
     )
 
 
+def _exact_get_plan(
+    plan: NativeQueryPlan, spec: FieldSpec, value: Any, conn: Any, *, clear_ordering: bool,
+) -> NativeQueryPlan:
+    if spec.is_uuid and value is not None:
+        field = spec.field.target_field if spec.is_foreign_key else spec.field
+        value = DeferredDbPrep(field, value, "exact")
+    plan = plan.with_simple_eq_filter(spec.parent_join_key, spec.column, value, False)
+    if clear_ordering:
+        plan = plan.with_order_by([])
+    return _prepare_function_plan(plan.with_slice(0, MAX_GET_RESULTS), conn)
+
+
+def _get_compiled_model(
+    schema: ModelNativeSchema,
+    conn: Any,
+    db_alias: str,
+    plan: NativeQueryPlan,
+    use_rust_hydrate: bool,
+    fetch_mode: Any,
+    *,
+    qs: QuerySet | None = None,
+) -> Any:
+    empty, sql_str, params = plan.compile_select(conn.vendor)
+    if empty:
+        record_native_execution(empty_short_circuit=True)
+        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+            _on_native_read_success()
+        raise schema.model.DoesNotExist(
+            f"{schema.model._meta.object_name} matching query does not exist."
+        )
+    joins = qs._native_joins if qs is not None else _EMPTY_DICT
+    if qs is not None:
+        ok, results = try_execute_wire_select(
+            qs, conn, schema, ModelIterable, sql_str, params, (), joins, (), [],
+            can_hydrate_natively=use_rust_hydrate, is_deferred_active=False,
+            db_alias=db_alias, fetch_mode=fetch_mode,
+        )
+        if ok:
+            return _get_single_result(schema.model, results)
+    with conn.cursor() as cursor:
+        cursor.execute(sql_str, resolve_db_params(params, conn))
+        rows = cursor.fetchall()
+    refs = qs._native_select_refs if qs is not None else schema.select_refs
+    mask, converters = resolve_colref_converters(schema, refs, joins, conn)
+    if converters:
+        rows = apply_row_converters(rows, converters, conn)
+    if use_rust_hydrate:
+        results = hydrate_models(
+            schema.model, ModelState, db_alias, schema.attnames, list(mask), rows,
+        )
+        apply_fetch_mode_to_models(results, fetch_mode)
+    else:
+        results = hydrate_models_from_db(
+            schema.model, db_alias, schema.attnames, list(mask), rows, fetch_mode=fetch_mode,
+        )
+    return _get_single_result(schema.model, results)
+
+
 def _manager_get(manager: Manager, kwargs: dict[str, Any]) -> Any:
     if (
         not _FAIL_OPEN_ENABLED
@@ -7724,7 +7782,18 @@ def _manager_get(manager: Manager, kwargs: dict[str, Any]) -> Any:
             ):
                 alias = manager._db if manager._db is not None else _DEFAULT_DB_ALIAS
                 conn = connections[alias]
-                if getattr(conn, "_stochelo_is_unified_backend", False) and is_supported_native_vendor(conn):
+                if not is_direct_driver_enabled():
+                    if is_supported_native_vendor(conn):
+                        use_rust_hydrate = can_hydrate_model_natively(schema)
+                        plan = _exact_get_plan(
+                            schema._base_native_plan, schema.pk_spec, value, conn,
+                            clear_ordering=bool(schema.default_ordering),
+                        )
+                        return _get_compiled_model(
+                            schema, conn, alias, plan, use_rust_hydrate,
+                            DEFAULT_FETCH_MODE if HAS_FETCH_MODES else None,
+                        )
+                elif getattr(conn, "_stochelo_is_unified_backend", False) and is_supported_native_vendor(conn):
                     ok, rows = try_execute_wire_get_pk(
                         conn, schema, value, alias,
                         fetch_mode=DEFAULT_FETCH_MODE if HAS_FETCH_MODES else None,
@@ -7855,22 +7924,10 @@ def _patched_get_impl(
                             )
                             if pk_ok:
                                 return _get_single_result(self.model, pk_results)
-                        plan_eq_val = (
-                            DeferredDbPrep(
-                                spec.field.target_field if spec.is_foreign_key else spec.field,
-                                eq_val,
-                                "exact",
-                            )
-                            if spec.is_uuid and eq_val is not None
-                            else eq_val
+                        exec_plan = _exact_get_plan(
+                            plan, spec, eq_val, conn,
+                            clear_ordering=not is_clean_base or bool(schema.default_ordering),
                         )
-                        exec_plan = plan.with_simple_eq_filter(
-                            spec.parent_join_key, spec.column, plan_eq_val, False
-                        )
-                        if not is_clean_base or schema.default_ordering:
-                            exec_plan = exec_plan.with_order_by([])
-                        exec_plan = exec_plan.with_slice(0, MAX_GET_RESULTS)
-                        exec_plan = _prepare_function_plan(exec_plan, conn)
                         wire_ok, wire_result = try_execute_wire_plan_select(
                             self,
                             conn,
@@ -7896,60 +7953,9 @@ def _patched_get_impl(
                                     f"{self.model._meta.object_name} matching query does not exist."
                                 )
                         else:
-                            is_empty, sql_str, params = exec_plan.compile_select(conn.vendor)
-                            if is_empty:
-                                record_native_execution(empty_short_circuit=True)
-                                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
-                                    _on_native_read_success()
-                                raise self.model.DoesNotExist(
-                                    f"{self.model._meta.object_name} matching query does not exist."
-                                )
-                            wire_ok, wire_result = try_execute_wire_select(
-                                self,
-                                conn,
-                                schema,
-                                ModelIterable,
-                                sql_str,
-                                params,
-                                (),
-                                self._native_joins,
-                                (),
-                                [],
-                                can_hydrate_natively=use_rust_hydrate,
-                                is_deferred_active=False,
-                                db_alias=db_alias,
-                                fetch_mode=get_fetch_mode,
+                            return _get_compiled_model(
+                                schema, conn, db_alias, exec_plan, use_rust_hydrate, get_fetch_mode, qs=self,
                             )
-                            if wire_ok:
-                                results = wire_result
-                            else:
-                                with conn.cursor() as cursor:
-                                    cursor.execute(sql_str, resolve_db_params(params, conn))
-                                    rows = cursor.fetchall()
-                                bool_mask_t, converters = resolve_colref_converters(
-                                    schema, self._native_select_refs, self._native_joins, conn
-                                )
-                                if converters:
-                                    rows = apply_row_converters(rows, converters, conn)
-                                if not use_rust_hydrate:
-                                    results = hydrate_models_from_db(
-                                        self.model,
-                                        db_alias,
-                                        schema.attnames,
-                                        list(bool_mask_t),
-                                        rows,
-                                        fetch_mode=get_fetch_mode,
-                                    )
-                                else:
-                                    results = hydrate_models(
-                                        self.model,
-                                        ModelState,
-                                        db_alias,
-                                        schema.attnames,
-                                        list(bool_mask_t),
-                                        rows,
-                                    )
-                                    apply_fetch_mode_to_models(results, get_fetch_mode)
                         return _get_single_result(self.model, results)
                 plan_eq_val = (
                     DeferredDbPrep(
