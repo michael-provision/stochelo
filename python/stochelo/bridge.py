@@ -4148,6 +4148,34 @@ def has_typed_literal(expr: Any, *, include_strings: bool = False) -> bool:
     return False
 
 
+def _local_column_expression(
+    schema: ModelNativeSchema, spec: FieldSpec, allow_other_col: bool
+) -> tuple[ScalarExprMeta | None, str | None]:
+    kind = _field_value_kind(spec)
+    if kind == "other" and not allow_other_col:
+        return None, "has_annotations_or_expressions"
+    ref = (spec.parent_join_key, spec.column)
+    output_type = _column_output_type(spec)
+    cache = schema.__dict__.get("_local_column_expressions")
+    if cache is None:
+        cache = schema.__dict__["_local_column_expressions"] = {}
+    meta = cache.get(ref)
+    if meta is None or meta.column_spec is not spec or meta.output_type is not output_type:
+        meta = ScalarExprMeta(
+            native_expr=NativeExpr.col(spec.column, spec.parent_join_key),
+            value_kind=kind,
+            is_col=True,
+            nullable=spec.nullable,
+            col_ref=ref,
+            ungrouped_col_refs=(ref,),
+            col_target_nullable=spec.nullable,
+            output_type=output_type,
+            column_spec=spec,
+        )
+        cache[ref] = meta
+    return meta, None
+
+
 def build_native_scalar_expr(
     schema: ModelNativeSchema,
     expr: Any,
@@ -4245,23 +4273,7 @@ def build_native_scalar_expr(
             and not _has_explicit_output_field(expr)
         ):
             spec = schema.local_fields_by_column[expr.target.column]
-            kind = _field_value_kind(spec)
-            if kind == "other" and not allow_other_col:
-                return None, "has_annotations_or_expressions"
-            return (
-                ScalarExprMeta(
-                    native_expr=NativeExpr.col(spec.column, spec.parent_join_key),
-                    value_kind=kind,
-                    is_col=True,
-                    nullable=spec.nullable,
-                    col_ref=(spec.parent_join_key, spec.column),
-                    ungrouped_col_refs=((spec.parent_join_key, spec.column),),
-                    col_target_nullable=spec.nullable,
-                    output_type=_column_output_type(spec),
-                    column_spec=spec,
-                ),
-                None,
-            )
+            return _local_column_expression(schema, spec, allow_other_col)
         return None, "has_annotations_or_expressions"
 
     if expr_type is OuterRef:
@@ -4551,23 +4563,7 @@ def build_native_scalar_expr(
 
         spec = schema.fields_by_lookup_name.get(name)
         if spec is not None:
-            kind = _field_value_kind(spec)
-            if kind == "other" and not allow_other_col:
-                return None, "has_annotations_or_expressions"
-            return (
-                ScalarExprMeta(
-                    native_expr=NativeExpr.col(spec.column, spec.parent_join_key),
-                    value_kind=kind,
-                    is_col=True,
-                    nullable=spec.nullable,
-                    col_ref=(spec.parent_join_key, spec.column),
-                    ungrouped_col_refs=((spec.parent_join_key, spec.column),),
-                    col_target_nullable=spec.nullable,
-                    output_type=_column_output_type(spec),
-                    column_spec=spec,
-                ),
-                None,
-            )
+            return _local_column_expression(schema, spec, allow_other_col)
 
         # Single-segment reverse relation or FilteredRelation in Count("books") / F("filtered_alias")
         if allow_other_col or (active_fr and name in active_fr):
