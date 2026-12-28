@@ -5380,7 +5380,11 @@ def _try_fast_local_values_clone(
             col_refs = schema.select_refs
             select_items = schema.default_select_items
             out_fields = fields
-            next_plan = plan if is_base_plan else plan.with_select_columns(list(col_refs))
+            next_plan = (
+                plan
+                if qs._native_select_items is select_items
+                else plan.with_select_columns(list(col_refs))
+            )
     else:
         single_map = schema._local_single_col_proj
         col_refs_list_m: list[tuple[None, str]] = []
