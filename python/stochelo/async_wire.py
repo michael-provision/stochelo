@@ -240,6 +240,7 @@ from stochelo.upserts import (
     _bulk_update_row_width,
     _compile_bulk_update_where,
     _defer_bulk_update_value,
+    _InsertReturning,
     _extract_instance_params_any,
     _get_exact_lookup_sql,
     _get_pk_update_sql,
@@ -9036,10 +9037,11 @@ async def _async_insert_returning(
     schema: ModelNativeSchema,
     active_specs: tuple[FieldSpec, ...],
     db_params: tuple[Any, ...],
+    statement: _InsertReturning | None = None,
     *,
     mark_rollback: bool = True,
 ) -> list[tuple[FieldSpec, Any]] | None:
-    sql, ret_specs = build_insert_returning_sql(schema, target.conn, active_specs)
+    sql, ret_specs = statement or build_insert_returning_sql(schema, target.conn, active_specs)
     params = target.resolve_write_params(db_params, mark_rollback=mark_rollback)
     if params is None:
         return None
@@ -12290,13 +12292,14 @@ async def patched_model_asave_impl(
                 returned = await _insert_with_expressions(target, schema, self, insert_specs, expressions)
             else:
                 prepared = prepare_save_insert(
-                    self, insert_specs, conn, pending_ins_defaults,
+                    schema, self, include_pk, conn, pending_ins_defaults,
                     prepare_value=target.prepare_write_value, async_tx=target.tx_state,
                 )
                 if prepared is None:
                     return await _fb("unsupported_filter_or_value")
-                target.validate_write_bindings(*prepared)
-                returned = await _async_insert_returning(target, schema, *prepared)
+                active, params, statement = prepared
+                target.validate_write_bindings(active, params)
+                returned = await _async_insert_returning(target, schema, active, params, statement)
             if returned is None:
                 return await _fb("async_wire_exec_fallback")
             for att, val in pending_ins_defaults:
