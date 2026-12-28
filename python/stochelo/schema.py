@@ -704,6 +704,7 @@ class ModelNativeSchema:
     pk_indices: tuple[int, ...] = ()
     allowed_db_returning_field_objs: frozenset[Any] = frozenset()
     has_custom_descriptor: bool = False
+    has_sqlite_column_tags: bool = False
     custom_converter_columns: frozenset[str] = frozenset()
     all_fields_with_pk_fast: bool = False
     all_fields_without_pk_fast: bool = False
@@ -2501,6 +2502,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         pk_indices=pk_indices,
         allowed_db_returning_field_objs=allowed_db_returning_field_objs,
         has_custom_descriptor=has_custom_descriptor,
+        has_sqlite_column_tags=any("[" in col and "]" in col for col in by_column),
         custom_converter_columns=frozenset(spec.column for spec in specs if spec.has_custom_converter),
         all_fields_with_pk_fast=all_fields_with_pk_fast,
         all_fields_without_pk_fast=all_fields_without_pk_fast,

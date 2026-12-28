@@ -2881,39 +2881,63 @@ pub(crate) fn open_sqlite(
     SqliteConnection::open_with_flags(path, flags)
 }
 
-pub(crate) fn sqlite_needs_timestamp_converter(stmt: &rusqlite::Statement<'_>) -> bool {
-    fn is_timestamp(name: &str) -> bool {
-        name.eq_ignore_ascii_case("timestamp")
-            || (!name.is_ascii() && name.to_uppercase() == "TIMESTAMP")
+pub(crate) fn sqlite_needs_converter(stmt: &rusqlite::Statement<'_>, coercions: &[u8]) -> bool {
+    fn needs_converter(name: &str, coercion: Option<u8>) -> bool {
+        let uppercase;
+        let name = if name.is_ascii() {
+            name
+        } else {
+            uppercase = name.to_uppercase();
+            &uppercase
+        };
+        if name.eq_ignore_ascii_case("timestamp") {
+            return true;
+        }
+        let Some(coercion) = coercion else {
+            return false;
+        };
+        (coercion != COERCE_BOOL && name.eq_ignore_ascii_case("bool"))
+            || (coercion != COERCE_DATE && name.eq_ignore_ascii_case("date"))
+            || (coercion != COERCE_TIME && name.eq_ignore_ascii_case("time"))
+            || (!matches!(coercion, COERCE_DATETIME_NAIVE | COERCE_DATETIME_UTC)
+                && name.eq_ignore_ascii_case("datetime"))
     }
 
-    stmt.columns().iter().any(|column| {
+    stmt.columns().iter().enumerate().any(|(index, column)| {
+        let coercion = coercions.get(index).copied();
         column
             .decl_type()
             .and_then(|kind| kind.split([' ', '(']).next())
-            .is_some_and(is_timestamp)
+            .is_some_and(|kind| needs_converter(kind, coercion))
             || column
                 .name()
                 .split_once('[')
                 .and_then(|(_, tag)| tag.split_once(']'))
-                .is_some_and(|(tag, _)| is_timestamp(tag.rsplit('[').next().unwrap_or_default()))
+                .is_some_and(|(tag, _)| {
+                    let name = tag.rsplit('[').next().unwrap_or_default();
+                    needs_converter(name, coercion.map(|_| COERCE_NONE))
+                })
     })
 }
 
-pub(crate) fn sqlite_recompiled_timestamp(stmt: &rusqlite::Statement<'_>) -> bool {
+pub(crate) fn sqlite_recompiled_converter(
+    stmt: &rusqlite::Statement<'_>,
+    coercions: &[u8],
+) -> bool {
     stmt.reset_status(rusqlite::StatementStatus::RePrepare) != 0
-        && sqlite_needs_timestamp_converter(stmt)
+        && sqlite_needs_converter(stmt, coercions)
 }
 
 pub(crate) fn read_sqlite_statement<T>(
     stmt: &mut rusqlite::Statement<'_>,
+    coercions: &[u8],
     read: impl FnOnce(&mut rusqlite::Statement<'_>) -> Result<T, WireError>,
 ) -> Result<T, WireError> {
-    if !stmt.readonly() || sqlite_needs_timestamp_converter(stmt) {
+    if !stmt.readonly() || sqlite_needs_converter(stmt, coercions) {
         return Err(WireError::UnsupportedColumnType);
     }
     let value = read(stmt)?;
-    if sqlite_recompiled_timestamp(stmt) {
+    if sqlite_recompiled_converter(stmt, coercions) {
         return Err(WireError::UnsupportedColumnType);
     }
     Ok(value)
@@ -3189,6 +3213,20 @@ impl WireConnectionPool {
         path: &str,
         django_sql: &str,
         params: &[WireParam],
+        f: F,
+    ) -> Result<T, WireError>
+    where
+        F: FnMut(&mut rusqlite::Rows<'_>) -> Result<T, WireError>,
+    {
+        self.read_sqlite(path, django_sql, params, &[], f)
+    }
+
+    fn read_sqlite<T, F>(
+        &mut self,
+        path: &str,
+        django_sql: &str,
+        params: &[WireParam],
+        coercions: &[u8],
         mut f: F,
     ) -> Result<T, WireError>
     where
@@ -3209,7 +3247,7 @@ impl WireConnectionPool {
                 let mut stmt = conn
                     .prepare_cached(sqlite_sql)
                     .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-                read_sqlite_statement(&mut stmt, |stmt| {
+                read_sqlite_statement(&mut stmt, coercions, |stmt| {
                     let mut rows = stmt
                         .query(params_from_iter(params.iter()))
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?;
@@ -5689,7 +5727,7 @@ pub mod py_wire {
         match dialect {
             WireDialect::Sqlite => {
                 let result = PyList::empty(py);
-                let run_res = pool.with_sqlite_rows(target, sql, &wire_params, |rows| {
+                let run_res = pool.read_sqlite(target, sql, &wire_params, col_coercions, |rows| {
                     while let Some(row) = rows
                         .next()
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?
@@ -6032,7 +6070,7 @@ pub mod py_wire {
         match dialect {
             WireDialect::Sqlite => {
                 let result = PyList::empty(py);
-                let run_res = pool.with_sqlite_rows(target, sql, &wire_params, |rows| {
+                let run_res = pool.read_sqlite(target, sql, &wire_params, base_coercions, |rows| {
                     while let Some(row) = rows
                         .next()
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?
@@ -6175,15 +6213,17 @@ pub mod py_wire {
         };
 
         let run_res: Result<(), WireError> = match dialect {
-            WireDialect::Sqlite => pool.with_sqlite_rows(target, sql, &wire_params, |rows| {
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?
-                {
-                    append_row(row)?;
-                }
-                Ok(())
-            }),
+            WireDialect::Sqlite => {
+                pool.read_sqlite(target, sql, &wire_params, col_coercions, |rows| {
+                    while let Some(row) = rows
+                        .next()
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                    {
+                        append_row(row)?;
+                    }
+                    Ok(())
+                })
+            }
             WireDialect::Postgres => {
                 let Some(pg_rows) =
                     direct_pg_rows(py, pool, target, prep_thresh, sql, &wire_params)?
@@ -6267,15 +6307,17 @@ pub mod py_wire {
         };
 
         let run_res: Result<(), WireError> = match dialect {
-            WireDialect::Sqlite => pool.with_sqlite_rows(target, sql, &wire_params, |rows| {
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?
-                {
-                    append_row(row)?;
-                }
-                Ok(())
-            }),
+            WireDialect::Sqlite => {
+                pool.read_sqlite(target, sql, &wire_params, col_coercions, |rows| {
+                    while let Some(row) = rows
+                        .next()
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?
+                    {
+                        append_row(row)?;
+                    }
+                    Ok(())
+                })
+            }
             WireDialect::Postgres => {
                 let Some(pg_rows) =
                     direct_pg_rows(py, pool, target, prep_thresh, sql, &wire_params)?
@@ -6490,12 +6532,14 @@ pub mod py_wire {
         };
 
         let run_res: Result<(), WireError> = match dialect {
-            WireDialect::Sqlite => pool.with_sqlite_rows(target, sql, &wire_params, |rows| {
-                let first = rows
-                    .next()
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-                fill_from_row(first.map(|r| r as &dyn WireRow))
-            }),
+            WireDialect::Sqlite => {
+                pool.read_sqlite(target, sql, &wire_params, col_coercions, |rows| {
+                    let first = rows
+                        .next()
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                    fill_from_row(first.map(|r| r as &dyn WireRow))
+                })
+            }
             WireDialect::Postgres => {
                 let Some(pg_rows) =
                     direct_pg_rows(py, pool, target, prep_thresh, sql, &wire_params)?

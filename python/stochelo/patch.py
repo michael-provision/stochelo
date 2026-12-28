@@ -1651,6 +1651,14 @@ def _can_execute_plan(
         return False, "unsupported_vendor", None
 
     if (
+        qs._fields
+        and conn.vendor == "sqlite"
+        and (schema.has_sqlite_column_tags or qs._native_joins)
+        and any("[" in col and "]" in col for _, col in _selected_column_refs(qs))
+    ):
+        return False, "has_annotations_or_expressions", None
+
+    if (
         not is_async
         and (qs._native_has_agg_annotations or sub_dbs)
         and plan.function_flags() & FUNCTION_ANY_VALUE
