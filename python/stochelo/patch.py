@@ -337,6 +337,7 @@ from stochelo.oplog import (
     _has_op_kind,
     _iter_ops,
     _push_op,
+    _with_validated_query,
 )
 from stochelo.wire import (
     LazyCursor,
@@ -1111,8 +1112,8 @@ def _init_native_qs_shell(
 
 def _validated_outer_ops(qs: QuerySet, kind: str, payload: Any) -> tuple[Any, str, Any]:
     ops = _push_op(qs._native_ops, kind, payload)
-    _build_django_query_from_native(qs, ops=ops)
-    return ops
+    query = _build_django_query_from_native(qs, ops=ops)
+    return _with_validated_query(ops, query, kind == "values" or qs._fields is not None)
 
 
 def _build_django_query_from_native(qs: QuerySet, *, ops: Any = None) -> sql.Query:

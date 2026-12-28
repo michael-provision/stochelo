@@ -975,6 +975,71 @@ def test_mixed_outer_reference_checks_local_fields(operation):
             operation(W11Book.objects.all())
 
 
+@pytest.mark.parametrize("shape", ["mixed", "nested", "alias"])
+def test_correlated_update_uses_the_original_filter_value(shape):
+    calls = []
+
+    class Rank:
+        def __int__(self):
+            calls.append(1)
+            return 9 + len(calls)
+
+    _clear_tables()
+    rows = W11Organization.objects
+    rows.create(name="first", rank=10)
+    rows.create(name="second", rank=11)
+    with stochelo.patch_django():
+        if shape == "mixed":
+            inner = rows.filter(pk=OuterRef("pk"), rank=Rank())
+        elif shape == "nested":
+            inner = rows.filter(Q(pk=OuterRef("pk")) & (Q(rank__range=(Rank(), 10)) | Q(rank=0)))
+        else:
+            inner = rows.alias(ref=OuterRef("pk")).filter(pk=F("ref"), rank__in=[Rank()])
+        assert len(calls) == 1
+        assert rows.filter(Exists(inner)).update(name="selected") == 1
+
+    assert list(rows.order_by("rank").values_list("name", flat=True)) == ["selected", "second"]
+    assert len(calls) == 1
+
+
+def test_correlated_filter_clones_keep_independent_conditions():
+    calls = []
+
+    class Name:
+        def __str__(self):
+            calls.append(1)
+            return "first" if len(calls) == 1 else "second"
+
+    _clear_tables()
+    rows = W11Organization.objects
+    first = rows.create(name="first", rank=10)
+    rows.create(name="second", rank=11)
+    with stochelo.patch_django():
+        inner = rows.alias(ref=OuterRef("pk")).filter(name=Name(), pk=F("ref"))
+        other = inner.filter(rank=11)
+        same = inner.filter(rank=10)
+        assert not rows.filter(Exists(other)).exists()
+        assert rows.filter(Exists(same)).get().pk == first.pk
+        retained = rows.filter(Exists(inner))
+
+    assert retained.get().pk == first.pk
+    assert len(calls) == 1
+
+
+def test_correlated_filter_validation_preserves_native_execution():
+    _clear_tables()
+    rows = W11Organization.objects
+    first = rows.create(name="first", rank=10)
+    rows.create(name="second", rank=11)
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        inner = rows.alias(ref=OuterRef("pk")).filter(pk=F("ref"), rank=10)
+        assert list(rows.filter(Exists(inner)).values_list("pk", flat=True)) == [first.pk]
+        stats = stochelo.get_telemetry()
+        assert stats.native_executions == 1
+        assert stats.fallback_executions == 0
+
+
 @pytest.mark.parametrize("shape", ["direct", "mixed", "alias", "replaced", "field"])
 def test_filtered_relation_outer_reference_rejects_writes_before_sql(shape):
     from django.test.utils import CaptureQueriesContext

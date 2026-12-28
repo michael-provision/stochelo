@@ -10,6 +10,20 @@ def _push_op(ops: Any, op_kind: str, payload: Any) -> tuple[Any, str, Any]:
     return (ops, op_kind, payload)
 
 
+def _with_validated_query(ops: Any, query: Any, saw_values: bool) -> tuple[Any, str, Any]:
+    """Keep one prepared Django query alongside the operations needed for native replay."""
+    pending = []
+    node = ops
+    while node is not None and node[1] != "validated":
+        pending.append(node)
+        node = node[0]
+    if node is not None:
+        ops = node[0]
+        for _, kind, payload in reversed(pending):
+            ops = _push_op(ops, kind, payload)
+    return _push_op(ops, "validated", (query, saw_values))
+
+
 def _has_ops(ops: Any) -> bool:
     return ops is not None and ops != ()
 
@@ -20,6 +34,12 @@ def _iter_ops(ops: Any, *, stop_at: str | None = None) -> tuple[tuple[str, Any],
     rev: list[tuple[str, Any]] = []
     node = ops
     while node is not None:
+        if node[1] == "validated":
+            if stop_at == "resolved":
+                rev.append(("resolved", node[2]))
+                break
+            node = node[0]
+            continue
         rev.append((node[1], node[2]))
         if node[1] == stop_at:
             break
