@@ -415,6 +415,36 @@ def _assert_parity(
     return native
 
 
+def test_nested_q_snapshots_are_only_needed_for_queryset_replay(monkeypatch):
+    from stochelo import bridge
+
+    _seed_dataset()
+    rows = W11Organization.objects
+    ranks = [10]
+    allowed = Q(rank__in=ranks) | ~Q(name="Gamma Inc")
+    condition = Q(active=True) & allowed
+    expected = list(rows.filter(condition).values_list("name", flat=True))
+    assert expected == ["Acme Corp"]
+    with stochelo.patch_django():
+        meta = get_rust_schema_meta(get_native_schema(W11Organization))
+        with monkeypatch.context() as scoped:
+            def unexpected(*args, **kwargs):
+                pytest.fail("An expression-only filter does not need a replay copy")
+
+            scoped.setattr(Q, "create", unexpected)
+            compiled = meta.compile_q_filter_fast(
+                condition, bridge._BRIDGE_FAST_FILTER_TYPES, None, False, False
+            )
+            assert compiled is not None and compiled[0] is not None
+        selected = rows.filter(condition)
+        assert selected._query is None
+        ranks.clear()
+        allowed.children.clear()
+        condition.negate()
+        assert list(selected.values_list("name", flat=True)) == expected
+    assert list(selected.values_list("name", flat=True)) == expected
+
+
 def test_rust_schema_meta_direct_contract_and_fallback_boundaries():
     data = _seed_dataset("default")
     a1, a2, _, _ = data["authors"]
