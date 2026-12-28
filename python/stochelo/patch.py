@@ -5426,6 +5426,13 @@ def _try_fast_local_values_clone(
     cd["_native_select_refs"] = col_refs
     cd["_native_select_items"] = select_items
     cd["_native_select_related"] = ()
+    if (
+        previous_keys is schema.attnames
+        and schema._local_projection_preserves_ordering
+        and not qs._native_multi_valued_joins
+        and not qs._native_annotations
+    ):
+        return clone
     return _project_ordering(clone, previous_keys)
 
 
