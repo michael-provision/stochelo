@@ -11511,6 +11511,7 @@ _NATIVE_DEEPCOPY_IMMUTABLE_ATTRS = frozenset(
 _NATIVE_DEEPCOPY_SHALLOW_DICT_ATTRS = frozenset(
     {
         "_native_joins",
+        "_native_order_joins",
         "_native_filtered_relations",
         "_native_related_joins",
         "_native_annotations",

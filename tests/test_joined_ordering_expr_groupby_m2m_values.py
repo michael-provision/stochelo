@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 from decimal import Decimal
 import os
 import uuid
@@ -1382,6 +1383,30 @@ def test_combined_foreign_key_ordering_after_projection(request, fixture):
     expected = scenario()
     assert expected[0][0][1] == "o1"
     assert expected[6] == ["o2", "o1"]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_deepcopy_combined_related_ordering(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        owners = JogDynamicOwner.objects.using(alias)
+        left = owners.filter(code="o1")
+        right = owners.filter(code="o2").order_by("target")
+        combined = left | right
+        copied = deepcopy(combined)
+        return (
+            list(copied.values_list("code", flat=True)),
+            list(copied.values_list("target", "code")),
+            list(combined.values_list("code", flat=True)),
+        )
+
+    expected = scenario()
+    assert expected[0] == expected[2] == ["o2", "o1"]
     with stochelo.patch_django(), stochelo.direct_driver():
         stochelo.reset_telemetry()
         assert scenario() == expected
