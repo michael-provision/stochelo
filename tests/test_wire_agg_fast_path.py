@@ -909,6 +909,34 @@ def test_pg18_session_timezone_tracking_set_config_and_local_tx(pg_unified_alias
         assert session.parameter_status("TimeZone") == "UTC"
 
 
+def test_cached_default_projection_skips_column_scans(sqlite_unified_alias, monkeypatch):
+    alias = sqlite_unified_alias
+    _reset_and_seed(alias)
+    rows = W12LedgerEntry.objects.using(alias).order_by("code")
+    expected = list(rows.values_list())
+    schema = get_native_schema(W12LedgerEntry)
+    scans = []
+
+    class Projection(tuple):
+        def __iter__(self):
+            scans.append(1)
+            return super().__iter__()
+
+    monkeypatch.setattr(schema, "default_select_items", Projection(schema.default_select_items))
+    monkeypatch.setitem(schema.__dict__, "_wire_items_cache", {})
+    with stochelo.patch_django(), stochelo.direct_driver():
+        def read():
+            return list(W12LedgerEntry.objects.using(alias).order_by("code").values_list())
+
+        assert read() == expected
+        assert scans
+        scans.clear()
+        assert read() == expected
+        assert not scans
+        missing = (("col", ("missing_join", "code")),)
+        assert stochelo_wire._get_items_column_plan(schema, missing, {}, connections[alias], None)[0] is False
+
+
 def test_per_query_tz_key_hoisting_and_bounded_items_coercion_cache(sqlite_unified_alias):
     alias = sqlite_unified_alias
     conn = connections[alias]

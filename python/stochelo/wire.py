@@ -3439,11 +3439,14 @@ def _get_items_column_plan(
     if not exec_items:
         return False, b"", ()
 
+    columns_to_check = () if exec_items is schema.default_select_items and not schema.is_mti else exec_items
     all_col = True
-    for k, _ in exec_items:
-        if k != "col":
+    for kind, payload in columns_to_check:
+        if kind != "col":
             all_col = False
             break
+        if not joins_by_key and payload[0] is not None:
+            return False, b"", ()
 
     any_tz = _schema_has_tz_sensitive_hybrid(schema)
     used_targets: list[tuple[str, ModelNativeSchema]] = []
@@ -3452,7 +3455,7 @@ def _get_items_column_plan(
     if all_col:
         items_key: Any = exec_items
         if joins_by_key:
-            for _, p in exec_items:
+            for _, p in columns_to_check:
                 jk = p[0]
                 if jk is not None:
                     if seen_jks is None:
@@ -3468,10 +3471,6 @@ def _get_items_column_plan(
                     used_targets.append((jk, ts))
                     if _schema_has_tz_sensitive_hybrid(ts):
                         any_tz = True
-        else:
-            for _, p in exec_items:
-                if p[0] is not None:
-                    return False, b"", ()
     else:
         key_parts: list[Any] = []
         for kind, payload in exec_items:
