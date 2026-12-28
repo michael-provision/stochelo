@@ -441,6 +441,26 @@ pub(crate) struct OuterScope<'a> {
 
 pub(crate) type OuterCtx<'a> = &'a OuterScope<'a>;
 
+fn relation_name(table: &str) -> &str {
+    if is_prequoted_identifier(table) {
+        let name = &table[1..table.len() - 1];
+        name.rsplit_once("\".\"").map_or(name, |(_, last)| last)
+    } else {
+        table
+    }
+}
+
+impl OuterScope<'_> {
+    fn has_qualifier(&self, alias: &str) -> bool {
+        relation_name(self.base_qualifier).eq_ignore_ascii_case(alias)
+            || self
+                .joins
+                .iter()
+                .any(|(join, _)| join.target_alias.eq_ignore_ascii_case(alias))
+            || self.parent.is_some_and(|parent| parent.has_qualifier(alias))
+    }
+}
+
 fn alias_subquery_joins(joins: &[(JoinSpec, JoinKind)], prefix: &str) -> Vec<(JoinSpec, JoinKind)> {
     joins
         .iter()
@@ -608,13 +628,23 @@ fn render_subquery_body(
     subq_counter: &mut usize,
     exists_mode: bool,
 ) {
-    let subq_id = *subq_counter;
-    *subq_counter += 1;
-    let sub_alias = format!("u{subq_id}");
     let simplified_where = subq.filter.clone().simplify_for(Some(dialect));
     let simplified_having = subq.having.clone().simplify_for(Some(dialect));
-    let resolved_raw = resolve_joins(&subq.joins, &simplified_where);
-    let resolved_joins = alias_subquery_joins(&resolved_raw, &sub_alias);
+    let resolved_raw = resolve_join_kinds(&subq.joins, &simplified_where);
+    let (sub_alias, resolved_joins) = loop {
+        let alias = format!("u{subq_counter}");
+        *subq_counter += 1;
+        if outer_ctx.has_qualifier(&alias) {
+            continue;
+        }
+        let joins = alias_subquery_joins(&resolved_raw, &alias);
+        if !joins
+            .iter()
+            .any(|(join, _)| outer_ctx.has_qualifier(&join.target_alias))
+        {
+            break (alias, joins);
+        }
+    };
 
     let items = subquery_projection(subq, exists_mode);
     let wrapped = items.len() > subq.select_items.len();
@@ -2294,8 +2324,30 @@ fn push_from_and_joins(
     );
 }
 
-fn resolve_joins(joins: &[JoinSpec], simplified_filter: &FilterNode) -> Vec<(JoinSpec, JoinKind)> {
-    resolve_join_kinds(joins, simplified_filter)
+fn resolve_joins(
+    schema: &TableSchema,
+    joins: &[JoinSpec],
+    simplified_filter: &FilterNode,
+) -> Vec<(JoinSpec, JoinKind)> {
+    let mut resolved = resolve_join_kinds(joins, simplified_filter);
+    if resolved.is_empty() {
+        return resolved;
+    }
+    let base = relation_name(&schema.table);
+    if let Some(index) = resolved
+        .iter()
+        .position(|(join, _)| join.target_alias.eq_ignore_ascii_case(base))
+    {
+        let mut alias = format!("j{}", resolved.len() + 1);
+        while resolved
+            .iter()
+            .any(|(join, _)| join.target_alias.eq_ignore_ascii_case(&alias))
+        {
+            alias.push('_');
+        }
+        resolved[index].0.target_alias = alias;
+    }
+    resolved
 }
 
 pub(crate) fn push_limit_offset(out: &mut String, dialect: Dialect, slice: SliceSpec) {
@@ -2809,7 +2861,7 @@ fn compile_select_internal(
         };
     }
 
-    let resolved_joins = resolve_joins(joins, simplified_where);
+    let resolved_joins = resolve_joins(schema, joins, simplified_where);
     let mut sql = String::with_capacity(128 + select_items.len() * 32 + resolved_joins.len() * 96);
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
@@ -3266,7 +3318,7 @@ pub(crate) fn compile_qualify_select_with_options(
         );
     }
 
-    let resolved_joins = resolve_joins(joins, &simplified_where);
+    let resolved_joins = resolve_joins(schema, joins, &simplified_where);
     let mut inner_projs: Vec<(String, QualifyInnerProj<'_>)> =
         Vec::with_capacity(select_items.len() + qualify_exprs.len() + order_by.len());
     let mut outer_aliases: Vec<String> = Vec::with_capacity(select_items.len());
@@ -3711,7 +3763,7 @@ pub(crate) fn compile_combinator_leaf(
         };
     }
 
-    let resolved_joins = resolve_joins(&subq.joins, &simplified_where);
+    let resolved_joins = resolve_joins(&subq.schema, &subq.joins, &simplified_where);
     let mut sql = String::with_capacity(256 + resolved_joins.len() * 96);
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
@@ -3990,7 +4042,7 @@ pub fn compile_aggregate_items(
     } else {
         &simplified
     };
-    let resolved_joins = resolve_joins(joins, join_filter);
+    let resolved_joins = resolve_joins(schema, joins, join_filter);
     let projection = aggregate_items_with_defaults(items, dialect);
     let (mut sql, mut params, mut subq_counter) =
         aggregate_projection(schema, &schema.table, &resolved_joins, dialect, &projection);
@@ -4283,7 +4335,7 @@ pub fn compile_count_with_distinct_targets(
         };
     }
 
-    let resolved_joins = resolve_joins(joins, simplified);
+    let resolved_joins = resolve_joins(schema, joins, simplified);
     let mut sql = String::with_capacity(192 + resolved_joins.len() * 96);
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
@@ -4442,7 +4494,7 @@ pub fn compile_exists_with_distinct_targets(
         }
     };
 
-    let resolved_joins = resolve_joins(joins, simplified);
+    let resolved_joins = resolve_joins(schema, joins, simplified);
     let mut sql = String::with_capacity(192 + resolved_joins.len() * 96);
     let mut params = Vec::new();
     let mut subq_counter = 0usize;
@@ -4754,7 +4806,7 @@ pub fn compile_update_with_joins(
         let subq_id = subq_counter;
         subq_counter += 1;
         let sub_alias = format!("u{subq_id}");
-        let resolved_raw = resolve_joins(joins, &simplified);
+        let resolved_raw = resolve_join_kinds(joins, &simplified);
         let resolved_joins = alias_subquery_joins(&resolved_raw, &sub_alias);
 
         sql.push_str(" WHERE ");
@@ -4881,6 +4933,18 @@ mod tests {
             target_nullable_by_col: target_nullable,
             extra_on: None,
         }
+    }
+
+    #[test]
+    fn join_alias_reserves_the_unqualified_table_name() {
+        let mut schema = sample_schema();
+        let joins = [author_join(false)];
+        for name in ["j1", "J1", r#""j1""#, r#""library"."j1""#] {
+            schema.table = name.to_string();
+            let resolved = resolve_joins(&schema, &joins, &FilterNode::AlwaysTrue);
+            assert_eq!(resolved[0].0.target_alias, "j2");
+        }
+        assert_eq!(joins[0].target_alias, "j1");
     }
 
     #[test]

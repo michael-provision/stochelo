@@ -14,7 +14,7 @@ if not settings.configured:
     django.setup()
 
 from django.db import connection, models
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.db.models.signals import post_init
 from django.test.utils import CaptureQueriesContext
 import pytest
@@ -98,10 +98,29 @@ class OptInAlbum(models.Model):
         ordering = ["id"]
 
 
+class Venue(models.Model):
+    name = models.CharField(max_length=80)
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "u0_j1"
+
+
+class Concert(models.Model):
+    venue = models.ForeignKey(Venue, on_delete=models.CASCADE)
+    backup = models.ForeignKey(Venue, on_delete=models.CASCADE, related_name="+")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "j1"
+
+
 @pytest.fixture(scope="module", autouse=True)
 def setup_join_tables():
     with connection.schema_editor() as editor:
-        for model in (Studio, Musician, Label, Album, Passport, Traveler, TreeNode, OptInAlbum):
+        for model in (
+            Studio, Musician, Label, Album, Passport, Traveler, TreeNode, OptInAlbum, Venue, Concert
+        ):
             editor.create_model(model)
 
     s1 = Studio.objects.create(city="Paris")
@@ -132,6 +151,36 @@ def setup_join_tables():
 
     OptInAlbum.objects.create(title="Opt1", label=l1)
     OptInAlbum.objects.create(title="Opt2", label=l2)
+
+    hall = Venue.objects.create(name="Hall")
+    stage = Venue.objects.create(name="Stage")
+    Concert.objects.create(venue=stage, backup=hall)
+
+
+def test_join_alias_avoids_the_base_table():
+    def results():
+        shows = Concert.objects.filter(venue__name="Stage")
+        rows = list(shows.values_list("id", "venue__name", "backup__name"))
+        return rows, shows.count(), shows.exists()
+
+    expected = results()
+    assert expected == ([(1, "Stage", "Hall")], 1, True)
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        assert results() == expected
+        assert stochelo.get_telemetry().native_executions == 3
+
+
+def test_join_in_exists_does_not_shadow_the_outer_table():
+    def names():
+        shows = Concert.objects.filter(venue_id=OuterRef("pk"), venue__name="Stage")
+        return list(Venue.objects.filter(Exists(shows)).values_list("name", flat=True))
+
+    assert names() == ["Stage"]
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        assert names() == ["Stage"]
+        assert stochelo.get_telemetry().native_executions == 1
 
 
 def _assert_same_titles(build_qs, *, expect_native: bool = True):
