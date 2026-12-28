@@ -1707,17 +1707,15 @@ def _can_execute_plan(
                         return False, "has_annotations_or_expressions", None
 
     feats = conn.features
-    has_json_fn_cached = feats.__dict__.get("has_json_object_function", _UNSET)
-    if has_json_fn_cached is _UNSET:
-        json_fn_known_true = type(feats).has_json_object_function is True
-    else:
-        json_fn_known_true = has_json_fn_cached is True
-    supports_json_cached = feats.__dict__.get("supports_json_field", _UNSET)
-    if supports_json_cached is _UNSET:
-        json_field_known_true = type(feats).supports_json_field is True
-    else:
-        json_field_known_true = supports_json_cached is True
-    if not (json_fn_known_true and json_field_known_true):
+    has_json_fn = feats.__dict__.get("has_json_object_function", _UNSET)
+    if has_json_fn is _UNSET:
+        has_json_fn = type(feats).has_json_object_function
+    supports_json = False
+    if has_json_fn is True:
+        supports_json = feats.__dict__.get("supports_json_field", _UNSET)
+        if supports_json is _UNSET:
+            supports_json = type(feats).supports_json_field
+    if supports_json is not True:
         ann_map = qs._native_annotations
         if (plan is not schema._base_native_plan or ann_map) and (
             plan.has_json_object()
@@ -6990,7 +6988,7 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
                 _raise_django_api_error(
                     NotImplementedError("annotate() + distinct(fields) is not implemented.")
                 )
-        if ok:
+        if ok and for_update is not None:
             ok_fu, for_update_args, fu_reason = _resolve_for_update_exec(
                 for_update,
                 conn,
@@ -7005,17 +7003,20 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
                 ok = False
                 reason = fu_reason
         if ok and iterable_cls is ModelIterable:
-            ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
-                schema,
-                deferred,
-                select_related_keys,
-                joins_by_key,
-                select_related_restricted=self._native_select_related_restricted,
-                filtered_relations=self._native_filtered_relations,
-            )
-            if not ok_def:
-                ok = False
-                reason = "has_unsupported_lookup"
+            if not deferred[0] and not select_related_keys:
+                base_specs, rel_specs_by_key = schema.concrete_fields, _EMPTY_DICT
+            else:
+                ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
+                    schema,
+                    deferred,
+                    select_related_keys,
+                    joins_by_key,
+                    select_related_restricted=self._native_select_related_restricted,
+                    filtered_relations=self._native_filtered_relations,
+                )
+                if not ok_def:
+                    ok = False
+                    reason = "has_unsupported_lookup"
         elif ok and iterable_cls not in (
             ModelIterable,
             ValuesIterable,
@@ -7302,7 +7303,8 @@ def _patched_count_impl(self: QuerySet) -> int:
 
     plan: NativeQueryPlan = self._native_plan
     validate_deferred_fields(self)
-    if plan.has_distinct_on():
+    has_distinct_on = plan.has_distinct_on()
+    if has_distinct_on:
         validate_distinct_projection(self, exists=False)
         if plan.is_known_empty():
             record_native_execution(empty_short_circuit=True)
@@ -7319,16 +7321,15 @@ def _patched_count_impl(self: QuerySet) -> int:
             )
 
     exec_plan = plan
-    distinct_aliases = exec_plan.distinct_on_aliases()
-    if distinct_aliases and self._fields is None:
+    if has_distinct_on and self._fields is None:
         ann_select_items: list[tuple[str, Any]] = []
-        for alias in distinct_aliases:
+        for alias in plan.distinct_on_aliases():
             ann = self._native_annotations.get(alias)
             if ann is not None and ann.scalar is not None:
                 ann_select_items.append(("expr", (alias, ann.scalar)))
         if ann_select_items:
             exec_plan = exec_plan.with_select_items(_to_rust_select_items(tuple(ann_select_items)))
-    elif plan.is_distinct() and not plan.has_distinct_on() and self._fields is None:
+    elif self._fields is None and plan.is_distinct():
         projected = prepare_distinct_model_projection(self, exec_plan, exists=False)
         if projected is None:
             record_fallback_execution("has_unsupported_lookup")
