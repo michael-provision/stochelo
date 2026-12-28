@@ -6256,7 +6256,7 @@ mod py_wire_v2 {
         }
     }
 
-    type SqliteColumns = Vec<(String, Option<String>)>;
+    type SqliteColumns = Py<PyList>;
     type SqliteExecution<'py> = (
         Bound<'py, PyList>,
         Option<SqliteColumns>,
@@ -6501,11 +6501,9 @@ mod py_wire_v2 {
                 .collect()
         }
 
-        fn dbapi_columns(stmt: &rusqlite::Statement<'_>) -> SqliteColumns {
-            stmt.columns()
-                .into_iter()
-                .map(|c| (c.name().to_owned(), c.decl_type().map(str::to_owned)))
-                .collect::<Vec<_>>()
+        fn dbapi_columns(py: Python<'_>, stmt: &rusqlite::Statement<'_>) -> PyResult<SqliteColumns> {
+            let columns = stmt.columns();
+            PyList::new(py, columns.iter().map(|c| (c.name(), c.decl_type()))).map(Bound::unbind)
         }
 
         fn recompiled_returning_rows<'py>(
@@ -6518,7 +6516,7 @@ mod py_wire_v2 {
                 py,
                 SqliteRecompiledRows {
                     rows: chunk.rows.unbind(),
-                    columns: chunk.columns.unwrap_or_default(),
+                    columns: chunk.columns.unwrap_or_else(|| PyList::empty(py).unbind()),
                     invalid_text: invalid_text.unbind(),
                 },
             )
@@ -6545,7 +6543,7 @@ mod py_wire_v2 {
                 if width == 0 {
                     width = row.as_ref().column_count();
                     if describe {
-                        col_meta = Some(Self::dbapi_columns(row.as_ref()));
+                        col_meta = Some(Self::dbapi_columns(py, row.as_ref())?);
                     }
                 }
                 let tup_ptr = unsafe { ffi::PyTuple_New(width as isize) };
@@ -7244,7 +7242,10 @@ mod py_wire_v2 {
                 let mut rows = stmt.raw_query();
                 let chunk = Self::read_dbapi_rows(py, &mut rows, invalid_text, None, true, false)?;
                 drop(rows);
-                let col_meta = chunk.columns.unwrap_or_else(|| Self::dbapi_columns(stmt));
+                let col_meta = match chunk.columns {
+                    Some(columns) => columns,
+                    None => Self::dbapi_columns(py, stmt)?,
+                };
                 let rowcount = if is_dml_keyword(kw) {
                     conn.changes() as i64
                 } else {
@@ -7273,7 +7274,7 @@ mod py_wire_v2 {
                     |stmt| {
                         bind(stmt)?;
                         if !cache && stmt.column_count() != 0 {
-                            columns = Some(Self::dbapi_columns(stmt));
+                            columns = Some(Self::dbapi_columns(py, stmt)?);
                         }
                         Ok(())
                     },
@@ -7287,7 +7288,7 @@ mod py_wire_v2 {
                     columns = Some(meta);
                 } else if cache {
                     let stmt = conn.prepare_cached(sql).map_err(|e| sqlite_err_to_py(py, e))?;
-                    columns = Some(Self::dbapi_columns(&stmt));
+                    columns = Some(Self::dbapi_columns(py, &stmt)?);
                 }
                 let affected = if !is_dml_keyword(kw) {
                     -1
@@ -7382,7 +7383,7 @@ mod py_wire_v2 {
                                 None => {
                                     let stmt = conn.prepare_cached(sql)
                                         .map_err(|e| sqlite_err_to_py(py, e))?;
-                                    Self::dbapi_columns(&stmt)
+                                    Self::dbapi_columns(py, &stmt)?
                                 }
                             };
                             cursor.call_method1("_set_columns", (columns,))?;

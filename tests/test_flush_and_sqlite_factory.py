@@ -161,6 +161,23 @@ def _drop_tables_pg(alias: str) -> None:
         cur.execute(f"DROP TABLE IF EXISTS {tbls} CASCADE")
 
 
+def test_sqlite_column_metadata_survives_statement_reuse():
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("CREATE TABLE t (title TEXT, score INTEGER)", None)
+        sql = 'SELECT title AS "café", score, score + 1 AS calculated FROM t'
+        empty, metadata, _, _ = session.dbapi_execute(sql, None)
+        assert empty == []
+        expected = [("café", "TEXT"), ("score", "INTEGER"), ("calculated", None)]
+        assert metadata == expected
+        metadata.clear()
+        session.dbapi_execute("INSERT INTO t VALUES ('First', 1)", None)
+        rows, populated, _, _ = session.dbapi_execute(sql, None)
+        assert rows == [("First", 1, 2)]
+        assert populated == expected
+        session.dbapi_execute("DROP TABLE t", None)
+        assert populated == expected
+
+
 @pytest.mark.parametrize("sql", ["COMMIT", "END", "ROLLBACK", "SAVEPOINT unexpected"])
 def test_sqlite_executemany_cannot_change_caller_transaction(tmp_path, sql):
     path = str(tmp_path / "batch.sqlite3")
