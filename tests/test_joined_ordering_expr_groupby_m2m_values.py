@@ -1479,6 +1479,41 @@ def test_grouped_distinct_default_ordering_projection(request, fixture):
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_projecting_many_to_many_preserves_local_order(request, fixture, monkeypatch):
+    from stochelo import patch
+
+    alias = request.getfixturevalue(fixture)
+    rebuilt = []
+    build_order = patch.build_native_order_by
+
+    def tracked(schema, fields, *args, **kwargs):
+        rebuilt.append(fields)
+        return build_order(schema, fields, *args, **kwargs)
+
+    def local():
+        orgs = JogOrg.objects.using(alias).order_by("-name", "pk")
+        return (
+            list(orgs.values_list("name", "tags__name")),
+            list(orgs.reverse().values("id", "tags__id")),
+        )
+
+    def joined():
+        orgs = JogOrg.objects.using(alias).order_by("tags__name", "id")
+        rebuilt.clear()
+        return list(orgs.values_list("name", "tags__name"))
+
+    expected = local(), joined()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        monkeypatch.setattr(patch, "build_native_order_by", tracked)
+        stochelo.reset_telemetry()
+        assert local() == expected[0]
+        assert not rebuilt
+        assert joined() == expected[1]
+        assert rebuilt == [("tags__name", "id")]
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
 @pytest.mark.parametrize("path", ["tags__name", "tags__id"])
 def test_many_to_many_default_ordering(request, fixture, path, monkeypatch):
     alias = request.getfixturevalue(fixture)
