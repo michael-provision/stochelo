@@ -57,6 +57,7 @@ from stochelo._native import (
     hydrate_models,
     hydrate_models_with_relations,
     reset_after_fork as _native_reset_after_fork,
+    SqliteRegistryDefaults,
     sqlite_types_require_cursor,
     wire_close_connections,
     wire_exec_aggregate,
@@ -587,7 +588,7 @@ def _is_async_unsafe_active() -> bool:
 
 
 _SQLITE_DATE_TYPES = (datetime.date, datetime.datetime)
-_SQLITE_DEFAULT_TYPES: tuple[Any, int, dict, dict] | None = None
+_SQLITE_DEFAULT_TYPES: tuple[Any, int, SqliteRegistryDefaults, SqliteRegistryDefaults] | None = None
 
 
 def _sqlite_requires_cursor(conn: Any) -> bool:
@@ -615,11 +616,16 @@ def _sqlite_requires_cursor(conn: Any) -> bool:
             (_SQLITE_DATE_TYPES[0], db.PrepareProtocol): base.adapt_date,
             (_SQLITE_DATE_TYPES[1], db.PrepareProtocol): base.adapt_datetime,
         }
-        _SQLITE_DEFAULT_TYPES = db, db.PARSE_DECLTYPES | db.PARSE_COLNAMES, adapters, converters
+        _SQLITE_DEFAULT_TYPES = (
+            db,
+            db.PARSE_DECLTYPES | db.PARSE_COLNAMES,
+            SqliteRegistryDefaults(adapters),
+            SqliteRegistryDefaults(converters),
+        )
 
     db, flags, adapters, converters = _SQLITE_DEFAULT_TYPES
-    options = conn.settings_dict.get("OPTIONS") or {}
-    if options.get("detect_types", flags) != flags:
+    options = conn.settings_dict.get("OPTIONS")
+    if options and options.get("detect_types", flags) != flags:
         return True
     if getattr(conn.connection, "text_factory", str) is not str:
         return True
@@ -5779,7 +5785,7 @@ def try_execute_wire_plan_select(
             if can_hydrate_natively is None
             else can_hydrate_natively
         )
-        sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
+        sqlite_tz = is_sqlite and exec_plan.has_opaque_params() and _sqlite_tz_is_utc(conn, tz_key)
         if not can_native:
             try:
                 if is_sqlite:
@@ -5894,7 +5900,7 @@ def try_execute_wire_plan_select(
                 all_native_hydrate = can_hydrate_model_natively(schema) and all(
                     can_hydrate_model_natively(entry[1].target_schema) for entry in rel_offsets
                 )
-            sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
+            sqlite_tz = is_sqlite and exec_plan.has_opaque_params() and _sqlite_tz_is_utc(conn, tz_key)
             sr_ok_inplace = False
             sr_base_mapped: tuple[tuple[str, Any, list[Any]], ...] = ()
             sr_rel_mapped: tuple[tuple[tuple[str, ...], tuple[tuple[str, Any, list[Any]], ...]], ...] = ()
@@ -6078,7 +6084,7 @@ def try_execute_wire_plan_select(
     if not v_eligible:
         return False, None
 
-    sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
+    sqlite_tz = is_sqlite and exec_plan.has_opaque_params() and _sqlite_tz_is_utc(conn, tz_key)
 
     if iterable_cls is ModelIterable:
         base_total_len = rel_offsets[0][2] if rel_offsets else len(exec_items)
@@ -6407,7 +6413,8 @@ def try_execute_wire_plan_count(
         return False, 0
     try:
         if conn.vendor == "sqlite":
-            result = unified_session.exec_plan_count(exec_plan, _sqlite_tz_is_utc(conn))
+            sqlite_tz = exec_plan.has_opaque_params() and _sqlite_tz_is_utc(conn)
+            result = unified_session.exec_plan_count(exec_plan, sqlite_tz)
         else:
             result = unified_session.exec_plan_count(exec_plan)
     except Exception:
@@ -6432,7 +6439,8 @@ def try_execute_wire_plan_exists(
         return False, False
     try:
         if conn.vendor == "sqlite":
-            result = unified_session.exec_plan_exists(exec_plan, _sqlite_tz_is_utc(conn))
+            sqlite_tz = exec_plan.has_opaque_params() and _sqlite_tz_is_utc(conn)
+            result = unified_session.exec_plan_exists(exec_plan, sqlite_tz)
         else:
             result = unified_session.exec_plan_exists(exec_plan)
     except Exception:
@@ -6582,7 +6590,7 @@ def try_execute_wire_plan_models(
         )
 
     can_native = can_hydrate_model_natively(schema)
-    sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
+    sqlite_tz = is_sqlite and exec_plan.has_opaque_params() and _sqlite_tz_is_utc(conn, tz_key)
     if can_native:
         try:
             if is_sqlite:
@@ -6663,7 +6671,7 @@ def try_execute_wire_plan_values_list(
     if not v_eligible:
         return False, None
 
-    sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
+    sqlite_tz = is_sqlite and exec_plan.has_opaque_params() and _sqlite_tz_is_utc(conn, tz_key)
     try:
         if is_sqlite:
             out = unified_session.exec_plan_values_list(
@@ -6730,7 +6738,12 @@ def try_execute_wire_get_pk(
         if can_hydrate_natively is None
         else can_hydrate_natively
     )
-    sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
+    sqlite_tz = (
+        is_sqlite
+        and type(pk_val) is not int
+        and type(pk_val) is not str
+        and _sqlite_tz_is_utc(conn, tz_key)
+    )
     if can_native:
         try:
             if is_sqlite:
@@ -6835,7 +6848,12 @@ def try_execute_wire_get_pk_rows(
             return False, None
         select_cols = tuple(s.column for s in target_specs)
 
-    sqlite_tz = _sqlite_tz_is_utc(conn, tz_key) if is_sqlite else False
+    sqlite_tz = (
+        is_sqlite
+        and type(pk_val) is not int
+        and type(pk_val) is not str
+        and _sqlite_tz_is_utc(conn, tz_key)
+    )
     try:
         if is_sqlite:
             rows = unified_session.exec_plan_get_pk_rows(
