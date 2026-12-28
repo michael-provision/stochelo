@@ -72,6 +72,7 @@ pub(crate) mod py_bindings {
         extract_bulk_insert_columnar, extract_bulk_insert_params, finalize_bulk_insert_objs,
         hydrate_and_group_by_key, hydrate_in_bulk, hydrate_models, hydrate_models_with_relations,
         hydrate_named_values_list, hydrate_single_model, hydrate_values, hydrate_values_list,
+        rows_match_coercions,
     };
     use crate::ir::{
         combine_filters, combine_joins, rename_col_ref, rename_join_keys_in_agg,
@@ -6365,6 +6366,7 @@ pub(crate) mod py_bindings {
         m.add_function(wrap_pyfunction!(hydrate_single_model, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_values, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_values_list, m)?)?;
+        m.add_function(wrap_pyfunction!(rows_match_coercions, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_named_values_list, m)?)?;
         m.add_function(wrap_pyfunction!(extract_bulk_insert_params, m)?)?;
         m.add_function(wrap_pyfunction!(extract_bulk_insert_columnar, m)?)?;
