@@ -2904,10 +2904,12 @@ def _filter_or_exclude_inplace_materialized(
 
 def _manager_query(original, get_queryset, name, method):
     negate = name == "exclude"
+    is_get = name == "get"
+    is_none = name == "none"
 
     @wraps(original)
     def apply(self, *args, **kwargs):
-        if name == "get" and type(self) is Manager and (
+        if is_get and type(self) is Manager and (
             args or len(kwargs) != 1 or ("pk" not in kwargs and "id" not in kwargs)
         ):
             return self.get_queryset().get(*args, **kwargs)
@@ -2921,12 +2923,18 @@ def _manager_query(original, get_queryset, name, method):
             and QuerySet.__init__ is _patched_init
             and getattr(QuerySet, name) is method
         ):
-            if name == "get":
+            if is_get:
                 return _manager_get(self, kwargs)
             qs = _OBJ_NEW(QuerySet)
             _patched_init(qs, self.model, None, self._db, self._hints)
             if qs._native_plan is not None and not qs._native_state_mask:
-                _filter_native_inplace(qs, negate, args, kwargs)
+                if is_none:
+                    if args or kwargs:
+                        return method(qs, *args, **kwargs)
+                    qs._native_plan = qs._native_plan.with_empty()
+                    qs._native_ops = _push_op(qs._native_ops, "empty", None)
+                else:
+                    _filter_native_inplace(qs, negate, args, kwargs)
                 return qs
             return method(qs, *args, **kwargs)
         return original(self, *args, **kwargs)
@@ -2947,6 +2955,7 @@ def _install_manager_methods() -> None:
         ("filter", _patched_filter),
         ("exclude", _patched_exclude),
         ("get", _patched_get),
+        ("none", _patched_none),
     ):
         original = getattr(Manager, name)
         if name in Manager.__dict__ or getattr(original, "__wrapped__", None) is not _ORIG_METHODS[name]:

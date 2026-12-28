@@ -505,6 +505,39 @@ def test_default_manager_reuses_only_its_new_queryset(monkeypatch, name, expecte
     assert list(apply(verified=True)) == [orgs[expected]]
 
 
+def test_manager_none_keeps_independent_querysets_and_call_signature(monkeypatch):
+    import stochelo.patch as patch
+
+    orgs = _seed_library("default")["orgs"]
+    original = models.Manager.none
+    manager = HdaOrg.objects.db_manager("default", hints={"instance": orgs[0]})
+    clones = []
+    clone = patch._clone_native_queryset
+
+    def observe(qs, *args, **kwargs):
+        clones.append(qs)
+        return clone(qs, *args, **kwargs)
+
+    with stochelo.patch_django(), CaptureQueriesContext(connection) as queries:
+        monkeypatch.setattr(patch, "_clone_native_queryset", observe)
+        empty = manager.none()
+        assert not clones
+        assert empty._db == "default" and empty._hints == manager._hints
+        with pytest.raises(TypeError):
+            manager.none(True)
+        with pytest.raises(TypeError):
+            manager.none(region="eu")
+        shared = manager.all()
+        monkeypatch.setattr(manager, "get_queryset", lambda: shared)
+        separate = manager.none()
+        assert separate is not shared
+        assert not separate.exists()
+    assert not queries
+    assert models.Manager.none is original
+    assert list(empty) == list(separate) == []
+    assert list(shared) == orgs
+
+
 @pytest.mark.parametrize("method", ["filter", "exclude"])
 def test_manager_filter_dispatch_on_fresh_and_custom_querysets(monkeypatch, method):
     from stochelo import patch
