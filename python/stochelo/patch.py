@@ -476,7 +476,7 @@ _MASK_CLONE_MUTABLE = (
     | _MASK_STICKY_FILTER
     | _MASK_STICKY_MV
 )
-_MASK_VALUES_FAST_DISQUALIFY = _MASK_ANNOTATIONS | _MASK_FILTERED_RELS | _MASK_OUTER_REF
+_MASK_LOCAL_FIELDS_DISQUALIFY = _MASK_ANNOTATIONS | _MASK_FILTERED_RELS | _MASK_OUTER_REF
 
 _ORIG_METHODS: dict[str, Any] = {}
 _ORIG_LOOKUP_METHODS: dict[tuple[type, str], Any] = {}
@@ -4718,6 +4718,25 @@ def _patched_order_by(self: QuerySet, *field_names) -> QuerySet:
     return _apply_order_by(self, field_names)
 
 
+def _local_order_plan(
+    plan: NativeQueryPlan, schema: ModelNativeSchema, fields: tuple[Any, ...]
+) -> NativeQueryPlan | None:
+    lookup = schema.fields_by_lookup_name
+    terms = None if len(fields) == 1 else []
+    for field in fields:
+        if type(field) is not str or not field or field == "?" or "__" in field:
+            return None
+        desc = field[0] == "-"
+        raw = field[1:] if desc else field
+        spec = lookup.get(raw)
+        if spec is None or (spec.is_foreign_key and raw == spec.name):
+            return None
+        if terms is None:
+            return plan.with_column_order(spec.parent_join_key, spec.column, desc)
+        terms.append((spec.parent_join_key, spec.column, desc))
+    return plan.with_order_by(terms)
+
+
 def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
     if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_order_by(
@@ -4735,9 +4754,17 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
             TypeError("Cannot reorder a query once a slice has been taken.")
         )
 
-    n_fields = len(field_names)
-    if n_fields == 0 and not self._native_has_outer_ref:
-        next_plan = plan.with_order_by([])
+    next_plan = None
+    if not field_names:
+        if not self._native_has_outer_ref:
+            next_plan = plan.with_order_by([])
+    elif (
+        not (self._native_state_mask & _MASK_LOCAL_FIELDS_DISQUALIFY)
+        and not plan.has_group_by()
+        and (self._fields is None or not self._native_multi_valued_joins)
+    ):
+        next_plan = _local_order_plan(plan, self._native_schema, field_names)
+    if next_plan is not None:
         clone = _clone_native_queryset(
             self, next_plan, _push_op(self._native_ops, "order_by", field_names)
         )
@@ -4746,33 +4773,11 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
         clone._native_order_explicit = True
         if self._native_has_expr_order:
             clone._native_has_expr_order = False
+        if self._native_order_raw_sqls:
+            clone._native_order_raw_sqls = ()
         return clone
 
     annotations: dict[str, AnnotationMeta] = self._native_annotations
-    if (
-        n_fields == 1
-        and not annotations
-        and not self._native_filtered_relations
-        and not self._native_has_outer_ref
-        and not plan.has_group_by()
-    ):
-        f0 = field_names[0]
-        if type(f0) is str and f0 and f0 != "?" and "__" not in f0:
-            desc = f0[0] == "-"
-            raw = f0[1:] if desc else f0
-            spec = self._native_schema.fields_by_lookup_name.get(raw)
-            if spec is not None and not (spec.is_foreign_key and raw == spec.name):
-                next_plan = plan.with_column_order(spec.parent_join_key, spec.column, desc)
-                clone = _clone_native_queryset(
-                    self, next_plan, _push_op(self._native_ops, "order_by", field_names)
-                )
-                if clone._native_order_joins:
-                    clone._native_order_joins = _EMPTY_DICT
-                clone._native_order_explicit = True
-                if self._native_has_expr_order:
-                    clone._native_has_expr_order = False
-                return clone
-
     if self._native_has_outer_ref:
         selected_agg_aliases = frozenset()
     elif self._fields is None:
@@ -5381,7 +5386,7 @@ def _try_fast_local_values_clone(
     named: bool,
 ) -> QuerySet | None:
     if (
-        (qs._native_state_mask & _MASK_VALUES_FAST_DISQUALIFY)
+        (qs._native_state_mask & _MASK_LOCAL_FIELDS_DISQUALIFY)
         or qs._native_has_agg_annotations
         or qs._native_group_by
         or qs._native_tuple_packs is not None
