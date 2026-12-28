@@ -3141,12 +3141,18 @@ def _apply_native_annotate(
     incoming.update(kwargs)
 
     if self._fields is None:
-        conflict_names = set(
-            chain.from_iterable(
-                ((f.name, f.attname) if hasattr(f, "attname") else (f.name,))
-                for f in self.model._meta.get_fields()
+        fields = self.model._meta.get_fields()
+        cached = schema.__dict__.get("_annotation_field_names")
+        if cached is None or cached[0] is not fields:
+            conflict_names = frozenset(
+                chain.from_iterable(
+                    ((f.name, f.attname) if hasattr(f, "attname") else (f.name,))
+                    for f in fields
+                )
             )
-        )
+            schema.__dict__["_annotation_field_names"] = (fields, conflict_names)
+        else:
+            conflict_names = cached[1]
     else:
         conflict_names = set(self._fields)
 
