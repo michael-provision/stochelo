@@ -882,6 +882,7 @@ version = "1.0.1"
 dependencies = [
  "cc",
  "futures-util",
+ "hashlink",
  "parking_lot",
  "percent-encoding",
  "postgres",

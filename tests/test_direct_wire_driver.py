@@ -671,6 +671,100 @@ def test_sqlite_timestamp_converter_only_affects_selected_columns(tmp_path, monk
         _unregister_db_alias(alias)
 
 
+def test_sqlite_direct_statement_rechecks_result_types_and_rebinds_parameters():
+    from contextlib import closing
+
+    from stochelo.wire import COERCE_BOOL, COERCE_NONE, RustSqliteSession
+
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.exec_write("CREATE TABLE flags (enabled BOOL)", ())
+        session.exec_write("INSERT INTO flags VALUES (2), (1)", ())
+        sql = "SELECT enabled FROM flags WHERE rowid = %s"
+
+        def read(pk, coercion):
+            return session.exec_values_list(sql, (pk,), bytes([coercion]), True)
+
+        assert read(1, COERCE_BOOL) == [False]
+        assert read(2, COERCE_BOOL) == [True]
+        assert read(1, COERCE_NONE) is None
+        assert read(2, COERCE_BOOL) == [True]
+
+
+def test_sqlite_direct_reads_share_warm_statements_with_cursors():
+    import sqlite3
+    from contextlib import closing
+
+    from stochelo.wire import COERCE_NONE, RustSqliteSession
+
+    with closing(RustSqliteSession(":memory:")) as session:
+        prepares = []
+
+        def observe(action, *args):
+            if action == sqlite3.SQLITE_SELECT:
+                prepares.append(action)
+            return sqlite3.SQLITE_OK
+
+        session.set_authorizer(observe)
+        coercions = bytes([COERCE_NONE])
+        statements = [f"SELECT {value}" for value in range(400)]
+        for value, sql in enumerate(statements):
+            assert session.exec_values_list(sql, (), coercions, True) == [value]
+        assert len(prepares) == len(statements)
+        prepares.clear()
+        for value, sql in enumerate(statements):
+            assert session.dbapi_execute(sql, ())[0] == [(value,)]
+        for value, sql in enumerate(statements):
+            assert session.exec_values_list(sql, (), coercions, True) == [value]
+        assert not prepares
+
+
+def test_sqlite_backup_replaces_warm_direct_statement():
+    from contextlib import closing
+
+    from stochelo.wire import COERCE_NONE, RustSqliteSession
+
+    with closing(RustSqliteSession(":memory:")) as source, closing(RustSqliteSession(":memory:")) as target:
+        source.exec_write("CREATE TABLE items (value TIMESTAMP)", ())
+        source.exec_write("INSERT INTO items VALUES ('2025-03-04 12:34:56')", ())
+        target.exec_write("CREATE TABLE items (value TEXT)", ())
+        target.exec_write("INSERT INTO items VALUES ('before')", ())
+        source.commit()
+        target.commit()
+        sql = "SELECT value FROM items"
+        coercions = bytes([COERCE_NONE])
+        assert target.exec_values_list(sql, (), coercions, True) == ["before"]
+        source.backup_to_session(target)
+        assert target.exec_values_list(sql, (), coercions, True) is None
+
+
+def test_sqlite_direct_statement_reprepares_after_installing_authorizer():
+    import sqlite3
+    from contextlib import closing
+
+    from stochelo.wire import COERCE_NONE, RustSqliteSession
+
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.exec_write("CREATE TABLE items (name TEXT)", ())
+        session.exec_write("INSERT INTO items VALUES ('alpha')", ())
+        seen = []
+
+        def observe(action, table, column, database, source):
+            if action == sqlite3.SQLITE_READ:
+                seen.append((table, column))
+            return sqlite3.SQLITE_OK
+
+        def read():
+            return session.exec_values_list("SELECT name FROM items", (), bytes([COERCE_NONE]), True)
+
+        assert read() == ["alpha"]
+        session.set_authorizer(observe)
+        assert read() == ["alpha"]
+        assert seen == [("items", "name")]
+        session.set_authorizer(None)
+        assert read() == ["alpha"]
+        assert seen == [("items", "name")]
+
+
 @pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
 def test_sqlite_cached_read_rechecks_timestamp_after_table_replacement(tmp_path, monkeypatch, engine):
     import sqlite3
