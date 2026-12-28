@@ -322,8 +322,8 @@ _SNAPSHOT_EXPRESSIONS = _SUPPORTED_AGG_TYPE_SET | _SNAPSHOT_FUNCTIONS | {
 
 def _snapshot_query_value(value: Any, lookup: str = "") -> Any:
     cls = type(value)
-    if value is None:
-        return None
+    if value is None or cls is int or cls is str or cls is bool or cls is float:
+        return value
     if cls is F:
         return F(value.name)
     if cls is Q:
@@ -345,10 +345,19 @@ def _snapshot_query_value(value: Any, lookup: str = "") -> Any:
         state = value.__getstate__()
         if "extra" in state:
             state["extra"] = state["extra"].copy()
-        if cls in _SUPPORTED_AGG_TYPE_SET and state.get("default") is not None:
-            state["default"] = _snapshot_query_value(state["default"])
         snapshot.__dict__ = state
         if cls is Value:
+            return snapshot
+        if cls in _SUPPORTED_AGG_TYPE_SET:
+            snapshot.source_expressions = [
+                _snapshot_query_value(item) for item in value.source_expressions
+            ]
+            if value.filter is not None:
+                snapshot.filter = _snapshot_query_value(value.filter)
+            if value.order_by is not None:
+                snapshot.order_by = _snapshot_query_value(value.order_by)
+            if value.default is not None:
+                snapshot.default = _snapshot_query_value(value.default)
             return snapshot
     elif isinstance(value, QuerySet):
         return QuerySet._clone(value)
@@ -2994,6 +3003,12 @@ def post_agg_projection_fallback(
 ) -> str | None:
     if not group_by_items:
         return "has_annotations_or_expressions"
+    if not has_expr_order:
+        for kind, _ in select_items:
+            if kind not in ("col", "agg"):
+                break
+        else:
+            return None
     group_by_col_set = {payload for kind, payload in group_by_items if kind == "col"}
     group_by_expr_aliases = {payload[0] for kind, payload in group_by_items if kind == "expr"}
     all_base_grouped = all(ref in group_by_col_set for ref in schema.select_refs)
@@ -4129,6 +4144,12 @@ def _is_scalar_subclass(value: Any) -> bool:
 
 
 def has_typed_literal(expr: Any, *, include_strings: bool = False) -> bool:
+    if type(expr) is F:
+        return False
+    if type(expr) in _SUPPORTED_AGG_TYPE_SET and expr.filter is None and expr.order_by is None:
+        sources = expr.source_expressions
+        if len(sources) == 1 and type(sources[0]) in (F, Star):
+            return False
     pending = [expr]
     while pending:
         node = pending.pop()
