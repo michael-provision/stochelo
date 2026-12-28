@@ -472,6 +472,48 @@ def test_direct_plan_empty_short_circuit_telemetry(dual_backend):
     assert wsnap.direct_wire_fallbacks == 0
 
 
+def test_manager_pk_keeps_cursor_semantics_without_creating_a_queryset(dual_backend, monkeypatch):
+    from django.db import transaction
+    from django.db.transaction import TransactionManagementError
+    import stochelo.patch as patch
+
+    _, stock, unified, data = dual_backend
+    book = data["books"][0]
+    item = data["uuids"][0]
+    created = []
+    track = patch.track_queryset
+
+    def observe(qs):
+        created.append(type(qs))
+        return track(qs)
+
+    with stochelo.patch_django():
+        monkeypatch.setattr(patch, "track_queryset", observe)
+        for alias in (stock, unified):
+            manager = W11Book.objects.db_manager(alias)
+            stochelo.reset_telemetry()
+            stochelo.reset_wire_telemetry()
+            with CaptureQueriesContext(connections[alias]) as logged:
+                loaded = manager.get(pk=book.pk)
+                assert loaded._state.db == alias
+                assert (loaded.rating, loaded.created_at) == (book.rating, book.created_at)
+                assert W11UuidItem.objects.db_manager(alias).get(id=item.pk).pk == item.pk
+                with pytest.raises(W11Book.DoesNotExist):
+                    manager.get(pk=-1)
+            assert len(logged) == stochelo.get_telemetry().native_executions == 3
+            assert stochelo.get_wire_telemetry().direct_wire_executions == 0
+            assert not created
+            with pytest.raises(W11Book.DoesNotExist):
+                manager.get(pk=None)
+            with transaction.atomic(using=alias):
+                transaction.set_rollback(True, using=alias)
+                with pytest.raises(TransactionManagementError):
+                    manager.get(pk=book.pk)
+        hidden = next(row for row in data["books"] if not row.published)
+        with pytest.raises(W11Book.DoesNotExist):
+            W11Book.published_only.db_manager(stock).get(pk=hidden.pk)
+
+
 def test_default_manager_pk_skips_unused_queryset(dual_backend, monkeypatch):
     from django.db import transaction
     from django.db.transaction import TransactionManagementError
