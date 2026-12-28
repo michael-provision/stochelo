@@ -1759,6 +1759,43 @@ def test_subqueries_in_aggregate_filters_do_not_replay_grouping(request, env, ke
 
 
 @pytest.mark.parametrize("env", ["sqlite_aliases", "pg_aliases"])
+def test_where_subquery_does_not_replay_grouping(request, env, monkeypatch):
+    import stochelo.patch as patch
+
+    standard, native = request.getfixturevalue(env)
+    _seed_schedule_data(standard)
+    W14Schedule.objects.using(standard).filter(label="s2").update(factor_int=3)
+
+    def grouped(alias):
+        rows = W14Schedule.objects.using(alias)
+        matches = rows.filter(label__in=["s1", "s2"]).values("pk")
+        return rows.filter(pk__in=matches).values("factor_int").annotate(n=Count("id"))
+
+    def project(qs):
+        return qs.filter(n__gt=1).values("n", "factor_int")
+
+    expected = list(project(grouped(standard)))
+    assert expected == [{"n": 2, "factor_int": 3}]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        source = grouped(native)
+        built = []
+        original = patch._build_django_query_from_native
+
+        def observe(qs, **kwargs):
+            built.append(qs.model)
+            return original(qs, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(patch, "_build_django_query_from_native", observe)
+            result = project(source)
+            assert result._native_plan is not None
+            assert result._native_plan.has_subquery()
+            assert list(result) == expected
+            assert not built
+        assert list(source.filter(n__gt=1).values_list("n", flat=True)) == [2]
+
+
+@pytest.mark.parametrize("env", ["sqlite_aliases", "pg_aliases"])
 def test_correlated_group_projection(request, env):
     standard, native = request.getfixturevalue(env)
     _seed_schedule_data(standard)

@@ -4638,11 +4638,11 @@ pub(crate) mod py_bindings {
         }
 
         fn subquery_depth(&self) -> usize {
-            let mut depth = self
-                .filter
-                .subquery_depth()
-                .max(self.having.subquery_depth())
-                .max(self.qualify.subquery_depth());
+            self.filter.subquery_depth().max(self.subquery_depth_outside_where())
+        }
+
+        fn subquery_depth_outside_where(&self) -> usize {
+            let mut depth = self.having.subquery_depth().max(self.qualify.subquery_depth());
             for (_, q_expr) in &self.qualify_exprs {
                 depth = depth.max(q_expr.subquery_depth());
             }
