@@ -929,3 +929,28 @@ def test_grouped_ordering_keeps_sibling_projections_intact(vendor):
     assert sibling.compile_select(vendor) == before
     assert ordered.with_order_by([]).compile_select(vendor) == before
     assert projected.compile_select(vendor) == (False, 'SELECT "ledger"."category" FROM "ledger"', ())
+
+
+@pytest.mark.parametrize("vendor", ["sqlite", "postgresql"])
+def test_dropping_an_ordered_alias_preserves_sibling_sort_terms(vendor):
+    schema = NativeSchema("ledger", [("id", False), ("amount", True)], [], "id")
+    net = NativeExpr.coalesce([NativeExpr.col("amount"), NativeExpr.lit(5)])
+    ordered = (
+        NativeQueryPlan(schema)
+        .with_select_items([("col", (None, "id")), ("expr", ("net", net))])
+        .with_order_by_items([("alias", "net", True), ("col", (None, "id"), False)])
+    )
+    sibling = ordered.with_slice(0, 3)
+    narrowed = ordered.with_select_columns([(None, "id")])
+
+    assert narrowed.compile_select(vendor) == (
+        False,
+        'SELECT "ledger"."id" FROM "ledger" ORDER BY COALESCE("ledger"."amount", %s) DESC, "ledger"."id" ASC',
+        (5,),
+    )
+    sql = (
+        'SELECT "ledger"."id", COALESCE("ledger"."amount", %s) AS "net" '
+        'FROM "ledger" ORDER BY "net" DESC, "ledger"."id" ASC'
+    )
+    assert ordered.compile_select(vendor) == (False, sql, (5,))
+    assert sibling.compile_select(vendor) == (False, sql + " LIMIT 3", (5,))
