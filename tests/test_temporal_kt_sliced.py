@@ -1684,7 +1684,8 @@ def test_grouped_values_projection_in_transaction(pg_aliases):
 
 
 @pytest.mark.parametrize("env", ["sqlite_aliases", "pg_aliases"])
-def test_subqueries_in_aggregate_filters_do_not_replay_grouping(request, env, monkeypatch):
+@pytest.mark.parametrize("key, value", [("factor_int", 3), ("bucket", 1)])
+def test_subqueries_in_aggregate_filters_do_not_replay_grouping(request, env, key, value, monkeypatch):
     import stochelo.patch as patch
 
     standard, native = request.getfixturevalue(env)
@@ -1694,17 +1695,22 @@ def test_subqueries_in_aggregate_filters_do_not_replay_grouping(request, env, mo
     def source(alias):
         rows = W14Schedule.objects.using(alias)
         matches = rows.filter(pk=OuterRef("pk"), label="s1")
-        return rows.annotate(matched=models.Exists(matches)).values("factor_int")
+        rows = rows.annotate(matched=models.Exists(matches))
+        if key == "bucket":
+            rows = rows.annotate(
+                bucket=models.Case(models.When(factor_int=3, then=Value(1)), default=Value(0))
+            )
+        return rows.values(key)
 
     def group(rows):
         return rows.annotate(
             total=Count("id"),
             hits=Count("id", filter=Q(matched=True)),
             amount=Coalesce(models.Sum("factor_int", filter=Q(matched=True)), Value(0)),
-        ).order_by("factor_int")
+        ).order_by(key)
 
     expected = list(group(source(standard)))
-    assert {"factor_int": 3, "total": 2, "hits": 1, "amount": 3} in expected
+    assert {key: value, "total": 2, "hits": 1, "amount": 3} in expected
     with stochelo.patch_django(), stochelo.direct_driver():
         rows = source(native)
         built = []
