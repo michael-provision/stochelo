@@ -42,6 +42,7 @@ pub(crate) mod py_bindings {
         PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PySequence, PyString, PyTuple,
     };
 
+    use crate::fast_filter::py_fast_filter::UnboundOuterRef;
     use crate::combinators::{
         compile_combinator_count_with_ordering, compile_combinator_exists_with_projection,
         compile_combinator_select,
@@ -3400,7 +3401,7 @@ pub(crate) mod py_bindings {
         slice: SliceSpec,
         force_empty: bool,
         for_update: Option<SelectForUpdateSpec>,
-        unbound_outer_refs: Vec<(String, u8)>,
+        unbound_outer_refs: Vec<UnboundOuterRef>,
     }
 
     fn append_predicate(prior: Arc<FilterNode>, node: FilterNode) -> Arc<FilterNode> {
@@ -3751,7 +3752,7 @@ pub(crate) mod py_bindings {
         }
 
         #[inline]
-        pub(crate) fn plan_unbound_outer_refs(&self) -> &[(String, u8)] {
+        pub(crate) fn plan_unbound_outer_refs(&self) -> &[UnboundOuterRef] {
             &self.unbound_outer_refs
         }
 
