@@ -856,7 +856,7 @@ def _extract_instance_params_any(
     instance: models.Model,
     specs: tuple[FieldSpec, ...],
     attnames: tuple[str, ...],
-    tags: list[int],
+    tags: list[int] | tuple[int, ...],
     conn: Any,
     *,
     all_fast: bool,
@@ -1032,11 +1032,14 @@ def _convert_returning_row(
     return out
 
 
+_InsertReturning = tuple[str, tuple[FieldSpec, ...]]
+
+
 def build_insert_returning_sql(
     schema: ModelNativeSchema,
     conn: Any,
     active_specs: tuple[FieldSpec, ...],
-) -> tuple[str, tuple[FieldSpec, ...]]:
+) -> _InsertReturning:
     cache_key = (conn.alias, type(conn.ops), active_specs)
     cached = schema.__dict__.get("_insert_returning_sql")
     if cached is not None and cached[0] == cache_key:
@@ -1057,31 +1060,46 @@ def build_insert_returning_sql(
 
 
 def prepare_save_insert(
+    schema: ModelNativeSchema,
     instance: models.Model,
-    insert_specs: tuple[FieldSpec, ...],
+    include_pk: bool,
     conn: Any,
     pending_defaults: list[tuple[str, Any]],
     *,
     prepare_value: PrepareWriteValue | None = None,
     async_tx: Any = None,
-) -> tuple[tuple[FieldSpec, ...], tuple[Any, ...]] | None:
-    active_specs = tuple(
-        spec for spec in insert_specs
-        if not (
-            (spec.has_const_db_default or spec.has_now_db_default)
-            and isinstance(instance.__dict__.get(spec.attname), DatabaseDefault)
-        )
+) -> tuple[tuple[FieldSpec, ...], tuple[Any, ...], _InsertReturning] | None:
+    data = instance.__dict__
+    omitted = frozenset(
+        spec.attname
+        for spec in schema.const_db_default_fields + schema.now_db_default_fields
+        if isinstance(data.get(spec.attname), DatabaseDefault)
     )
+    key = (conn.alias, type(conn.ops), include_pk, omitted)
+    cache = schema.__dict__.get("_save_insert_plans")
+    layout = cache.get(key) if cache else None
+    if layout is None:
+        insert_specs = schema.insert_fields_with_pk if include_pk else schema.insert_fields_without_pk
+        active_specs = (
+            tuple(s for s in insert_specs if s.attname not in omitted) if omitted else insert_specs
+        )
+        attnames = tuple(s.attname for s in active_specs)
+        tags = tuple(s.fast_type_tag for s in active_specs)
+        statement = build_insert_returning_sql(schema, conn, active_specs)
+        layout = active_specs, attnames, tags, 0 not in tags, statement
+        if cache is None or len(cache) >= 16:
+            schema.__dict__["_save_insert_plans"] = cache = {}
+        cache[key] = layout
+    active_specs, attnames, tags, all_fast, statement = layout
     if not active_specs:
-        return (), ()
-    tags = [s.fast_type_tag for s in active_specs]
+        return (), (), statement
     params = _extract_instance_params_any(
         instance,
         active_specs,
-        tuple(s.attname for s in active_specs),
+        attnames,
         tags,
         conn,
-        all_fast=all(t != 0 for t in tags),
+        all_fast=all_fast,
         load_deferred=True,
         pending_defaults=pending_defaults,
         prepare_value=prepare_value,
@@ -1089,7 +1107,7 @@ def prepare_save_insert(
     )
     if params is None:
         return None
-    return active_specs, params
+    return active_specs, params, statement
 
 
 def _execute_insert_returning(
@@ -1097,8 +1115,9 @@ def _execute_insert_returning(
     conn: Any,
     active_specs: tuple[FieldSpec, ...],
     db_params: tuple[Any, ...],
+    statement: _InsertReturning | None = None,
 ) -> list[tuple[FieldSpec, Any]]:
-    sql, ret_specs = build_insert_returning_sql(schema, conn, active_specs)
+    sql, ret_specs = statement or build_insert_returning_sql(schema, conn, active_specs)
     params = resolve_db_params(db_params, conn)
     validate_pg_write_bindings(conn, active_specs, params)
     wire_ok, wire_rows = try_execute_wire_write_returning(conn, schema, ret_specs, sql, params)
@@ -3998,7 +4017,7 @@ def native_model_save(
         if schema.allowed_db_returning_field_objs:
             if not conn.features.can_return_columns_from_insert:
                 return _fallback_after_pre_save("unsupported_vendor")
-            prepared = prepare_save_insert(instance, insert_specs, conn, pending_ins_defaults)
+            prepared = prepare_save_insert(schema, instance, include_pk, conn, pending_ins_defaults)
             if prepared is None:
                 return _fallback_after_pre_save("unsupported_filter_or_value")
             with transaction.mark_for_rollback_on_error(using=db_alias):

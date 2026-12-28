@@ -564,6 +564,47 @@ def test_db_default_none_and_value_none_native():
         assert snap.native_executions >= 6
 
 
+def test_save_returning_rechecks_omitted_defaults_and_primary_key(monkeypatch):
+    import stochelo.upserts as upserts
+
+    built = []
+    build = upserts.build_insert_returning_sql
+
+    def record(schema, conn, specs):
+        built.append(tuple(s.attname for s in specs))
+        return build(schema, conn, specs)
+
+    monkeypatch.setattr(upserts, "build_insert_returning_sql", record)
+    cases = [
+        ({}, (None, "preset")),
+        ({"note_null": "first"}, ("first", "preset")),
+        ({"note_null": "second"}, ("second", "preset")),
+        ({"pk": -17, "note_null": "custom"}, ("custom", "preset")),
+        ({"note_null": "again"}, ("again", "preset")),
+        ({"val_lit": "explicit"}, (None, "explicit")),
+        ({}, (None, "preset")),
+    ]
+    expected = []
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        for index, (values, returned) in enumerate(cases):
+            row = DnfNullDefaultRecord(name=f"row-{index}", **values)
+            row.save(force_insert=True)
+            assert (row.note_null, row.val_lit) == returned
+            if "pk" in values:
+                assert row.pk == values["pk"]
+            expected.append((row.pk, row.name, *returned))
+        snap = stochelo.get_telemetry()
+        assert snap.native_executions == len(cases)
+        assert snap.fallback_executions == 0
+
+    assert len(built) == len(set(built)) == 4
+    rows = DnfNullDefaultRecord.objects.order_by("name").values_list(
+        "pk", "name", "note_null", "val_lit"
+    )
+    assert list(rows) == expected
+
+
 def test_db_default_now_all_write_paths_sqlite():
     fixed_dt = datetime.datetime(2025, 4, 5, 6, 7, 8, tzinfo=datetime.timezone.utc)
     fixed_day = datetime.date(2025, 4, 5)
