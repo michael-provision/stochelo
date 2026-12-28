@@ -729,6 +729,27 @@ def test_exec_plan_aggregate_parity_and_savepoints_pg18(pg_unified_alias):
         assert session.pending_savepoint_count == 0
 
 
+@pytest.mark.parametrize("zone", ["America/Toronto", "Etc/GMT+5"])
+def test_wire_timezone_key_reads_the_active_zone_once(sqlite_unified_alias, monkeypatch, zone):
+    conn = connections[sqlite_unified_alias]
+    with override_settings(USE_TZ=True, TIME_ZONE=zone), timezone.override(None):
+        expected = timezone.get_current_timezone_name()
+        lookups = []
+        original = timezone.get_current_timezone
+
+        def current():
+            lookups.append(True)
+            return original()
+
+        monkeypatch.setattr(timezone, "get_current_timezone", current)
+        default = stochelo_wire._wire_tz_cache_key(conn)
+        assert default[3] == expected
+        with timezone.override("Asia/Tokyo"):
+            assert stochelo_wire._wire_tz_cache_key(conn)[3] == "Asia/Tokyo"
+        assert stochelo_wire._wire_tz_cache_key(conn) == default
+        assert not lookups
+
+
 def test_tz_cache_key_and_overrides_threads_async_and_proxy(sqlite_unified_alias):
     alias = sqlite_unified_alias
     conn = connections[alias]
