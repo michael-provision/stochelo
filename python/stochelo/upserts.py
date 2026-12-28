@@ -2095,7 +2095,11 @@ def native_bulk_update(
                         rows_updated += int(wire_res[0])
                 else:
                     cur = lazy_cur.get()
-                    cur.execute(sql_str, resolve_db_params(exec_params, conn))
+                    if extra_where_params:
+                        resolved = resolve_db_params(extra_where_params, conn)
+                        if resolved is not extra_where_params:
+                            exec_params = batch_params + resolved
+                    cur.execute(sql_str, exec_params)
                     if cur.rowcount and cur.rowcount > 0:
                         rows_updated += int(cur.rowcount)
 
