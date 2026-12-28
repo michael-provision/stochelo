@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "stochelo"
-version = "0.1.25"
-description = "A faster, drop-in Rust engine for the Django ORM."
+version = "1.0.0"
+description = "Speed up Django ORM queries on PostgreSQL and SQLite with Rust."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "build-support/tokio-postgres/LICENSE-*"]
@@ -14,7 +14,7 @@ authors = [
 ]
 keywords = ["django", "orm", "rust", "postgresql", "sqlite", "performance"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Web Environment",
     "Framework :: Django",
     "Framework :: Django :: 6.0",
@@ -40,6 +40,7 @@ dependencies = [
 postgresql = ["psycopg[binary]>=3.1.12,<4"]
 
 [project.urls]
+Documentation = "https://github.com/michael-provision/stochelo/blob/main/docs/usage.md"
 Homepage = "https://github.com/michael-provision/stochelo"
 Repository = "https://github.com/michael-provision/stochelo"
 Issues = "https://github.com/michael-provision/stochelo/issues"
