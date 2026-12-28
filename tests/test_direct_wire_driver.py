@@ -619,6 +619,87 @@ def test_sqlite_date_subclass_adapters_only_affect_matching_parameters(tmp_path,
 
 
 @pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
+def test_sqlite_timestamp_converter_only_affects_selected_columns(tmp_path, monkeypatch, engine):
+    import sqlite3
+
+    from stochelo.schema import get_native_schema
+    from stochelo.wire import try_execute_wire_rows
+
+    alias = "s11_timestamp"
+    _register_db_alias(alias, {"ENGINE": engine, "NAME": str(tmp_path / "stamp.sqlite3")})
+    conn = connections[alias]
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "CREATE TABLE stochelo_s11_org (id INTEGER PRIMARY KEY, name TiMeStamp(6), "
+                "region TEXT, verified BOOL)"
+            )
+            cursor.execute(
+                "INSERT INTO stochelo_s11_org VALUES (1, '2024-02-29 12:00:00', 'north', 1)"
+            )
+        del cursor
+
+        orgs = S11Org.objects.using(alias)
+        expected = orgs.get(pk=1).name
+        assert expected == datetime.datetime(2024, 2, 29, 12)
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert orgs.get(pk=1).name == expected
+            monkeypatch.setitem(sqlite3.converters, "TIMESTAMP", lambda value: "custom")
+            monkeypatch.setattr(stochelo.wire, "_SQLITE_DEFAULT_TYPES", None)
+            stochelo.reset_wire_telemetry()
+            assert orgs.values_list("region", flat=True).get(pk=1) == "north"
+            assert orgs.count() == 1
+            assert stochelo.get_wire_telemetry().direct_wire_executions == 2
+            assert orgs.get(pk=1).name == "custom"
+            assert list(orgs.values_list("name", flat=True)) == ["custom"]
+            schema = get_native_schema(S11Org)
+            sql = 'SELECT id, region AS "name [timestamp]", region, verified FROM stochelo_s11_org'
+            assert try_execute_wire_rows(conn, schema, (), sql, (), is_full=True) == (False, None)
+            with conn.cursor() as cursor:
+                cursor.execute(sql)
+                assert cursor.fetchone()[1] == "custom"
+            monkeypatch.setitem(sqlite3.converters, "TIMESTAMP", lambda value: "replaced")
+            assert orgs.get(pk=1).name == "replaced"
+            if engine == "stochelo.backends.sqlite3":
+                session = conn._stochelo_rust_session
+                statement = "INSERT INTO stochelo_s11_org (id) VALUES (2) RETURNING name"
+                assert session.exec_write(statement, (), True) is None
+                assert session.exec_write_returning(statement, (), bytes([0])) is None
+                assert orgs.count() == 1
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_db_alias(alias)
+
+
+@pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
+def test_sqlite_cached_read_rechecks_timestamp_after_table_replacement(tmp_path, monkeypatch, engine):
+    import sqlite3
+    from contextlib import closing
+
+    alias = "s11_new_timestamp"
+    path = str(tmp_path / "schema.sqlite3")
+    _register_db_alias(alias, {"ENGINE": engine, "NAME": path})
+    try:
+        with closing(sqlite3.connect(path)) as writer, stochelo.patch_django(), stochelo.direct_driver():
+            orgs = S11Org.objects.using(alias)
+            writer.executescript(
+                "CREATE TABLE stochelo_s11_org (id INTEGER PRIMARY KEY, name TEXT);"
+                "INSERT INTO stochelo_s11_org VALUES (1, 'before');"
+            )
+            assert orgs.values_list("name", flat=True).get(pk=1) == "before"
+            writer.executescript(
+                "DROP TABLE stochelo_s11_org;"
+                "CREATE TABLE stochelo_s11_org (id INTEGER PRIMARY KEY, name TIMESTAMP);"
+                "INSERT INTO stochelo_s11_org VALUES (1, 'after');"
+            )
+            monkeypatch.setitem(sqlite3.converters, "TIMESTAMP", lambda value: value.decode().upper())
+            assert orgs.values_list("name", flat=True).get(pk=1) == "AFTER"
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_db_alias(alias)
+
+
+@pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
 def test_sqlite_direct_driver_respects_live_type_registrations(tmp_path, monkeypatch, engine):
     import sqlite3
 

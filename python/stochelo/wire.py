@@ -595,15 +595,16 @@ def _sqlite_requires_cursor(conn: Any) -> bool:
 
         db = base.Database
         converters = db.converters.copy()
+        converters.pop("TIMESTAMP", None)
         boolean = converters.get("BOOL")
         if (
-            len(converters) != 5
+            len(converters) != 4
             or type(boolean) is not types.MethodWrapperType
             or boolean.__name__ != "__eq__"
             or boolean.__self__ != b"1"
         ):
             return True
-        for name in ("DATE", "TIME", "DATETIME", "TIMESTAMP"):
+        for name in ("DATE", "TIME", "DATETIME"):
             converter = converters.get(name)
             if type(converter) is not types.FunctionType or converter.__module__ != base.__name__:
                 return True
@@ -622,7 +623,7 @@ def _sqlite_requires_cursor(conn: Any) -> bool:
         return True
     if getattr(conn.connection, "row_factory", None) is not None:
         return True
-    if len(db.converters) != len(converters):
+    if len(db.converters) != 5 or "TIMESTAMP" not in db.converters:
         return True
     if len(db.adapters) != len(adapters):
         date_type = _SQLITE_DATE_TYPES[0]
