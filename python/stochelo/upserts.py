@@ -2966,7 +2966,7 @@ def native_get_or_create(
             ):
                 is_pk_fast = True
                 pk_fast_val = None if filter_terms[0][1] else filter_params[0]
-            else:
+            elif is_direct_driver_enabled():
                 lookup_plan = _build_exact_lookup_plan(
                     plan,
                     schema,
@@ -3199,7 +3199,7 @@ def native_update_or_create(
             ):
                 is_pk_fast = True
                 pk_fast_val = None if filter_terms[0][1] else filter_params[0]
-            else:
+            elif is_direct_driver_enabled():
                 lookup_plan = _build_exact_lookup_plan(
                     plan,
                     schema,
