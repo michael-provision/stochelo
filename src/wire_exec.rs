@@ -2931,9 +2931,10 @@ pub(crate) fn sqlite_recompiled_converter(
 pub(crate) fn read_sqlite_statement<T>(
     stmt: &mut rusqlite::Statement<'_>,
     coercions: &[u8],
+    checked: bool,
     read: impl FnOnce(&mut rusqlite::Statement<'_>) -> Result<T, WireError>,
 ) -> Result<T, WireError> {
-    if !stmt.readonly() || sqlite_needs_converter(stmt, coercions) {
+    if !stmt.readonly() || (!checked && sqlite_needs_converter(stmt, coercions)) {
         return Err(WireError::UnsupportedColumnType);
     }
     let value = read(stmt)?;
@@ -3247,7 +3248,7 @@ impl WireConnectionPool {
                 let mut stmt = conn
                     .prepare_cached(sqlite_sql)
                     .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-                read_sqlite_statement(&mut stmt, coercions, |stmt| {
+                read_sqlite_statement(&mut stmt, coercions, false, |stmt| {
                     let mut rows = stmt
                         .query(params_from_iter(params.iter()))
                         .map_err(|e| WireError::QueryFailed(e.to_string()))?;

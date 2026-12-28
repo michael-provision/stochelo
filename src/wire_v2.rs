@@ -1673,7 +1673,7 @@ impl SqliteSessionCore {
         &self,
         django_sql: &str,
         param_count: usize,
-    ) -> Result<rusqlite::CachedStatement<'_>, WireError> {
+    ) -> Result<sqlite_cursor::DirectRead<'_>, WireError> {
         let Self {
             conn, sql_cache, ..
         } = self;
@@ -1689,7 +1689,7 @@ impl SqliteSessionCore {
         if *expected_params != param_count {
             return Err(WireError::ParamCountMismatch);
         }
-        conn.prepare_cached(sqlite_sql).map_err(map_sqlite_wire_err)
+        conn.prepare_read(sqlite_sql)
     }
 
     #[cfg(feature = "python")]
@@ -1698,18 +1698,22 @@ impl SqliteSessionCore {
         django_sql: &str,
         params: &pyo3::Bound<'_, pyo3::types::PyTuple>,
         coercions: &[u8],
-        mut f: F,
+        f: F,
     ) -> Result<T, WireError>
     where
         F: FnMut(&mut rusqlite::Rows<'_>) -> Result<T, WireError>,
     {
-        let mut stmt = self.prepare_django_read(django_sql, params.len())?;
-        if !params.is_empty() {
-            crate::wire_exec::py_wire::bind_sqlite_wire_params_py(&mut stmt, params)?;
-        }
-        crate::wire_exec::read_sqlite_statement(&mut stmt, coercions, |stmt| {
-            f(&mut stmt.raw_query())
-        })
+        let read = self.prepare_django_read(django_sql, params.len())?;
+        read.query(
+            coercions,
+            |stmt| {
+                if !params.is_empty() {
+                    crate::wire_exec::py_wire::bind_sqlite_wire_params_py(stmt, params)?;
+                }
+                Ok(())
+            },
+            f,
+        )
     }
 
     #[cfg(feature = "python")]
@@ -1721,24 +1725,28 @@ impl SqliteSessionCore {
         opaque_values: &[pyo3::Py<pyo3::PyAny>],
         sqlite_tz_is_utc: bool,
         coercions: &[u8],
-        mut f: F,
+        f: F,
     ) -> Result<T, WireError>
     where
         F: FnMut(&mut rusqlite::Rows<'_>) -> Result<T, WireError>,
     {
-        let mut stmt = self.prepare_django_read(django_sql, sql_params.len())?;
-        if !sql_params.is_empty() {
-            crate::plan_exec::py_plan_exec::bind_sqlite_sql_params(
-                py,
-                &mut stmt,
-                sql_params,
-                opaque_values,
-                sqlite_tz_is_utc,
-            )?;
-        }
-        crate::wire_exec::read_sqlite_statement(&mut stmt, coercions, |stmt| {
-            f(&mut stmt.raw_query())
-        })
+        let read = self.prepare_django_read(django_sql, sql_params.len())?;
+        read.query(
+            coercions,
+            |stmt| {
+                if !sql_params.is_empty() {
+                    crate::plan_exec::py_plan_exec::bind_sqlite_sql_params(
+                        py,
+                        stmt,
+                        sql_params,
+                        opaque_values,
+                        sqlite_tz_is_utc,
+                    )?;
+                }
+                Ok(())
+            },
+            f,
+        )
     }
 
     #[cfg(feature = "python")]
@@ -1751,7 +1759,7 @@ impl SqliteSessionCore {
         pk_val: &pyo3::Bound<'_, pyo3::PyAny>,
         sqlite_tz_is_utc: bool,
         coercions: &[u8],
-        mut f: F,
+        f: F,
     ) -> Result<T, WireError>
     where
         F: FnMut(&mut rusqlite::Rows<'_>) -> Result<T, WireError>,
@@ -1763,7 +1771,7 @@ impl SqliteSessionCore {
         let conn = conn
             .as_ref()
             .ok_or_else(|| WireError::ConnectionFailed("SQLite session is closed".to_string()))?;
-        let mut stmt = if let Ok(schema) = select_cols.cast::<crate::py_bindings::NativeSchema>() {
+        let read = if let Ok(schema) = select_cols.cast::<crate::py_bindings::NativeSchema>() {
             if pk_is_null {
                 return Err(WireError::UnsupportedParam);
             }
@@ -1771,7 +1779,7 @@ impl SqliteSessionCore {
                 .get()
                 .sqlite_pk_sql(table, pk_col)
                 .ok_or(WireError::UnsupportedParam)?;
-            conn.prepare_cached(sql)
+            conn.prepare_read(sql)
         } else {
             let mut scratch_sql = scratch_sql.try_borrow_mut().map_err(|_| WireError::CoercionFailed)?;
             crate::plan_exec::py_plan_exec::build_get_pk_sql_from_py(
@@ -1782,21 +1790,24 @@ impl SqliteSessionCore {
                 WireDialect::Sqlite,
                 pk_is_null,
             )?;
-            conn.prepare_cached(scratch_sql.as_str())
-        }
-        .map_err(map_sqlite_wire_err)?;
-        if !pk_is_null {
-            crate::plan_exec::py_plan_exec::bind_sqlite_plan_param_one(
-                py,
-                &mut stmt,
-                1,
-                pk_val,
-                sqlite_tz_is_utc,
-            )?;
-        }
-        crate::wire_exec::read_sqlite_statement(&mut stmt, coercions, |stmt| {
-            f(&mut stmt.raw_query())
-        })
+            conn.prepare_read(scratch_sql.as_str())
+        }?;
+        read.query(
+            coercions,
+            |stmt| {
+                if !pk_is_null {
+                    crate::plan_exec::py_plan_exec::bind_sqlite_plan_param_one(
+                        py,
+                        stmt,
+                        1,
+                        pk_val,
+                        sqlite_tz_is_utc,
+                    )?;
+                }
+                Ok(())
+            },
+            f,
+        )
     }
 }
 
