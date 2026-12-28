@@ -7745,10 +7745,11 @@ def _patched_exists_impl(self: QuerySet) -> bool:
     return ex
 
 
-def _get_single_result(model: type, results: list[Any]) -> Any:
-    record_native_execution()
-    if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
-        _on_native_read_success()
+def _get_single_result(model: type, results: list[Any], *, record: bool = True) -> Any:
+    if record:
+        record_native_execution()
+        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+            _on_native_read_success()
     num = len(results)
     if num == 1:
         return results[0]
@@ -7824,20 +7825,25 @@ def _get_compiled_model(
     return _get_single_result(schema.model, results)
 
 
+def _unrouted_get_alias(source: QuerySet | Manager) -> str | None:
+    if source._db is not None:
+        return source._db
+    if (
+        not source._hints
+        and _ROUTER_DICT.get("routers") == []
+        and len(_ROUTER_DICT) == 2
+        and _CONN_ROUTER_CLS.db_for_read is _ORIG_ROUTER_DB_FOR_READ
+    ):
+        return _DEFAULT_DB_ALIAS
+    return None
+
+
 def _manager_get(manager: Manager, kwargs: dict[str, Any]) -> Any:
     if (
         not _FAIL_OPEN_ENABLED
         and not _shadow._SHADOW_ENABLED
         and not _shadow.is_in_shadow_stock_eval()
-        and (
-            manager._db is not None
-            or (
-                not manager._hints
-                and _ROUTER_DICT.get("routers") == []
-                and len(_ROUTER_DICT) == 2
-                and _CONN_ROUTER_CLS.db_for_read is _ORIG_ROUTER_DB_FOR_READ
-            )
-        )
+        and (alias := _unrouted_get_alias(manager)) is not None
     ):
         schema = get_native_schema(manager.model)
         if schema is not None and schema._base_native_plan is not None and not schema.is_composite_pk:
@@ -7847,7 +7853,6 @@ def _manager_get(manager: Manager, kwargs: dict[str, Any]) -> Any:
                 and schema.pk_spec.field_class_lookups_fn is not None
                 and _match_fast_single_exact_kwarg(schema, key, value) is not None
             ):
-                alias = manager._db if manager._db is not None else _DEFAULT_DB_ALIAS
                 conn = connections[alias]
                 direct = is_direct_driver_enabled()
                 if is_supported_native_vendor(conn):
@@ -8035,6 +8040,32 @@ def _patched_get_impl(
                         return _get_single_result(self.model, results)
                 clear_ordering = not plan.has_distinct_on()
                 next_plan = _exact_get_plan(plan, spec, eq_val, clear_ordering=clear_ordering)
+                if (
+                    clear_ordering
+                    and self._iterable_class in (
+                        ValuesIterable, ValuesListIterable, FlatValuesListIterable, NamedValuesListIterable
+                    )
+                    and not self._native_state_mask
+                    and not self._prefetch_related_lookups
+                    and not self._for_write
+                    and not self._native_order_joins
+                    and not schema.default_ordering_edges
+                    and not self._native_has_expr_order
+                    and not self._native_subquery_dbs
+                    and not _FAIL_OPEN_ENABLED
+                    and not _PREFETCH_GUARD.get()
+                    and (not HAS_FETCH_MODES or self._cloning_enabled)
+                    and (db_alias := _unrouted_get_alias(self)) is not None
+                ):
+                    ok, _, conn = _can_execute_plan(self, db_alias=db_alias)
+                    if ok:
+                        results = _execute_native_fetch_results(
+                            self, next_plan, conn, None, None, None, _EMPTY_DICT, (),
+                            self._native_joins, self._native_deferred, db_alias=db_alias,
+                        )
+                        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+                            _on_native_read_success()
+                        return _get_single_result(self.model, results, record=False)
                 next_ops = _push_op(self._native_ops, "filter", (False, args, kwargs))
                 if clear_ordering:
                     next_ops = _push_op(next_ops, "order_by", ())
@@ -8044,20 +8075,7 @@ def _patched_get_impl(
                     clone._native_order_explicit = True
                     _clear_ordering_dependencies(clone)
                 clone._fetch_all()
-                num = len(clone._result_cache)
-                if num == 1:
-                    return clone._result_cache[0]
-                if not num:
-                    raise self.model.DoesNotExist(
-                        f"{self.model._meta.object_name} matching query does not exist."
-                    )
-                returned_desc = (
-                    num if num < MAX_GET_RESULTS else f"more than {MAX_GET_RESULTS - 1}"
-                )
-                raise self.model.MultipleObjectsReturned(
-                    f"get() returned more than one {self.model._meta.object_name} -- "
-                    f"it returned {returned_desc}!"
-                )
+                return _get_single_result(self.model, clone._result_cache, record=False)
 
     args, kwargs = materialize_filter_args_kwargs(args, kwargs)
     fallback_args[0] = args

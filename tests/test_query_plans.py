@@ -1119,6 +1119,41 @@ def test_w9p29_post_slice_annotate_postgres_unified(pg_unified_db):
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_unified_db", "pg_unified_db"])
+def test_exact_get_reuses_the_projection_without_caching_results(request, fixture, monkeypatch):
+    import stochelo.patch as patch
+
+    db = request.getfixturevalue(fixture)
+    alias = db[0] if isinstance(db, tuple) else db
+    with stochelo.patch_django(), stochelo.direct_driver():
+        items = W9Item.objects.using(alias).order_by("-score", "id")
+        flat = items.values_list("title", flat=True)
+        named = items.values_list("title", "priority", named=True)
+        values = items.values("score")
+        original = patch._clone_native_queryset
+        cloned = []
+
+        def observe(qs, *args, **kwargs):
+            cloned.append(qs.model)
+            return original(qs, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(patch, "_clone_native_queryset", observe)
+            stochelo.reset_telemetry()
+            assert flat.get(score=10) == "Item One"
+            assert named.get(score=30).priority == "HIGH"
+            assert values.get(title="Item One") == {"score": 10}
+            with pytest.raises(W9Item.DoesNotExist):
+                flat.get(score=-1)
+            with pytest.raises(W9Item.MultipleObjectsReturned):
+                flat.get(priority="HIGH")
+            assert not cloned
+            assert stochelo.get_telemetry().native_executions == 5
+        assert flat._result_cache is None
+        assert flat.get(score=30) == "Item Three"
+        assert len(list(flat)) == 6
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_unified_db", "pg_unified_db"])
 def test_all_fields_after_filtering_or_projecting(request, fixture):
     db = request.getfixturevalue(fixture)
     alias = db[0] if isinstance(db, tuple) else db
