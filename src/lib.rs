@@ -3391,7 +3391,7 @@ pub(crate) mod py_bindings {
         qualify: Arc<FilterNode>,
         qualify_exprs: Vec<(String, ScalarExpr)>,
         opaque_values: Vec<Py<PyAny>>,
-        order_by: Vec<OrderTerm>,
+        order_by: Arc<[OrderTerm]>,
         order_by_explicit: bool,
         reversed: bool,
         distinct: bool,
@@ -3423,7 +3423,7 @@ pub(crate) mod py_bindings {
                 qualify: Arc::clone(&self.qualify),
                 qualify_exprs: self.qualify_exprs.clone(),
                 opaque_values: self.opaque_values.iter().map(|v| v.clone_ref(py)).collect(),
-                order_by: self.order_by.clone(),
+                order_by: Arc::clone(&self.order_by),
                 order_by_explicit: self.order_by_explicit,
                 reversed: self.reversed,
                 distinct: self.distinct,
@@ -3436,8 +3436,8 @@ pub(crate) mod py_bindings {
         }
 
         fn set_projection(&mut self, items: Vec<SelectItem>) {
-            for term in &mut self.order_by {
-                let OrderTarget::Alias(name) = &term.target else {
+            for i in 0..self.order_by.len() {
+                let OrderTarget::Alias(name) = &self.order_by[i].target else {
                     continue;
                 };
                 let matches = |item: &SelectItem| match item {
@@ -3448,11 +3448,12 @@ pub(crate) mod py_bindings {
                 if items.iter().any(matches) {
                     continue;
                 }
-                term.target = match self.select_items.iter().find(|item| matches(item)) {
+                let target = match self.select_items.iter().find(|item| matches(item)) {
                     Some(SelectItem::Agg(agg)) => OrderTarget::Agg(agg.clone()),
                     Some(SelectItem::Expr { expr, .. }) => OrderTarget::Expr(expr.clone()),
                     _ => continue,
                 };
+                Arc::make_mut(&mut self.order_by)[i].target = target;
             }
             self.select_items = Arc::new(items);
         }
@@ -4304,7 +4305,7 @@ pub(crate) mod py_bindings {
                 qualify: unfiltered,
                 qualify_exprs: Vec::new(),
                 opaque_values: Vec::new(),
-                order_by: Vec::new(),
+                order_by: Arc::default(),
                 order_by_explicit: false,
                 reversed: false,
                 distinct: false,
@@ -4354,7 +4355,7 @@ pub(crate) mod py_bindings {
             let mut rhs_joins = other.joins.clone();
             let mut lhs_filter = Arc::unwrap_or_clone(next.filter);
             let mut rhs_filter = other.filter.as_ref().clone();
-            let mut rhs_order_by = other.order_by.clone();
+            let mut rhs_order_by = Arc::clone(&other.order_by);
             if offset > 0 {
                 for j in &mut rhs_joins {
                     if let Some(extra_on) = &mut j.extra_on {
@@ -4362,7 +4363,7 @@ pub(crate) mod py_bindings {
                     }
                 }
                 rebase_opaque_node(&mut rhs_filter, offset);
-                for term in &mut rhs_order_by {
+                for term in Arc::make_mut(&mut rhs_order_by) {
                     match &mut term.target {
                         OrderTarget::Expr(e) => rebase_opaque_scalar(e, offset),
                         OrderTarget::Agg(a) => rebase_opaque_agg(a, offset),
@@ -4384,7 +4385,10 @@ pub(crate) mod py_bindings {
             );
             if !combined_joins.rhs_remap.is_empty() {
                 rename_join_keys_in_filter(&mut rhs_filter, &combined_joins.rhs_remap, 0);
-                rename_join_keys_in_order_terms(&mut rhs_order_by, &combined_joins.rhs_remap);
+                rename_join_keys_in_order_terms(
+                    Arc::make_mut(&mut rhs_order_by),
+                    &combined_joins.rhs_remap,
+                );
             }
             let mut xor_inner = Vec::new();
             match bitwise_op {
@@ -4648,7 +4652,7 @@ pub(crate) mod py_bindings {
                     depth = depth.max(e.subquery_depth());
                 }
             }
-            for term in &self.order_by {
+            for term in self.order_by.iter() {
                 let d = match &term.target {
                     OrderTarget::Expr(e) => e.subquery_depth(),
                     OrderTarget::Agg(a) => a.subquery_depth(),
@@ -4799,7 +4803,7 @@ pub(crate) mod py_bindings {
                     crate::coverage_ext::rewrite_uuid4_pg_legacy_in_scalar(e);
                 }
             }
-            for t in &mut next.order_by {
+            for t in Arc::make_mut(&mut next.order_by) {
                 match &mut t.target {
                     OrderTarget::Expr(e) => {
                         crate::coverage_ext::rewrite_uuid4_pg_legacy_in_scalar(e);
@@ -5370,7 +5374,7 @@ pub(crate) mod py_bindings {
 
         fn with_default_ordering(&self, py: Python<'_>) -> Self {
             let mut next = self.clone_with_py(py);
-            next.order_by.clear();
+            next.order_by = Arc::default();
             next.order_by_explicit = false;
             next
         }
@@ -5464,7 +5468,7 @@ pub(crate) mod py_bindings {
                     nulls_first,
                 });
             }
-            next.order_by = terms;
+            next.order_by = terms.into();
             next.order_by_explicit = explicit;
             Ok(next)
         }
