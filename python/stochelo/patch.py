@@ -4759,6 +4759,15 @@ def _local_order_plan(
     return plan.with_order_by(terms)
 
 
+def _clear_ordering_dependencies(qs: QuerySet) -> None:
+    if qs._native_order_joins:
+        qs._native_order_joins = _EMPTY_DICT
+    if qs._native_has_expr_order:
+        qs._native_has_expr_order = False
+    if qs._native_order_raw_sqls:
+        qs._native_order_raw_sqls = ()
+
+
 def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
     if _ensure_native_combinator_plan(self) is not None:
         return apply_combinator_order_by(
@@ -4790,13 +4799,8 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
         clone = _clone_native_queryset(
             self, next_plan, _push_op(self._native_ops, "order_by", field_names)
         )
-        if clone._native_order_joins:
-            clone._native_order_joins = _EMPTY_DICT
         clone._native_order_explicit = True
-        if self._native_has_expr_order:
-            clone._native_has_expr_order = False
-        if self._native_order_raw_sqls:
-            clone._native_order_raw_sqls = ()
+        _clear_ordering_dependencies(clone)
         return clone
 
     annotations: dict[str, AnnotationMeta] = self._native_annotations
@@ -8038,8 +8042,7 @@ def _patched_get_impl(
                 clone = _clone_native_queryset(self, next_plan, next_ops)
                 if clear_ordering:
                     clone._native_order_explicit = True
-                    if self._native_has_expr_order:
-                        clone._native_has_expr_order = False
+                    _clear_ordering_dependencies(clone)
                 clone._fetch_all()
                 num = len(clone._result_cache)
                 if num == 1:
