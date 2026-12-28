@@ -1652,6 +1652,35 @@ def test_window_filter_excludes_empty_list(sqlite_aliases):
         labels(native)
 
 
+@pytest.mark.parametrize("env", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("subquery", [False, True])
+def test_resolved_aggregate_regroups_values_after_uninstall(request, env, subquery):
+    standard, native = request.getfixturevalue(env)
+    _seed_schedule_data(standard)
+    W14Schedule.objects.using(standard).filter(label="s2").update(factor_int=3)
+
+    def scores(alias):
+        rows = W14Schedule.objects.using(alias)
+        selected = rows.filter(label__in=["s1", "s2"])
+        if subquery:
+            selected = rows.filter(pk__in=selected.values("pk"))
+        return (
+            selected.annotate(n=Count("id"), hits=Count("id", filter=Q(label="s1")))
+            .values("factor_int", "n", "hits")
+            .annotate(score=F("n") + F("hits"))
+            .values_list("factor_int", "score")
+        )
+
+    expected = list(scores(standard))
+    assert expected == [(3, 3)]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        pending = scores(native)
+        assert pending._native_plan is not None
+        eager = list(pending.all())
+    assert list(pending) == expected
+    assert eager == expected
+
+
 def test_grouped_values_projection_in_transaction(pg_aliases):
     standard, native = pg_aliases
     _seed_schedule_data(standard)
