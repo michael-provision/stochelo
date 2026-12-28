@@ -2900,6 +2900,11 @@ pub(crate) fn sqlite_needs_timestamp_converter(stmt: &rusqlite::Statement<'_>) -
     })
 }
 
+pub(crate) fn sqlite_recompiled_timestamp(stmt: &rusqlite::Statement<'_>) -> bool {
+    stmt.reset_status(rusqlite::StatementStatus::RePrepare) != 0
+        && sqlite_needs_timestamp_converter(stmt)
+}
+
 pub(crate) fn read_sqlite_statement<T>(
     stmt: &mut rusqlite::Statement<'_>,
     read: impl FnOnce(&mut rusqlite::Statement<'_>) -> Result<T, WireError>,
@@ -2908,9 +2913,7 @@ pub(crate) fn read_sqlite_statement<T>(
         return Err(WireError::UnsupportedColumnType);
     }
     let value = read(stmt)?;
-    if stmt.reset_status(rusqlite::StatementStatus::RePrepare) != 0
-        && sqlite_needs_timestamp_converter(stmt)
-    {
+    if sqlite_recompiled_timestamp(stmt) {
         return Err(WireError::UnsupportedColumnType);
     }
     Ok(value)

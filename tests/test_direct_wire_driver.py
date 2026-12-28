@@ -699,6 +699,81 @@ def test_sqlite_cached_read_rechecks_timestamp_after_table_replacement(tmp_path,
         _unregister_db_alias(alias)
 
 
+class S11ReturnedValue(models.Model):
+    name = models.CharField(max_length=64, db_default="default")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_s11_returned_value"
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_sqlite_recompiled_returning_converts_rows_without_repeating_insert(tmp_path, monkeypatch, debug):
+    import sqlite3
+    from contextlib import closing
+
+    from stochelo.wire import try_execute_wire_write
+
+    alias = "s11_returning"
+    path = str(tmp_path / "returning.sqlite3")
+    _register_db_alias(alias, {"ENGINE": "stochelo.backends.sqlite3", "NAME": path})
+    conn = connections[alias]
+    conn.force_debug_cursor = debug
+    records = S11ReturnedValue.objects.using(alias)
+    seen = []
+
+    def convert(value):
+        seen.append(value)
+        if value == b"invalid":
+            raise ValueError("invalid timestamp")
+        return value.decode().upper()
+
+    def replace_table(column_type):
+        writer.executescript(
+            "DROP TABLE IF EXISTS stochelo_s11_returned_value;"
+            "CREATE TABLE stochelo_s11_returned_value "
+            f"(id INTEGER PRIMARY KEY, name {column_type} DEFAULT 'default');"
+        )
+
+    try:
+        with closing(sqlite3.connect(path)) as writer, stochelo.patch_django(), stochelo.direct_driver():
+            monkeypatch.setitem(sqlite3.converters, "TIMESTAMP", convert)
+            for column_type, expected in (("TEXT", "alpha"), ("TIMESTAMP", "ALPHA")):
+                replace_table(column_type)
+                obj = records.create(name="alpha")
+                assert (obj.pk, obj.name) == (1, expected)
+                assert records.count() == 1
+            assert seen == [b"alpha"]
+
+            for column_type, expected in (("TEXT", ["beta", "gamma"]), ("TIMESTAMP", ["BETA", "GAMMA"])):
+                replace_table(column_type)
+                items = records.bulk_create([S11ReturnedValue(name=s) for s in ("beta", "gamma")])
+                assert [item.name for item in items] == expected
+                assert records.count() == 2
+            assert seen == [b"alpha", b"beta", b"gamma"]
+
+            sql = "INSERT INTO stochelo_s11_returned_value (name) VALUES (%s) RETURNING name"
+            for column_type, expected in (("TEXT", "one"), ("TIMESTAMP", "ONE")):
+                replace_table(column_type)
+                if column_type == "TEXT":
+                    assert records.count() == 0
+                ok, returned = try_execute_wire_write(conn, sql, ("one",), returning_single=True)
+                assert ok and returned == (1, expected)
+                assert records.count() == 1
+            assert seen == [b"alpha", b"beta", b"gamma", b"one"]
+
+            replace_table("TEXT")
+            assert records.create(name="before").name == "before"
+            replace_table("TIMESTAMP")
+            with pytest.raises(ValueError, match="invalid timestamp"):
+                records.create(name="invalid")
+            assert seen.count(b"invalid") == 1
+            assert records.count() == 1
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_db_alias(alias)
+
+
 def test_sqlite_registry_changes_preserve_all_required_defaults(sqlite_file_db, monkeypatch):
     import sqlite3
 
