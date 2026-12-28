@@ -1135,7 +1135,7 @@ pub mod py_fast_filter {
         pub(crate) has_window: bool,
         pub(crate) types: &'a FastFilterTypes,
         pub(crate) annotations: Option<&'a Bound<'py, PyDict>>,
-        pub(crate) aggregate_aliases: HashSet<String>,
+        pub(crate) aggregate_aliases: HashSet<&'a str>,
         pub(crate) allow_mv: bool,
         pub(crate) for_join_on: bool,
         pub(crate) allow_outer_ref: bool,

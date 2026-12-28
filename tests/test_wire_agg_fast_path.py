@@ -474,6 +474,28 @@ def test_aggregate_alias_hides_earlier_input(request, env, metrics):
     assert ordinary == W12LedgerEntry.objects.using(alias).aggregate(qty=Sum("qty"), other=Max("score"))
 
 
+@pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
+def test_aggregate_result_keeps_keyword_aliases_with_positional_metrics(request, env):
+    alias = request.getfixturevalue(env)
+    _reset_and_seed(alias)
+    total = "_".join(("quantity", "total"))
+    highest = "_".join(("maximum", "quantity"))
+
+    def aggregate():
+        return W12LedgerEntry.objects.using(alias).aggregate(
+            Count("qty"), **{total: Sum("qty"), highest: Coalesce(Max("qty"), Value(0))}
+        )
+
+    expected = aggregate()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        actual = aggregate()
+        assert list(actual.items()) == list(expected.items())
+        assert stochelo.get_telemetry().fallback_executions == 0
+        first, second, last = actual
+        assert first is total and second is highest and last == "qty__count"
+
+
 def test_aggregate_alias_reuses_annotation(sqlite_unified_alias):
     alias = sqlite_unified_alias
     _reset_and_seed(alias)

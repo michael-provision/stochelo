@@ -1083,7 +1083,8 @@ pub mod py_fast_agg {
             return Ok(None);
         }
 
-        let mut items_in: Vec<(String, Bound<'py, PyAny>)> = Vec::with_capacity(total);
+        let mut items_in: Vec<(Bound<'py, PyString>, Bound<'py, PyAny>)> =
+            Vec::with_capacity(total);
         let mut seen_aliases: Option<HashSet<String>> = if args.is_empty() {
             None
         } else {
@@ -1094,15 +1095,15 @@ pub mod py_fast_agg {
             if k_obj.get_type_ptr() as usize != agg_types.str_type_addr {
                 return Ok(None);
             }
-            let alias = k_obj.cast::<PyString>()?.to_str()?;
+            let key = k_obj.cast_into::<PyString>()?;
+            let alias = key.to_str()?;
             if !is_safe_ascii_identifier(alias) {
                 return Ok(None);
             }
-            let alias_owned = alias.to_owned();
             if let Some(seen) = &mut seen_aliases {
-                seen.insert(alias_owned.clone());
+                seen.insert(alias.to_owned());
             }
-            items_in.push((alias_owned, v_obj));
+            items_in.push((key, v_obj));
         }
 
         for idx in 0..args.len() {
@@ -1117,41 +1118,37 @@ pub mod py_fast_agg {
             if alias_any.get_type_ptr() as usize != agg_types.str_type_addr {
                 return Ok(None);
             }
-            let alias = alias_any.cast::<PyString>()?.to_str()?;
+            let key = alias_any.cast_into::<PyString>()?;
+            let alias = key.to_str()?;
             if !is_safe_ascii_identifier(alias) {
                 return Ok(None);
             }
-            let alias_owned = alias.to_owned();
             if let Some(seen) = &mut seen_aliases
-                && !seen.insert(alias_owned.clone())
+                && !seen.insert(alias.to_owned())
             {
                 return Ok(None);
             }
-            items_in.push((alias_owned, arg));
+            items_in.push((key, arg));
         }
 
         let mut ctx = FilterBuildCtx::new_for_agg(py, rust_schema, plan.plan_joins(), filter_types);
 
         let mut rust_items_vec: Vec<Bound<'py, PyAny>> = Vec::with_capacity(total);
-        let mut aliases_vec: Vec<Bound<'py, PyAny>> = Vec::with_capacity(total);
         let mut coerce_pairs_vec: Vec<Bound<'py, PyAny>> = Vec::with_capacity(total);
         let mut empty_defaults_vec: Vec<Bound<'py, PyAny>> = Vec::with_capacity(total);
 
-        for (alias, expr) in items_in {
+        if total > 1 {
+            ctx.aggregate_aliases.reserve(total - 1);
+        }
+        for (index, (key, expr)) in items_in.iter().enumerate() {
+            let alias = key.to_str()?;
             ctx.opaque_offset = 0;
             ctx.new_opaque_values.clear();
             let vt_addr = expr.get_type_ptr() as usize;
 
             if let Some(agg_kind) = classify_agg_kind(vt_addr, agg_types) {
-                let Some(compiled) = compile_single_agg(
-                    &mut ctx,
-                    agg_types,
-                    &alias,
-                    &expr,
-                    agg_kind,
-                    true,
-                    false,
-                )?
+                let Some(compiled) =
+                    compile_single_agg(&mut ctx, agg_types, alias, expr, agg_kind, true, false)?
                 else {
                     return Ok(None);
                 };
@@ -1163,16 +1160,16 @@ pub mod py_fast_agg {
                 let py_agg = Py::new(py, native_agg)?.into_bound(py).into_any();
                 let tag_agg = intern!(py, "agg").clone().into_any();
                 let rust_entry = PyTuple::new(py, [tag_agg, py_agg])?.into_any();
-                let py_alias = PyString::new(py, &alias).into_any();
-                let coerce_pair = (compiled.coerce_kind, vk_name).into_pyobject(py)?.into_any();
+                let coerce_pair = (compiled.coerce_kind, vk_name)
+                    .into_pyobject(py)?
+                    .into_any();
 
                 rust_items_vec.push(rust_entry);
-                aliases_vec.push(py_alias);
                 coerce_pairs_vec.push(coerce_pair);
                 empty_defaults_vec.push(compiled.empty_default);
             } else if vt_addr == agg_types.coalesce_type_addr {
                 let Some((coal_expr, coerce_kind, res_kind, empty_default)) =
-                    compile_coalesce(&mut ctx, agg_types, &alias, &expr)?
+                    compile_coalesce(&mut ctx, agg_types, alias, expr)?
                 else {
                     return Ok(None);
                 };
@@ -1182,20 +1179,18 @@ pub mod py_fast_agg {
                 let item_opaque = std::mem::take(&mut ctx.new_opaque_values);
                 let native_expr = crate::NativeExpr::from_parts(coal_expr, item_opaque);
                 let py_expr = Py::new(py, native_expr)?.into_bound(py).into_any();
-                let py_alias = PyString::new(py, &alias).into_any();
-                let payload = PyTuple::new(py, [py_alias.clone(), py_expr])?.into_any();
+                let payload = PyTuple::new(py, [key.clone().into_any(), py_expr])?.into_any();
                 let tag_expr = intern!(py, "expr").clone().into_any();
                 let rust_entry = PyTuple::new(py, [tag_expr, payload])?.into_any();
                 let coerce_pair = (coerce_kind, vk_name).into_pyobject(py)?.into_any();
 
                 rust_items_vec.push(rust_entry);
-                aliases_vec.push(py_alias);
                 coerce_pairs_vec.push(coerce_pair);
                 empty_defaults_vec.push(empty_default);
             } else {
                 return Ok(None);
             }
-            if aliases_vec.len() < total {
+            if index + 1 < total {
                 ctx.aggregate_aliases.insert(alias);
             }
         }
@@ -1217,7 +1212,7 @@ pub mod py_fast_agg {
         };
 
         let rust_items = PyList::new(py, rust_items_vec)?;
-        let aliases_tup = PyTuple::new(py, aliases_vec)?;
+        let aliases_tup = PyTuple::new(py, items_in.iter().map(|(key, _)| key))?;
         let coerce_pairs_tup = PyTuple::new(py, coerce_pairs_vec)?;
         let empty_defaults_tup = PyTuple::new(py, empty_defaults_vec)?;
 
