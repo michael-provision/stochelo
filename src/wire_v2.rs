@@ -324,9 +324,37 @@ pub(crate) fn is_cacheable_sqlite_dbapi_keyword(kw: &str) -> bool {
 }
 
 #[cfg(any(feature = "python", test))]
-pub(crate) fn invalidates_sqlite_stmt_cache(kw: &str) -> bool {
+fn is_sqlite_metadata_pragma(body: &str) -> bool {
+    let body = trim_sql_comments(body);
+    let name = first_sql_keyword(body);
+    let tail = trim_sql_comments(&body[name.len()..]);
+    let bare = tail.is_empty() || tail == ";";
+    if name.eq_ignore_ascii_case("foreign_keys") {
+        return bare;
+    }
+    (bare || tail.starts_with('('))
+        && [
+            "foreign_key_check",
+            "foreign_key_list",
+            "table_info",
+            "table_xinfo",
+            "index_list",
+            "index_info",
+            "index_xinfo",
+            "database_list",
+        ]
+        .iter()
+        .any(|key| name.eq_ignore_ascii_case(key))
+}
+
+#[cfg(any(feature = "python", test))]
+fn invalidates_sqlite_stmt_cache(sql: &str) -> bool {
+    let sql = skip_empty_sql_statements(sql);
+    let kw = first_sql_keyword(sql);
+    if kw.eq_ignore_ascii_case("PRAGMA") {
+        return !is_sqlite_metadata_pragma(&sql[kw.len()..]);
+    }
     kw.eq_ignore_ascii_case("DROP")
-        || kw.eq_ignore_ascii_case("PRAGMA")
         || kw.eq_ignore_ascii_case("ALTER")
         || kw.eq_ignore_ascii_case("DETACH")
         || kw.eq_ignore_ascii_case("VACUUM")
@@ -7037,8 +7065,7 @@ mod py_wire_v2 {
                         invalidate_cache = true;
                         conn.execute_batch(sql)
                     } else {
-                        let kw = first_sql_keyword(sql);
-                        if invalidates_sqlite_stmt_cache(kw) {
+                        if invalidates_sqlite_stmt_cache(sql) {
                             invalidate_cache = true;
                         }
                         match conn.prepare_cached(sql) {
@@ -7226,7 +7253,7 @@ mod py_wire_v2 {
                 let mut stmt = conn.prepare(sql).map_err(|e| sqlite_err_to_py(py, e))?;
                 run_stmt(&mut stmt)
             };
-            if invalidates_sqlite_stmt_cache(kw) {
+            if invalidates_sqlite_stmt_cache(sql) {
                 conn.flush_prepared_statement_cache();
             }
             res
@@ -21267,7 +21294,14 @@ mod tests {
         assert!(invalidates_sqlite_stmt_cache("DROP"));
         assert!(invalidates_sqlite_stmt_cache("ALTER"));
         assert!(invalidates_sqlite_stmt_cache("PRAGMA"));
+        assert!(invalidates_sqlite_stmt_cache("; /*tag*/ PRAGMA count_changes = ON"));
+        assert!(invalidates_sqlite_stmt_cache("PRAGMA foreign_keys(ON)"));
+        assert!(invalidates_sqlite_stmt_cache("PRAGMA table_info /*schema*/ .count_changes = OFF"));
+        assert!(invalidates_sqlite_stmt_cache("PRAGMA unknown_setting"));
         assert!(!invalidates_sqlite_stmt_cache("SELECT"));
+        assert!(!invalidates_sqlite_stmt_cache("PRAGMA foreign_key_check"));
+        assert!(!invalidates_sqlite_stmt_cache("/*tag*/ PRAGMA /*table*/ table_xinfo(t)"));
+        assert!(!invalidates_sqlite_stmt_cache("pragma FoReIgN_kEyS;"));
     }
 
     #[test]

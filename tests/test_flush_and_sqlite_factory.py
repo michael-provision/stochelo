@@ -1574,6 +1574,34 @@ def test_sqlite_returning_metadata_follows_fetch_progress(fetch):
         assert read(native) == read(stock)
 
 
+@pytest.mark.parametrize(
+    "pragma",
+    [
+        "PRAGMA foreign_key_check",
+        'PRAGMA foreign_key_check("t")',
+        "PRAGMA table_xinfo(t)",
+        "/*tag*/ pragma foreign_keys;",
+    ],
+)
+def test_sqlite_metadata_checks_keep_cached_statements(pragma):
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        conn.execute("CREATE TABLE t (x INTEGER)")
+        selects = []
+
+        def observe(action, *args):
+            if action == sqlite3.SQLITE_SELECT:
+                selects.append(action)
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(observe)
+        sql = "SELECT x FROM t"
+        assert conn.execute(sql).fetchall() == []
+        conn.execute(pragma).fetchall()
+        conn.execute("INSERT INTO t VALUES (42)")
+        assert conn.execute(sql).fetchall() == [(42,)]
+        assert selects == [sqlite3.SQLITE_SELECT]
+
+
 @pytest.mark.parametrize("condition, expected", [("1", 3), ("0", 0)])
 def test_sqlite_count_changes_rowcount_after_fetch(condition, expected):
     with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
