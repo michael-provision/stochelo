@@ -1118,6 +1118,27 @@ def test_w9p29_post_slice_annotate_postgres_unified(pg_unified_db):
     _run_post_slice_annotate_suite(alias, stock_alias=stock_alias, use_direct_driver=True)
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_unified_db", "pg_unified_db"])
+def test_all_fields_after_filtering_or_projecting(request, fixture):
+    db = request.getfixturevalue(fixture)
+    alias = db[0] if isinstance(db, tuple) else db
+
+    def branches(alias):
+        items = W9Item.objects.using(alias).filter(group__tier__gte=1).order_by("id")
+        partial = items.values_list("title", "id")
+        return (
+            list(items.values_list()),
+            list(items.values()),
+            list(items.only("title").values_list()),
+            list(items.defer("summary").values()),
+            list(partial.values_list()),
+            list(partial.values()),
+            list(partial),
+        )
+
+    _assert_parity(alias, branches, use_direct_driver=True)
+
+
 def test_filtering_a_clone_preserves_the_original_predicates(sqlite_db, sqlite_unified_db):
     def branches(alias):
         items = W9Item.objects.using(alias).filter(group__tier__gte=1).order_by("id")
