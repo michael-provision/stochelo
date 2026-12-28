@@ -1,5 +1,5 @@
 import _thread
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import closing
 from functools import lru_cache
 from itertools import chain, islice
@@ -248,8 +248,8 @@ class _RustSqliteDbapiCursor:
         self._clear_result()
         self._executing = True
         try:
-            rows, col_meta, rowcount, lastrowid = self._session.dbapi_execute(
-                query, params, invalid_text=self._invalid_text, cursor=self
+            rows, col_meta, rowcount, lastrowid = self._session._execute_cursor(
+                query, params, self._invalid_text, self
             )
             self._rowcount = rowcount
             if lastrowid is not None:
@@ -262,7 +262,7 @@ class _RustSqliteDbapiCursor:
         finally:
             self._executing = False
 
-    def _set_columns(self, col_meta: list[tuple[str, str | None]]) -> None:
+    def _set_columns(self, col_meta: Sequence[tuple[str, str | None]]) -> None:
         description, lookups = _column_plan(tuple(col_meta), self.connection._detect_types)
         converters = Database.converters
         for idx, alias, declared in lookups:

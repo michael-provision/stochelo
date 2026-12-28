@@ -6257,10 +6257,10 @@ mod py_wire_v2 {
         }
     }
 
-    type SqliteColumns = Py<PyList>;
-    type SqliteExecution<'py> = (
+    type SqliteColumns = Py<PyTuple>;
+    type SqliteExecution<'py, C = SqliteColumns> = (
         Bound<'py, PyList>,
-        Option<SqliteColumns>,
+        Option<C>,
         i64,
         Option<i64>,
     );
@@ -6268,7 +6268,7 @@ mod py_wire_v2 {
     #[pyclass(frozen, get_all)]
     struct SqliteRecompiledRows {
         rows: Py<PyList>,
-        columns: SqliteColumns,
+        columns: Py<PyList>,
         invalid_text: Py<PyDict>,
     }
 
@@ -6286,7 +6286,7 @@ mod py_wire_v2 {
     }
 
     struct SqliteSessionState {
-        column_pairs: std::cell::RefCell<Option<Py<PyTuple>>>,
+        column_pairs: std::cell::RefCell<Option<SqliteColumns>>,
         core: std::cell::RefCell<SqliteSessionCore>,
         in_hook: Arc<AtomicBool>,
         deferred_closes: std::cell::RefCell<Vec<u64>>,
@@ -6337,8 +6337,8 @@ mod py_wire_v2 {
                 .as_ref()
                 .map(|pairs| pairs.clone_ref(py));
             let mut reused = None;
-            if let Some(previous) = previous {
-                let previous = previous.bind(py);
+            if let Some(snapshot) = previous {
+                let previous = snapshot.bind(py);
                 let prefix = columns
                     .iter()
                     .zip(previous.as_slice())
@@ -6348,7 +6348,7 @@ mod py_wire_v2 {
                     })
                     .count();
                 if prefix == columns.len() && prefix == previous.len() {
-                    return Ok(previous.to_list().unbind());
+                    return Ok(snapshot);
                 }
                 if prefix != 0 {
                     let pairs = previous.get_slice(0, prefix).to_list();
@@ -6358,13 +6358,13 @@ mod py_wire_v2 {
                     reused = Some(pairs);
                 }
             }
-            let pairs = match reused {
-                Some(pairs) => pairs,
-                None => PyList::new(py, columns.iter().map(|c| (c.name(), c.decl_type())))?,
-            };
-            let snapshot = pairs.to_tuple().unbind();
-            *self.column_pairs.borrow_mut() = Some(snapshot);
-            Ok(pairs.unbind())
+            let snapshot = match reused {
+                Some(pairs) => pairs.to_tuple(),
+                None => PyTuple::new(py, columns.iter().map(|c| (c.name(), c.decl_type())))?,
+            }
+            .unbind();
+            *self.column_pairs.borrow_mut() = Some(snapshot.clone_ref(py));
+            Ok(snapshot)
         }
 
         fn access<G: Deref<Target = SqliteSessionCore>>(&self, core: G) -> SqliteAccess<'_, G> {
@@ -6556,7 +6556,10 @@ mod py_wire_v2 {
                 py,
                 SqliteRecompiledRows {
                     rows: chunk.rows.unbind(),
-                    columns: chunk.columns.unwrap_or_else(|| PyList::empty(py).unbind()),
+                    columns: chunk
+                        .columns
+                        .map_or_else(|| PyList::empty(py), |cols| cols.bind(py).to_list())
+                        .unbind(),
                     invalid_text: invalid_text.unbind(),
                 },
             )
@@ -7235,6 +7238,21 @@ mod py_wire_v2 {
             params: Option<&Bound<'py, PyAny>>,
             invalid_text: Option<&Bound<'py, PyDict>>,
             cursor: Option<&Bound<'py, PyAny>>,
+        ) -> PyResult<SqliteExecution<'py, Py<PyList>>> {
+            let (rows, columns, count, last) =
+                self._execute_cursor(py, sql, params, invalid_text, cursor)?;
+            let columns = columns.map(|cols| cols.bind(py).to_list().unbind());
+            Ok((rows, columns, count, last))
+        }
+
+        #[pyo3(signature = (sql, params, invalid_text, cursor, /))]
+        fn _execute_cursor<'py>(
+            &self,
+            py: Python<'py>,
+            sql: &str,
+            params: Option<&Bound<'py, PyAny>>,
+            invalid_text: Option<&Bound<'py, PyDict>>,
+            cursor: Option<&Bound<'py, PyAny>>,
         ) -> PyResult<SqliteExecution<'py>> {
             self.ensure_owner_pid(py)?;
             ensure_single_sqlite_statement(py, sql)?;
@@ -7430,7 +7448,7 @@ mod py_wire_v2 {
                                     state.dbapi_columns(py, &stmt)?
                                 }
                             };
-                            cursor.call_method1("_set_columns", (columns,))?;
+                            cursor.call_method1("_set_columns", (columns.bind(py).to_list(),))?;
                         }
                         last = Some((chunk.rows, invalid));
                     } else {

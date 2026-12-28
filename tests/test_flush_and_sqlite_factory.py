@@ -161,6 +161,36 @@ def _drop_tables_pg(alias: str) -> None:
         cur.execute(f"DROP TABLE IF EXISTS {tbls} CASCADE")
 
 
+def test_sqlite_cursor_reuses_column_tuple_without_sharing_mutable_metadata():
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        conn.execute("CREATE TABLE t (amount INTEGER)")
+        conn.execute("INSERT INTO t VALUES (2)")
+        sql = "SELECT amount FROM t WHERE amount = ?"
+        cur = conn.cursor()
+        seen = []
+        set_columns = cur._set_columns
+
+        def capture(columns):
+            seen.append(columns)
+            set_columns(columns)
+
+        cur._set_columns = capture
+        assert cur.execute(sql, (2,)).fetchall() == [(2,)]
+        assert seen[0] == (("amount", "INTEGER"),)
+        metadata = conn._session.dbapi_execute(sql, (2,))[1]
+        metadata.clear()
+        assert cur.execute(sql, (3,)).fetchall() == []
+        assert seen[1] is seen[0]
+        assert cur.description[0][0] == "amount"
+        assert conn._session.dbapi_execute(sql, (2,))[1] == [("amount", "INTEGER")]
+
+        conn.execute("DROP TABLE t")
+        conn.execute("CREATE TABLE t (amount TEXT)")
+        assert cur.execute(sql, ("2",)).fetchall() == []
+        assert seen[2] == (("amount", "TEXT"),)
+        assert seen[0] == (("amount", "INTEGER"),)
+
+
 def test_sqlite_column_metadata_survives_statement_reuse():
     with closing(RustSqliteSession(":memory:")) as session:
         session.dbapi_execute("CREATE TABLE t (title TEXT, score INTEGER)", None)
