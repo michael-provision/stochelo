@@ -278,6 +278,24 @@ def dual_backend(request):
             tmpdir.cleanup()
 
 
+def test_sqlite_plan_and_sql_reads_rebind_cached_placeholders():
+    from contextlib import closing
+
+    from stochelo.wire import COERCE_NONE, RustSqliteSession
+
+    with stochelo.patch_django(), closing(RustSqliteSession(":memory:")) as session:
+        session.exec_write("CREATE TABLE stochelo_w11_publisher (id INTEGER PRIMARY KEY, name TEXT, country TEXT)", ())
+        session.exec_write("INSERT INTO stochelo_w11_publisher VALUES (1, 'Alpha', 'US'), (2, 'Beta', 'FR')", ())
+        coercions = bytes([COERCE_NONE])
+        for country, expected in (("US", ["Alpha"]), ("FR", ["Beta"]), ("%s", []), ("US", ["Alpha"])):
+            query = W11Publisher.objects.filter(country=country).values_list("name", flat=True)
+            plan = query._native_plan
+            _, sql, params = plan.compile_select("sqlite")
+            assert session.exec_plan_values_list(plan, coercions, True, None, False) == expected
+            assert session.exec_values_list(sql, (), coercions, True) is None
+            assert session.exec_values_list(sql, params, coercions, True) == expected
+
+
 def test_direct_plan_select_count_exists_first_last_parity(dual_backend):
     _backend, stock_alias, uni_alias, data = dual_backend
     books = data["books"]
