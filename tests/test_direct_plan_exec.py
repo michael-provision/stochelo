@@ -442,6 +442,94 @@ def test_direct_plan_empty_short_circuit_telemetry(dual_backend):
     assert wsnap.direct_wire_fallbacks == 0
 
 
+def test_default_manager_pk_skips_unused_queryset(dual_backend, monkeypatch):
+    from django.db import transaction
+    from django.db.transaction import TransactionManagementError
+    import stochelo.patch as patch
+
+    _, _, alias, data = dual_backend
+    conn = connections[alias]
+    book = data["books"][0]
+    manager = W11Book.objects.db_manager(alias)
+    original = models.Manager.get
+    created = []
+    track = patch.track_queryset
+
+    def observe(qs):
+        created.append(type(qs))
+        return track(qs)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        monkeypatch.setattr(patch, "track_queryset", observe)
+        stochelo.reset_wire_telemetry()
+        assert manager.get(pk=book.pk)._state.db == alias
+        assert manager.get(id=book.pk) == book
+        with pytest.raises(W11Book.DoesNotExist, match="W11Book matching query does not exist"):
+            manager.get(pk=-1)
+        item = data["uuids"][0]
+        assert W11UuidItem.objects.db_manager(alias).get(id=item.pk) == item
+        assert stochelo.get_wire_telemetry().direct_wire_executions == 4
+        assert not created
+        assert manager.get(pk=book.pk, id=book.pk) == book
+        assert created
+        created.clear()
+        with CaptureQueriesContext(conn) as logged:
+            assert manager.get(pk=book.pk) == book
+        assert len(logged) == 1
+        assert created
+        with transaction.atomic(using=alias):
+            transaction.set_rollback(True, using=alias)
+            with pytest.raises(TransactionManagementError):
+                manager.get(pk=book.pk)
+    assert models.Manager.get is original
+
+
+def test_manager_pk_respects_routing_and_custom_lookups(dual_backend, monkeypatch):
+    from django.db import router
+    from django.db.models.lookups import Exact
+    import stochelo.patch as patch
+
+    _, _, alias, data = dual_backend
+    book = data["books"][0]
+    calls = []
+
+    def route(model, **hints):
+        calls.append((model, hints))
+        return alias
+
+    class NeverEqual(Exact):
+        def as_sql(self, compiler, connection):
+            return "0 = 1", ()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        monkeypatch.setattr(router, "db_for_read", route)
+        assert W11Book.objects.get(pk=book.pk) == book
+        assert calls == [(W11Book, {})]
+        calls.clear()
+        assert W11Book.objects.db_manager(hints={"instance": book}).get(pk=book.pk) == book
+        assert calls == [(W11Book, {"instance": book})]
+        manager = W11Book.objects.db_manager(alias)
+        key_field = W11Book._meta.pk
+        key_field.register_lookup(NeverEqual)
+        try:
+            with pytest.raises(W11Book.DoesNotExist):
+                manager.get(pk=book.pk)
+        finally:
+            key_field._unregister_lookup(NeverEqual)
+        attempts = []
+
+        def decline(*args, **kwargs):
+            attempts.append(args[2])
+            return False, None
+
+        monkeypatch.setattr(patch, "try_execute_wire_get_pk", decline)
+        assert manager.get(pk=book.pk) == book
+        assert attempts == [book.pk]
+        monkeypatch.setattr(manager, "get_queryset", lambda: W11Book.objects.using(alias).none())
+        with pytest.raises(W11Book.DoesNotExist):
+            manager.get(pk=book.pk)
+
+
 def test_direct_get_pk_and_guards_parity(dual_backend):
     _backend, stock_alias, uni_alias, data = dual_backend
     pub_book = data["books"][0]

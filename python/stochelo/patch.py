@@ -344,6 +344,7 @@ from stochelo.oplog import (
 from stochelo.wire import (
     LazyCursor,
     is_debug_or_logged,
+    is_direct_driver_enabled,
     is_supported_native_vendor,
     register_fork_handler,
     try_execute_wire_aggregate,
@@ -379,7 +380,7 @@ _STANDARD_IN_LOOKUPS = frozenset(
 _OBJ_NEW = object.__new__
 _UNSET = object()
 _ORIG_QS_DB_PROP = QuerySet.db
-_MANAGER_FILTERS: dict[str, Any] = {}
+_MANAGER_METHODS: dict[str, Any] = {}
 _DEFAULT_DB_ALIAS = "default"
 _CONN_ROUTER_CLS = type(router)
 _ORIG_ROUTER_DB_FOR_READ = _CONN_ROUTER_CLS.db_for_read
@@ -2894,11 +2895,16 @@ def _filter_or_exclude_inplace_materialized(
     _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
 
 
-def _manager_filter(original, get_queryset, name, method):
+def _manager_query(original, get_queryset, name, method):
     negate = name == "exclude"
 
     @wraps(original)
     def apply(self, *args, **kwargs):
+        if name == "get" and type(self) is Manager and (
+            args or len(kwargs) != 1 or not is_direct_driver_enabled()
+            or ("pk" not in kwargs and "id" not in kwargs)
+        ):
+            return self.get_queryset().get(*args, **kwargs)
         if (
             type(self) is Manager
             and _FAST_NATIVE_OK
@@ -2909,6 +2915,8 @@ def _manager_filter(original, get_queryset, name, method):
             and QuerySet.__init__ is _patched_init
             and getattr(QuerySet, name) is method
         ):
+            if name == "get":
+                return _manager_get(self, kwargs)
             qs = self.get_queryset()
             if qs._native_plan is not None and not qs._native_state_mask:
                 _patched_filter_or_exclude_inplace(qs, negate, args, kwargs)
@@ -2919,7 +2927,7 @@ def _manager_filter(original, get_queryset, name, method):
     return apply
 
 
-def _install_manager_filters() -> None:
+def _install_manager_methods() -> None:
     get_queryset = Manager.get_queryset
     if (
         type(get_queryset) is not FunctionType
@@ -2928,12 +2936,16 @@ def _install_manager_filters() -> None:
         or hasattr(get_queryset, "__wrapped__")
     ):
         return
-    for name, method in (("filter", _patched_filter), ("exclude", _patched_exclude)):
+    for name, method in (
+        ("filter", _patched_filter),
+        ("exclude", _patched_exclude),
+        ("get", _patched_get),
+    ):
         original = getattr(Manager, name)
         if name in Manager.__dict__ or getattr(original, "__wrapped__", None) is not _ORIG_METHODS[name]:
             continue
-        replacement = _manager_filter(original, get_queryset, name, method)
-        _MANAGER_FILTERS[name] = replacement
+        replacement = _manager_query(original, get_queryset, name, method)
+        _MANAGER_METHODS[name] = replacement
         setattr(Manager, name, replacement)
 
 
@@ -7666,6 +7678,62 @@ def _patched_exists_impl(self: QuerySet) -> bool:
     return ex
 
 
+def _get_single_result(model: type, results: list[Any]) -> Any:
+    record_native_execution()
+    if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
+        _on_native_read_success()
+    num = len(results)
+    if num == 1:
+        return results[0]
+    if not num:
+        raise model.DoesNotExist(
+            f"{model._meta.object_name} matching query does not exist."
+        )
+    returned_desc = num if num < MAX_GET_RESULTS else f"more than {MAX_GET_RESULTS - 1}"
+    raise model.MultipleObjectsReturned(
+        f"get() returned more than one {model._meta.object_name} -- "
+        f"it returned {returned_desc}!"
+    )
+
+
+def _manager_get(manager: Manager, kwargs: dict[str, Any]) -> Any:
+    if (
+        not _FAIL_OPEN_ENABLED
+        and not _shadow._SHADOW_ENABLED
+        and not _shadow.is_in_shadow_stock_eval()
+        and (
+            manager._db is not None
+            or (
+                not manager._hints
+                and _ROUTER_DICT.get("routers") == []
+                and len(_ROUTER_DICT) == 2
+                and _CONN_ROUTER_CLS.db_for_read is _ORIG_ROUTER_DB_FOR_READ
+            )
+        )
+    ):
+        schema = get_native_schema(manager.model)
+        if schema is not None and schema._base_native_plan is not None and not schema.is_composite_pk:
+            ((key, value),) = kwargs.items()
+            if (
+                schema.fields_by_lookup_name.get(key) is schema.pk_spec
+                and schema.pk_spec.field_class_lookups_fn is not None
+                and _match_fast_single_exact_kwarg(schema, key, value) is not None
+            ):
+                alias = manager._db if manager._db is not None else _DEFAULT_DB_ALIAS
+                conn = connections[alias]
+                if getattr(conn, "_stochelo_is_unified_backend", False) and is_supported_native_vendor(conn):
+                    ok, rows = try_execute_wire_get_pk(
+                        conn, schema, value, alias,
+                        fetch_mode=DEFAULT_FETCH_MODE if HAS_FETCH_MODES else None,
+                    )
+                    if ok:
+                        return _get_single_result(manager.model, rows)
+                    return _patched_get_impl(
+                        manager.get_queryset(), (), kwargs, [(), kwargs], tried_pk=True
+                    )
+    return manager.get_queryset().get(**kwargs)
+
+
 def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
     if _shadow.is_in_shadow_stock_eval():
         if self._query is None or is_tracked_query(self._query):
@@ -7705,6 +7773,8 @@ def _patched_get_impl(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     fallback_args: list[Any],
+    *,
+    tried_pk: bool = False,
 ) -> Any:
     if _ensure_native_combinator_plan(self) is not None:
         comb_res = execute_combinator_get(self, args, kwargs)
@@ -7767,7 +7837,8 @@ def _patched_get_impl(
                         use_rust_hydrate = can_hydrate_model_natively(schema)
                         get_fetch_mode = getattr(self, "_fetch_mode", None) if HAS_FETCH_MODES else None
                         if (
-                            is_clean_base
+                            not tried_pk
+                            and is_clean_base
                             and spec is schema.pk_spec
                             and plan is schema.__dict__.get("_base_native_plan")
                         ):
@@ -7780,25 +7851,7 @@ def _patched_get_impl(
                                 fetch_mode=get_fetch_mode,
                             )
                             if pk_ok:
-                                record_native_execution()
-                                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
-                                    _on_native_read_success()
-                                num = len(pk_results)
-                                if num == 1:
-                                    return pk_results[0]
-                                if not num:
-                                    raise self.model.DoesNotExist(
-                                        f"{self.model._meta.object_name} matching query does not exist."
-                                    )
-                                returned_desc = (
-                                    num
-                                    if num < MAX_GET_RESULTS
-                                    else f"more than {MAX_GET_RESULTS - 1}"
-                                )
-                                raise self.model.MultipleObjectsReturned(
-                                    f"get() returned more than one {self.model._meta.object_name} -- "
-                                    f"it returned {returned_desc}!"
-                                )
+                                return _get_single_result(self.model, pk_results)
                         plan_eq_val = (
                             DeferredDbPrep(
                                 spec.field.target_field if spec.is_foreign_key else spec.field,
@@ -7894,23 +7947,7 @@ def _patched_get_impl(
                                         rows,
                                     )
                                     apply_fetch_mode_to_models(results, get_fetch_mode)
-                        record_native_execution()
-                        if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
-                            _on_native_read_success()
-                        num = len(results)
-                        if num == 1:
-                            return results[0]
-                        if not num:
-                            raise self.model.DoesNotExist(
-                                f"{self.model._meta.object_name} matching query does not exist."
-                            )
-                        returned_desc = (
-                            num if num < MAX_GET_RESULTS else f"more than {MAX_GET_RESULTS - 1}"
-                        )
-                        raise self.model.MultipleObjectsReturned(
-                            f"get() returned more than one {self.model._meta.object_name} -- "
-                            f"it returned {returned_desc}!"
-                        )
+                        return _get_single_result(self.model, results)
                 plan_eq_val = (
                     DeferredDbPrep(
                         spec.field.target_field if spec.is_foreign_key else spec.field,
@@ -12499,7 +12536,7 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
         setattr(QuerySet, name, _copy_method_metadata(orig, replacement))
 
     _install_lookup_hooks()
-    _install_manager_filters()
+    _install_manager_methods()
 
     model_targets = {
         "save": _patched_model_save,
@@ -12619,10 +12656,10 @@ def _uninstall() -> None:
     for (owner, name), original in _ORIG_LOOKUP_METHODS.items():
         setattr(owner, name, original)
     _ORIG_LOOKUP_METHODS.clear()
-    for name, replacement in _MANAGER_FILTERS.items():
+    for name, replacement in _MANAGER_METHODS.items():
         if Manager.__dict__.get(name) is replacement:
             delattr(Manager, name)
-    _MANAGER_FILTERS.clear()
+    _MANAGER_METHODS.clear()
 
     failures = _restore_lazy_queries()
 
