@@ -20,6 +20,10 @@ on:
         required: false
         default: false
         type: boolean
+      use_existing_release:
+        description: "Skip builds and use the published GitHub files for the PyPI upload (enable publish_pypi)"
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -27,6 +31,7 @@ permissions:
 jobs:
   linux:
     name: Linux (${{ matrix.manylinux }} ${{ matrix.target }})
+    if: ${{ !inputs.use_existing_release }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -64,7 +69,7 @@ jobs:
 
   macos:
     name: macOS arm64 (cp312-cp315)
-    if: github.event_name != 'workflow_dispatch' || inputs.build_macos
+    if: github.event_name != 'workflow_dispatch' || (inputs.build_macos && !inputs.use_existing_release)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -130,6 +135,7 @@ jobs:
 
   sdist:
     name: Source Distribution
+    if: ${{ !inputs.use_existing_release }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -181,19 +187,36 @@ jobs:
     runs-on: ubuntu-latest
     needs: [publish-release]
     if: >-
-      vars.PYPI_TRUSTED_PUBLISHING == 'true' ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true)
+      !cancelled() &&
+      (needs.publish-release.result == 'success' || inputs.use_existing_release) &&
+      (vars.PYPI_TRUSTED_PUBLISHING == 'true' || inputs.publish_pypi)
     environment:
       name: pypi
       url: https://pypi.org/p/stochelo
     permissions:
+      contents: read
       id-token: write
     steps:
       - name: Download all built artifacts
+        if: ${{ !inputs.use_existing_release }}
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: Download the published wheels and source distribution
+        if: inputs.use_existing_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ inputs.tag }}
+        run: |
+          test "$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft)" = false
+          version="${TAG_NAME#v}"
+          gh release download "$TAG_NAME" --dir dist \
+            --pattern "stochelo-$version-*.whl" --pattern "stochelo-$version.tar.gz"
+          test -s "dist/stochelo-$version.tar.gz"
+          compgen -G "dist/stochelo-$version-*.whl" >/dev/null
 
       - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
