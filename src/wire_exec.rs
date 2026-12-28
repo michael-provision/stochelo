@@ -2881,6 +2881,41 @@ pub(crate) fn open_sqlite(
     SqliteConnection::open_with_flags(path, flags)
 }
 
+pub(crate) fn sqlite_needs_timestamp_converter(stmt: &rusqlite::Statement<'_>) -> bool {
+    fn is_timestamp(name: &str) -> bool {
+        name.eq_ignore_ascii_case("timestamp")
+            || (!name.is_ascii() && name.to_uppercase() == "TIMESTAMP")
+    }
+
+    stmt.columns().iter().any(|column| {
+        column
+            .decl_type()
+            .and_then(|kind| kind.split([' ', '(']).next())
+            .is_some_and(is_timestamp)
+            || column
+                .name()
+                .split_once('[')
+                .and_then(|(_, tag)| tag.split_once(']'))
+                .is_some_and(|(tag, _)| is_timestamp(tag.rsplit('[').next().unwrap_or_default()))
+    })
+}
+
+pub(crate) fn read_sqlite_statement<T>(
+    stmt: &mut rusqlite::Statement<'_>,
+    read: impl FnOnce(&mut rusqlite::Statement<'_>) -> Result<T, WireError>,
+) -> Result<T, WireError> {
+    if !stmt.readonly() || sqlite_needs_timestamp_converter(stmt) {
+        return Err(WireError::UnsupportedColumnType);
+    }
+    let value = read(stmt)?;
+    if stmt.reset_status(rusqlite::StatementStatus::RePrepare) != 0
+        && sqlite_needs_timestamp_converter(stmt)
+    {
+        return Err(WireError::UnsupportedColumnType);
+    }
+    Ok(value)
+}
+
 struct SqliteConnEntry {
     conn: SqliteConnection,
     sql_cache: HashMap<String, (String, usize)>,
@@ -3171,10 +3206,12 @@ impl WireConnectionPool {
                 let mut stmt = conn
                     .prepare_cached(sqlite_sql)
                     .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-                let mut rows = stmt
-                    .query(params_from_iter(params.iter()))
-                    .map_err(|e| WireError::QueryFailed(e.to_string()))?;
-                f(&mut rows)
+                read_sqlite_statement(&mut stmt, |stmt| {
+                    let mut rows = stmt
+                        .query(params_from_iter(params.iter()))
+                        .map_err(|e| WireError::QueryFailed(e.to_string()))?;
+                    f(&mut rows)
+                })
             })();
             match exec_res {
                 Ok(val) => return Ok(val),

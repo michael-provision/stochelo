@@ -1672,8 +1672,7 @@ impl SqliteSessionCore {
         if !params.is_empty() {
             crate::wire_exec::py_wire::bind_sqlite_wire_params_py(&mut stmt, params)?;
         }
-        let mut rows = stmt.raw_query();
-        f(&mut rows)
+        crate::wire_exec::read_sqlite_statement(&mut stmt, |stmt| f(&mut stmt.raw_query()))
     }
 
     #[cfg(feature = "python")]
@@ -1709,8 +1708,7 @@ impl SqliteSessionCore {
                 sqlite_tz_is_utc,
             )?;
         }
-        let mut rows = stmt.raw_query();
-        f(&mut rows)
+        crate::wire_exec::read_sqlite_statement(&mut stmt, |stmt| f(&mut stmt.raw_query()))
     }
 
     #[cfg(feature = "python")]
@@ -1756,8 +1754,7 @@ impl SqliteSessionCore {
                 sqlite_tz_is_utc,
             )?;
         }
-        let mut rows = stmt.raw_query();
-        f(&mut rows)
+        crate::wire_exec::read_sqlite_statement(&mut stmt, |stmt| f(&mut stmt.raw_query()))
     }
 }
 
@@ -7681,6 +7678,9 @@ mod py_wire_v2 {
             if !returning_single && stmt.column_count() > 0 {
                 return Ok(None);
             }
+            if returning_single && crate::wire_exec::sqlite_needs_timestamp_converter(&stmt) {
+                return Ok(None);
+            }
             SqliteSessionCore::maybe_begin_implicit_tx(conn, isolation_level.as_deref(), sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             if !params.is_empty() && bind_sqlite_wire_params_py(&mut stmt, params).is_err() {
@@ -7749,6 +7749,9 @@ mod py_wire_v2 {
                 .prepare_cached(sqlite_sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             drop(rewrites);
+            if crate::wire_exec::sqlite_needs_timestamp_converter(&stmt) {
+                return Ok(None);
+            }
             SqliteSessionCore::maybe_begin_implicit_tx(conn, isolation_level.as_deref(), sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             if !params.is_empty() && bind_sqlite_wire_params_py(&mut stmt, params).is_err() {
