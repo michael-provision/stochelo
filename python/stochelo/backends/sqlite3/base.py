@@ -26,7 +26,7 @@ from django.utils.asyncio import async_unsafe
 from django.utils.functional import empty as _EMPTY_SETTING
 
 from stochelo import _SHARED_SQLITE
-from stochelo._native import RustSqliteSession
+from stochelo._native import RustSqliteSession, SqliteRecompiledRows
 from stochelo.backends._signals import send_parent_connection_created
 from stochelo.wire import register_fork_handler
 
@@ -316,22 +316,7 @@ class _RustSqliteDbapiCursor:
         if self._converters or self._invalid_text or self.connection.text_factory is not str:
             self._executing = True
             try:
-                conn = self.connection
-                values = list(row)
-                start = 0
-                for idx, converter in self._converters:
-                    if start < idx and (self._invalid_text or conn.text_factory is not str):
-                        self._convert_text(values, start, idx)
-                    value = values[idx]
-                    if type(value) is int and value in (0, 1):
-                        values[idx] = converter((b"0", b"1")[value])
-                    elif value is not None:
-                        data = conn._converter_bytes(value)
-                        values[idx] = converter(data) if data else None
-                    start = idx + 1
-                if start < len(row) and (self._invalid_text or conn.text_factory is not str):
-                    self._convert_text(values, start, len(row))
-                row = tuple(values)
+                row = self._convert_row(row)
             finally:
                 self._executing = False
         self._fetch_rows(1)
@@ -348,16 +333,34 @@ class _RustSqliteDbapiCursor:
             return factory(self._metadata, row)
         return factory(self, row)
 
-    def _convert_text(self, values: list[Any], start: int, end: int) -> None:
+    def _convert_row(self, row: tuple[Any, ...], row_index: int = 0) -> tuple[Any, ...]:
+        conn = self.connection
+        values = list(row)
+        start = 0
+        for idx, converter in self._converters:
+            if start < idx and (self._invalid_text or conn.text_factory is not str):
+                self._convert_text(values, start, idx, row_index)
+            value = values[idx]
+            if type(value) is int and value in (0, 1):
+                values[idx] = converter((b"0", b"1")[value])
+            elif value is not None:
+                data = conn._converter_bytes(value)
+                values[idx] = converter(data) if data else None
+            start = idx + 1
+        if start < len(row) and (self._invalid_text or conn.text_factory is not str):
+            self._convert_text(values, start, len(row), row_index)
+        return tuple(values)
+
+    def _convert_text(self, values: list[Any], start: int, end: int, row_index: int) -> None:
         for idx in range(start, end):
             value = values[idx]
             factory = self.connection.text_factory
             if isinstance(value, str):
                 if factory is not str:
                     values[idx] = factory(value.encode())
-            elif self._invalid_text and (0, idx) in self._invalid_text:
+            elif self._invalid_text and (row_index, idx) in self._invalid_text:
                 if factory is str:
-                    column = self._invalid_text[0, idx]
+                    column = self._invalid_text[row_index, idx]
                     limit = _SQLITE_DECODE_ERROR_BYTES
                     message = b"Could not decode to UTF-8 column '%s' with text '%s'" % (
                         column.encode(), value[:limit].partition(b"\0")[0]
@@ -431,6 +434,12 @@ class _RustSqliteDbapiConnection:
                 ":memory:", cached_statements=1, check_same_thread=False
             )
         return self._converter_conn
+
+    def _convert_returning_rows(self, result: SqliteRecompiledRows) -> list[tuple[Any, ...]]:
+        cursor = self.cursor()
+        cursor._set_columns(result.columns)
+        cursor._invalid_text = result.invalid_text
+        return [cursor._convert_row(row, index) for index, row in enumerate(result.rows)]
 
     def _converter_bytes(self, value: Any) -> bytes:
         if isinstance(value, bytes):

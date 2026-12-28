@@ -6178,6 +6178,20 @@ mod py_wire_v2 {
         Option<i64>,
     );
 
+    #[pyclass(frozen, get_all)]
+    struct SqliteRecompiledRows {
+        rows: Py<PyList>,
+        columns: SqliteColumns,
+        invalid_text: Py<PyDict>,
+    }
+
+    #[pymethods]
+    impl SqliteRecompiledRows {
+        fn __len__(&self, py: Python<'_>) -> usize {
+            self.rows.bind(py).len()
+        }
+    }
+
     struct SqliteChunk<'py> {
         rows: Bound<'py, PyList>,
         columns: Option<SqliteColumns>,
@@ -6408,18 +6422,40 @@ mod py_wire_v2 {
                 .collect::<Vec<_>>()
         }
 
+        fn recompiled_returning_rows<'py>(
+            py: Python<'py>,
+            rows: &mut rusqlite::Rows<'_>,
+        ) -> PyResult<Bound<'py, SqliteRecompiledRows>> {
+            let invalid_text = PyDict::new(py);
+            let chunk = Self::read_dbapi_rows(py, rows, Some(&invalid_text), None, true, true)?;
+            Bound::new(
+                py,
+                SqliteRecompiledRows {
+                    rows: chunk.rows.unbind(),
+                    columns: chunk.columns.unwrap_or_default(),
+                    invalid_text: invalid_text.unbind(),
+                },
+            )
+        }
+
         fn read_dbapi_rows<'py>(
             py: Python<'py>,
             rows: &mut rusqlite::Rows<'_>,
             invalid_text: Option<&Bound<'py, PyDict>>,
             limit: Option<usize>,
             describe: bool,
+            include_current: bool,
         ) -> PyResult<SqliteChunk<'py>> {
+            use rusqlite::fallible_streaming_iterator::FallibleStreamingIterator;
+
             let mut col_meta = None;
             let mut width = 0;
             let out_rows = PyList::empty(py);
             let mut more = false;
-            while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
+            if !include_current {
+                rows.advance().map_err(|e| sqlite_err_to_py(py, e))?;
+            }
+            while let Some(row) = rows.get() {
                 if width == 0 {
                     width = row.as_ref().column_count();
                     if describe {
@@ -6459,6 +6495,7 @@ mod py_wire_v2 {
                     more = true;
                     break;
                 }
+                rows.advance().map_err(|e| sqlite_err_to_py(py, e))?;
             }
             Ok(SqliteChunk {
                 rows: out_rows,
@@ -6476,7 +6513,8 @@ mod py_wire_v2 {
             describe: bool,
         ) -> PyResult<SqliteChunk<'py>> {
             db.advance(key, |rows| {
-                let chunk = Self::read_dbapi_rows(py, rows, invalid_text, Some(limit), describe)?;
+                let chunk =
+                    Self::read_dbapi_rows(py, rows, invalid_text, Some(limit), describe, false)?;
                 let more = chunk.more;
                 Ok((chunk, more))
             })
@@ -7119,7 +7157,7 @@ mod py_wire_v2 {
                 }
 
                 let mut rows = stmt.raw_query();
-                let chunk = Self::read_dbapi_rows(py, &mut rows, invalid_text, None, true)?;
+                let chunk = Self::read_dbapi_rows(py, &mut rows, invalid_text, None, true, false)?;
                 drop(rows);
                 let col_meta = chunk.columns.unwrap_or_else(|| Self::dbapi_columns(stmt));
                 let rowcount = if is_dml_keyword(kw) {
@@ -7738,6 +7776,11 @@ mod py_wire_v2 {
                 let mut row_count: i64 = 0;
                 while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
                     if row_count == 0 {
+                        if crate::wire_exec::sqlite_recompiled_timestamp(row.as_ref()) {
+                            let raw = Self::recompiled_returning_rows(py, &mut rows)?;
+                            let count = raw.get().rows.bind(py).len() as i64;
+                            return Ok(Some((count, raw.into_any().unbind())));
+                        }
                         let vref = row.get_ref(0).map_err(|e| sqlite_err_to_py(py, e))?;
                         ret_val = Some(match vref {
                             SqliteValueRef::Integer(n) => unsafe {
@@ -7765,7 +7808,7 @@ mod py_wire_v2 {
             sql: &str,
             params: &Bound<'py, PyTuple>,
             col_coercions: &[u8],
-        ) -> PyResult<Option<Bound<'py, PyList>>> {
+        ) -> PyResult<Option<Bound<'py, PyAny>>> {
             self.ensure_owner_pid(py)?;
             let mut cache = WirePyCache::new(py)?;
             let field_count = col_coercions.len();
@@ -7806,6 +7849,11 @@ mod py_wire_v2 {
             let result = PyList::empty(py);
             let mut rows = stmt.raw_query();
             while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
+                if result.is_empty() && crate::wire_exec::sqlite_recompiled_timestamp(row.as_ref())
+                {
+                    let raw = Self::recompiled_returning_rows(py, &mut rows)?;
+                    return Ok(Some(raw.into_any()));
+                }
                 unsafe {
                     let out_tuple = OwnedPyPtr::from_new(py, ffi::PyTuple_New(field_count as isize))
                         .map_err(|_| PyRuntimeError::new_err("failed to allocate RETURNING tuple"))?;
@@ -7836,7 +7884,7 @@ mod py_wire_v2 {
                     }
                 }
             }
-            Ok(Some(result))
+            Ok(Some(result.into_any()))
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -19396,6 +19444,7 @@ mod py_wire_v2 {
 
     pub fn register_wire_v2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_function(wrap_pyfunction!(sqlite_types_require_cursor, m)?)?;
+        m.add_class::<SqliteRecompiledRows>()?;
         m.add_class::<RustSqliteSession>()?;
         m.add_class::<PgDumpedParam>()?;
         m.add_class::<RustPgSession>()?;

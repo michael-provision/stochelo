@@ -52,6 +52,7 @@ from stochelo._native import (
     FUNCTION_RAW_SQL,
     RustPgSession,
     RustSqliteSession,
+    SqliteRecompiledRows,
     async_wire_close_pools,
     hydrate_models,
     hydrate_models_with_relations,
@@ -5249,6 +5250,8 @@ def try_execute_wire_write(
         if result is None:
             return False, None
         _WIRE_EXEC_INC()
+        if returning_single and type(result[1]) is SqliteRecompiledRows:
+            return True, (result[0], conn.connection._convert_returning_rows(result[1])[0][0])
         return True, result
 
     def _rust_write(eff_sql: str, eff_params: tuple[Any, ...]) -> tuple[int, Any] | None:
@@ -5274,6 +5277,8 @@ def try_execute_wire_write(
     )
     if status == "wire":
         _WIRE_EXEC_INC()
+        if returning_single and type(result[1]) is SqliteRecompiledRows:
+            return True, (result[0], conn.connection._convert_returning_rows(result[1])[0][0])
         return True, result
     if status == "fallback":
         return True, result
@@ -5359,6 +5364,10 @@ def try_execute_wire_write_returning(
             rows = session.exec_write_returning(sql_str, resolved_params, coercions_b)
         if rows is None:
             return False, None
+        if type(rows) is SqliteRecompiledRows:
+            _WIRE_EXEC_INC()
+            values = conn.connection._convert_returning_rows(rows)
+            return True, _convert_dbapi_returning_rows(schema, ret_specs, values, conn)
         if custom_converters:
             rows = apply_row_converters(rows, custom_converters, conn)
         _WIRE_EXEC_INC()
@@ -5384,6 +5393,10 @@ def try_execute_wire_write_returning(
         queries_logged=queries_logged,
     )
     if status == "wire":
+        if type(rows) is SqliteRecompiledRows:
+            _WIRE_EXEC_INC()
+            values = conn.connection._convert_returning_rows(rows)
+            return True, _convert_dbapi_returning_rows(schema, ret_specs, values, conn)
         if custom_converters:
             rows = apply_row_converters(rows, custom_converters, conn)
         _WIRE_EXEC_INC()
