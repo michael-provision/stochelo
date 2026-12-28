@@ -7752,7 +7752,7 @@ def _get_compiled_model(
     use_rust_hydrate: bool,
     fetch_mode: Any,
     *,
-    qs: QuerySet | None = None,
+    source: QuerySet | Manager | None = None,
     wire_fallback: str | None = None,
 ) -> Any:
     empty, sql_str, params = plan.compile_select(conn.vendor)
@@ -7763,12 +7763,13 @@ def _get_compiled_model(
         raise schema.model.DoesNotExist(
             f"{schema.model._meta.object_name} matching query does not exist."
         )
+    qs = source if isinstance(source, QuerySet) else None
     joins = qs._native_joins if qs is not None else _EMPTY_DICT
     if wire_fallback is not None:
         record_wire_fallback(wire_fallback)
-    elif qs is not None:
+    elif source is not None:
         ok, results = try_execute_wire_select(
-            qs, conn, schema, ModelIterable, sql_str, params, (), joins, (), [],
+            source, conn, schema, ModelIterable, sql_str, params, (), joins, (), [],
             can_hydrate_natively=use_rust_hydrate, is_deferred_active=False,
             db_alias=db_alias, fetch_mode=fetch_mode,
         )
@@ -7819,12 +7820,10 @@ def _manager_get(manager: Manager, kwargs: dict[str, Any]) -> Any:
                 alias = manager._db if manager._db is not None else _DEFAULT_DB_ALIAS
                 conn = connections[alias]
                 direct = is_direct_driver_enabled()
-                if (
-                    not direct or getattr(conn, "_stochelo_is_unified_backend", False)
-                ) and is_supported_native_vendor(conn):
+                if is_supported_native_vendor(conn):
                     fetch_mode = DEFAULT_FETCH_MODE if HAS_FETCH_MODES else None
                     fallback = None
-                    if direct:
+                    if direct and getattr(conn, "_stochelo_is_unified_backend", False):
                         ok, result = try_execute_wire_get_pk(conn, schema, value, alias, fetch_mode=fetch_mode)
                         if ok:
                             return _get_single_result(manager.model, result)
@@ -7840,7 +7839,7 @@ def _manager_get(manager: Manager, kwargs: dict[str, Any]) -> Any:
                     )
                     return _get_compiled_model(
                         schema, conn, alias, _prepare_function_plan(plan, conn), use_rust_hydrate,
-                        fetch_mode, wire_fallback=fallback,
+                        fetch_mode, source=manager if direct else None, wire_fallback=fallback,
                     )
     return manager.get_queryset().get(**kwargs)
 
@@ -7972,7 +7971,7 @@ def _patched_get_impl(
                         if pk_results is not None:
                             return _get_compiled_model(
                                 schema, conn, db_alias, exec_plan, use_rust_hydrate, get_fetch_mode,
-                                qs=self, wire_fallback=pk_results,
+                                source=self, wire_fallback=pk_results,
                             )
                         wire_ok, wire_result = try_execute_wire_plan_select(
                             self,
@@ -8001,7 +8000,7 @@ def _patched_get_impl(
                         else:
                             return _get_compiled_model(
                                 schema, conn, db_alias, exec_plan, use_rust_hydrate, get_fetch_mode,
-                                qs=self, wire_fallback=wire_result,
+                                source=self, wire_fallback=wire_result,
                             )
                         return _get_single_result(self.model, results)
                 clear_ordering = not plan.has_distinct_on()
