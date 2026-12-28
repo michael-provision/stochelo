@@ -730,6 +730,7 @@ class ModelNativeSchema:
     ] = field(default_factory=dict)
     _base_single_col_plans: dict[str, Any] = field(default_factory=dict)
     _attnames_valid_named: bool = False
+    _local_projection_preserves_ordering: bool = False
     _flat_empty_proj: (
         tuple[
             tuple[str, ...],
@@ -2616,6 +2617,9 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
                 valid_named,
             )
         schema._local_single_col_proj = single_proj
+        schema._local_projection_preserves_ordering = not forward_fks_by_name and all(
+            "__" not in name for name in by_lookup
+        )
         schema._attnames_valid_named = len(set(schema.attnames)) == len(schema.attnames) and all(
             k.isidentifier() and not keyword.iskeyword(k) and not k.startswith("_")
             for k in schema.attnames

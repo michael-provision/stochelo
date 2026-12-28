@@ -708,6 +708,33 @@ def test_preserve_lookup_before_related_app_is_hidden(registry_change):
     assert getattr(Apps, f"set_{registry_change}_apps") is original
 
 
+def test_local_projection_keeps_order_without_reading_query_history(monkeypatch):
+    from stochelo import patch
+
+    north, south = _seed_library("default")["orgs"]
+    scanned = []
+    ordering_terms = patch._ordering_terms
+
+    def observe(ops):
+        result = ordering_terms(ops)
+        scanned.append(result)
+        return result
+
+    with stochelo.patch_django():
+        monkeypatch.setattr(patch, "_ordering_terms", observe)
+        ordered = HdaOrg.objects.order_by("-pk").filter(pk__in=(north.pk, south.pk))
+        names = ordered.values_list("name", flat=True)
+        regions = ordered.values("region")
+        assert not scanned
+        assert list(names) == [south.name, north.name]
+        assert list(regions) == [{"region": south.region}, {"region": north.region}]
+        assert list(ordered) == [south, north]
+        scanned.clear()
+        authors = HdaAuthor.objects.order_by("org", "-rank").values_list("name", flat=True)
+        assert ("org", "-rank") in scanned
+        assert list(authors) == ["Grace", "Ada", "Linus"]
+
+
 def test_live_lookup_change_keeps_the_projection_after_unregister():
     from django.db.models.functions import Length
     from django.test.utils import register_lookup
