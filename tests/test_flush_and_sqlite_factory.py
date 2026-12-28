@@ -2189,6 +2189,23 @@ def test_sqlite_text_factory_changes_apply_in_column_order(monkeypatch):
         assert cur.fetchone() == ("one", b"TWO", b"three", b"\x80")
 
 
+@pytest.mark.parametrize("value", [2, "s", None, 0.5, b"b", True, bytearray(b"x")])
+def test_sqlite_primitive_adapter_changes_apply_after_statement_reuse(monkeypatch, value):
+    with closing(RustSqliteSession(":memory:")) as session:
+        key = (type(value), sqlite3.PrepareProtocol)
+        monkeypatch.delitem(sqlite3.adapters, key, raising=False)
+        sql = "SELECT ?, ?"
+        original = session.dbapi_execute(sql, (value, value))[0]
+        assert original == [(value, value)]
+
+        monkeypatch.setitem(sqlite3.adapters, key, lambda v: "first")
+        assert session.dbapi_execute(sql, (value, value))[0] == [("first", "first")]
+        monkeypatch.setitem(sqlite3.adapters, key, lambda v: "second")
+        assert session.dbapi_execute(sql, [value, value])[0] == [("second", "second")]
+        monkeypatch.delitem(sqlite3.adapters, key)
+        assert session.dbapi_execute(sql, [value, value])[0] == original
+
+
 def test_sqlite_adapters_are_checked_per_exact_type_and_batch_row(monkeypatch):
     with closing(RustSqliteSession(":memory:")) as session:
         session.dbapi_execute("CREATE TABLE pairs (a, b, c, d)")
