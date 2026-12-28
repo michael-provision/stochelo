@@ -4916,7 +4916,14 @@ pub(crate) mod py_bindings {
             self.needs_separate_alias(&expr.node, negate)
         }
 
-        fn with_filter(&self, py: Python<'_>, expr: &NativeFilter, negate: bool) -> Self {
+        #[pyo3(signature = (expr, negate, *, prepend=false))]
+        fn with_filter(
+            &self,
+            py: Python<'_>,
+            expr: &NativeFilter,
+            negate: bool,
+            prepend: bool,
+        ) -> Self {
             let mut next = self.clone_with_py(py);
             let mut added = expr.clone_with_py(py);
             let offset = next.opaque_values.len();
@@ -4927,7 +4934,14 @@ pub(crate) mod py_bindings {
             } else {
                 added.node
             };
-            next.add_filter(node);
+            if prepend && !matches!(*next.filter, FilterNode::AlwaysTrue) {
+                next.filter = Arc::new(FilterNode::And(
+                    Box::new(node),
+                    Box::new(next.filter.as_ref().clone()),
+                ));
+            } else {
+                next.add_filter(node);
+            }
             next
         }
 

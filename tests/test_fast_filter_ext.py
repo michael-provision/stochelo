@@ -22,7 +22,7 @@ if not settings.configured:
 from django.core.exceptions import FieldError
 from django.db import connection, connections, models
 from django.db.models import Avg, Count, Exists, F, OuterRef, Q, Sum, Value, Window
-from django.db.models.functions import RowNumber
+from django.db.models.functions import Concat, RowNumber
 import psycopg
 import pytest
 
@@ -662,6 +662,60 @@ def test_nested_in_resolves_at_grandparent(name, monkeypatch):
         assert list(result) == expected
         retained = result.all()
     assert list(retained) == expected
+
+
+@pytest.mark.parametrize("negated", [False, True])
+def test_correlated_exists_reuses_prepared_annotations(negated, monkeypatch):
+    _seed_dataset()
+
+    def members():
+        base = W12Member.objects
+        lookup = base.exclude if negated else base.filter
+        return lookup(pk=OuterRef("member__pk")).annotate(
+            label=Concat("name", Value("-"), "team__name")
+        )
+
+    def query(inner):
+        return (
+            W12Membership.objects.annotate(
+                core=Exists(inner.filter(label="Alice-Core")),
+                data=Exists(inner.filter(label="Bob-Data")),
+            )
+            .order_by("pk")
+            .values_list("core", "data")
+        )
+
+    expected = list(query(members()))
+    build = sb.build_native_scalar_expr
+
+    def guard(schema, expr, *args, **kwargs):
+        if isinstance(expr, Concat):
+            pytest.fail("repeated annotation during outer reference binding")
+        return build(schema, expr, *args, **kwargs)
+
+    with stochelo.patch_django():
+        inner = members()
+        with monkeypatch.context() as patch:
+            patch.setattr(sb, "build_native_scalar_expr", guard)
+            result = query(inner)
+        assert result._native_plan is not None
+        assert list(result) == expected
+        retained = result.all()
+    assert list(retained) == expected
+
+
+def test_correlated_exists_binds_followup_outer_filter():
+    _seed_dataset()
+
+    def query(alias):
+        members = W12Member.objects.using(alias).filter(pk=OuterRef("member__pk"))
+        members = members.annotate(label=Concat("name", Value("-"), "team__name"))
+        same = members.filter(label="Alice-Core", active=OuterRef("active"))
+        matches = W12Membership.objects.using(alias).filter(Exists(same)).order_by("pk")
+        return list(matches.values_list("role__name", flat=True))
+
+    assert query("default") == ["admin"]
+    _assert_parity(query)
 
 
 def test_nested_in_validates_each_scope_before_execution():
