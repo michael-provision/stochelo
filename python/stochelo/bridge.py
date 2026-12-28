@@ -173,6 +173,7 @@ from stochelo.schema import (
     reverse_join_edge,
 )
 from stochelo.windows import (
+    SCALAR_FUNCTION_TYPES,
     _merge_win_flags,
     _resolve_cast_target,
     build_window_or_func_scalar_expr,
@@ -310,7 +311,11 @@ def materialize_q_in_iterables(q_obj: Any) -> tuple[Any, bool]:
     return Q.create(new_children, connector=q_obj.connector, negated=q_obj.negated), True
 
 
-_SNAPSHOT_EXPRESSIONS = _SUPPORTED_AGG_TYPE_SET | {
+_SNAPSHOT_FUNCTIONS = frozenset({
+    *SCALAR_FUNCTION_TYPES,
+    Coalesce, Concat, ConcatPair, Length, Lower, NullIf, Upper,
+})
+_SNAPSHOT_EXPRESSIONS = _SUPPORTED_AGG_TYPE_SET | _SNAPSHOT_FUNCTIONS | {
     Value, CombinedExpression, Case, When, AggregateFilter, AggregateOrderBy
 }
 
@@ -360,7 +365,7 @@ def _snapshot_query_value(value: Any, lookup: str = "") -> Any:
     else:
         return value
     sources = value.get_source_expressions()
-    if sources:
+    if sources or cls in _SNAPSHOT_FUNCTIONS:
         snapshot.set_source_expressions([_snapshot_query_value(item) for item in sources])
     return snapshot
 
