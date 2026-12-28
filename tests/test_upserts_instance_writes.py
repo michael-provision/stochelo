@@ -319,6 +319,41 @@ def test_empty_bulk_update_validates_before_committing_other_writes(empty_filter
     assert (item.code, item.score) == ("original", 1)
 
 
+def test_bulk_update_resolves_only_filter_params(monkeypatch):
+    from stochelo import upserts
+
+    day = datetime.date(2026, 3, 5)
+    tomorrow = day + datetime.timedelta(days=1)
+    rows = S8Dated.objects.bulk_create([
+        S8Dated(code=f"row{i}", day=day if i % 2 else None) for i in range(200)
+    ])
+    param_counts = []
+    resolve = upserts.resolve_db_params
+
+    def tracked(params, conn):
+        param_counts.append(len(params))
+        return resolve(params, conn)
+
+    monkeypatch.setattr(upserts, "resolve_db_params", tracked)
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        for row in rows:
+            row.score = 1
+        assert S8Dated.objects.bulk_update(rows, ["score"]) == 200
+        assert not param_counts
+        for row in rows:
+            row.score = 2
+            row.day = tomorrow
+        updated = S8Dated.objects.filter(day=day).bulk_update(rows, ["day", "score"], batch_size=50)
+        assert updated == 100
+        assert param_counts == [1] * 4
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+    assert list(S8Dated.objects.order_by("id").values_list("day", "score")) == [
+        (tomorrow, 2) if i % 2 else (None, 1) for i in range(200)
+    ]
+
+
 def test_bulk_update_obeys_sqlite_variable_limit_without_filters():
     items = S8Item.objects.bulk_create([S8Item(code=f"item{i}") for i in range(3)])
     for i, item in enumerate(items):
