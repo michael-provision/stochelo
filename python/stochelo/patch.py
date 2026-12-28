@@ -1193,7 +1193,7 @@ def _build_django_query_from_native(qs: QuerySet, *, ops: Any = None) -> sql.Que
                     django_query.add_filtered_relation(annotation, alias)
                     continue
                 django_query.add_annotation(annotation, alias, select=is_selected)
-                if getattr(annotation, "contains_aggregate", False):
+                if django_query.annotations[alias].contains_aggregate:
                     has_agg = True
             if has_agg:
                 if saw_values:
