@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use crate::combinators::Projection;
@@ -643,6 +644,20 @@ fn numbered_ordering(subq: &SubqueryPlan, exists_mode: bool) -> Vec<OrderTerm> {
     ordering
 }
 
+fn simplified_filter(filter: &FilterNode, dialect: Dialect) -> Cow<'_, FilterNode> {
+    match filter {
+        FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
+            if subq.is_statically_empty() {
+                Cow::Borrowed(&FilterNode::AlwaysFalse)
+            } else {
+                Cow::Borrowed(filter)
+            }
+        }
+        _ if filter.needs_simplify() => Cow::Owned(filter.clone().simplify_for(Some(dialect))),
+        _ => Cow::Borrowed(filter),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_subquery_body(
     out: &mut String,
@@ -653,9 +668,9 @@ fn render_subquery_body(
     subq_counter: &mut usize,
     exists_mode: bool,
 ) {
-    let simplified_where = subq.filter.clone().simplify_for(Some(dialect));
-    let simplified_having = subq.having.clone().simplify_for(Some(dialect));
-    let resolved_raw = resolve_join_kinds(&subq.joins, &simplified_where);
+    let simplified_where = &*simplified_filter(&subq.filter, dialect);
+    let simplified_having = &*simplified_filter(&subq.having, dialect);
+    let resolved_raw = resolve_join_kinds(&subq.joins, simplified_where);
     let (sub_alias, resolved_joins) = loop {
         let alias = format!("u{subq_counter}");
         *subq_counter += 1;
@@ -748,7 +763,7 @@ fn render_subquery_body(
     );
 
     if !matches!(simplified_where, FilterNode::AlwaysTrue) {
-        let compiled = compile_filter(&subq.schema, &resolved_joins, false, &simplified_where);
+        let compiled = compile_filter(&subq.schema, &resolved_joins, false, simplified_where);
         out.push_str(" WHERE ");
         render_expr_ctx(
             out,
@@ -779,7 +794,7 @@ fn render_subquery_body(
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
         let compiled_having =
-            compile_filter(&subq.schema, &resolved_joins, false, &simplified_having);
+            compile_filter(&subq.schema, &resolved_joins, false, simplified_having);
         out.push_str(" HAVING ");
         render_expr_ctx(
             out,
@@ -2860,20 +2875,8 @@ fn compile_select_internal(
     for_update: Option<&SelectForUpdateSpec>,
     alias_subquery_cols: bool,
 ) -> CompiledQuery {
-    let simplified_where_owned;
-    let simplified_where: &FilterNode = if filter.needs_simplify() {
-        simplified_where_owned = filter.clone().simplify_for(Some(dialect));
-        &simplified_where_owned
-    } else {
-        filter
-    };
-    let simplified_having_owned;
-    let simplified_having: &FilterNode = if having.needs_simplify() {
-        simplified_having_owned = having.clone().simplify_for(Some(dialect));
-        &simplified_having_owned
-    } else {
-        having
-    };
+    let simplified_where = &*simplified_filter(filter, dialect);
+    let simplified_having = &*simplified_filter(having, dialect);
     if force_empty
         || slice.is_empty()
         || matches!(simplified_where, FilterNode::AlwaysFalse)
@@ -4252,20 +4255,8 @@ pub fn compile_count_with_distinct_targets(
     slice: SliceSpec,
     force_empty: bool,
 ) -> CompiledQuery {
-    let simplified_owned;
-    let simplified: &FilterNode = if filter.needs_simplify() {
-        simplified_owned = filter.clone().simplify_for(Some(dialect));
-        &simplified_owned
-    } else {
-        filter
-    };
-    let simplified_having_owned;
-    let simplified_having: &FilterNode = if having.needs_simplify() {
-        simplified_having_owned = having.clone().simplify_for(Some(dialect));
-        &simplified_having_owned
-    } else {
-        having
-    };
+    let simplified = &*simplified_filter(filter, dialect);
+    let simplified_having = &*simplified_filter(having, dialect);
     if force_empty
         || slice.is_empty()
         || matches!(simplified, FilterNode::AlwaysFalse)
@@ -4481,20 +4472,8 @@ pub fn compile_exists_with_distinct_targets(
     force_empty: bool,
     for_update: Option<&SelectForUpdateSpec>,
 ) -> CompiledQuery {
-    let simplified_owned;
-    let simplified: &FilterNode = if filter.needs_simplify() {
-        simplified_owned = filter.clone().simplify_for(Some(dialect));
-        &simplified_owned
-    } else {
-        filter
-    };
-    let simplified_having_owned;
-    let simplified_having: &FilterNode = if having.needs_simplify() {
-        simplified_having_owned = having.clone().simplify_for(Some(dialect));
-        &simplified_having_owned
-    } else {
-        having
-    };
+    let simplified = &*simplified_filter(filter, dialect);
+    let simplified_having = &*simplified_filter(having, dialect);
     if force_empty
         || slice.is_empty()
         || matches!(simplified, FilterNode::AlwaysFalse)
@@ -5835,6 +5814,70 @@ mod tests {
             false,
         );
         assert!(empty_res.empty_result_set);
+    }
+
+    #[test]
+    fn simplify_only_when_a_subquery_can_fold_to_empty() {
+        let base = SubqueryPlan {
+            schema: sample_schema(),
+            joins: vec![],
+            select_items: vec![SelectItem::Col(ColRef::base("id"))],
+            filter: FilterNode::Atom {
+                col_ref: ColRef::base("id"),
+                lookup: Lookup::Exact(SqlParam::Int(7)),
+            },
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        let exists = |q| FilterNode::Exists(Box::new(q));
+        let member = |q| FilterNode::InSubquery {
+            col_ref: ColRef::base("id"),
+            subq: Box::new(q),
+        };
+        let nested = SubqueryPlan {
+            filter: exists(base.clone()),
+            ..base.clone()
+        };
+        for node in [exists(nested.clone()), member(nested.clone())] {
+            assert!(!node.needs_simplify());
+            for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+                let simplified = simplified_filter(&node, dialect);
+                assert!(matches!(simplified, Cow::Borrowed(_)));
+                assert_eq!(*simplified, node.clone().simplify_for(Some(dialect)));
+            }
+        }
+
+        let mut forced = base.clone();
+        forced.force_empty = true;
+        let mut sliced = base.clone();
+        sliced.slice.stop = Some(0);
+        let mut grouped = base.clone();
+        grouped.having = FilterNode::AlwaysFalse;
+        let mut no_keys = base.clone();
+        no_keys.filter = FilterNode::Atom {
+            col_ref: ColRef::base("id"),
+            lookup: Lookup::InList(vec![SqlParam::Null]),
+        };
+        let mut empty_nested = nested;
+        empty_nested.filter = member(no_keys.clone());
+        let mut empty_xor = base;
+        empty_xor.filter = FilterNode::Xor(vec![]);
+        for q in [forced, sliced, grouped, no_keys, empty_nested, empty_xor] {
+            assert!(q.is_statically_empty());
+            for node in [exists(q.clone()), member(q)] {
+                assert!(node.needs_simplify());
+                for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+                    let simplified = simplified_filter(&node, dialect);
+                    assert!(matches!(simplified, Cow::Borrowed(FilterNode::AlwaysFalse)));
+                    assert_eq!(*simplified, node.clone().simplify_for(Some(dialect)));
+                }
+            }
+        }
     }
 
     #[test]
