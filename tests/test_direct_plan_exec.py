@@ -417,6 +417,41 @@ def test_direct_plan_select_count_exists_first_last_parity(dual_backend):
     assert len(books) == 4
 
 
+def test_first_last_resolve_only_requested_locks_and_projections(dual_backend, monkeypatch):
+    from django.db import transaction
+    import stochelo.patch as patch
+
+    _, _, alias, data = dual_backend
+    books = data["books"]
+    projections = []
+    locks = []
+    projection = patch._resolve_deferred_projection
+    resolve_lock = patch._resolve_for_update_exec
+
+    def observe_projection(*args, **kwargs):
+        projections.append(args[1])
+        return projection(*args, **kwargs)
+
+    def observe_lock(*args, **kwargs):
+        locks.append(args[0])
+        return resolve_lock(*args, **kwargs)
+
+    monkeypatch.setattr(patch, "_resolve_deferred_projection", observe_projection)
+    monkeypatch.setattr(patch, "_resolve_for_update_exec", observe_lock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        ordered = W11Book.objects.using(alias).order_by("pk")
+        assert ordered.first() == books[0]
+        assert ordered.last() == books[-1]
+        assert ordered.values_list("title", flat=True).first() == books[0].title
+        assert not projections and not locks
+        assert "pages" in ordered.only("title").last().get_deferred_fields()
+        assert "author" in ordered.select_related("author").first()._state.fields_cache
+        assert len(projections) == 2
+        with transaction.atomic(using=alias):
+            assert ordered.select_for_update().first() == books[0]
+        assert len(locks) == 1
+
+
 def test_values_list_uses_its_own_plan_reader(dual_backend, monkeypatch):
     import stochelo.patch as patch
 
