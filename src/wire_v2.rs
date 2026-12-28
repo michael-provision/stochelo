@@ -1645,6 +1645,7 @@ impl SqliteSessionCore {
         &self,
         django_sql: &str,
         params: &pyo3::Bound<'_, pyo3::types::PyTuple>,
+        coercions: &[u8],
         mut f: F,
     ) -> Result<T, WireError>
     where
@@ -1672,7 +1673,9 @@ impl SqliteSessionCore {
         if !params.is_empty() {
             crate::wire_exec::py_wire::bind_sqlite_wire_params_py(&mut stmt, params)?;
         }
-        crate::wire_exec::read_sqlite_statement(&mut stmt, |stmt| f(&mut stmt.raw_query()))
+        crate::wire_exec::read_sqlite_statement(&mut stmt, coercions, |stmt| {
+            f(&mut stmt.raw_query())
+        })
     }
 
     #[cfg(feature = "python")]
@@ -1684,6 +1687,7 @@ impl SqliteSessionCore {
         sql_params: &[crate::ir::SqlParam],
         opaque_values: &[pyo3::Py<pyo3::PyAny>],
         sqlite_tz_is_utc: bool,
+        coercions: &[u8],
         mut f: F,
     ) -> Result<T, WireError>
     where
@@ -1708,7 +1712,9 @@ impl SqliteSessionCore {
                 sqlite_tz_is_utc,
             )?;
         }
-        crate::wire_exec::read_sqlite_statement(&mut stmt, |stmt| f(&mut stmt.raw_query()))
+        crate::wire_exec::read_sqlite_statement(&mut stmt, coercions, |stmt| {
+            f(&mut stmt.raw_query())
+        })
     }
 
     #[cfg(feature = "python")]
@@ -1720,6 +1726,7 @@ impl SqliteSessionCore {
         select_cols: &pyo3::Bound<'_, pyo3::PyAny>,
         pk_val: &pyo3::Bound<'_, pyo3::PyAny>,
         sqlite_tz_is_utc: bool,
+        coercions: &[u8],
         mut f: F,
     ) -> Result<T, WireError>
     where
@@ -1754,7 +1761,9 @@ impl SqliteSessionCore {
                 sqlite_tz_is_utc,
             )?;
         }
-        crate::wire_exec::read_sqlite_statement(&mut stmt, |stmt| f(&mut stmt.raw_query()))
+        crate::wire_exec::read_sqlite_statement(&mut stmt, coercions, |stmt| {
+            f(&mut stmt.raw_query())
+        })
     }
 }
 
@@ -7374,7 +7383,7 @@ mod py_wire_v2 {
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
             let result = PyList::empty(py);
-            let run_res = guard.with_wire_rows_py(sql, params, |rows| {
+            let run_res = guard.with_wire_rows_py(sql, params, col_coercions, |rows| {
                 while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
                     unsafe {
                         let (inst, state) = alloc_model_and_state(
@@ -7461,7 +7470,7 @@ mod py_wire_v2 {
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
             let result = PyList::empty(py);
-            let run_res = guard.with_wire_rows_py(sql, params, |rows| {
+            let run_res = guard.with_wire_rows_py(sql, params, base_coercions, |rows| {
                 while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
                     unsafe {
                         let base_inst = hydrate_row_with_relations(
@@ -7527,7 +7536,7 @@ mod py_wire_v2 {
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
             let result = PyList::empty(py);
-            let run_res = guard.with_wire_rows_py(sql, params, |rows| {
+            let run_res = guard.with_wire_rows_py(sql, params, col_coercions, |rows| {
                 while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
                     let row_dict = PyDict::new(py);
                     unsafe {
@@ -7572,7 +7581,7 @@ mod py_wire_v2 {
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
             let result = PyList::empty(py);
-            let run_res = guard.with_wire_rows_py(sql, params, |rows| {
+            let run_res = guard.with_wire_rows_py(sql, params, col_coercions, |rows| {
                 while let Some(row) = rows.next().map_err(map_sqlite_wire_err)? {
                     unsafe {
                         if flat {
@@ -7628,7 +7637,7 @@ mod py_wire_v2 {
         ) -> PyResult<Option<i64>> {
             let state = self.dbapi_guard(py)?;
             let guard = state.read(py)?;
-            let res = guard.with_wire_rows_py(sql, params, |rows| {
+            let res = guard.with_wire_rows_py(sql, params, &[], |rows| {
                 match rows.next().map_err(map_sqlite_wire_err)? {
                     None => Ok(0),
                     Some(row) => match row.get_ref(0).map_err(map_sqlite_wire_err)? {
@@ -7652,7 +7661,7 @@ mod py_wire_v2 {
         ) -> PyResult<Option<bool>> {
             let state = self.dbapi_guard(py)?;
             let guard = state.read(py)?;
-            let res = guard.with_wire_rows_py(sql, params, |rows| {
+            let res = guard.with_wire_rows_py(sql, params, &[], |rows| {
                 let hit = rows.next().map_err(map_sqlite_wire_err)?.is_some();
                 Ok(hit)
             });
@@ -7678,7 +7687,7 @@ mod py_wire_v2 {
             let out_dict = PyDict::new(py);
             let state = self.inner.lock_py_attached(py);
             let guard = state.read(py)?;
-            let run_res = guard.with_wire_rows_py(sql, params, |rows| {
+            let run_res = guard.with_wire_rows_py(sql, params, col_coercions, |rows| {
                 let first = rows.next().map_err(map_sqlite_wire_err)?;
                 unsafe {
                     match first {
@@ -7762,7 +7771,7 @@ mod py_wire_v2 {
             if !returning_single && stmt.column_count() > 0 {
                 return Ok(None);
             }
-            if returning_single && crate::wire_exec::sqlite_needs_timestamp_converter(&stmt) {
+            if returning_single && crate::wire_exec::sqlite_needs_converter(&stmt, &[COERCE_NONE]) {
                 return Ok(None);
             }
             SqliteSessionCore::maybe_begin_implicit_tx(conn, isolation_level.as_deref(), sql)
@@ -7776,7 +7785,10 @@ mod py_wire_v2 {
                 let mut row_count: i64 = 0;
                 while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
                     if row_count == 0 {
-                        if crate::wire_exec::sqlite_recompiled_timestamp(row.as_ref()) {
+                        if crate::wire_exec::sqlite_recompiled_converter(
+                            row.as_ref(),
+                            &[COERCE_NONE],
+                        ) {
                             let raw = Self::recompiled_returning_rows(py, &mut rows)?;
                             let count = raw.get().rows.bind(py).len() as i64;
                             return Ok(Some((count, raw.into_any().unbind())));
@@ -7838,7 +7850,7 @@ mod py_wire_v2 {
                 .prepare_cached(sqlite_sql)
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             drop(rewrites);
-            if crate::wire_exec::sqlite_needs_timestamp_converter(&stmt) {
+            if crate::wire_exec::sqlite_needs_converter(&stmt, col_coercions) {
                 return Ok(None);
             }
             SqliteSessionCore::maybe_begin_implicit_tx(conn, isolation_level.as_deref(), sql)
@@ -7849,7 +7861,8 @@ mod py_wire_v2 {
             let result = PyList::empty(py);
             let mut rows = stmt.raw_query();
             while let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? {
-                if result.is_empty() && crate::wire_exec::sqlite_recompiled_timestamp(row.as_ref())
+                if result.is_empty()
+                    && crate::wire_exec::sqlite_recompiled_converter(row.as_ref(), col_coercions)
                 {
                     let raw = Self::recompiled_returning_rows(py, &mut rows)?;
                     return Ok(Some(raw.into_any()));
@@ -7916,6 +7929,7 @@ mod py_wire_v2 {
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
+                col_coercions,
                 |rows| {
                     hydrate_sqlite_rows_to_models(
                         py,
@@ -7973,6 +7987,7 @@ mod py_wire_v2 {
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
+                base_coercions,
                 |rows| {
                     hydrate_sqlite_rows_to_models_with_relations(
                         py,
@@ -8025,6 +8040,7 @@ mod py_wire_v2 {
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
+                col_coercions,
                 |rows| hydrate_sqlite_rows_to_values(py, rows, field_names, col_coercions),
             );
             match run_res {
@@ -8065,6 +8081,7 @@ mod py_wire_v2 {
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
+                col_coercions,
                 |rows| hydrate_sqlite_rows_to_values_list(py, rows, col_coercions, flat),
             );
             match run_res {
@@ -8095,6 +8112,7 @@ mod py_wire_v2 {
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
+                &[],
                 |rows| match rows.next().map_err(map_sqlite_wire_err)? {
                     None => Ok(0),
                     Some(row) => match row.get_ref(0).map_err(map_sqlite_wire_err)? {
@@ -8132,6 +8150,7 @@ mod py_wire_v2 {
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
+                &[],
                 |rows| {
                     let hit = rows.next().map_err(map_sqlite_wire_err)?.is_some();
                     Ok(hit)
@@ -8193,6 +8212,7 @@ mod py_wire_v2 {
                 &compiled.params,
                 opaque.as_slice(),
                 sqlite_tz_is_utc,
+                col_coercions,
                 |rows| {
                     let first = rows.next().map_err(map_sqlite_wire_err)?;
                     unsafe {
@@ -8275,6 +8295,7 @@ mod py_wire_v2 {
                 &compiled.params,
                 plan.opaque_values(),
                 sqlite_tz_is_utc,
+                col_coercions,
                 |rows| {
                     hydrate_sqlite_rows_to_models(
                         py,
@@ -8320,6 +8341,7 @@ mod py_wire_v2 {
                 select_cols,
                 pk_val,
                 sqlite_tz_is_utc,
+                col_coercions,
                 |rows| {
                     hydrate_sqlite_rows_to_models(
                         py,
@@ -8360,6 +8382,7 @@ mod py_wire_v2 {
                 select_cols,
                 pk_val,
                 sqlite_tz_is_utc,
+                col_coercions,
                 |rows| hydrate_sqlite_rows_to_values_list(py, rows, col_coercions, false),
             );
             match run_res {

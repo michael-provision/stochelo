@@ -3383,10 +3383,11 @@ def _get_select_related_wire_meta(
             )
         )
 
+    all_coercions = b"".join(coercion_chunks)
     result_entry = (
         True,
-        b"".join(coercion_chunks),
-        base_coercions_b,
+        all_coercions,
+        all_coercions if conn.vendor == "sqlite" else base_coercions_b,
         base_use_inline,
         tuple(rel_templates),
         tuple(all_converters),
@@ -4527,7 +4528,7 @@ def try_execute_wire_select(
         )
         if rel_offsets:
             base_len = len(base_attnames)
-            base_coercions_b = coercions_b[:base_len]
+            base_coercions_b = coercions_b if conn.vendor == "sqlite" else coercions_b[:base_len]
             rel_payload = [
                 (
                     cn,
@@ -6205,7 +6206,7 @@ def try_execute_wire_plan_select(
         )
         if rel_offsets:
             base_len = len(base_attnames)
-            base_coercions_b = coercions_b[:base_len]
+            base_coercions_b = coercions_b if conn.vendor == "sqlite" else coercions_b[:base_len]
             rel_payload = [
                 (
                     cn,

@@ -699,6 +699,109 @@ def test_sqlite_cached_read_rechecks_timestamp_after_table_replacement(tmp_path,
         _unregister_db_alias(alias)
 
 
+@pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
+def test_sqlite_subquery_uses_driver_type_before_output_field(tmp_path, engine):
+    alias = "s11_subquery_type"
+    _register_db_alias(alias, {"ENGINE": engine, "NAME": str(tmp_path / "subquery.sqlite3")})
+    try:
+        with connections[alias].schema_editor() as editor:
+            editor.create_model(S11RichRecord)
+        records = S11RichRecord.objects.using(alias)
+        expected = datetime.date(2024, 2, 29)
+        records.create(name="record", created_on=expected)
+
+        def selected_date():
+            inner = records.filter(pk=OuterRef("pk")).values("created_on")
+            stamp = Subquery(inner, output_field=models.TextField())
+            return records.annotate(stamp=stamp).values_list("stamp", flat=True).get()
+
+        assert selected_date() == expected
+        with stochelo.patch_django(), stochelo.direct_driver():
+            assert selected_date() == expected
+            stochelo.reset_wire_telemetry()
+            assert records.values_list("created_on", flat=True).get() == expected
+            assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_db_alias(alias)
+
+
+@pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
+@pytest.mark.parametrize(
+    ("declared", "value", "expected"),
+    [
+        ("DATE", "2024-02-29", datetime.date(2024, 2, 29)),
+        ("TiMe(3)", "12:40:05.123", datetime.time(12, 40, 5, 123000)),
+        ("DATETIME", "2024-02-29 12:00:00", datetime.datetime(2024, 2, 29, 12)),
+        ("BOOL", 2, False),
+    ],
+)
+def test_sqlite_uses_actual_column_type_when_model_expects_text(tmp_path, engine, declared, value, expected):
+    import sqlite3
+    from contextlib import closing
+
+    alias = "s11_column_type"
+    path = str(tmp_path / "typed.sqlite3")
+    _register_db_alias(alias, {"ENGINE": engine, "NAME": path})
+    try:
+        with closing(sqlite3.connect(path)) as writer, stochelo.patch_django(), stochelo.direct_driver():
+            orgs = S11Org.objects.using(alias)
+            writer.executescript(
+                "CREATE TABLE stochelo_s11_org (id INTEGER PRIMARY KEY, name TEXT, region TEXT, verified BOOL);"
+                "INSERT INTO stochelo_s11_org VALUES (1, 'old', 'north', 1);"
+            )
+            assert orgs.get(pk=1).name == "old"
+            assert list(orgs.values_list("name", flat=True)) == ["old"]
+            writer.executescript(
+                "DROP TABLE stochelo_s11_org;"
+                f"CREATE TABLE stochelo_s11_org (id INTEGER PRIMARY KEY, name {declared}, region TEXT, verified BOOL);"
+            )
+            writer.execute("INSERT INTO stochelo_s11_org VALUES (1, ?, 'north', 1)", (value,))
+            writer.commit()
+            assert orgs.get(pk=1).name == expected
+            assert list(orgs.values_list("name", flat=True)) == [expected]
+            result = orgs.values("name").get(pk=1)["name"]
+            assert result == expected and type(result) is type(expected)
+            stochelo.reset_wire_telemetry()
+            assert orgs.values_list("region", "verified").get(pk=1) == ("north", True)
+            assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_db_alias(alias)
+
+
+class S11TaggedColumn(models.Model):
+    label = models.TextField(db_column="label [date]")
+
+    class Meta:
+        app_label = "contenttypes"
+        db_table = "stochelo_s11_tagged_column"
+
+
+@pytest.mark.parametrize("engine", ["django.db.backends.sqlite3", "stochelo.backends.sqlite3"])
+@pytest.mark.parametrize("direct", [False, True])
+def test_sqlite_column_tag_respects_django_projection_alias(tmp_path, engine, direct):
+    from contextlib import nullcontext
+
+    alias = "s11_tagged"
+    _register_db_alias(alias, {"ENGINE": engine, "NAME": str(tmp_path / "tagged.sqlite3")})
+    try:
+        with connections[alias].schema_editor() as editor:
+            editor.create_model(S11TaggedColumn)
+        rows = S11TaggedColumn.objects.using(alias)
+        obj = rows.create(label="2024-02-29")
+        assert rows.get(pk=obj.pk).label == datetime.date(2024, 2, 29)
+        assert rows.values_list("label", flat=True).get() == "2024-02-29"
+        with stochelo.patch_django(), stochelo.direct_driver() if direct else nullcontext():
+            assert rows.get(pk=obj.pk).label == datetime.date(2024, 2, 29)
+            assert list(rows.values("label")) == [{"label": "2024-02-29"}]
+            assert rows.values_list("label", flat=True).get() == "2024-02-29"
+            assert list(rows.values_list("label", flat=True).iterator()) == ["2024-02-29"]
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_db_alias(alias)
+
+
 class S11ReturnedValue(models.Model):
     name = models.CharField(max_length=64, db_default="default")
 
@@ -761,6 +864,14 @@ def test_sqlite_recompiled_returning_converts_rows_without_repeating_insert(tmp_
                 assert ok and returned == (1, expected)
                 assert records.count() == 1
             assert seen == [b"alpha", b"beta", b"gamma", b"one"]
+
+            replace_table("TEXT")
+            assert records.create(name="2024-02-29").name == "2024-02-29"
+            replace_table("DATE")
+            assert records.create(name="2024-02-29").name == datetime.date(2024, 2, 29)
+            typed = records.bulk_create([S11ReturnedValue(name="2020-01-01")])
+            assert typed[0].name == datetime.date(2020, 1, 1)
+            assert records.count() == 2
 
             replace_table("TEXT")
             assert records.create(name="before").name == "before"
