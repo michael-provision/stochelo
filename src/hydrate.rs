@@ -149,7 +149,9 @@ pub fn hydrate_values_list<'py>(
     rows: &Bound<'py, PyList>,
 ) -> PyResult<Bound<'py, PyList>> {
     let row_count = rows.len();
-    let result = PyList::empty(py);
+    let result: Bound<'py, PyList> = unsafe {
+        Bound::from_owned_ptr_or_err(py, ffi::PyList_New(row_count as isize))?.cast_into_unchecked()
+    };
 
     if flat {
         let is_bool = bool_mask.first().copied().unwrap_or(false);
@@ -160,7 +162,8 @@ pub fn hydrate_values_list<'py>(
             unsafe {
                 let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), 0);
                 let val_ptr = maybe_convert_bool_ptr(py, raw_ptr, is_bool)?;
-                ffi::PyList_Append(result.as_ptr(), val_ptr);
+                ffi::Py_INCREF(val_ptr);
+                ffi::PyList_SET_ITEM(result.as_ptr(), row_idx as isize, val_ptr);
             }
         }
         return Ok(result);
@@ -174,20 +177,17 @@ pub fn hydrate_values_list<'py>(
             let row_tuple = row.cast::<PyTuple>()?;
             ensure_row_width(row_tuple, field_count)?;
             if row_tuple.len() == field_count {
-                result.append(row)?;
+                unsafe {
+                    ffi::PyList_SET_ITEM(result.as_ptr(), row_idx as isize, row.into_ptr());
+                }
             } else {
                 unsafe {
-                    let out_tuple = ffi::PyTuple_New(field_count as isize);
+                    let out_tuple =
+                        ffi::PyTuple_GetSlice(row_tuple.as_ptr(), 0, field_count as isize);
                     if out_tuple.is_null() {
                         return Err(PyErr::fetch(py));
                     }
-                    for col_idx in 0..field_count {
-                        let raw_ptr = ffi::PyTuple_GET_ITEM(row_tuple.as_ptr(), col_idx as isize);
-                        ffi::Py_INCREF(raw_ptr);
-                        ffi::PyTuple_SET_ITEM(out_tuple, col_idx as isize, raw_ptr);
-                    }
-                    ffi::PyList_Append(result.as_ptr(), out_tuple);
-                    ffi::Py_DECREF(out_tuple);
+                    ffi::PyList_SET_ITEM(result.as_ptr(), row_idx as isize, out_tuple);
                 }
             }
         }
@@ -206,7 +206,7 @@ pub fn hydrate_values_list<'py>(
                 ffi::Py_INCREF(val_ptr);
                 ffi::PyTuple_SET_ITEM(out_tuple.as_ptr(), col_idx as isize, val_ptr);
             }
-            ffi::PyList_Append(result.as_ptr(), out_tuple.as_ptr());
+            ffi::PyList_SET_ITEM(result.as_ptr(), row_idx as isize, out_tuple.into_ptr());
         }
     }
 
