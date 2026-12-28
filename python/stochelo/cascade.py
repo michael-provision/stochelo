@@ -1684,7 +1684,7 @@ def try_native_cascade_delete(
                 root_pks.append(pk_val)
     else:
         wire_ok, wire_pks = try_execute_wire_plan_values_list(
-            conn, schema, schema.pk_spec, root_plan, flat=True
+            conn, schema, (("col", (None, schema.pk_spec.column)),), {}, root_plan, flat=True
         )
         if wire_ok and wire_pks is not None:
             if not wire_pks:

@@ -357,6 +357,7 @@ from stochelo.wire import (
     try_execute_wire_plan_exists,
     try_execute_wire_plan_models,
     try_execute_wire_plan_select,
+    try_execute_wire_plan_values_list,
     try_execute_wire_select,
     try_execute_wire_write,
     try_execute_wire_write_returning,
@@ -6486,22 +6487,28 @@ def _execute_native_fetch_results(
 
     tuple_packs = self._native_tuple_packs
     if tuple_packs is None:
-        wire_ok, wire_result = try_execute_wire_plan_select(
-            self,
-            conn,
-            schema,
-            iterable_cls,
-            exec_plan,
-            exec_items,
-            joins_by_key,
-            ann_aliases,
-            rel_offsets,
-            can_hydrate_natively=use_rust_hydrate,
-            is_deferred_active=is_deferred_active,
-            db_alias=db_alias,
-            limit_one_spec=limit_one_spec,
-            fetch_mode=fetch_mode,
-        )
+        if iterable_cls is FlatValuesListIterable or iterable_cls is ValuesListIterable:
+            wire_ok, wire_result = try_execute_wire_plan_values_list(
+                conn, schema, exec_items, joins_by_key, exec_plan,
+                iterable_cls is FlatValuesListIterable, limit_one_spec,
+            )
+        else:
+            wire_ok, wire_result = try_execute_wire_plan_select(
+                self,
+                conn,
+                schema,
+                iterable_cls,
+                exec_plan,
+                exec_items,
+                joins_by_key,
+                ann_aliases,
+                rel_offsets,
+                can_hydrate_natively=use_rust_hydrate,
+                is_deferred_active=is_deferred_active,
+                db_alias=db_alias,
+                limit_one_spec=limit_one_spec,
+                fetch_mode=fetch_mode,
+            )
         if wire_ok:
             if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
                 _apply_known_related_objects(self, wire_result)

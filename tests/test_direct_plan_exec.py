@@ -417,6 +417,36 @@ def test_direct_plan_select_count_exists_first_last_parity(dual_backend):
     assert len(books) == 4
 
 
+def test_values_list_uses_its_own_plan_reader(dual_backend, monkeypatch):
+    import stochelo.patch as patch
+
+    _, stock, native, _ = dual_backend
+
+    def read(alias):
+        books = W11Book.objects.using(alias)
+        rows = books.order_by("pages").values_list("author__name", "rating", "published")
+        ratings = books.order_by().values_list("rating", flat=True)
+        return list(rows), rows.all().first(), rows.last(), ratings.first(), ratings.last()
+
+    expected = read(stock)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        generic = patch.try_execute_wire_plan_select
+        calls = []
+
+        def observe(*args, **kwargs):
+            calls.append(args[3])
+            return generic(*args, **kwargs)
+
+        monkeypatch.setattr(patch, "try_execute_wire_plan_select", observe)
+        stochelo.reset_wire_telemetry()
+        assert read(native) == expected
+        assert stochelo.get_wire_telemetry().direct_wire_executions == 5
+        assert not calls
+        with CaptureQueriesContext(connections[native]) as queries:
+            assert read(native) == expected
+        assert len(queries) == 5
+
+
 def test_direct_plan_empty_short_circuit_telemetry(dual_backend):
     _backend, _stock_alias, uni_alias, _data = dual_backend
 

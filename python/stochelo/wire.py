@@ -5710,6 +5710,18 @@ def try_execute_wire_rows(
     return True, rows
 
 
+def _plan_limit_one(
+    spec: tuple[tuple[str | None, str, bool] | None, bool],
+) -> tuple[str | None, bool] | None:
+    order_pk, reverse_existing = spec
+    if order_pk is None:
+        return None, bool(reverse_existing)
+    jk, col, desc = order_pk
+    if jk is not None or reverse_existing:
+        return None
+    return col, bool(desc)
+
+
 def try_execute_wire_plan_select(
     qs: Any,
     conn: Any,
@@ -5732,28 +5744,18 @@ def try_execute_wire_plan_select(
     if HAS_FETCH_MODES and fetch_mode is None:
         fetch_mode = getattr(qs, "_fetch_mode", None)
 
-    if iterable_cls not in (
-        ModelIterable,
-        ValuesIterable,
-        FlatValuesListIterable,
-        ValuesListIterable,
-    ):
+    if iterable_cls is not ModelIterable and iterable_cls is not ValuesIterable:
         return False, None
 
     unified_session = _get_unified_session_fast(conn)
     if unified_session is None:
         return False, None
 
-    limit_one_arg: tuple[str | None, bool] | None = None
+    limit_one_arg = None
     if limit_one_spec is not None:
-        order_pk, reverse_existing = limit_one_spec
-        if order_pk is None:
-            limit_one_arg = (None, bool(reverse_existing))
-        else:
-            jk, col, desc = order_pk
-            if jk is not None or reverse_existing:
-                return False, None
-            limit_one_arg = (col, bool(desc))
+        limit_one_arg = _plan_limit_one(limit_one_spec)
+        if limit_one_arg is None:
+            return False, None
 
     if is_deferred_active is None:
         deferred = getattr(qs, "_native_deferred", None)
@@ -6311,61 +6313,21 @@ def try_execute_wire_plan_select(
             except Exception:
                 with conn.wrap_database_errors:
                     raise
-    elif iterable_cls is ValuesIterable:
-        try:
-            if is_sqlite:
-                result = unified_session.exec_plan_values(
-                    exec_plan,
-                    qs._native_select_keys,
-                    coercions_b,
-                    limit_one_arg,
-                    sqlite_tz,
-                )
-            else:
-                result = unified_session.exec_plan_values(
-                    exec_plan,
-                    qs._native_select_keys,
-                    coercions_b,
-                    limit_one_arg,
-                )
-        except Exception:
-            with conn.wrap_database_errors:
-                raise
-    elif iterable_cls is FlatValuesListIterable:
-        try:
-            if is_sqlite:
-                result = unified_session.exec_plan_values_list(
-                    exec_plan,
-                    coercions_b,
-                    True,
-                    limit_one_arg,
-                    sqlite_tz,
-                )
-            else:
-                result = unified_session.exec_plan_values_list(
-                    exec_plan,
-                    coercions_b,
-                    True,
-                    limit_one_arg,
-                )
-        except Exception:
-            with conn.wrap_database_errors:
-                raise
     else:
         try:
             if is_sqlite:
-                result = unified_session.exec_plan_values_list(
+                result = unified_session.exec_plan_values(
                     exec_plan,
+                    qs._native_select_keys,
                     coercions_b,
-                    False,
                     limit_one_arg,
                     sqlite_tz,
                 )
             else:
-                result = unified_session.exec_plan_values_list(
+                result = unified_session.exec_plan_values(
                     exec_plan,
+                    qs._native_select_keys,
                     coercions_b,
-                    False,
                     limit_one_arg,
                 )
         except Exception:
@@ -6382,12 +6344,8 @@ def try_execute_wire_plan_select(
                 )
             else:
                 _apply_model_attr_converters_fast(result, base_attnames, v_convs, conn)
-        elif iterable_cls is ValuesIterable:
-            _apply_values_dict_converters_fast(result, qs._native_select_keys, v_convs, conn)
-        elif iterable_cls is FlatValuesListIterable:
-            result = _apply_flat_converters_fast(result, v_convs[0], conn)
         else:
-            result = _apply_row_converters_fast(result, v_convs, conn)
+            _apply_values_dict_converters_fast(result, qs._native_select_keys, v_convs, conn)
     if iterable_cls is ModelIterable and result:
         apply_fetch_mode_to_models(
             result,
@@ -6650,10 +6608,11 @@ def try_execute_wire_plan_models(
 def try_execute_wire_plan_values_list(
     conn: Any,
     schema: ModelNativeSchema,
-    target_spec: FieldSpec,
+    exec_items: tuple[tuple[str, Any], ...],
+    joins_by_key: dict[str, JoinEdge],
     exec_plan: Any,
-    *,
-    flat: bool = True,
+    flat: bool,
+    limit_one_spec: tuple[tuple[str | None, str, bool] | None, bool] | None = None,
 ) -> tuple[bool, list[Any] | None]:
     if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
         return False, None
@@ -6661,11 +6620,16 @@ def try_execute_wire_plan_values_list(
     if unified_session is None:
         return False, None
 
+    limit_one_arg = None
+    if limit_one_spec is not None:
+        limit_one_arg = _plan_limit_one(limit_one_spec)
+        if limit_one_arg is None:
+            return False, None
+
     is_sqlite = conn.vendor == "sqlite"
     tz_key = _wire_tz_cache_key(conn) if _schema_has_tz_sensitive_hybrid(schema) else None
-    exec_items = (("col", (None, target_spec.column)),)
     v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
-        schema, exec_items, {}, conn, tz_key
+        schema, exec_items, joins_by_key, conn, tz_key
     )
     if not v_eligible:
         return False, None
@@ -6674,10 +6638,10 @@ def try_execute_wire_plan_values_list(
     try:
         if is_sqlite:
             out = unified_session.exec_plan_values_list(
-                exec_plan, coercions_b, flat, None, sqlite_tz
+                exec_plan, coercions_b, flat, limit_one_arg, sqlite_tz
             )
         else:
-            out = unified_session.exec_plan_values_list(exec_plan, coercions_b, flat, None)
+            out = unified_session.exec_plan_values_list(exec_plan, coercions_b, flat, limit_one_arg)
     except Exception:
         with conn.wrap_database_errors:
             raise
