@@ -615,6 +615,29 @@ def test_fast_filter_direct_contract_and_staleness():
         assert not org_rm2.is_stale()
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("positional", [False, True])
+def test_nested_in_freezes_reference_when_parent_filter_is_built(grouped, positional):
+    _seed_dataset()
+
+    def query(alias):
+        key = OuterRef("pk")
+        ref = OuterRef(key)
+        members = W12Member.objects.using(alias)
+        members = members.filter(Q(pk=ref)) if positional else members.filter(pk=ref)
+        ids = members.values("roles")
+        if grouped:
+            ids = ids.annotate(n=Count("pk")).filter(n__gte=1).values("roles")
+        key.name = "member_id"
+        roles = W12Role.objects.using(alias).filter(pk__in=ids, name="admin")
+        key.name = "role_id"
+        matches = W12Membership.objects.using(alias).filter(Exists(roles)).order_by("pk")
+        return list(matches.values_list("member__name", flat=True))
+
+    assert query("default") == ["Alice", "Alice"]
+    _assert_parity(query)
+
+
 def test_fast_filter_zero_python_build_native_filter_bypass():
     data = _seed_dataset("default")
     o1 = data["orgs"][0]

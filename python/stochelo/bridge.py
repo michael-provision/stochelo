@@ -12,7 +12,7 @@ import uuid
 import warnings
 import weakref
 
-from stochelo.oplog import _OPS_EMPTY, _has_op_kind, _iter_ops, _ordering_terms
+from stochelo.oplog import _OPS_EMPTY, _has_op_kind, _iter_ops, _ordering_terms, _push_op
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
 
 import django
@@ -320,6 +320,33 @@ _SNAPSHOT_EXPRESSIONS = _SUPPORTED_AGG_TYPE_SET | _SNAPSHOT_FUNCTIONS | {
 }
 
 
+def _freeze_nested_refs(value: Any) -> Any:
+    if type(value) is OuterRef and type(value.name) is OuterRef:
+        return OuterRef(value.name.copy())
+    if type(value) is Q:
+        children = [
+            (child[0], _freeze_nested_refs(child[1])) if type(child) is tuple else _freeze_nested_refs(child)
+            for child in value.children
+        ]
+        return Q.create(children, connector=value.connector, negated=value.negated)
+    return value
+
+
+def snapshot_nested_in(qs: QuerySet) -> QuerySet:
+    """Freeze the next OuterRef when Django would resolve the inner queryset."""
+    ops = _OPS_EMPTY
+    for kind, payload in _iter_ops(qs._native_ops, include_validated=True):
+        if kind in ("filter", "filter_sticky"):
+            negate, args, kwargs = payload
+            args = tuple(map(_freeze_nested_refs, args))
+            kwargs = {k: _freeze_nested_refs(v) for k, v in kwargs.items()}
+            payload = negate, args, kwargs
+        ops = _push_op(ops, kind, payload)
+    clone = QuerySet._clone(qs)
+    clone._native_ops = ops
+    return clone
+
+
 def _snapshot_query_value(value: Any, lookup: str = "") -> Any:
     cls = type(value)
     if value is None or cls is int or cls is str or cls is bool or cls is float:
@@ -360,6 +387,8 @@ def _snapshot_query_value(value: Any, lookup: str = "") -> Any:
                 snapshot.default = _snapshot_query_value(value.default)
             return snapshot
     elif isinstance(value, QuerySet):
+        if lookup.endswith("__in") and getattr(value, "_native_has_outer_ref", False):
+            return snapshot_nested_in(value)
         return QuerySet._clone(value)
     elif isinstance(value, models.Model):
         snapshot = object.__new__(cls)
