@@ -505,6 +505,36 @@ def test_default_manager_reuses_only_its_new_queryset(monkeypatch, name, expecte
     assert list(apply(verified=True)) == [orgs[expected]]
 
 
+@pytest.mark.parametrize("method", ["filter", "exclude"])
+def test_manager_filter_dispatch_on_fresh_and_custom_querysets(monkeypatch, method):
+    from stochelo import patch
+
+    orgs = _seed_library("default")["orgs"]
+    with stochelo.patch_django(), monkeypatch.context() as scoped:
+        seen = []
+        dispatch = patch._patched_filter_or_exclude_inplace
+
+        def observe(qs, *args):
+            seen.append(qs)
+            return dispatch(qs, *args)
+
+        scoped.setattr(patch, "_patched_filter_or_exclude_inplace", observe)
+        build = getattr(HdaOrg.objects, method)
+        first = build(verified=True)
+        assert not seen
+        init = QuerySet.__init__
+
+        def custom(self, *args, **kwargs):
+            init(self, *args, **kwargs)
+            self._hints["custom"] = True
+
+        scoped.setattr(QuerySet, "__init__", custom)
+        second = build(verified=True)
+        assert second._hints == {"custom": True}
+        assert not first._hints
+    assert list(first) == list(second) == (orgs[:1] if method == "filter" else orgs[1:])
+
+
 @pytest.mark.parametrize("before_install", [False, True])
 def test_manager_respects_replaced_queryset_factory(monkeypatch, before_install):
     orgs = _seed_library("default")["orgs"]
