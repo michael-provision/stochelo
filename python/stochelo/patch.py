@@ -55,6 +55,7 @@ from django.db.models.expressions import (
 )
 from django.db.models.fields import related_lookups
 from django.db.models.functions import Coalesce
+from django.db.models.manager import Manager
 from django.db.models.query import (
     FlatValuesListIterable,
     MAX_GET_RESULTS,
@@ -378,6 +379,7 @@ _STANDARD_IN_LOOKUPS = frozenset(
 _OBJ_NEW = object.__new__
 _UNSET = object()
 _ORIG_QS_DB_PROP = QuerySet.db
+_MANAGER_FILTERS: dict[str, Any] = {}
 _DEFAULT_DB_ALIAS = "default"
 _CONN_ROUTER_CLS = type(router)
 _ORIG_ROUTER_DB_FOR_READ = _CONN_ROUTER_CLS.db_for_read
@@ -2890,6 +2892,49 @@ def _filter_or_exclude_inplace_materialized(
     if self._query is None:
         _materialize_django_query(self, "direct_query_access")
     _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
+
+
+def _manager_filter(original, get_queryset, name, method):
+    negate = name == "exclude"
+
+    @wraps(original)
+    def apply(self, *args, **kwargs):
+        if (
+            type(self) is Manager
+            and _FAST_NATIVE_OK
+            and self._queryset_class is QuerySet
+            and Manager.get_queryset is get_queryset
+            and "get_queryset" not in self.__dict__
+            and QuerySet.__new__ is _OBJ_NEW
+            and QuerySet.__init__ is _patched_init
+            and getattr(QuerySet, name) is method
+        ):
+            qs = self.get_queryset()
+            if qs._native_plan is not None and not qs._native_state_mask:
+                _patched_filter_or_exclude_inplace(qs, negate, args, kwargs)
+                return qs
+            return method(qs, *args, **kwargs)
+        return original(self, *args, **kwargs)
+
+    return apply
+
+
+def _install_manager_filters() -> None:
+    get_queryset = Manager.get_queryset
+    if (
+        type(get_queryset) is not FunctionType
+        or get_queryset.__module__ != "django.db.models.manager"
+        or get_queryset.__code__.co_qualname != "BaseManager.get_queryset"
+        or hasattr(get_queryset, "__wrapped__")
+    ):
+        return
+    for name, method in (("filter", _patched_filter), ("exclude", _patched_exclude)):
+        original = getattr(Manager, name)
+        if name in Manager.__dict__ or getattr(original, "__wrapped__", None) is not _ORIG_METHODS[name]:
+            continue
+        replacement = _manager_filter(original, get_queryset, name, method)
+        _MANAGER_FILTERS[name] = replacement
+        setattr(Manager, name, replacement)
 
 
 def _patched_filter(self: QuerySet, *args, **kwargs) -> QuerySet:
@@ -12447,6 +12492,7 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
         setattr(QuerySet, name, _copy_method_metadata(orig, replacement))
 
     _install_lookup_hooks()
+    _install_manager_filters()
 
     model_targets = {
         "save": _patched_model_save,
@@ -12566,6 +12612,10 @@ def _uninstall() -> None:
     for (owner, name), original in _ORIG_LOOKUP_METHODS.items():
         setattr(owner, name, original)
     _ORIG_LOOKUP_METHODS.clear()
+    for name, replacement in _MANAGER_FILTERS.items():
+        if Manager.__dict__.get(name) is replacement:
+            delattr(Manager, name)
+    _MANAGER_FILTERS.clear()
 
     failures = _restore_lazy_queries()
 
