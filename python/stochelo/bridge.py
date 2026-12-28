@@ -3122,6 +3122,26 @@ def _replay_inner_ops_with_outer(
     bool,
     str | None,
 ]:
+    if (
+        for_exists
+        and not (inner_qs._native_state_mask & (64 | 128))
+        and not inner_qs._native_annotations
+        and not inner_qs._native_filtered_relations
+        and not inner_qs._native_order_explicit
+        and not outer_ctx.filtered_relations
+        and not inner_qs._native_plan.is_distinct()
+    ):
+        bound = inner_qs._native_plan.bind_exists_outer_refs(
+            get_rust_schema_meta(outer_ctx.schema), _BRIDGE_FAST_FILTER_TYPES, outer_ctx.annotations
+        )
+        if bound is not None:
+            plan, edges = bound
+            if edges:
+                _record_edges(outer_ctx.required_joins, list(edges.values()))
+            return (
+                plan, inner_qs._native_select_items, inner_qs._native_joins, {},
+                inner_qs._fields is not None, False, False, None,
+            )
     plan, joins = make_initial_plan(inner_schema)
     order_joins: dict[str, JoinEdge] = {}
     mv_joins: frozenset[str] = frozenset()

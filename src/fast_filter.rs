@@ -241,6 +241,14 @@ pub fn bind_outer_cols_in_filter(
     node: &mut FilterNode,
     mapping: &HashMap<String, ColRef>,
 ) -> bool {
+    bind_outer_cols_at(node, mapping, 1)
+}
+
+fn bind_outer_cols_at(
+    node: &mut FilterNode,
+    mapping: &HashMap<String, ColRef>,
+    scope: usize,
+) -> bool {
     match node {
         FilterNode::Atom { .. } | FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => true,
         FilterNode::ExprCmp { lhs, rhs, .. } => {
@@ -250,7 +258,7 @@ pub fn bind_outer_cols_in_filter(
             match rhs {
                 None => true,
                 Some(ScalarExpr::OuterCol { col_ref, depth }) => {
-                    if *depth != 1 || col_ref.join_key.is_some() {
+                    if *depth != scope || col_ref.join_key.is_some() {
                         return false;
                     }
                     let Some(bound) = mapping.get(&col_ref.col) else {
@@ -264,13 +272,17 @@ pub fn bind_outer_cols_in_filter(
         }
         FilterNode::Xor(nodes) => nodes
             .iter_mut()
-            .all(|n| bind_outer_cols_in_filter(n, mapping)),
+            .all(|n| bind_outer_cols_at(n, mapping, scope)),
         FilterNode::And(l, r) | FilterNode::Or(l, r) => {
-            bind_outer_cols_in_filter(l, mapping) && bind_outer_cols_in_filter(r, mapping)
+            bind_outer_cols_at(l, mapping, scope) && bind_outer_cols_at(r, mapping, scope)
         }
         FilterNode::Not(inner) | FilterNode::TrimmedJoin { inner, .. } => {
-            bind_outer_cols_in_filter(inner, mapping)
+            bind_outer_cols_at(inner, mapping, scope)
         }
+        FilterNode::InSubquery { subq, .. } if scope == 1 => {
+            bind_outer_cols_at(&mut subq.filter, mapping, 2)
+        }
+        FilterNode::Exists(_) if scope == 1 => true,
         FilterNode::AggCmp { .. }
         | FilterNode::Exists(_)
         | FilterNode::InSubquery { .. }
@@ -338,8 +350,8 @@ pub fn build_related_name_set(names: Vec<String>) -> HashSet<String> {
 #[cfg(feature = "python")]
 pub mod py_fast_filter {
     use std::collections::{HashMap, HashSet};
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use pyo3::intern;
     use pyo3::prelude::*;
@@ -1090,7 +1102,7 @@ pub mod py_fast_filter {
     pub(crate) struct UnboundOuterRef {
         name: String,
         lhs_kind: u8,
-        depth: usize,
+        nested: Option<Arc<Py<PyAny>>>,
     }
 
     pub struct FastFilterOutput<'py> {
@@ -2456,13 +2468,17 @@ pub mod py_fast_filter {
                 if !self.allow_outer_ref {
                     return Ok(AtomCompileResult::Fallback);
                 }
-                let mut name = val.getattr(intern!(self.py, "name"))?;
-                let depth = if name.get_type_ptr() as usize == self.types.outer_ref_type_addr {
-                    name = name.getattr(intern!(self.py, "name"))?;
-                    2
-                } else {
-                    1
-                };
+                let key = val.getattr(intern!(self.py, "name"))?;
+                let (name, nested) =
+                    if key.get_type_ptr() as usize == self.types.outer_ref_type_addr {
+                        (
+                            key.getattr(intern!(self.py, "name"))?,
+                            Some(Arc::new(key.unbind())),
+                        )
+                    } else {
+                        (key, None)
+                    };
+                let depth = if nested.is_some() { 2 } else { 1 };
                 if name.get_type_ptr() as usize != self.types.str_type_addr {
                     return Ok(AtomCompileResult::Fallback);
                 }
@@ -2473,7 +2489,7 @@ pub mod py_fast_filter {
                 self.unbound_outer_refs.push(UnboundOuterRef {
                     name: ref_name.to_owned(),
                     lhs_kind,
-                    depth,
+                    nested,
                 });
                 self.commit_hops(hops);
                 return Ok(AtomCompileResult::Node(
@@ -2733,16 +2749,25 @@ pub mod py_fast_filter {
                     || inner_plan.plan_subquery_depth() != 0
                     || inner_plan.plan_has_group_by()
                     || refs.is_empty()
-                    || refs.iter().any(|r| r.depth != 2)
                 {
                     return Ok(AtomCompileResult::Fallback);
                 }
-                self.unbound_outer_refs
-                    .extend(refs.iter().map(|r| UnboundOuterRef {
-                        name: r.name.clone(),
-                        lhs_kind: r.lhs_kind,
-                        depth: 1,
-                    }));
+                for reference in refs {
+                    let Some(key) = &reference.nested else {
+                        return Ok(AtomCompileResult::Fallback);
+                    };
+                    let current = key.bind(self.py).getattr(intern!(self.py, "name"))?;
+                    if current.get_type_ptr() as usize != self.types.str_type_addr
+                        || current.cast::<PyString>()?.to_str()? != reference.name
+                    {
+                        return Ok(AtomCompileResult::Fallback);
+                    }
+                    self.unbound_outer_refs.push(UnboundOuterRef {
+                        name: reference.name.clone(),
+                        lhs_kind: reference.lhs_kind,
+                        nested: None,
+                    });
+                }
             }
             let (mut subq, sub_opaque) = inner_plan.to_subquery_plan(self.py);
             let inner_is_sliced = inner_plan.plan_is_sliced();
@@ -3008,6 +3033,71 @@ pub mod py_fast_filter {
             ))
         }
 
+        fn resolve_outer_column(
+            &mut self,
+            reference: &UnboundOuterRef,
+        ) -> PyResult<Option<ColRef>> {
+            let name = &reference.name;
+            if reference.nested.is_some()
+                || self.is_annotated_name(name)?
+                || self.references_aggregate(name)
+            {
+                return Ok(None);
+            }
+            if !name.contains("__") {
+                let Some(field) = self.base_schema.get_field(name) else {
+                    return Ok(None);
+                };
+                return Ok(
+                    kinds_comparable(reference.lhs_kind, field.value_kind()).then(|| ColRef {
+                        join_key: field.parent_join_key.clone(),
+                        col: field.column.clone(),
+                    }),
+                );
+            }
+            let parts: Vec<_> = name.split("__").collect();
+            if parts.contains(&"") || self.is_annotated_name(parts[0])? {
+                return Ok(None);
+            }
+            let Some((mut hops, target, key)) =
+                self.resolve_forward_fk_chain_only(&parts[..parts.len() - 1])?
+            else {
+                return Ok(None);
+            };
+            let Some(field) = target.get().get_field(parts[parts.len() - 1]) else {
+                return Ok(None);
+            };
+            if !kinds_comparable(reference.lhs_kind, field.value_kind()) {
+                return Ok(None);
+            }
+            let (col, _) = self.resolve_joined_column(&mut hops, &key, field);
+            self.commit_hops(hops);
+            Ok(Some(col))
+        }
+
+        pub(crate) fn exists_outer_columns(
+            &mut self,
+            inner_plan: &crate::NativeQueryPlan,
+        ) -> PyResult<Option<HashMap<String, ColRef>>> {
+            let unbound = inner_plan.plan_unbound_outer_refs();
+            if unbound.is_empty()
+                || inner_plan.plan_subquery_depth() > 1
+                || inner_plan.plan_has_group_by()
+                || !matches!(inner_plan.plan_having(), FilterNode::AlwaysTrue)
+                || inner_plan.plan_joins().iter().any(|j| j.extra_on.is_some())
+            {
+                return Ok(None);
+            }
+            let mut mapping: HashMap<String, ColRef> = HashMap::with_capacity(unbound.len());
+            for reference in unbound {
+                let Some(col) = self.resolve_outer_column(reference)? else {
+                    return Ok(None);
+                };
+                mapping.insert(reference.name.clone(), col);
+            }
+            Ok(Some(mapping))
+        }
+
         fn compile_exists(
             &mut self,
             exists_obj: &Bound<'py, PyAny>,
@@ -3112,36 +3202,9 @@ pub mod py_fast_filter {
                 if (inner_mask & MASK_OUTER_REF_DEFERRED) != 0 {
                     return Ok(None);
                 }
-                let unbound = inner_plan.plan_unbound_outer_refs();
-                if unbound.is_empty()
-                    || inner_plan.plan_subquery_depth() != 0
-                    || inner_plan.plan_has_group_by()
-                    || !matches!(inner_plan.plan_having(), FilterNode::AlwaysTrue)
-                    || inner_plan.plan_joins().iter().any(|j| j.extra_on.is_some())
-                {
+                let Some(mapping) = self.exists_outer_columns(&inner_plan)? else {
                     return Ok(None);
-                }
-                let mut mapping: HashMap<String, ColRef> = HashMap::with_capacity(unbound.len());
-                for reference in unbound {
-                    let ref_name = &reference.name;
-                    if reference.depth != 1
-                        || ref_name.contains("__")
-                        || self.is_annotated_name(ref_name)?
-                        || self.references_aggregate(ref_name)
-                    {
-                        return Ok(None);
-                    }
-                    let Some(outer_field) = self.base_schema.get_field(ref_name) else {
-                        return Ok(None);
-                    };
-                    if !kinds_comparable(reference.lhs_kind, outer_field.value_kind()) {
-                        return Ok(None);
-                    }
-                    mapping.entry(ref_name.clone()).or_insert_with(|| ColRef {
-                        join_key: outer_field.parent_join_key.clone(),
-                        col: outer_field.column.clone(),
-                    });
-                }
+                };
                 let (mut s, opq) = inner_plan.to_subquery_plan(self.py);
                 if !bind_outer_cols_in_filter(&mut s.filter, &mapping) {
                     return Ok(None);
@@ -4005,7 +4068,7 @@ pub mod py_fast_filter {
             Ok(QCompileResult::Node(combined))
         }
 
-        fn build_added_join_edges(&self) -> PyResult<Option<Bound<'py, PyDict>>> {
+        pub(crate) fn build_added_join_edges(&self) -> PyResult<Option<Bound<'py, PyDict>>> {
             if self.pending_joins.is_empty() {
                 return Ok(None);
             }

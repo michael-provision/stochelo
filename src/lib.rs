@@ -4328,6 +4328,37 @@ pub(crate) mod py_bindings {
             self.clone_with_py(py)
         }
 
+        fn bind_exists_outer_refs<'py>(
+            &self,
+            py: Python<'py>,
+            schema: &crate::fast_filter::py_fast_filter::RustSchemaMeta,
+            types: &crate::fast_filter::py_fast_filter::FastFilterTypes,
+            annotations: &Bound<'py, PyDict>,
+        ) -> PyResult<Option<(Self, Option<Bound<'py, PyDict>>)>> {
+            if !schema.check_relations_fresh(py) {
+                return Ok(None);
+            }
+            let mut ctx = crate::fast_filter::py_fast_filter::FilterBuildCtx::new_for_agg(
+                py,
+                schema,
+                &[],
+                types,
+            );
+            ctx.annotations = Some(annotations);
+            let Some(mapping) = ctx.exists_outer_columns(self)? else {
+                return Ok(None);
+            };
+            let mut plan = self.clone_with_py(py);
+            if !crate::fast_filter::bind_outer_cols_in_filter(
+                Arc::make_mut(&mut plan.filter),
+                &mapping,
+            ) {
+                return Ok(None);
+            }
+            plan.unbound_outer_refs.clear();
+            Ok(Some((plan, ctx.build_added_join_edges()?)))
+        }
+
         fn has_opaque_params(&self) -> bool {
             !self.opaque_values.is_empty()
         }

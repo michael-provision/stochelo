@@ -718,6 +718,45 @@ def test_correlated_exists_binds_followup_outer_filter():
     _assert_parity(query)
 
 
+@pytest.mark.parametrize("name", ["member_id", "member__pk", "member__team__org_id"])
+@pytest.mark.parametrize("mode", ["filter", "exclude", "expression", "annotation"])
+def test_nested_exists_binds_membership_columns_in_native_filter(name, mode, monkeypatch):
+    _seed_dataset()
+
+    def query():
+        members = W12Member.objects.filter(pk=OuterRef(OuterRef(name)))
+        related = members.filter(active=True).values("team__org_id")
+        enabled = Exists(W12Role.objects.filter(level=3))
+        rule = Q(pk__in=members.values("roles")) | (Q(enabled, pk__in=related) & ~Q(name="editor"))
+        roles = W12Role.objects.filter(rule).filter(name="admin")
+        match = Exists(roles)
+        rows = W12Membership.objects
+        if mode == "annotation":
+            return rows.annotate(match=match).order_by("pk").values_list("match", flat=True)
+        if mode == "expression":
+            rows = rows.filter(Q(member__name=Concat(Value("Ca"), Value("rol"))) | Q(match))
+        else:
+            rows = rows.exclude(match) if mode == "exclude" else rows.filter(match)
+        return rows.order_by("pk").values_list("pk", flat=True)
+
+    expected = list(query())
+    build = sb.build_native_filter
+
+    def guard(*args, **kwargs):
+        if kwargs.get("outer_ctx") is not None:
+            pytest.fail("repeated filter construction during outer reference binding")
+        return build(*args, **kwargs)
+
+    with stochelo.patch_django():
+        with monkeypatch.context() as patch:
+            patch.setattr(sb, "build_native_filter", guard)
+            result = query()
+        assert result._native_plan is not None
+        assert list(result) == expected
+        retained = result.all()
+    assert list(retained) == expected
+
+
 def test_nested_in_validates_each_scope_before_execution():
     with stochelo.patch_django():
         members = W12Member.objects.filter(pk=OuterRef(OuterRef("missing")))
