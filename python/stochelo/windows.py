@@ -54,8 +54,7 @@ _CAST_TYPE_MAP: dict[type[models.Field], tuple[str, str, str, str]] = {
 }
 
 _WINDOW_AGG_TYPES = (Count, Sum, Avg, Min, Max)
-_EXT_FUNC_TYPES = (
-    Window,
+SCALAR_FUNCTION_TYPES = (
     Cast,
     Greatest,
     Least,
@@ -68,6 +67,7 @@ _EXT_FUNC_TYPES = (
     Substr,
     Replace,
 )
+_EXT_FUNC_TYPES = (Window, *SCALAR_FUNCTION_TYPES)
 
 
 def is_window_or_func_expr(expr: Any) -> bool:

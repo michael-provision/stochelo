@@ -161,6 +161,57 @@ def test_case_when_annotate_filter_order_and_empty_branches():
     assert snap.fallback_executions == 0
 
 
+def test_function_snapshots_preserve_custom_copy_and_nested_state(monkeypatch):
+    import copy
+
+    from stochelo.bridge import snapshot_query_args
+
+    class CustomUpper(Upper):
+        def copy(self):
+            clone = super().copy()
+            clone.copied = True
+            return clone
+
+    calls = []
+    original = copy.copy
+
+    def record(obj):
+        if isinstance(obj, models.Func):
+            calls.append(type(obj))
+        return original(obj)
+
+    expr = Concat(Upper("name"), Value("/"), CustomUpper("nick"))
+    expr.convert_value = lambda *args: None
+    with monkeypatch.context() as patch:
+        patch.setattr(copy, "copy", record)
+        _, saved = snapshot_query_args((), {"label": expr})
+    assert calls == [CustomUpper]
+    assert "convert_value" not in vars(saved["label"])
+    pair = saved["label"].get_source_expressions()[0]
+    upper, nested = pair.get_source_expressions()
+    assert nested.get_source_expressions()[1].copied
+    expr.get_source_expressions()[0].get_source_expressions()[0].extra["function"] = "LOWER"
+    assert upper.extra == {}
+
+
+def test_function_replay_ignores_later_changes_to_sources():
+    field = F("name")
+    upper = Upper(field)
+    label = Concat(upper, Value("!"))
+
+    with stochelo.patch_django():
+        query = S6Member.objects.annotate(label=label).order_by("id").values_list("label", flat=True)
+        pending = query.all()
+        field.name = "nick"
+        upper.source_expressions.clear()
+        label.source_expressions.clear()
+        stochelo.reset_telemetry()
+        assert list(query) == ["ADA!", "BOB!", "CY!", "DI!"]
+        assert stochelo.get_telemetry().native_executions == 1
+
+    assert list(pending) == ["ADA!", "BOB!", "CY!", "DI!"]
+
+
 def test_string_and_null_functions_lower_upper_length_nullif_concat():
     def run():
         rows = list(
