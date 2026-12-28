@@ -6206,10 +6206,112 @@ mod py_wire_v2 {
         }
     }
 
+    type SharedCacheLock = parking_lot::ReentrantMutex<()>;
+
+    fn shared_cache_lock(
+        path: &str,
+        uri: bool,
+        core: &SqliteSessionCore,
+    ) -> Option<Arc<SharedCacheLock>> {
+        use percent_encoding::percent_decode_str;
+        use std::sync::{LazyLock, Weak};
+
+        if !uri {
+            return None;
+        }
+        let (name, query) = path
+            .strip_prefix("file:")?
+            .split('#')
+            .next()?
+            .split_once('?')?;
+        if !query
+            .split('&')
+            .any(|pair| percent_decode_str(pair).eq(b"cache=shared".iter().copied()))
+        {
+            return None;
+        }
+        let file = core.conn.as_ref()?.path().unwrap_or_default();
+        let key: Vec<u8> = if file.is_empty() {
+            let name = name
+                .strip_prefix("//localhost")
+                .or_else(|| name.strip_prefix("//"))
+                .unwrap_or(name);
+            percent_decode_str(name).collect()
+        } else {
+            file.as_bytes().to_vec()
+        };
+        type Locks = HashMap<(u32, Vec<u8>), Weak<SharedCacheLock>>;
+        static LOCKS: LazyLock<parking_lot::Mutex<Locks>> = LazyLock::new(Default::default);
+        let mut locks = LOCKS.lock();
+        let key = (core.owner_pid, key);
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return Some(lock);
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(SharedCacheLock::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        Some(lock)
+    }
+
+    struct SqliteSessionLock {
+        cache: Option<Arc<SharedCacheLock>>,
+        state: parking_lot::ReentrantMutex<SqliteSessionState>,
+    }
+
+    struct SqliteSessionGuard<'a> {
+        state: parking_lot::ReentrantMutexGuard<'a, SqliteSessionState>,
+        _cache: Option<parking_lot::ReentrantMutexGuard<'a, ()>>,
+    }
+
+    impl Deref for SqliteSessionGuard<'_> {
+        type Target = SqliteSessionState;
+
+        fn deref(&self) -> &Self::Target {
+            &self.state
+        }
+    }
+
+    impl SqliteSessionLock {
+        fn lock_py_attached(&self, py: Python<'_>) -> SqliteSessionGuard<'_> {
+            let cache = self.cache.as_ref().map(|lock| lock.lock_py_attached(py));
+            SqliteSessionGuard {
+                state: self.state.lock_py_attached(py),
+                _cache: cache,
+            }
+        }
+
+        fn lock(&self) -> SqliteSessionGuard<'_> {
+            let cache = self.cache.as_ref().map(|lock| lock.lock());
+            SqliteSessionGuard {
+                state: self.state.lock(),
+                _cache: cache,
+            }
+        }
+
+        fn order_key(&self) -> usize {
+            self.cache.as_ref().map_or_else(
+                || std::ptr::from_ref(self) as usize,
+                |lock| Arc::as_ptr(lock) as usize,
+            )
+        }
+    }
+
+    impl Drop for SqliteSessionLock {
+        fn drop(&mut self) {
+            let core = self.state.get_mut().core.get_mut();
+            if self.cache.is_some()
+                && core.owner_pid == std::process::id()
+                && let Some(conn) = core.conn.take()
+            {
+                Python::try_attach(|py| py.detach(|| drop(conn)));
+            }
+        }
+    }
+
     #[pyclass]
     pub struct RustSqliteSession {
         owner_pid: u32,
-        inner: parking_lot::ReentrantMutex<SqliteSessionState>,
+        inner: SqliteSessionLock,
     }
 
     impl RustSqliteSession {
@@ -6222,10 +6324,7 @@ mod py_wire_v2 {
             })
         }
 
-        fn dbapi_guard(
-            &self,
-            py: Python<'_>,
-        ) -> PyResult<parking_lot::ReentrantMutexGuard<'_, SqliteSessionState>> {
+        fn dbapi_guard(&self, py: Python<'_>) -> PyResult<SqliteSessionGuard<'_>> {
             self.ensure_owner_pid(py)?;
             Ok(self.inner.lock_py_attached(py))
         }
@@ -6355,7 +6454,7 @@ mod py_wire_v2 {
         #[inline]
         fn discard_if_forked(&self) -> bool {
             if std::process::id() != self.owner_pid {
-                if let Some(state) = self.inner.try_lock()
+                if let Some(state) = self.inner.state.try_lock()
                     && let Ok(mut guard) = state.core.try_borrow_mut()
                 {
                     guard.discard_inherited_after_fork();
@@ -6370,7 +6469,7 @@ mod py_wire_v2 {
         fn ensure_owner_pid(&self, py: Python<'_>) -> PyResult<()> {
             let pid = std::process::id();
             if pid != self.owner_pid {
-                if let Some(state) = self.inner.try_lock()
+                if let Some(state) = self.inner.state.try_lock()
                     && let Ok(mut guard) = state.core.try_borrow_mut()
                 {
                     guard.discard_inherited_after_fork();
@@ -6397,11 +6496,14 @@ mod py_wire_v2 {
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             Ok(Self {
                 owner_pid: std::process::id(),
-                inner: parking_lot::ReentrantMutex::new(SqliteSessionState {
-                    core: std::cell::RefCell::new(core),
-                    in_hook: Arc::default(),
-                    deferred_closes: Default::default(),
-                }),
+                inner: SqliteSessionLock {
+                    cache: shared_cache_lock(path, uri, &core),
+                    state: parking_lot::ReentrantMutex::new(SqliteSessionState {
+                        core: std::cell::RefCell::new(core),
+                        in_hook: Arc::default(),
+                        deferred_closes: Default::default(),
+                    }),
+                },
             })
         }
 
@@ -6730,9 +6832,7 @@ mod py_wire_v2 {
                     "cannot backup a connection to itself".to_string(),
                 ));
             }
-            let self_addr = std::ptr::from_ref(self) as usize;
-            let target_addr = std::ptr::from_ref(target) as usize;
-            let (src_state, dst_state) = if self_addr < target_addr {
+            let (src_state, dst_state) = if self.inner.order_key() < target.inner.order_key() {
                 (self.inner.lock_py_attached(py), target.inner.lock_py_attached(py))
             } else {
                 let dst = target.inner.lock_py_attached(py);

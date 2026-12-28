@@ -883,6 +883,7 @@ dependencies = [
  "cc",
  "futures-util",
  "parking_lot",
+ "percent-encoding",
  "postgres",
  "pyo3",
  "rusqlite",
