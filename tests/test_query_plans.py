@@ -1139,6 +1139,29 @@ def test_all_fields_after_filtering_or_projecting(request, fixture):
     _assert_parity(alias, branches, use_direct_driver=True)
 
 
+@pytest.mark.parametrize("db", ["sqlite_unified_db", "pg_unified_db"])
+def test_projected_get_clears_only_ordering_joins(request, db):
+    target = request.getfixturevalue(db)
+    alias, stock = target if isinstance(target, tuple) else (target, target)
+
+    def fetch(using):
+        items = W9Item.objects.using(using).order_by("children__weight", "id")
+        pk = items.order_by().values_list("pk", flat=True).get(title="Item One")
+        titles = items.values_list("title", flat=True)
+        title = titles.get(pk=pk)
+        row = items.values("title", "priority").get(pk=pk)
+        with pytest.raises(W9Item.MultipleObjectsReturned):
+            items.values_list("children__label", flat=True).get(pk=pk)
+        with pytest.raises(W9Item.MultipleObjectsReturned):
+            titles.filter(children__weight__gt=0).get(pk=pk)
+        return title, row, list(titles)
+
+    title, row, ordered = _assert_parity(alias, fetch, stock_alias=stock, use_direct_driver=True)
+    assert title == "Item One"
+    assert row == {"title": "Item One", "priority": "HIGH"}
+    assert ordered.count(title) == 2
+
+
 def test_filtering_a_clone_preserves_the_original_predicates(sqlite_db, sqlite_unified_db):
     def branches(alias):
         items = W9Item.objects.using(alias).filter(group__tier__gte=1).order_by("id")
