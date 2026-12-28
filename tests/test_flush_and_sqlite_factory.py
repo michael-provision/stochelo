@@ -2034,6 +2034,23 @@ def test_sqlite_declared_type_after_external_schema_change(tmp_path, monkeypatch
             assert conn.execute("SELECT x FROM t").fetchall() == [(b"NEW",)]
 
 
+def test_sqlite_execute_replaces_pending_rows_when_switching_parameter_styles(monkeypatch):
+    monkeypatch.setitem(sqlite3.converters, "UPPER_LABEL", bytes.upper)
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        cur = conn.cursor()
+        cur.execute('SELECT %s AS "label [upper_label]" UNION ALL SELECT %s', ("a", "b"))
+        assert cur.fetchone() == (b"A",)
+        assert cur.execute("SELECT %(label)s", {"label": "new"}).fetchall() == [("new",)]
+
+        cur.execute("SELECT %s UNION ALL SELECT %s", [1, 2])
+        with pytest.raises(sqlite3.ProgrammingError):
+            cur.execute("SELECT %s", ())
+        assert cur.description is None
+        assert cur.rowcount == -1
+        assert cur.fetchall() == []
+        assert cur.execute("SELECT %s, '100%%'", [3]).fetchall() == [(3, "100%")]
+
+
 def test_sqlite_cached_description_resolves_converters_on_each_execute(monkeypatch):
     with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
         conn.execute("CREATE TABLE t (x CACHED_LABEL(8))")
