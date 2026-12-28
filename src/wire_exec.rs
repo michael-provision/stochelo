@@ -4188,6 +4188,17 @@ pub mod py_wire {
                     SqliteValueRef::Null => coerce_null_to_py(py, coercion, cache),
                     SqliteValueRef::Integer(n) => coerce_int_to_py(py, n, WireDialect::Sqlite, coercion, cache),
                     SqliteValueRef::Real(f) => coerce_float_to_py(py, f, WireDialect::Sqlite, coercion, cache),
+                    SqliteValueRef::Text(bytes) if matches!(coercion, COERCE_NONE | COERCE_STR) => {
+                        PyString::from_bytes(py, bytes)
+                            .map(OwnedPyPtr::from_bound)
+                            .map_err(|err| {
+                                if err.is_instance_of::<pyo3::exceptions::PyUnicodeDecodeError>(py) {
+                                    WireError::UnsupportedColumnType
+                                } else {
+                                    WireError::CoercionFailed
+                                }
+                            })
+                    }
                     SqliteValueRef::Text(bytes) => {
                         let s = std::str::from_utf8(bytes)
                             .map_err(|_| WireError::UnsupportedColumnType)?;

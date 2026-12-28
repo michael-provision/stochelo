@@ -278,6 +278,25 @@ def dual_backend(request):
             tmpdir.cleanup()
 
 
+@pytest.mark.parametrize("flat", [False, True])
+def test_sqlite_direct_text_preserves_unicode_and_declines_invalid_utf8(flat):
+    from contextlib import closing
+
+    from stochelo.wire import COERCE_NONE, COERCE_STR, RustSqliteSession
+
+    with closing(RustSqliteSession(":memory:")) as session:
+        sql = "SELECT 'first' UNION ALL SELECT CAST(%s AS TEXT)"
+        for tag in (COERCE_NONE, COERCE_STR):
+            for data in (b"", "naïve\0猫🌐".encode(), b"bad\xff", b"\xed\xa0\x80", b"after"):
+                rows = session.exec_values_list(sql, (data,), bytes([tag]), flat)
+                try:
+                    text = data.decode()
+                except UnicodeDecodeError:
+                    assert rows is None
+                else:
+                    assert rows == (["first", text] if flat else [("first",), (text,)])
+
+
 def test_sqlite_plan_and_sql_reads_rebind_cached_placeholders():
     from contextlib import closing
 

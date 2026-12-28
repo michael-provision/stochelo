@@ -5239,12 +5239,13 @@ mod py_wire_v2 {
             SqliteValueRef::Null => Ok(py.None().into_bound(py)),
             SqliteValueRef::Integer(n) => Ok(n.into_pyobject(py)?.into_any()),
             SqliteValueRef::Real(f) => Ok(f.into_pyobject(py)?.into_any()),
-            SqliteValueRef::Text(b) => match std::str::from_utf8(b) {
-                Ok(s) => Ok(s.into_pyobject(py)?.into_any()),
-                Err(_) => {
+            SqliteValueRef::Text(b) => match PyString::from_bytes(py, b) {
+                Ok(s) => Ok(s.into_any()),
+                Err(err) if err.is_instance_of::<pyo3::exceptions::PyUnicodeDecodeError>(py) => {
                     on_invalid_text()?;
                     Ok(PyBytes::new(py, b).into_any())
                 }
+                Err(err) => Err(err),
             },
             SqliteValueRef::Blob(b) => Ok(PyBytes::new(py, b).into_any()),
         }
