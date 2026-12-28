@@ -5500,6 +5500,16 @@ pub(crate) mod py_bindings {
             next
         }
 
+        fn with_debug_select_items(
+            &self,
+            py: Python<'_>,
+            items: Vec<(String, Bound<'_, PyAny>)>,
+        ) -> PyResult<Self> {
+            let mut next = self.with_select_items(py, items)?;
+            crate::compiler::use_table_qualifiers(&next.schema.table, &mut next.joins);
+            Ok(next)
+        }
+
         fn with_select_items(
             &self,
             py: Python<'_>,

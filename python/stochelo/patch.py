@@ -6191,7 +6191,7 @@ def _apply_debug_values_aliases(
             debug_rust_items.append(("expr", (alias, scalar_meta.native_expr)))
         elif kind == "agg":
             debug_rust_items.append(("agg", payload.native_agg))
-    return exec_plan.with_select_items(debug_rust_items)
+    return exec_plan.with_debug_select_items(debug_rust_items)
 
 
 def _execute_native_fetch_results(

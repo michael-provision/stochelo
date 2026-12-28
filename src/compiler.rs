@@ -450,6 +450,29 @@ fn relation_name(table: &str) -> &str {
     }
 }
 
+#[cfg(feature = "python")]
+pub(crate) fn use_table_qualifiers(base: &str, joins: &mut [JoinSpec]) {
+    if joins.is_empty() {
+        return;
+    }
+    let mut used = std::collections::HashSet::from([relation_name(base).to_ascii_lowercase()]);
+    for join in joins {
+        if is_prequoted_identifier(&join.target_table) {
+            continue;
+        }
+        let name = join.target_table.to_ascii_lowercase();
+        if name
+            .strip_prefix('j')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        if used.insert(name) {
+            join.target_alias.clone_from(&join.target_table);
+        }
+    }
+}
+
 impl OuterScope<'_> {
     fn has_qualifier(&self, alias: &str) -> bool {
         relation_name(self.base_qualifier).eq_ignore_ascii_case(alias)
@@ -499,8 +522,10 @@ fn push_from_and_joins_aliased(
             JoinKind::LeftOuter => out.push_str(" LEFT OUTER JOIN "),
         }
         quote_identifier(out, &spec.target_table);
-        out.push_str(" AS ");
-        quote_identifier(out, &spec.target_alias);
+        if spec.target_alias != spec.target_table {
+            out.push_str(" AS ");
+            quote_identifier(out, &spec.target_alias);
+        }
         out.push_str(" ON (");
         let left_qualifier = match &spec.parent_join_key {
             None => effective_base,

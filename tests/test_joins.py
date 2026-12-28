@@ -183,6 +183,22 @@ def test_join_in_exists_does_not_shadow_the_outer_table():
         assert stochelo.get_telemetry().native_executions == 1
 
 
+def test_captured_values_preserve_distinct_paths_to_the_same_table():
+    def rows():
+        return (
+            list(Album.objects.values_list("lead__name", "guest__name").order_by("id")),
+            list(TreeNode.objects.values_list("name", "parent__name").order_by("id")),
+        )
+
+    expected = rows()
+    with stochelo.patch_django(), CaptureQueriesContext(connection) as queries:
+        stochelo.reset_telemetry()
+        assert rows() == expected
+        assert stochelo.get_telemetry().native_executions == 2
+    assert len(queries) == 2
+    assert '"contenttypes_musician"."name" AS "lead__name"' in queries[0]["sql"]
+
+
 def _assert_same_titles(build_qs, *, expect_native: bool = True):
     stock = list(build_qs().values_list("title", flat=True))
     stock_count = build_qs().count()
