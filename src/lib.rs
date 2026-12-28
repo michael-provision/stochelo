@@ -3362,7 +3362,7 @@ pub(crate) mod py_bindings {
         schema: Arc<TableSchema>,
         group_by_pk: bool,
         joins: Vec<JoinSpec>,
-        select_items: Vec<SelectItem>,
+        select_items: Arc<Vec<SelectItem>>,
         filter: FilterNode,
         group_by: Vec<GroupByTerm>,
         having: FilterNode,
@@ -3387,7 +3387,7 @@ pub(crate) mod py_bindings {
                 schema: Arc::clone(&self.schema),
                 group_by_pk: self.group_by_pk,
                 joins: self.joins.clone(),
-                select_items: self.select_items.clone(),
+                select_items: Arc::clone(&self.select_items),
                 filter: self.filter.clone(),
                 group_by: self.group_by.clone(),
                 having: self.having.clone(),
@@ -3425,7 +3425,7 @@ pub(crate) mod py_bindings {
                     _ => continue,
                 };
             }
-            self.select_items = items;
+            self.select_items = Arc::new(items);
         }
 
         fn column_group(&self, col: ColRef) -> GroupByTerm {
@@ -3548,7 +3548,7 @@ pub(crate) mod py_bindings {
             let subq = SubqueryPlan {
                 schema: (*self.schema).clone(),
                 joins: self.joins.clone(),
-                select_items: self.select_items.clone(),
+                select_items: self.select_items.as_ref().clone(),
                 filter: self.filter.clone(),
                 group_by,
                 having: self.having.clone(),
@@ -4268,7 +4268,7 @@ pub(crate) mod py_bindings {
                 schema: Arc::clone(&schema.inner),
                 group_by_pk: schema.group_by_pk,
                 joins: Vec::new(),
-                select_items,
+                select_items: Arc::new(select_items),
                 filter: FilterNode::AlwaysTrue,
                 group_by: Vec::new(),
                 having: FilterNode::AlwaysTrue,
@@ -4487,7 +4487,7 @@ pub(crate) mod py_bindings {
             for (_, expr) in &mut next.qualify_exprs {
                 rename_join_keys_in_scalar(expr, &remap, 0);
             }
-            for item in &mut next.select_items {
+            for item in Arc::make_mut(&mut next.select_items) {
                 match item {
                     SelectItem::Col(col_ref) => rename_col_ref(col_ref, &remap),
                     SelectItem::Expr { expr, .. } => rename_join_keys_in_scalar(expr, &remap, 0),
@@ -4574,7 +4574,7 @@ pub(crate) mod py_bindings {
                     depth = depth.max(cond.subquery_depth());
                 }
             }
-            for item in &self.select_items {
+            for item in self.select_items.iter() {
                 let d = match item {
                     SelectItem::Col(_) => 0,
                     SelectItem::Expr { expr, .. } => expr.subquery_depth(),
@@ -4667,7 +4667,7 @@ pub(crate) mod py_bindings {
                 }
             }
             if include_select {
-                for item in &self.select_items {
+                for item in self.select_items.iter() {
                     match item {
                         SelectItem::Col(_) => {}
                         SelectItem::Expr { expr, .. } => {
@@ -4691,7 +4691,7 @@ pub(crate) mod py_bindings {
                         flags |= crate::coverage_ext::function_flags_in_agg(a);
                     }
                     OrderTarget::Alias(name) if !include_select => {
-                        for item in &self.select_items {
+                        for item in self.select_items.iter() {
                             match item {
                                 SelectItem::Expr { alias, expr } if alias == name => {
                                     flags |= crate::coverage_ext::function_flags_in_scalar(expr);
@@ -4722,7 +4722,7 @@ pub(crate) mod py_bindings {
                     crate::coverage_ext::rewrite_uuid4_pg_legacy_in_filter(eo);
                 }
             }
-            for item in &mut next.select_items {
+            for item in Arc::make_mut(&mut next.select_items) {
                 match item {
                     SelectItem::Col(_) => {}
                     SelectItem::Expr { expr, .. } => {
@@ -5239,7 +5239,7 @@ pub(crate) mod py_bindings {
                 }
             }
             if next.distinct && retain_ordering && !next.slice.is_sliced() {
-                next.select_items
+                Arc::make_mut(&mut next.select_items)
                     .extend(collect_distinct_extra_select(&self.select_items, ordering));
             }
             next
