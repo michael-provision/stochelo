@@ -2911,6 +2911,7 @@ def _manager_query(original, get_queryset, name, method):
     is_get = name == "get"
     is_none = name == "none"
     is_create = name == "create"
+    is_using = name == "using"
 
     @wraps(original)
     def apply(self, *args, **kwargs):
@@ -2937,7 +2938,16 @@ def _manager_query(original, get_queryset, name, method):
             qs = _OBJ_NEW(QuerySet)
             _patched_init(qs, self.model, None, self._db, self._hints)
             if qs._native_plan is not None and not qs._native_state_mask:
-                if is_none:
+                if is_using:
+                    if QuerySet._chain is not _patched_chain:
+                        return method(qs, *args, **kwargs)
+                    if len(args) == 1 and not kwargs:
+                        qs._db = args[0]
+                    elif not args and len(kwargs) == 1 and "alias" in kwargs:
+                        qs._db = kwargs["alias"]
+                    else:
+                        return method(qs, *args, **kwargs)
+                elif is_none:
                     if args or kwargs:
                         return method(qs, *args, **kwargs)
                     qs._native_plan = qs._native_plan.with_empty()
@@ -2966,9 +2976,11 @@ def _install_manager_methods() -> None:
         ("get", _patched_get),
         ("none", _patched_none),
         ("create", _patched_create),
+        ("using", QuerySet.using),
     ):
         original = getattr(Manager, name)
-        if name in Manager.__dict__ or getattr(original, "__wrapped__", None) is not _ORIG_METHODS[name]:
+        expected = method if name == "using" else _ORIG_METHODS[name]
+        if name in Manager.__dict__ or getattr(original, "__wrapped__", None) is not expected:
             continue
         replacement = _manager_query(original, get_queryset, name, method)
         _MANAGER_METHODS[name] = replacement

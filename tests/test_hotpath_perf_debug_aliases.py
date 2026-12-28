@@ -505,6 +505,53 @@ def test_default_manager_reuses_only_its_new_queryset(monkeypatch, name, expecte
     assert list(apply(verified=True)) == [orgs[expected]]
 
 
+def test_manager_using_keeps_database_choice_local_to_the_new_queryset(monkeypatch):
+    from stochelo import patch
+
+    orgs = _seed_library("default")["orgs"]
+    manager = HdaOrg.objects.db_manager("unavailable", hints={"instance": orgs[0]})
+    original = models.Manager.using
+    clones = []
+    clone = patch._clone_native_queryset
+
+    def observe(qs, *args, **kwargs):
+        clones.append(qs)
+        return clone(qs, *args, **kwargs)
+
+    with stochelo.patch_django(), CaptureQueriesContext(connection) as queries:
+        monkeypatch.setattr(patch, "_clone_native_queryset", observe)
+        first = manager.using("default")
+        second = manager.using(alias=None)
+        assert not clones
+        assert first is not second and first._db == "default" and second._db is None
+        assert first._hints == second._hints == manager._hints
+        assert manager._db == "unavailable"
+        with pytest.raises(TypeError):
+            manager.using()
+        with pytest.raises(TypeError):
+            manager.using("default", alias="default")
+        with pytest.raises(TypeError):
+            manager.using(database="default")
+        with monkeypatch.context() as scoped:
+            chain = QuerySet._chain
+
+            def custom(qs):
+                result = chain(qs)
+                result.source_db = qs._db
+                return result
+
+            scoped.setattr(QuerySet, "_chain", custom)
+            routed = manager.using("default")
+            assert routed.source_db == "unavailable" and routed._db == "default"
+        shared = manager.all()
+        monkeypatch.setattr(manager, "get_queryset", lambda: shared)
+        other = manager.using("default")
+        assert other is not shared and shared._db == "unavailable"
+    assert not queries
+    assert models.Manager.using is original
+    assert list(first) == list(second) == list(other) == orgs
+
+
 def test_manager_none_keeps_independent_querysets_and_call_signature(monkeypatch):
     import stochelo.patch as patch
 
