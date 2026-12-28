@@ -2962,6 +2962,9 @@ def _with_correlated_groups(qs: QuerySet, previous: NativeQueryPlan) -> QuerySet
             qs._native_plan = plan.with_group_by_items(_group_by_items_to_rust(qs._native_group_by))
         return qs
 
+    if not previous.has_group_by() and plan.has_simple_group_projection():
+        return qs
+
     query = _build_django_query_from_native(qs)
     groups = list(qs._native_group_by)
     grouped = _group_by_identity_keys(groups)
