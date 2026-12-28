@@ -28,13 +28,15 @@ def _has_ops(ops: Any) -> bool:
     return ops is not None and ops != ()
 
 
-def _iter_ops(ops: Any, *, stop_at: str | None = None) -> tuple[tuple[str, Any], ...]:
+def _iter_ops(
+    ops: Any, *, stop_at: str | None = None, include_validated: bool = False
+) -> tuple[tuple[str, Any], ...]:
     if ops is None:
         return ()
     rev: list[tuple[str, Any]] = []
     node = ops
     while node is not None:
-        if node[1] == "validated":
+        if node[1] == "validated" and not include_validated:
             if stop_at == "resolved":
                 rev.append(("resolved", node[2]))
                 break
