@@ -1,6 +1,7 @@
 import _thread
 from collections.abc import Mapping
 from contextlib import closing
+from functools import lru_cache
 from itertools import chain, islice
 from operator import index
 import os
@@ -68,19 +69,24 @@ _DEFAULT_DETECT_TYPES = Database.PARSE_DECLTYPES | Database.PARSE_COLNAMES
 _SQLITE_DECODE_ERROR_BYTES = 198
 
 
-def _extract_col_name_and_converter(raw_name: str, decl_type: str | None, detect_types: int):
-    converter = None
-    name = raw_name
-    if detect_types & Database.PARSE_COLNAMES and "[" in raw_name:
-        name, _, tag = raw_name.partition("[")
-        name = name.removesuffix(" ")
-        tag, closed, _ = tag.partition("]")
-        if closed:
-            converter = Database.converters.get(tag.rsplit("[", 1)[-1].upper())
-    if converter is None and detect_types & Database.PARSE_DECLTYPES and decl_type:
-        base_type = decl_type.partition("(")[0].partition(" ")[0]
-        converter = Database.converters.get(base_type.upper())
-    return name, converter
+@lru_cache(maxsize=_SQLITE_CONVERT_QUERY_CACHE_MAX)
+def _column_plan(columns: tuple[tuple[str, str | None], ...], detect_types: int):
+    entries = []
+    lookups = []
+    for idx, (name, decl_type) in enumerate(columns):
+        alias = declared = None
+        if detect_types & Database.PARSE_COLNAMES and "[" in name:
+            name, _, tag = name.partition("[")
+            name = name.removesuffix(" ")
+            tag, closed, _ = tag.partition("]")
+            if closed:
+                alias = tag.rsplit("[", 1)[-1].upper()
+        if detect_types & Database.PARSE_DECLTYPES and decl_type:
+            declared = decl_type.partition("(")[0].partition(" ")[0].upper()
+        entries.append((name, None, None, None, None, None, None))
+        if alias is not None or declared is not None:
+            lookups.append((idx, alias, declared))
+    return tuple(entries), tuple(lookups)
 
 
 class _UnadaptedFloat(float):
@@ -254,16 +260,15 @@ class _RustSqliteDbapiCursor:
         return self
 
     def _set_columns(self, col_meta: list[tuple[str, str | None]]) -> None:
-        desc_entries = []
-        for idx, (raw_name, decl_type) in enumerate(col_meta):
-            col_name, conv = _extract_col_name_and_converter(
-                raw_name, decl_type, self.connection._detect_types
-            )
-            desc_entries.append((col_name, None, None, None, None, None, None))
+        description, lookups = _column_plan(tuple(col_meta), self.connection._detect_types)
+        converters = Database.converters
+        for idx, alias, declared in lookups:
+            conv = converters.get(alias) if alias is not None else None
+            if conv is None and declared is not None:
+                conv = converters.get(declared)
             if conv is not None:
                 self._converters.append((idx, conv))
-
-        self.description = tuple(desc_entries)
+        self.description = description
 
     def executemany(self, query: str, param_list: Any) -> "_RustSqliteDbapiCursor":
         self._check_open()

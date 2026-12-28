@@ -1988,6 +1988,25 @@ def test_sqlite_declared_type_after_external_schema_change(tmp_path, monkeypatch
             assert conn.execute("SELECT x FROM t").fetchall() == [(b"NEW",)]
 
 
+def test_sqlite_cached_description_resolves_converters_on_each_execute(monkeypatch):
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        conn.execute("CREATE TABLE t (x CACHED_LABEL(8))")
+        conn.execute("INSERT INTO t VALUES ('Text')")
+        sql = 'SELECT x AS "label [cached_tag]" FROM t'
+        first = conn.execute(sql)
+        assert first.description[0][0] == "label"
+        assert first.fetchall() == [("Text",)]
+
+        monkeypatch.setitem(sqlite3.converters, "CACHED_LABEL", bytes.lower)
+        declared = conn.execute(sql)
+        monkeypatch.setitem(sqlite3.converters, "CACHED_TAG", bytes.upper)
+        assert declared.fetchall() == [(b"text",)]
+        assert conn.execute(sql).fetchall() == [(b"TEXT",)]
+        monkeypatch.delitem(sqlite3.converters, "CACHED_TAG")
+        assert conn.execute(sql).fetchall() == [(b"text",)]
+        assert conn.execute(sql).description is first.description
+
+
 def test_sqlite_column_converters_run_on_fetch_and_allow_retry(monkeypatch):
     seen = []
 
