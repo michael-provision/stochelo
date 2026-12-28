@@ -106,6 +106,7 @@ from stochelo._native import (
     NativeFilter,
     NativeQueryPlan,
     is_valid_json_value as _native_is_valid_json_value,
+    rows_match_coercions,
 )
 from stochelo.combinators import (
     _can_use_combined_in_ordering,
@@ -11466,6 +11467,8 @@ def apply_row_coercions(
     conn: Any = None,
 ) -> list[tuple[Any, ...]]:
     if not coercions or not rows:
+        return rows
+    if type(rows) is list and len(rows) > 1 and rows_match_coercions(rows, coercions):
         return rows
     converted: list[tuple[Any, ...]] = []
     for row in rows:

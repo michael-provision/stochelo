@@ -240,6 +240,59 @@ def test_text_output_field_keeps_database_values(field):
         assert stochelo.get_telemetry().native_executions == 1
 
 
+def test_already_typed_annotations_skip_python_coercion(monkeypatch):
+    from stochelo import bridge
+
+    def read():
+        return list(
+            S6Member.objects.annotate(
+                name_len=Length("name"),
+                score=NullIf("points", Value(0)),
+                weighted=F("points") * 1.5,
+            )
+            .order_by("id")
+            .values_list("name_len", "score", "weighted")
+        )
+
+    expected = read()
+    calls = []
+    original = bridge.coerce_output_value
+
+    def record(value, kind, *args, **kwargs):
+        calls.append(kind)
+        return original(value, kind, *args, **kwargs)
+
+    monkeypatch.setattr(bridge, "coerce_output_value", record)
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        actual = read()
+        assert stochelo.get_telemetry().native_executions == 1
+
+    assert actual == expected
+    assert [tuple(map(type, row)) for row in actual] == [tuple(map(type, row)) for row in expected]
+    assert calls == []
+
+
+def test_row_coercions_check_every_row_and_preserve_custom_conversion():
+    from stochelo.bridge import apply_row_coercions
+
+    class Adjusted(int):
+        def __int__(self):
+            return 12
+
+    columns = [(0, "sum_int"), (1, "avg_float"), (2, "bool"), (3, "count")]
+    rows = [(2, 3.5, False, 1), (None, None, None, 0)]
+    assert apply_row_coercions(rows, columns, True) is rows
+    for row in [(True, 2.5, True, 1), (1, 2, True, 1), (1, 2.0, 0, 1), (1, 2.0, False, None)]:
+        actual = apply_row_coercions([*rows, row], columns, True)
+        assert tuple(map(type, actual[-1])) == (int, float, bool, int)
+    assert apply_row_coercions([(1,), (Adjusted(7),)], [(0, "int")], True) == [(1,), (12,)]
+    with pytest.raises(ValueError):
+        apply_row_coercions([(1,), ("wrong",)], [(0, "int")], True)
+    with pytest.raises(IndexError):
+        apply_row_coercions([(1,), ()], [(0, "int")], True)
+
+
 def test_expression_wrapper_output_field_coercions():
     def run():
         vals = list(

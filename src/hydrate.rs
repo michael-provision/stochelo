@@ -42,6 +42,49 @@ fn ensure_row_width(row: &Bound<'_, PyTuple>, required: usize) -> PyResult<()> {
 
 #[cfg(feature = "python")]
 #[pyfunction]
+pub fn rows_match_coercions<'py>(
+    py: Python<'py>,
+    rows: &Bound<'py, PyList>,
+    coercions: &Bound<'py, PyList>,
+) -> PyResult<bool> {
+    use pyo3::types::{PyBool, PyFloat, PyInt};
+
+    let mut checks = Vec::with_capacity(coercions.len());
+    for entry in coercions {
+        let Ok((index, kind)) = entry.extract::<(usize, Bound<'_, PyAny>)>() else {
+            return Ok(false);
+        };
+        let Ok(kind) = kind.cast_exact::<PyString>() else {
+            return Ok(false);
+        };
+        let kind = kind.to_str()?;
+        let target = match kind {
+            "int" | "sum_int" | "count" => py.get_type::<PyInt>(),
+            "float" | "sum_float" | "avg_float" => py.get_type::<PyFloat>(),
+            "bool" => py.get_type::<PyBool>(),
+            "str" => py.get_type::<PyString>(),
+            _ => return Ok(false),
+        };
+        checks.push((index, target, kind != "count"));
+    }
+    for row in rows {
+        let Ok(row) = row.cast_exact::<PyTuple>() else {
+            return Ok(false);
+        };
+        for (index, target, nullable) in &checks {
+            let Ok(value) = row.get_borrowed_item(*index) else {
+                return Ok(false);
+            };
+            if !value.is_exact_instance(target) && !(*nullable && value.is_none()) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "python")]
+#[pyfunction]
 pub fn hydrate_models<'py>(
     py: Python<'py>,
     model_cls: &Bound<'py, PyAny>,
