@@ -438,6 +438,69 @@ def test_lock_free_telemetry_reset_hooks_suppression_and_concurrency():
     assert stochelo.get_wire_telemetry().direct_wire_executions == 0
 
 
+@pytest.mark.parametrize("name, expected", [("filter", 0), ("exclude", 1)])
+def test_default_manager_reuses_only_its_new_queryset(monkeypatch, name, expected):
+    import stochelo.patch as patch
+
+    orgs = _seed_library("default")["orgs"]
+    original = getattr(models.Manager, name)
+    manager = HdaOrg.objects.db_manager("default", hints={"instance": orgs[0]})
+    clones = []
+    clone = patch._clone_native_queryset
+
+    def observe(qs, *args, **kwargs):
+        clones.append(qs)
+        return clone(qs, *args, **kwargs)
+
+    with stochelo.patch_django(), CaptureQueriesContext(connection) as queries:
+        monkeypatch.setattr(patch, "_clone_native_queryset", observe)
+        apply = getattr(manager, name)
+        rows = apply(pk__in=iter([orgs[0].pk]))
+        assert not clones
+        assert rows._db == "default" and rows._hints == manager._hints
+        shared = manager.all()
+        monkeypatch.setattr(manager, "get_queryset", lambda: shared)
+        separate = apply(verified=True)
+        assert separate is not shared
+    assert not queries
+    assert getattr(models.Manager, name) is original
+    assert list(rows) == list(separate) == [orgs[expected]]
+    assert list(shared) == orgs
+    assert list(apply(verified=True)) == [orgs[expected]]
+
+
+@pytest.mark.parametrize("before_install", [False, True])
+def test_manager_respects_replaced_queryset_factory(monkeypatch, before_install):
+    orgs = _seed_library("default")["orgs"]
+    shared = HdaOrg.objects.all()
+    if before_install:
+        monkeypatch.setattr(models.Manager, "get_queryset", lambda self: shared)
+    with stochelo.patch_django():
+        if not before_install:
+            monkeypatch.setattr(models.Manager, "get_queryset", lambda self: shared)
+        assert list(HdaOrg.objects.filter(region="eu")) == orgs[1:]
+        assert list(HdaOrg.objects.exclude(region="eu")) == orgs[:1]
+        assert list(shared) == orgs
+
+
+def test_manager_filter_uses_custom_queryset_methods(monkeypatch):
+    orgs = _seed_library("default")["orgs"]
+
+    class PartialQuerySet(QuerySet):
+        def filter(self, *args, **kwargs):
+            return super().filter(*args, region="eu", **kwargs)
+
+    manager = HdaOrg.objects.db_manager()
+    with stochelo.patch_django():
+        monkeypatch.setattr(manager, "_queryset_class", PartialQuerySet)
+        assert list(manager.filter()) == orgs[1:]
+        stochelo.set_enabled(False)
+        try:
+            assert list(HdaOrg.objects.filter(verified=True)) == orgs[:1]
+        finally:
+            stochelo.set_enabled(True)
+
+
 def test_install_uninstall_restores_queryset_and_base_wrapper():
     assert not stochelo.is_installed()
     assert "_native_state_mask" not in QuerySet.__dict__
