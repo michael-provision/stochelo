@@ -306,6 +306,27 @@ def _run_all_proxy_bitwise_union_checks(db: str, *, is_pg: bool) -> None:
 
     _assert_parity_zero_fallback(_inspect_subquery_shadow_stays_native)
 
+    def _reuse_resolved_subquery():
+        sub = W14Item.objects.using(db).filter(score__gte=20).values("owner_id")
+        owners = W14Owner.objects.using(db)
+        sub.resolve_expression(sql.Query(W14Owner))
+        return list(
+            owners.filter(id__in=sub).order_by("id").values_list("label", flat=True)
+        )
+
+    _assert_parity_zero_fallback(_reuse_resolved_subquery)
+
+    with stochelo.patch_django():
+        sub = W14Item.objects.using(db).filter(owner__active=True).values("owner_id")
+        source = sub.query
+        aliases = copy.deepcopy(source.table_map)
+        resolved = sub.resolve_expression(sql.Query(W14Owner))
+        assert resolved.table_map != aliases
+        assert source.table_map == aliases
+        assert sub._native_plan is not None
+        source.table_map[W14Item._meta.db_table].append("changed")
+        assert W14Owner.objects.using(db).filter(id__in=sub)._native_plan is None
+
     def _inspect_deepcopy_stays_native():
         qs = W14Item.objects.using(db).filter(score__gte=10).order_by("id")
         _ = qs.query.order_by

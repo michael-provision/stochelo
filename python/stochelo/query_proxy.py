@@ -403,6 +403,9 @@ class _TrackedSqlQuery(sql.Query):
         cloned = sql.Query.clone(self)
         if type(cloned) is _TrackedSqlQuery:
             object.__setattr__(cloned, "__class__", sql.Query)
+        for table, aliases in cloned.table_map.items():
+            if type(aliases) is list:
+                cloned.table_map[table] = aliases.copy()
         return cloned
 
     def chain(self, klass: Any = None) -> sql.Query:
