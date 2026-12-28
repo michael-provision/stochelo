@@ -367,45 +367,67 @@ conn.close()
     subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
 
 
-def test_shared_sqlite_open_releases_gil_for_active_authorizer():
+@pytest.mark.parametrize("op", ["open", "read", "read_file", "close", "drop", "independent"])
+def test_shared_sqlite_operations_release_gil_for_active_authorizer(tmp_path, op):
     script = """
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 import sqlite3
+import sys
 from stochelo._native import RustSqliteSession
 from stochelo.backends.sqlite3.base import _RustSqliteDbapiConnection
 
-def connect():
-    return _RustSqliteDbapiConnection(RustSqliteSession("file:open_test?mode=memory&cache=shared"))
+def connect(uri):
+    return _RustSqliteDbapiConnection(RustSqliteSession(uri))
 
-conn = connect()
+op = sys.argv[1]
+uri = "file:open_test?mode=memory&cache=shared"
+other_uri = "file:open%5Ftest?cache=shared&mode=memory"
+if op == "read_file":
+    uri = sys.argv[2] + "?cache=shared"
+    other_uri = sys.argv[2] + "?mode=rw&cache=shared"
+elif op == "independent":
+    other_uri = "file:other?mode=memory&cache=shared"
+conn = connect(uri)
 conn.execute("CREATE TABLE item (id INTEGER PRIMARY KEY)")
+pending = [] if op == "open" else [connect(other_uri)]
 entered = Event()
-opening = Event()
+started = Event()
+finished = Event()
 
 def authorize(action, *args):
     if action == sqlite3.SQLITE_READ:
         entered.set()
-        assert opening.wait(5)
+        assert started.wait(5)
+        if op == "independent":
+            assert finished.wait(5)
     return sqlite3.SQLITE_OK
 
-def read_other():
+def use_other():
     assert entered.wait(5)
-    opening.set()
-    other = connect()
+    started.set()
+    other = pending.pop() if pending else connect(other_uri)
+    if op == "drop":
+        del other
+        return
     try:
-        return other.execute("SELECT COUNT(*) FROM item").fetchone()
+        if op == "independent":
+            assert other.execute("SELECT 1").fetchone() == (1,)
+            finished.set()
+        elif op != "close":
+            assert other.execute("SELECT COUNT(*) FROM item").fetchone() == (0,)
     finally:
         other.close()
 
 conn.set_authorizer(authorize)
 with ThreadPoolExecutor(max_workers=1) as pool:
-    result = pool.submit(read_other)
+    result = pool.submit(use_other)
     assert conn.execute("SELECT id FROM item").fetchall() == []
-    assert result.result() == (0,)
+    result.result()
 conn.close()
 """
-    subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
+    database = (tmp_path / "shared.db").as_uri()
+    subprocess.run([sys.executable, "-c", script, op, database], check=True, timeout=15)
 
 
 def test_sqlite_callback_connections_release_the_gil_and_reject_unsafe_reentry():
