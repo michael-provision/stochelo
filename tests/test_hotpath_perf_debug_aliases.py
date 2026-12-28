@@ -519,6 +519,7 @@ def test_manager_using_keeps_database_choice_local_to_the_new_queryset(monkeypat
         return clone(qs, *args, **kwargs)
 
     with stochelo.patch_django(), CaptureQueriesContext(connection) as queries:
+        assert models.Manager.using.__wrapped__ is QuerySet.using
         monkeypatch.setattr(patch, "_clone_native_queryset", observe)
         first = manager.using("default")
         second = manager.using(alias=None)

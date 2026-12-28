@@ -2913,7 +2913,7 @@ def _manager_query(original, get_queryset, name, method):
     is_create = name == "create"
     is_using = name == "using"
 
-    @wraps(original)
+    @wraps(method if is_using else original)
     def apply(self, *args, **kwargs):
         if is_get and type(self) is Manager and (
             args or len(kwargs) != 1 or ("pk" not in kwargs and "id" not in kwargs)
