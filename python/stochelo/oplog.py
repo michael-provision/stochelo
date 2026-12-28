@@ -48,6 +48,19 @@ def _iter_ops(ops: Any, *, stop_at: str | None = None) -> tuple[tuple[str, Any],
     return tuple(rev)
 
 
+def _ordering_terms(ops: Any) -> tuple[Any, ...]:
+    """Follow the branch whose explicit ordering Django's Query.combine() keeps."""
+    while ops is not None:
+        ops, kind, payload = ops
+        if kind == "order_by":
+            return payload
+        if kind == "combine":
+            rhs = payload[1]
+            if rhs._native_plan is not None and rhs._native_plan.has_explicit_nonempty_ordering():
+                ops = rhs._native_ops
+    return ()
+
+
 def _has_op_kind(ops: Any, kinds: tuple[str, ...] | frozenset[str]) -> bool:
     node = ops
     while node is not None:

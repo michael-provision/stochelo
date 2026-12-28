@@ -336,6 +336,7 @@ from stochelo.oplog import (
     _deepcopy_ops,
     _has_op_kind,
     _iter_ops,
+    _ordering_terms,
     _push_op,
     _with_validated_query,
 )
@@ -3004,18 +3005,15 @@ def _can_group_sliced_composite(qs: QuerySet, schema: ModelNativeSchema, plan: N
     """Django groups a packed key by its first position in sliced count subqueries."""
     if plan.is_distinct() or not qs._native_order_explicit:
         return False
-    for op, fields in reversed(_iter_ops(qs._native_ops)):
-        if op == "order_by":
-            names = set()
-            for term in fields:
-                if isinstance(term, str):
-                    names.add(term.removeprefix("-"))
-                elif type(term) is F:
-                    names.add(term.name)
-                elif isinstance(term, models.OrderBy) and type(term.expression) is F:
-                    names.add(term.expression.name)
-            return all(key.attname in names for key in schema.pk_specs[1:])
-    return False
+    names = set()
+    for term in _ordering_terms(qs._native_ops):
+        if isinstance(term, str):
+            names.add(term.removeprefix("-"))
+        elif type(term) is F:
+            names.add(term.name)
+        elif isinstance(term, models.OrderBy) and type(term.expression) is F:
+            names.add(term.expression.name)
+    return all(key.attname in names for key in schema.pk_specs[1:])
 
 
 def _apply_native_annotate(
@@ -4135,15 +4133,12 @@ def _aggregate_subquery_plan(
         ):
             return None
         if plan.is_sliced() or (_DJANGO_61 and plan.has_group_by() and qs._fields):
-            for op, fields in reversed(_iter_ops(qs._native_ops)):
-                if op == "order_by":
-                    if any(
-                        not isinstance(field, str)
-                        or _references_aggregate(field.removeprefix("-"), replaced)
-                        for field in fields
-                    ):
-                        return None
-                    break
+            if any(
+                not isinstance(field, str)
+                or _references_aggregate(field.removeprefix("-"), replaced)
+                for field in _ordering_terms(qs._native_ops)
+            ):
+                return None
     if qs._fields is None:
         items = [("col", ref) for ref in schema.select_refs]
         for name, ann in qs._native_annotations.items():
@@ -5253,10 +5248,7 @@ def _project_ordering(
     if not explicit and not schema.default_ordering_edges:
         return qs
     if explicit:
-        ops = _iter_ops(qs._native_ops, stop_at="order_by")
-        if not ops or ops[0][0] != "order_by":
-            return qs
-        fields = ops[0][1]
+        fields = _ordering_terms(qs._native_ops)
     else:
         fields = schema.model._meta.ordering
 
@@ -11519,6 +11511,7 @@ _NATIVE_DEEPCOPY_IMMUTABLE_ATTRS = frozenset(
 _NATIVE_DEEPCOPY_SHALLOW_DICT_ATTRS = frozenset(
     {
         "_native_joins",
+        "_native_order_joins",
         "_native_filtered_relations",
         "_native_related_joins",
         "_native_annotations",
