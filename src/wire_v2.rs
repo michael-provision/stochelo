@@ -6053,6 +6053,7 @@ mod py_wire_v2 {
         registry: Py<PyDict>,
         protocol: Py<PyAny>,
         adapt: Py<PyAny>,
+        keys: [(Py<PyType>, Py<PyTuple>); 7],
     }
 
     impl SqliteAdapters {
@@ -6060,45 +6061,53 @@ mod py_wire_v2 {
             static ADAPTERS: PyOnceLock<SqliteAdapters> = PyOnceLock::new();
             ADAPTERS.get_or_try_init(py, || {
                 let sqlite = py.import("sqlite3")?;
+                let protocol = sqlite.getattr("PrepareProtocol")?;
+                let key = |ty: Bound<'_, PyType>| -> PyResult<_> {
+                    let pair = (&ty, &protocol).into_pyobject(py)?;
+                    Ok((ty.unbind(), pair.unbind()))
+                };
+                let keys = [
+                    key(py.get_type::<PyInt>())?,
+                    key(py.get_type::<PyString>())?,
+                    key(py.None().bind(py).get_type())?,
+                    key(py.get_type::<PyFloat>())?,
+                    key(py.get_type::<PyBytes>())?,
+                    key(py.get_type::<PyBool>())?,
+                    key(py.get_type::<PyByteArray>())?,
+                ];
                 Ok(Self {
                     registry: sqlite.getattr("adapters")?.cast_into::<PyDict>()?.unbind(),
-                    protocol: sqlite.getattr("PrepareProtocol")?.unbind(),
+                    protocol: protocol.unbind(),
                     adapt: sqlite.getattr("adapt")?.unbind(),
+                    keys,
                 })
             })
         }
 
         fn direct_row(&self, params: &Bound<'_, PyAny>) -> PyResult<bool> {
-            if !params.is_exact_instance_of::<PyTuple>()
-                && !params.is_exact_instance_of::<PyList>()
-            {
-                return Ok(false);
+            if let Ok(row) = params.cast_exact::<PyTuple>() {
+                self.direct_values(params.py(), row.iter())
+            } else if let Ok(row) = params.cast_exact::<PyList>() {
+                self.direct_values(params.py(), row.iter())
+            } else {
+                Ok(false)
             }
-            let py = params.py();
+        }
+
+        fn direct_values<'py>(
+            &self,
+            py: Python<'py>,
+            values: impl Iterator<Item = Bound<'py, PyAny>>,
+        ) -> PyResult<bool> {
             let registry = self.registry.bind(py);
-            let protocol = self.protocol.bind(py);
             let mut checked = [false; 7];
-            for value in params.try_iter()? {
-                let value = value?;
-                let kind = if value.is_exact_instance_of::<PyInt>() {
-                    0
-                } else if value.is_exact_instance_of::<PyString>() {
-                    1
-                } else if value.is_none() {
-                    2
-                } else if value.is_exact_instance_of::<PyFloat>() {
-                    3
-                } else if value.is_exact_instance_of::<PyBytes>() {
-                    4
-                } else if value.is_exact_instance_of::<PyBool>() {
-                    5
-                } else if value.is_exact_instance_of::<PyByteArray>() {
-                    6
-                } else {
+            for value in values {
+                let actual = value.get_type();
+                let Some(kind) = self.keys.iter().position(|(ty, _)| actual.is(ty)) else {
                     return Ok(false);
                 };
                 if !checked[kind] {
-                    if registry.contains((value.get_type(), protocol))? {
+                    if registry.contains(self.keys[kind].1.bind(py))? {
                         return Ok(false);
                     }
                     checked[kind] = true;
@@ -7323,7 +7332,8 @@ mod py_wire_v2 {
                 )?;
                 let chunk = Self::next_cursor_rows(py, conn, key, invalid_text, 1, Some(&state))?;
                 if let Some(meta) = chunk.columns {
-                    if let Err(err) = cursor.call_method1("_start_rows", (key,)) {
+                    if let Err(err) = cursor.call_method1(pyo3::intern!(py, "_start_rows"), (key,))
+                    {
                         conn.discard(key);
                         return Err(err);
                     }
