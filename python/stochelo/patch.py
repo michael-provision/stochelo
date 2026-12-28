@@ -5238,6 +5238,35 @@ def _projected_order_columns(qs: QuerySet) -> dict[str, tuple[str, str]] | None:
     )
 
 
+def _projection_changes_ordering(
+    qs: QuerySet,
+    fields: Sequence[Any],
+    previous_keys: tuple[str, ...] | None,
+) -> bool:
+    if previous_keys is None or qs._native_multi_valued_joins:
+        return bool(fields)
+    annotations = qs._native_annotations
+    for term in fields:
+        if not isinstance(term, str):
+            inner = term.expression if isinstance(term, models.OrderBy) else term
+            if type(inner) is F:
+                ann = annotations.get(inner.name)
+                if ann is not None and ann.literal is not None:
+                    return True
+            elif type(inner) is Value and annotations:
+                return True
+            continue
+        name = term.removeprefix("-")
+        ann = annotations.get(name)
+        if ann is not None and ann.literal is not None:
+            return True
+        if (name in qs._native_schema.forward_fks_by_name or "__" in name) and (
+            (name in previous_keys) != (name in qs._native_select_keys)
+        ):
+            return True
+    return False
+
+
 def _project_ordering(
     qs: QuerySet, previous_keys: tuple[str, ...] | None = None
 ) -> QuerySet:
@@ -5252,24 +5281,7 @@ def _project_ordering(
     else:
         fields = schema.model._meta.ordering
 
-    def changed(term: Any) -> bool:
-        if previous_keys is None or qs._native_multi_valued_joins:
-            return True
-        if not isinstance(term, str):
-            inner = term.expression if isinstance(term, models.OrderBy) else term
-            if type(inner) is F:
-                ann = qs._native_annotations.get(inner.name)
-                return ann is not None and ann.literal is not None
-            return type(inner) is Value and bool(qs._native_annotations)
-        name = term.removeprefix("-")
-        ann = qs._native_annotations.get(name)
-        if ann is not None and ann.literal is not None:
-            return True
-        return (name in schema.forward_fks_by_name or "__" in name) and (
-            (name in previous_keys) != (name in qs._native_select_keys)
-        )
-
-    if not any(changed(field) for field in fields):
+    if not _projection_changes_ordering(qs, fields, previous_keys):
         return qs
     selected_aliases = frozenset(
         k for k, ann in qs._native_annotations.items() if ann.is_agg and ann.selected
