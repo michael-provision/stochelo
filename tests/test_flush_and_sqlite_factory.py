@@ -367,6 +367,47 @@ conn.close()
     subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
 
 
+def test_shared_sqlite_open_releases_gil_for_active_authorizer():
+    script = """
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+import sqlite3
+from stochelo._native import RustSqliteSession
+from stochelo.backends.sqlite3.base import _RustSqliteDbapiConnection
+
+def connect():
+    return _RustSqliteDbapiConnection(RustSqliteSession("file:open_test?mode=memory&cache=shared"))
+
+conn = connect()
+conn.execute("CREATE TABLE item (id INTEGER PRIMARY KEY)")
+entered = Event()
+opening = Event()
+
+def authorize(action, *args):
+    if action == sqlite3.SQLITE_READ:
+        entered.set()
+        assert opening.wait(5)
+    return sqlite3.SQLITE_OK
+
+def read_other():
+    assert entered.wait(5)
+    opening.set()
+    other = connect()
+    try:
+        return other.execute("SELECT COUNT(*) FROM item").fetchone()
+    finally:
+        other.close()
+
+conn.set_authorizer(authorize)
+with ThreadPoolExecutor(max_workers=1) as pool:
+    result = pool.submit(read_other)
+    assert conn.execute("SELECT id FROM item").fetchall() == []
+    assert result.result() == (0,)
+conn.close()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=15)
+
+
 def test_sqlite_callback_connections_release_the_gil_and_reject_unsafe_reentry():
     script = """
 from concurrent.futures import ThreadPoolExecutor

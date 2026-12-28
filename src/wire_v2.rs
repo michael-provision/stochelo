@@ -6392,7 +6392,8 @@ mod py_wire_v2 {
         #[new]
         #[pyo3(signature = (path, uri=true, timeout_ms=5000))]
         fn new(py: Python<'_>, path: &str, uri: bool, timeout_ms: u64) -> PyResult<Self> {
-            let core = SqliteSessionCore::open(path, uri, timeout_ms)
+            let core = py
+                .detach(|| SqliteSessionCore::open(path, uri, timeout_ms))
                 .map_err(|e| sqlite_err_to_py(py, e))?;
             Ok(Self {
                 owner_pid: std::process::id(),
