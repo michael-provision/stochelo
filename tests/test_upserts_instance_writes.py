@@ -524,6 +524,36 @@ def test_native_bulk_create_ignore_and_update_conflicts():
             )
 
 
+def test_exact_upsert_plan_only_built_for_direct_driver(monkeypatch):
+    from stochelo import upserts
+
+    plans = []
+    build = upserts._build_exact_lookup_plan
+
+    def observe(*args, **kwargs):
+        plan = build(*args, **kwargs)
+        plans.append(plan)
+        return plan
+
+    monkeypatch.setattr(upserts, "_build_exact_lookup_plan", observe)
+    with stochelo.patch_django():
+        lookup = {"code": "exact", "tag": None}
+        obj, created = S8Item.objects.get_or_create(**lookup)
+        assert created
+        updated, created = S8Item.objects.update_or_create(**lookup, defaults={"score": 3})
+        assert not created and updated.pk == obj.pk and updated.score == 3
+        assert not plans
+        with stochelo.direct_driver():
+            hit, created = S8Item.objects.only("score").get_or_create(**lookup)
+            assert not created and hit.pk == obj.pk and hit.score == 3
+            assert "code" in hit.get_deferred_fields()
+            changed, created = S8Item.objects.update_or_create(**lookup, defaults={"score": 7})
+            assert not created and changed.pk == obj.pk and changed.score == 7
+            assert len(plans) == 2
+        found, created = S8Item.objects.get_or_create(**lookup)
+        assert not created and found.score == 7 and len(plans) == 2
+
+
 def test_native_get_or_create_and_update_or_create():
     with stochelo.patch_django():
         calls = 0
