@@ -997,9 +997,13 @@ _QUERYSET_CLASS_DEFAULTS: dict[str, Any] = {
 }
 
 
-def _resolve_qs_db(qs: QuerySet, *, for_write: bool = False) -> str:
+def _resolve_qs_db(qs: QuerySet | Manager, *, for_write: bool = False) -> str:
     qs_type = type(qs)
-    if qs_type is QuerySet or qs_type.db is _ORIG_QS_DB_PROP:
+    if (
+        qs_type is QuerySet
+        or (for_write and qs_type is Manager)
+        or qs_type.db is _ORIG_QS_DB_PROP
+    ):
         db = qs._db
         if db is not None:
             return db
@@ -2906,6 +2910,7 @@ def _manager_query(original, get_queryset, name, method):
     negate = name == "exclude"
     is_get = name == "get"
     is_none = name == "none"
+    is_create = name == "create"
 
     @wraps(original)
     def apply(self, *args, **kwargs):
@@ -2925,6 +2930,10 @@ def _manager_query(original, get_queryset, name, method):
         ):
             if is_get:
                 return _manager_get(self, kwargs)
+            if is_create:
+                if not args and (schema := get_native_schema(self.model)) is not None and not schema.is_mti:
+                    return _create_from_schema(self, schema, kwargs)
+                return original(self, *args, **kwargs)
             qs = _OBJ_NEW(QuerySet)
             _patched_init(qs, self.model, None, self._db, self._hints)
             if qs._native_plan is not None and not qs._native_state_mask:
@@ -2956,6 +2965,7 @@ def _install_manager_methods() -> None:
         ("exclude", _patched_exclude),
         ("get", _patched_get),
         ("none", _patched_none),
+        ("create", _patched_create),
     ):
         original = getattr(Manager, name)
         if name in Manager.__dict__ or getattr(original, "__wrapped__", None) is not _ORIG_METHODS[name]:
@@ -9210,9 +9220,7 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
     if schema is None:
         schema = get_native_schema(self.model)
     if schema is None:
-        record_fallback_execution("model_inheritance_or_proxy")
-        with suppress_nested_fallback_telemetry():
-            return _ORIG_METHODS["create"](self, **kwargs)
+        return _stock_create(self, kwargs, "model_inheritance_or_proxy")
 
     if schema.is_mti:
         ok_mti, mti_obj = native_mti_create(self, schema, kwargs, sys.modules[__name__])
@@ -9225,31 +9233,38 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
             if HAS_FETCH_MODES and mti_obj_gen is not None:
                 mti_obj_gen._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
             return mti_obj_gen
-        record_fallback_execution("model_inheritance_or_proxy")
-        with suppress_nested_fallback_telemetry():
-            return _ORIG_METHODS["create"](self, **kwargs)
+        return _stock_create(self, kwargs, "model_inheritance_or_proxy")
 
+    return _create_from_schema(self, schema, kwargs)
+
+
+def _stock_create(source: QuerySet | Manager, kwargs: dict[str, Any], reason: str) -> Any:
+    qs = source.get_queryset() if type(source) is Manager else source
+    record_fallback_execution(reason)
+    with suppress_nested_fallback_telemetry():
+        return _ORIG_METHODS["create"](qs, **kwargs)
+
+
+def _create_from_schema(
+    self: QuerySet | Manager, schema: ModelNativeSchema, kwargs: dict[str, Any]
+) -> Any:
     ok_create, reason = can_native_create(schema)
     if not ok_create:
-        record_fallback_execution(reason or "custom_save_or_init")
-        with suppress_nested_fallback_telemetry():
-            return _ORIG_METHODS["create"](self, **kwargs)
+        return _stock_create(self, kwargs, reason or "custom_save_or_init")
 
     cls = self.model
     concrete_cls = cls._meta.concrete_model if cls._meta.proxy else cls
     has_custom_save = cls.save is not models.Model.save
     if has_custom_save and not is_installed():
-        record_fallback_execution("custom_save_or_init")
-        with suppress_nested_fallback_telemetry():
-            return _ORIG_METHODS["create"](self, **kwargs)
+        return _stock_create(self, kwargs, "custom_save_or_init")
 
-    self._for_write = True
+    qs = None if type(self) is Manager else self
+    if qs is not None:
+        qs._for_write = True
     db_alias = _resolve_qs_db(self, for_write=True)
     conn = connections[db_alias]
     if not is_supported_native_vendor(conn):
-        record_fallback_execution("unsupported_vendor")
-        with suppress_nested_fallback_telemetry():
-            return _ORIG_METHODS["create"](self, **kwargs)
+        return _stock_create(self, kwargs, "unsupported_vendor")
 
     init_required = requires_model_init(schema, kwargs, db_alias, in_transaction=conn.in_atomic_block)
     if init_required or not can_fast_direct_create(schema) or (
@@ -9287,7 +9302,7 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
                 orig_save=_ORIG_MODEL_METHODS.get("save", models.Model.save),
             )
         if HAS_FETCH_MODES:
-            obj._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
+            obj._state.fetch_mode = getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE)
         return obj
 
     try:
@@ -9341,7 +9356,7 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
                 using=db_alias,
             )
         if HAS_FETCH_MODES:
-            instance._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
+            instance._state.fetch_mode = getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE)
         return instance
 
     (
@@ -9359,9 +9374,7 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
         or all_values is None
         or (schema.allowed_db_returning_field_objs and not conn.features.can_return_columns_from_insert)
     ):
-        record_fallback_execution(payload_reason or "unsupported_filter_or_value")
-        with suppress_nested_fallback_telemetry():
-            return _ORIG_METHODS["create"](self, **kwargs)
+        return _stock_create(self, kwargs, payload_reason or "unsupported_filter_or_value")
 
     try:
         instance = _execute_native_insert(
@@ -9388,7 +9401,7 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
             using=db_alias,
         )
     if HAS_FETCH_MODES:
-        instance._state.fetch_mode = getattr(self, "_fetch_mode", DEFAULT_FETCH_MODE)
+        instance._state.fetch_mode = getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE)
     return instance
 
 

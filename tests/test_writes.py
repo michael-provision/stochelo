@@ -88,6 +88,49 @@ def clean_tables():
     OptInWidget.objects.all().delete()
 
 
+def test_manager_create_uses_write_routing_without_an_intermediate_queryset(monkeypatch):
+    from django.db import router
+    from stochelo import patch
+
+    manager = ParentOwner.objects.db_manager(hints={"region": "eu"})
+    explicit = ParentOwner.objects.db_manager("default")
+    original = models.Manager.create
+    calls = []
+    tracked = []
+    track = patch.track_queryset
+
+    def route(model, **hints):
+        calls.append((model, hints))
+        return "default"
+
+    def observe(qs):
+        tracked.append(qs)
+        return track(qs)
+
+    with stochelo.patch_django(), monkeypatch.context() as scope:
+        scope.setattr(router, "db_for_write", route)
+        scope.setattr(patch, "track_queryset", observe)
+        ada = manager.create(name="Ada")
+        grace = explicit.create(name="Grace")
+        assert calls == [(ParentOwner, {"region": "eu"})]
+        assert not tracked
+        assert "_for_write" not in vars(manager)
+        assert ada._state.db == grace._state.db == "default"
+        assert not ada._state.adding and not grace._state.adding
+        with pytest.raises(TypeError):
+            manager.create("invalid")
+        with pytest.raises(TypeError, match="unexpected keyword"):
+            manager.create(unknown="invalid")
+        shared = explicit.all()
+        scope.setattr(explicit, "get_queryset", lambda: shared)
+        explicit.create(name="Mary")
+        assert shared._for_write
+    assert models.Manager.create is original
+    assert list(ParentOwner.objects.order_by("pk").values_list("name", flat=True)) == [
+        "Ada", "Grace", "Mary"
+    ]
+
+
 def test_native_create_defaults_fk_cache_and_explicit_pk():
     with stochelo.patch_django():
         stochelo.reset_telemetry()
