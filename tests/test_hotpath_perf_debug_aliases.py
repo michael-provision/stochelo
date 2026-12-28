@@ -732,6 +732,37 @@ def test_preserve_lookup_before_related_app_is_hidden(registry_change):
     assert getattr(Apps, f"set_{registry_change}_apps") is original
 
 
+def test_multiple_column_ordering_preserves_joined_and_expression_terms(monkeypatch):
+    from stochelo import patch
+
+    _seed_library("default")
+    mixed = [
+        ("active", term, "pk")
+        for term in ("-org__name", "-org", F("name").desc(), (F("rank") + Value(1)).desc())
+    ]
+    expected = [list(HdaAuthor.objects.order_by(*terms)) for terms in mixed]
+    resolved = []
+    original = patch.build_native_order_by
+
+    def observe(schema, terms, *args, **kwargs):
+        resolved.append(terms)
+        return original(schema, terms, *args, **kwargs)
+
+    with stochelo.patch_django():
+        joined = HdaAuthor.objects.order_by("org__name")
+        monkeypatch.setattr(patch, "build_native_order_by", observe)
+        local = joined.order_by("org_id", "-rank", "pk")
+        assert not resolved
+        assert joined._native_order_joins and not local._native_order_joins
+        assert list(local.values_list("name", flat=True)) == ["Grace", "Ada", "Linus"]
+        assert [author.name for author in local.reverse()] == ["Linus", "Ada", "Grace"]
+        for terms, authors in zip(mixed, expected, strict=True):
+            ordered = local.order_by(*terms)
+            assert terms in resolved
+            assert list(ordered) == authors
+    assert [author.name for author in local.all()] == ["Grace", "Ada", "Linus"]
+
+
 def test_local_projection_keeps_order_without_reading_query_history(monkeypatch):
     from stochelo import patch
 

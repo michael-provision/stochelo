@@ -10732,7 +10732,8 @@ def build_native_order_by(
     has_non_col = False
 
     for item in field_names:
-        if has_typed_literal(item):
+        source = item.expression if type(item) is OrderBy else item
+        if type(source) is not str and type(source) is not F and has_typed_literal(item):
             return None, {}, "has_annotations_or_expressions", False
         literal = item if type(item) is Value else None
         if ann_map and isinstance(item, str):
