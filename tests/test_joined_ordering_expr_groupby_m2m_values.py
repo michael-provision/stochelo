@@ -1358,6 +1358,36 @@ def test_projected_foreign_key_ordering(request, fixture):
         assert stochelo.get_telemetry().fallback_executions == 0
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_db", "sqlite_unified_db", "pg_db", "pg_unified_db"])
+def test_combined_foreign_key_ordering_after_projection(request, fixture):
+    alias = request.getfixturevalue(fixture)
+
+    def scenario():
+        owners = JogDynamicOwner.objects.using(alias)
+        left = owners.filter(code="o1").order_by("-code")
+        right = owners.filter(code="o2").order_by("target")
+        both = owners.order_by("target")
+        combined = left | right
+        return (
+            list(combined.values_list("target", "code")[:1]),
+            list((left ^ right).reverse().values_list("target", "code")),
+            list((owners.order_by("-code") & both).values("target", "code")),
+            list((left | (right & both)).values_list("target", "code")),
+            list((both | left).values_list("target", "code")),
+            list((both & owners.order_by()).values_list("target", "code")),
+            list(combined.values("target").values_list("code", flat=True)),
+            list(combined.order_by("-code").values_list("target", "code")),
+        )
+
+    expected = scenario()
+    assert expected[0][0][1] == "o1"
+    assert expected[6] == ["o2", "o1"]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_telemetry()
+        assert scenario() == expected
+        assert stochelo.get_telemetry().fallback_executions == 0
+
+
 def test_projected_foreign_key_distinct_ordering(pg_db, pg_unified_db, monkeypatch):
     from django.db import ProgrammingError
 
