@@ -8056,7 +8056,7 @@ def _try_direct_first_or_last(
         self._result_cache is not None
         or _shadow._SHADOW_ENABLED
         or (_FAIL_OPEN_ENABLED and not _can_repeat_fetch(self))
-        or has_non_shadow_query(self)
+        or (self._query is not None and has_non_shadow_query(self))
         or self._native_combinator_plan is not None
         or self._prefetch_related_lookups
         or plan.is_sliced()
@@ -8116,38 +8116,43 @@ def _try_direct_first_or_last(
                 NotImplementedError("annotate() + distinct(fields) is not implemented.")
             )
 
-    ok_fu, for_update_args, _ = _resolve_for_update_exec(
-        self._native_for_update,
-        conn,
-        iterable_cls,
-        plan,
-        select_related_keys,
-        schema=schema,
-        select_items=self._native_select_items,
-        joins_by_key=joins_by_key,
-    )
-    if not ok_fu:
-        return False, None
+    for_update_args = None
+    if self._native_for_update is not None:
+        ok_fu, for_update_args, _ = _resolve_for_update_exec(
+            self._native_for_update,
+            conn,
+            iterable_cls,
+            plan,
+            select_related_keys,
+            schema=schema,
+            select_items=self._native_select_items,
+            joins_by_key=joins_by_key,
+        )
+        if not ok_fu:
+            return False, None
 
     base_specs: tuple[Any, ...] | None = None
     rel_specs_by_key: dict[str, tuple[Any, ...]] | None = None
     if iterable_cls is ModelIterable:
-        if (
-            bool(deferred[0])
-            and plan.has_group_by()
-            and any(k != "col" for k, _ in self._native_group_by)
-        ):
-            return False, None
-        ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
-            schema,
-            deferred,
-            select_related_keys,
-            joins_by_key,
-            select_related_restricted=self._native_select_related_restricted,
-            filtered_relations=self._native_filtered_relations,
-        )
-        if not ok_def:
-            return False, None
+        if not deferred[0] and not select_related_keys:
+            base_specs, rel_specs_by_key = schema.concrete_fields, _EMPTY_DICT
+        else:
+            if (
+                bool(deferred[0])
+                and plan.has_group_by()
+                and any(k != "col" for k, _ in self._native_group_by)
+            ):
+                return False, None
+            ok_def, base_specs, rel_specs_by_key = _resolve_deferred_projection(
+                schema,
+                deferred,
+                select_related_keys,
+                joins_by_key,
+                select_related_restricted=self._native_select_related_restricted,
+                filtered_relations=self._native_filtered_relations,
+            )
+            if not ok_def:
+                return False, None
     elif iterable_cls not in (
         ValuesIterable,
         ValuesListIterable,
