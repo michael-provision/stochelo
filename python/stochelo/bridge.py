@@ -5648,20 +5648,16 @@ def build_native_scalar_expr(
         for when_obj in expr.cases:
             if type(when_obj) is not When or getattr(when_obj, "extra", None):
                 return None, "has_annotations_or_expressions"
-            cond_wf, cond_hf, cond_joins, cond_reason, cond_empty = build_native_filter(
+            cond_wf, cond_joins, cond_reason = _build_expression_filter(
                 schema,
-                (when_obj.condition,),
-                {},
-                annotations=(filter_annotations if filter_annotations is not None else annotations),
-                under_negation=False,
-                existing_multi_valued_joins=frozenset(),
-                outer_ctx=outer_ctx,
-                allow_antijoin=False,
-                subquery_dbs=subquery_dbs,
-                for_join_on=allow_multi_valued,
-                merge_having_into_where=allow_aggregates,
+                when_obj.condition,
+                filter_annotations if filter_annotations is not None else annotations,
+                allow_multi_valued,
+                outer_ctx,
+                subquery_dbs,
+                merge_having_into_where=bool(allow_aggregates),
             )
-            if cond_reason is not None or cond_hf is not None or cond_empty or cond_wf is None:
+            if cond_reason is not None or cond_wf is None:
                 return None, cond_reason or "has_annotations_or_expressions"
             fr_edge_keys = (
                 {e.join_key for m in active_fr.values() for e in m.edges} if active_fr else ()
@@ -6184,6 +6180,55 @@ def build_native_scalar_expr(
     return None, "has_annotations_or_expressions"
 
 
+def _build_expression_filter(
+    schema: ModelNativeSchema,
+    condition: Any,
+    annotations: dict[str, AnnotationMeta],
+    allow_multi_valued: bool,
+    outer_ctx: OuterRefContext | None,
+    subquery_dbs: set[str] | None,
+    *,
+    merge_having_into_where: bool = False,
+) -> tuple[NativeFilter | None, dict[str, JoinEdge], str | None]:
+    if type(condition) is Q and outer_ctx is None and not _get_active_filtered_relations(None):
+        rust_meta = schema.__dict__.get("_rust_schema_meta")
+        if rust_meta is None:
+            rust_meta = get_rust_schema_meta(schema)
+        for _ in range(2):
+            result = rust_meta.compile_q_filter_fast(
+                condition,
+                _BRIDGE_FAST_FILTER_TYPES,
+                annotations or None,
+                allow_multi_valued,
+                subquery_dbs is not None,
+            )
+            if result is not None or not rust_meta.is_stale():
+                break
+            rust_meta = get_rust_schema_meta(schema)
+        if result is not None:
+            where, joins, dbs, has_window = result
+            if dbs is not None and subquery_dbs is not None:
+                subquery_dbs.update(dbs)
+            if has_window:
+                _SUBQUERY_WIN_TLS.seq = getattr(_SUBQUERY_WIN_TLS, "seq", 0) + 1
+            return where, joins or {}, None
+
+    where, having, joins, reason, empty = build_native_filter(
+        schema,
+        (condition,),
+        {},
+        annotations=annotations,
+        outer_ctx=outer_ctx,
+        allow_antijoin=False,
+        subquery_dbs=subquery_dbs,
+        for_join_on=allow_multi_valued,
+        merge_having_into_where=merge_having_into_where,
+    )
+    if reason is not None or having is not None:
+        return None, {}, reason or "has_annotations_or_expressions"
+    return None if empty else where, joins, None
+
+
 def build_native_agg(
     schema: ModelNativeSchema,
     alias: str,
@@ -6330,58 +6375,21 @@ def build_native_agg(
         ):
             return None, "has_annotations_or_expressions"
         q_cond = raw_filter.source_expressions[0]
-        fast_agg_done = False
-        if outer_ctx is None and not _get_active_filtered_relations(None):
-            rust_meta = schema.__dict__.get("_rust_schema_meta")
-            if rust_meta is None:
-                rust_meta = get_rust_schema_meta(schema)
-            eff_ann = filter_annotations if filter_annotations is not None else annotations
-            for _ in range(2):
-                fast_res = rust_meta.compile_q_filter_fast(
-                    q_cond,
-                    _BRIDGE_FAST_FILTER_TYPES,
-                    eff_ann if eff_ann else None,
-                    allow_multi_valued,
-                    subquery_dbs is not None,
-                )
-                if fast_res is not None or not rust_meta.is_stale():
-                    break
-                rust_meta = get_rust_schema_meta(schema)
-            if fast_res is not None:
-                wf_fast, flt_joins_fast, sub_dbs_fast, has_win_fast = fast_res
-                if sub_dbs_fast is not None and subquery_dbs is not None:
-                    subquery_dbs.update(sub_dbs_fast)
-                if has_win_fast:
-                    _SUBQUERY_WIN_TLS.seq = getattr(_SUBQUERY_WIN_TLS, "seq", 0) + 1
-                if wf_fast is not None:
-                    native_agg_filter = wf_fast
-                    if flt_joins_fast is not None:
-                        for k, edge in flt_joins_fast.items():
-                            if k not in required_joins:
-                                required_joins[k] = edge
-                fast_agg_done = True
-        if not fast_agg_done:
-            wf, hf, flt_joins, flt_reason, flt_empty = build_native_filter(
-                schema,
-                (q_cond,),
-                {},
-                annotations=(filter_annotations if filter_annotations is not None else annotations),
-                under_negation=False,
-                existing_multi_valued_joins=frozenset(),
-                outer_ctx=outer_ctx,
-                allow_antijoin=False,
-                subquery_dbs=subquery_dbs,
-                for_join_on=allow_multi_valued,
-            )
-            if flt_reason is not None or hf is not None:
-                return None, flt_reason or "has_annotations_or_expressions"
-            if not allow_multi_valued and any(edge.is_multi_valued for edge in flt_joins.values()):
-                return None, "has_joins_or_relations"
-            if not flt_empty and wf is not None:
-                native_agg_filter = wf
-                for k, edge in flt_joins.items():
-                    if k not in required_joins:
-                        required_joins[k] = edge
+        native_agg_filter, flt_joins, flt_reason = _build_expression_filter(
+            schema,
+            q_cond,
+            filter_annotations if filter_annotations is not None else annotations,
+            allow_multi_valued,
+            outer_ctx,
+            subquery_dbs,
+        )
+        if flt_reason is not None:
+            return None, flt_reason
+        if not allow_multi_valued and any(edge.is_multi_valued for edge in flt_joins.values()):
+            return None, "has_joins_or_relations"
+        if native_agg_filter is not None:
+            for key, edge in flt_joins.items():
+                required_joins.setdefault(key, edge)
 
     src0 = src_exprs[0]
 
