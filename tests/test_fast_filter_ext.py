@@ -781,6 +781,32 @@ def test_fast_filter_parity_sqlite_and_fallbacks():
             list(W12Item.objects.filter(tags=W12Tag(name="unsaved")))
 
 
+@pytest.mark.parametrize("lookup", ["team", "team_id", "member__team_id"])
+@pytest.mark.parametrize("correlated", [False, True])
+def test_foreign_key_in_rejects_unrelated_queryset(lookup, correlated):
+    left = W12Membership if "__" in lookup else W12Member
+    with stochelo.patch_django():
+        right = W12Role.objects.all()
+        if correlated:
+            right = right.filter(pk=OuterRef("pk"))
+        with pytest.raises(ValueError, match='Cannot use QuerySet for "W12Role"'):
+            left.objects.filter(**{lookup + "__in": right})
+
+
+def test_foreign_key_in_accepts_explicit_columns():
+    _seed_dataset()
+
+    def query(alias):
+        roles = W12Role.objects.using(alias).filter(level=3)
+        return list(
+            W12Member.objects.using(alias)
+            .filter(team_id__in=roles.values("id"))
+            .values_list("name", flat=True)
+        )
+
+    _assert_parity(query)
+
+
 def test_fast_filter_cross_db_subquery_fallback():
     with tempfile.TemporaryDirectory(prefix="stochelo_w12_crossdb_") as tmp:
         other_file = os.path.join(tmp, "other.sqlite3")
