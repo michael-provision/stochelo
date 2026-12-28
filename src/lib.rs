@@ -5349,6 +5349,17 @@ pub(crate) mod py_bindings {
             next
         }
 
+        #[pyo3(signature = (join_key, col, descending))]
+        fn with_column_order(
+            &self,
+            py: Python<'_>,
+            join_key: Option<String>,
+            col: String,
+            descending: bool,
+        ) -> Self {
+            self.with_order_by(py, vec![(join_key, col, descending)])
+        }
+
         fn with_order_by(&self, py: Python<'_>, terms: Vec<(Option<String>, String, bool)>) -> Self {
             let mut next = self.clone_with_py(py);
             next.order_by = terms
@@ -5510,6 +5521,12 @@ pub(crate) mod py_bindings {
                 no_key,
                 of_join_keys,
             });
+            next
+        }
+
+        fn with_local_column(&self, py: Python<'_>, col: String) -> Self {
+            let mut next = self.clone_with_py(py);
+            next.set_projection(vec![SelectItem::Col(ColRef { join_key: None, col })]);
             next
         }
 

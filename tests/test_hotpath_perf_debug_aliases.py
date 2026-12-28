@@ -501,6 +501,30 @@ def test_manager_filter_uses_custom_queryset_methods(monkeypatch):
             stochelo.set_enabled(True)
 
 
+def test_local_reads_inherit_empty_state_and_clear_related_state():
+    north, south = _seed_library("default")["orgs"]
+    with stochelo.patch_django():
+        filtered = HdaOrg.objects.filter(pk__in=[north.pk, south.pk])
+        names = filtered.order_by("-pk").values_list("name", flat=True)
+        for qs in (filtered, names, names.filter(verified=False), names.order_by()):
+            assert "_native_state_mask" not in vars(qs)
+            assert "_native_select_related" not in vars(qs)
+            assert "_native_order_joins" not in vars(qs)
+        assert list(names) == [south.name, north.name]
+        assert list(filtered) == [north, south]
+
+        joined = HdaAuthor.objects.select_related("org").order_by("org__name")
+        assert joined._native_order_joins
+        assert joined._native_select_related
+        local = joined.order_by("-name").values_list("name", flat=True)
+        assert not local._native_order_joins
+        assert not local._native_select_related
+        assert joined._native_order_joins
+        assert joined._native_select_related
+        assert list(local) == ["Linus", "Grace", "Ada"]
+    assert list(names.all()) == [south.name, north.name]
+
+
 def test_install_uninstall_restores_queryset_and_base_wrapper():
     assert not stochelo.is_installed()
     assert "_native_state_mask" not in QuerySet.__dict__

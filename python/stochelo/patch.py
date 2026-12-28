@@ -1475,7 +1475,8 @@ def _try_apply_filter_fast_inplace(
         mask |= _MASK_OUTER_REF
     if has_window:
         mask |= _MASK_HAS_WINDOW
-    qs._native_state_mask = mask
+    if mask:
+        qs._native_state_mask = mask
     return True
 
 
@@ -2633,7 +2634,8 @@ def _patched_filter_or_exclude(
                             clone_mask |= _MASK_OUTER_REF
                         if has_window:
                             clone_mask |= _MASK_HAS_WINDOW
-                        clone._native_state_mask = clone_mask
+                        if clone_mask:
+                            clone._native_state_mask = clone_mask
                         return clone
         args, kwargs = materialize_filter_args_kwargs(args, kwargs)
         clone = self._chain()
@@ -4721,7 +4723,8 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
         clone = _clone_native_queryset(
             self, next_plan, _push_op(self._native_ops, "order_by", field_names)
         )
-        clone._native_order_joins = _EMPTY_DICT
+        if clone._native_order_joins:
+            clone._native_order_joins = _EMPTY_DICT
         clone._native_order_explicit = True
         if self._native_has_expr_order:
             clone._native_has_expr_order = False
@@ -4741,11 +4744,12 @@ def _apply_order_by(self: QuerySet, field_names: tuple[Any, ...]) -> QuerySet:
             raw = f0[1:] if desc else f0
             spec = self._native_schema.fields_by_lookup_name.get(raw)
             if spec is not None and not (spec.is_foreign_key and raw == spec.name):
-                next_plan = plan.with_order_by([(spec.parent_join_key, spec.column, desc)])
+                next_plan = plan.with_column_order(spec.parent_join_key, spec.column, desc)
                 clone = _clone_native_queryset(
                     self, next_plan, _push_op(self._native_ops, "order_by", field_names)
                 )
-                clone._native_order_joins = _EMPTY_DICT
+                if clone._native_order_joins:
+                    clone._native_order_joins = _EMPTY_DICT
                 clone._native_order_explicit = True
                 if self._native_has_expr_order:
                     clone._native_has_expr_order = False
@@ -5381,14 +5385,14 @@ def _try_fast_local_values_clone(
         entry = schema._local_single_col_proj.get(f0)
         if entry is None or (named and not entry[4]):
             return None
-        keys, col_refs, select_items, col_refs_list, _ = entry
+        keys, col_refs, select_items, column, _ = entry
         if is_base_plan:
             next_plan = schema._base_single_col_plans.get(f0)
             if next_plan is None:
-                next_plan = plan.with_select_columns(col_refs_list)
+                next_plan = plan.with_local_column(column)
                 schema._base_single_col_plans[f0] = next_plan
         else:
-            next_plan = plan.with_select_columns(col_refs_list)
+            next_plan = plan.with_local_column(column)
         out_fields = fields
     elif n_fields == 2:
         f0, f1 = fields
@@ -5470,7 +5474,8 @@ def _try_fast_local_values_clone(
     cd["_native_select_keys"] = keys
     cd["_native_select_refs"] = col_refs
     cd["_native_select_items"] = select_items
-    cd["_native_select_related"] = ()
+    if clone._native_select_related:
+        cd["_native_select_related"] = ()
     if (
         previous_keys is schema.attnames
         and schema._local_projection_preserves_ordering

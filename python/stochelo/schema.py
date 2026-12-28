@@ -724,7 +724,7 @@ class ModelNativeSchema:
             tuple[str, ...],
             tuple[tuple[None, str], ...],
             tuple[tuple[str, tuple[None, str]], ...],
-            list[tuple[None, str]],
+            str,
             bool,
         ],
     ] = field(default_factory=dict)
@@ -2598,7 +2598,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
                 tuple[str, ...],
                 tuple[tuple[None, str], ...],
                 tuple[tuple[str, tuple[None, str]], ...],
-                list[tuple[None, str]],
+                str,
                 bool,
             ],
         ] = {}
@@ -2613,7 +2613,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
                 (lkp_name,),
                 (ref,),
                 (("col", ref),),
-                [ref],
+                fspec.column,
                 valid_named,
             )
         schema._local_single_col_proj = single_proj
