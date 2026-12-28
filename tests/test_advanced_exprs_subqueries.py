@@ -29,7 +29,7 @@ from django.db.models import (
     When,
 )
 from django.db.models.functions import Coalesce, Concat, Length, Lower, NullIf, Upper
-from django.test.utils import CaptureQueriesContext
+from django.test.utils import CaptureQueriesContext, isolate_apps
 import pytest
 
 import stochelo
@@ -83,6 +83,38 @@ def setup_adv_expr_tables():
             S6Entry(member=None, title="Orphan", score=99, published=True),
         ]
     )
+
+
+def test_annotation_conflicts_follow_fields_and_projection():
+    with stochelo.patch_django():
+        assert S6Entry.objects.annotate(label=F("title"))._native_plan is not None
+        for alias in ("member", "member_id", "title"):
+            with pytest.raises(ValueError, match="conflicts with a field"):
+                S6Entry.objects.alias(**{alias: Value(1)})
+        with pytest.raises(ValueError, match="conflicts with a field"):
+            S6Member.objects.annotate(entries=Value(2))
+        projected = S6Entry.objects.values("title").annotate(member_id=Value(1))
+        assert projected._native_plan is not None
+        assert projected.order_by("id").first() == {"title": "First", "member_id": 1}
+
+
+@isolate_apps("django.contrib.contenttypes")
+def test_new_reverse_relation_invalidates_annotation_names():
+    class Author(models.Model):
+        class Meta:
+            app_label = "contenttypes"
+
+    with stochelo.patch_django():
+        assert Author.objects.annotate(books=Value(1))._native_plan is not None
+
+        class Book(models.Model):
+            author = models.ForeignKey(Author, related_name="books", on_delete=models.CASCADE)
+
+            class Meta:
+                app_label = "contenttypes"
+
+        with pytest.raises(ValueError, match="conflicts with a field"):
+            Author.objects.annotate(books=Value(1))
 
 
 def test_case_when_annotate_filter_order_and_empty_branches():
