@@ -6050,17 +6050,31 @@ mod py_wire_v2 {
             let py = params.py();
             let registry = self.registry.bind(py);
             let protocol = self.protocol.bind(py);
+            let mut checked = [false; 7];
             for value in params.try_iter()? {
                 let value = value?;
-                let primitive = value.is_none()
-                    || value.is_exact_instance_of::<PyInt>()
-                    || value.is_exact_instance_of::<PyFloat>()
-                    || value.is_exact_instance_of::<PyString>()
-                    || value.is_exact_instance_of::<PyBytes>()
-                    || value.is_exact_instance_of::<PyBool>()
-                    || value.is_exact_instance_of::<PyByteArray>();
-                if !primitive || registry.contains((value.get_type(), protocol))? {
+                let kind = if value.is_exact_instance_of::<PyInt>() {
+                    0
+                } else if value.is_exact_instance_of::<PyString>() {
+                    1
+                } else if value.is_none() {
+                    2
+                } else if value.is_exact_instance_of::<PyFloat>() {
+                    3
+                } else if value.is_exact_instance_of::<PyBytes>() {
+                    4
+                } else if value.is_exact_instance_of::<PyBool>() {
+                    5
+                } else if value.is_exact_instance_of::<PyByteArray>() {
+                    6
+                } else {
                     return Ok(false);
+                };
+                if !checked[kind] {
+                    if registry.contains((value.get_type(), protocol))? {
+                        return Ok(false);
+                    }
+                    checked[kind] = true;
                 }
             }
             Ok(true)
@@ -6189,9 +6203,14 @@ mod py_wire_v2 {
         ensure_sqlite_param_count(py, expected, seq.len()?)?;
         for idx in 0..expected {
             let item = seq.get_item(idx)?;
-            let val = py_to_sqlite_value(py, &item)?;
-            stmt.raw_bind_parameter(idx + 1, val)
-                .map_err(|e| sqlite_err_to_py(py, e))?;
+            let result = if let Ok(text) = item.cast_exact::<PyString>() {
+                stmt.raw_bind_parameter(idx + 1, text.to_str()?)
+            } else if let Ok(blob) = item.cast_exact::<PyBytes>() {
+                stmt.raw_bind_parameter(idx + 1, blob.as_bytes())
+            } else {
+                stmt.raw_bind_parameter(idx + 1, py_to_sqlite_value(py, &item)?)
+            };
+            result.map_err(|e| sqlite_err_to_py(py, e))?;
         }
         Ok(())
     }
@@ -7209,7 +7228,8 @@ mod py_wire_v2 {
             };
 
             let cache = is_cacheable_sqlite_dbapi_keyword(kw);
-            let cached = cache
+            let stream_select = cursor.is_some() && kw.eq_ignore_ascii_case("SELECT");
+            let cached = (cache && !stream_select)
                 .then(|| conn.prepare_cached(sql))
                 .transpose()
                 .map_err(|e| sqlite_err_to_py(py, e))?;
