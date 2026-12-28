@@ -841,6 +841,28 @@ def test_fast_filter_cross_db_subquery_fallback():
             _unregister_alias("w12_other")
 
 
+@pytest.mark.parametrize("ordering", ["member__name", "role__name"])
+@pytest.mark.parametrize("lookup", ["pk__gte", "member_id__gte"])
+def test_correlated_subquery_ordering_only_join(ordering, lookup):
+    _seed_dataset()
+
+    def query(alias):
+        first = (
+            W12Membership.objects.using(alias)
+            .filter(**{lookup: OuterRef("pk")})
+            .order_by(ordering, "pk")
+            .values("role_id")[:1]
+        )
+        return list(
+            W12Member.objects.using(alias)
+            .annotate(first=models.Subquery(first))
+            .order_by("pk")
+            .values_list("first", flat=True)
+        )
+
+    _assert_parity(query, require_native=ordering == "role__name" or lookup == "member_id__gte")
+
+
 def test_fast_filter_parity_sqlite_unified():
     with tempfile.TemporaryDirectory(prefix="stochelo_w12_sqlite_") as tmp:
         db_file = os.path.join(tmp, "w12.sqlite3")

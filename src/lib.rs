@@ -4580,6 +4580,10 @@ pub(crate) mod py_bindings {
             self.for_update.is_some()
         }
 
+        fn has_trimmed_join(&self, key: &str) -> bool {
+            self.filter.has_trimmed_join(key)
+        }
+
         fn has_joins(&self) -> bool {
             !self.joins.is_empty()
         }
