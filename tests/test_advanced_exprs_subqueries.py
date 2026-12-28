@@ -161,6 +161,40 @@ def test_case_when_annotate_filter_order_and_empty_branches():
     assert snap.fallback_executions == 0
 
 
+def test_case_compiles_supported_conditions_and_replays_xor(monkeypatch):
+    import stochelo.bridge as bridge
+
+    def labels(condition):
+        branch = Case(When(condition, then=Value("match")), default=Value("other"))
+        rows = S6Entry.objects.annotate(label=branch).order_by("id")
+        return list(rows.values_list("title", "label"))
+
+    def matched():
+        return Q(member__tier="gold") & ~Q(score__lte=10)
+
+    def xor():
+        return Q(score__isnull=True) ^ Q(published=True)
+
+    expected = labels(matched()), labels(xor())
+    original = bridge.build_native_filter
+    slow = []
+
+    def record(*args, **kwargs):
+        slow.append(args[1])
+        return original(*args, **kwargs)
+
+    with stochelo.patch_django():
+        monkeypatch.setattr(bridge, "build_native_filter", record)
+        stochelo.reset_telemetry()
+        assert labels(matched()) == expected[0]
+        assert not slow
+        assert labels(xor()) == expected[1]
+        assert len(slow) == 1
+        snap = stochelo.get_telemetry()
+        assert snap.native_executions == 2
+        assert snap.fallback_executions == 0
+
+
 def test_function_snapshots_preserve_custom_copy_and_nested_state(monkeypatch):
     import copy
 
