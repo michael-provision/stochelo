@@ -1249,6 +1249,22 @@ def test_sqlite_closed_connection_invalidates_buffered_cursors():
     conn.close()
 
 
+def test_sqlite_fetch_batches_do_not_share_the_lookahead_row():
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        cur = conn.execute(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 12) "
+            "SELECT n FROM seq"
+        )
+        first = cur.fetchmany(4)
+        assert first == [(1,), (2,), (3,), (4,)]
+        first.clear()
+        assert cur.fetchone() == (5,)
+        second = cur.fetchmany(3)
+        assert cur.fetchall() == [(9,), (10,), (11,), (12,)]
+        assert second == [(6,), (7,), (8,)]
+        assert cur.fetchall() == []
+
+
 @pytest.mark.parametrize("size", [0, -1, 2, None, 1.5, 2**65, 2**65 + 3])
 @pytest.mark.parametrize("default", [False, True])
 def test_sqlite_fetch_size_preserves_remaining_rows(size, default):

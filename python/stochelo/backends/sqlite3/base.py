@@ -208,7 +208,9 @@ class _RustSqliteDbapiCursor:
             raise
         finally:
             self._executing = False
-        result.extend(rows)
+        if rows:
+            rows[:0] = result
+            result = rows
         if self._invalid_text and len(result) != size:
             result.extend(islice(self, size - len(result)) if size else self)
         return result
