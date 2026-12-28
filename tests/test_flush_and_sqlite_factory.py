@@ -2107,6 +2107,35 @@ def test_sqlite_text_factory_changes_apply_in_column_order(monkeypatch):
         assert cur.fetchone() == ("one", b"TWO", b"three", b"\x80")
 
 
+def test_sqlite_adapters_are_checked_per_exact_type_and_batch_row(monkeypatch):
+    with closing(RustSqliteSession(":memory:")) as session:
+        session.dbapi_execute("CREATE TABLE pairs (a, b, c, d)")
+        key = (int, sqlite3.PrepareProtocol)
+
+        def update_registry(value):
+            monkeypatch.setitem(sqlite3.adapters, key, lambda number: number * 10)
+            return value
+
+        session.create_function("register_next", 1, update_registry)
+        session.dbapi_executemany(
+            "INSERT INTO pairs VALUES (?, ?, ?, register_next(?))",
+            [(True, 2, 3, 4), (True, 5, 6, 7)],
+        )
+        assert session.dbapi_execute("SELECT * FROM pairs ORDER BY rowid")[0] == [
+            (1, 2, 3, 4),
+            (1, 50, 60, 70),
+        ]
+        monkeypatch.delitem(sqlite3.adapters, key)
+        assert session.dbapi_execute("SELECT ?, ?", (8, 9))[0] == [(8, 9)]
+
+
+def test_sqlite_bound_text_and_blob_values_keep_embedded_nuls_and_empty_values():
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        sql = " /* note */ SELECT ?, ?, ?, ?"
+        for params in (("é\x00猫", b"\xff\x00", "", b""), ("", b"", "ok", b"data")):
+            assert conn.execute(sql, params).fetchall() == [params]
+
+
 def test_sqlite_registered_adapters_preserve_storage_types(monkeypatch):
     class Amount:
         def __str__(self):
