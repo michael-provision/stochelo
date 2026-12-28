@@ -124,7 +124,6 @@ from stochelo.bridge import (
     attach_default_ordering_joins,
     attach_select_related_joins,
     count_function_flags,
-    exists_function_flags,
     has_typed_literal,
     prepare_count_plan,
     prepare_distinct_model_projection,
@@ -8337,7 +8336,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
     if for_update_args is not None:
         fu_nowait, fu_skip, fu_nokey, fu_of = for_update_args
         exec_plan = exec_plan.with_for_update(fu_nowait, fu_skip, fu_nokey, fu_of)
-    function_flags = exists_function_flags(exec_plan)
+    function_flags = exec_plan.exists_function_flags()
     if function_flags and await _validate_async_function_features(function_flags, target):
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     is_empty, sql_str, params = exec_plan.compile_exists("postgresql")

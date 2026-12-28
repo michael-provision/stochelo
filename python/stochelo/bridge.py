@@ -2780,10 +2780,6 @@ def count_function_flags(qs: QuerySet, plan: NativeQueryPlan) -> int:
     return flags
 
 
-def exists_function_flags(plan: NativeQueryPlan) -> int:
-    return plan.function_flags(plan.is_distinct() and plan.is_sliced(), False)
-
-
 def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
     if (
         qs._fields is None

@@ -4706,6 +4706,17 @@ pub(crate) mod py_bindings {
             crate::coverage_ext::uuid_flags(self.function_flags(true, true))
         }
 
+        fn simple_count_flags(&self) -> Option<u8> {
+            if self.distinct || !self.distinct_on.is_empty() || self.slice.is_sliced() || !self.group_by.is_empty() {
+                return None;
+            }
+            Some(self.function_flags(true, true))
+        }
+
+        fn exists_function_flags(&self) -> u8 {
+            self.function_flags(self.distinct && self.slice.is_sliced(), false)
+        }
+
         #[pyo3(signature = (include_select=true, include_ordering=true))]
         fn function_flags(&self, include_select: bool, include_ordering: bool) -> u8 {
             let mut flags = crate::coverage_ext::function_flags_in_filter(&self.having);
