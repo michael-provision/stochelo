@@ -172,11 +172,19 @@ impl SubqueryPlan {
         }
     }
 
-    pub fn is_statically_empty(&self) -> bool {
+    fn is_trivially_empty(&self) -> bool {
         self.force_empty
             || self.slice.is_empty()
-            || matches!(self.filter.clone().simplify(), FilterNode::AlwaysFalse)
-            || matches!(self.having.clone().simplify(), FilterNode::AlwaysFalse)
+            || matches!(self.filter, FilterNode::AlwaysFalse)
+            || matches!(self.having, FilterNode::AlwaysFalse)
+    }
+
+    pub fn is_statically_empty(&self) -> bool {
+        self.is_trivially_empty()
+            || (self.filter.needs_simplify()
+                && matches!(self.filter.clone().simplify(), FilterNode::AlwaysFalse))
+            || (self.having.needs_simplify()
+                && matches!(self.having.clone().simplify(), FilterNode::AlwaysFalse))
     }
 
     pub fn subquery_depth(&self) -> usize {
@@ -1009,9 +1017,12 @@ impl FilterNode {
                 lhs.contains_agg() || rhs.as_ref().is_some_and(ScalarExpr::contains_agg)
             }
             Self::AggCmp { agg, .. } => agg.filter.is_some(),
-            Self::Xor(nodes) => nodes
-                .iter()
-                .any(|n| matches!(n, Self::AlwaysTrue | Self::AlwaysFalse) || n.needs_simplify()),
+            Self::Xor(nodes) => {
+                nodes.is_empty()
+                    || nodes.iter().any(|n| {
+                        matches!(n, Self::AlwaysTrue | Self::AlwaysFalse) || n.needs_simplify()
+                    })
+            }
             Self::And(l, r) | Self::Or(l, r) => {
                 matches!(**l, Self::AlwaysTrue | Self::AlwaysFalse)
                     || matches!(**r, Self::AlwaysTrue | Self::AlwaysFalse)
@@ -1021,9 +1032,12 @@ impl FilterNode {
             Self::Not(inner) | Self::TrimmedJoin { inner, .. } => {
                 matches!(**inner, Self::AlwaysTrue | Self::AlwaysFalse) || inner.needs_simplify()
             }
-            Self::Exists(_)
-            | Self::InSubquery { .. }
-            | Self::CombinatorSubquery { .. }
+            Self::Exists(subq) | Self::InSubquery { subq, .. } => {
+                subq.is_trivially_empty()
+                    || subq.filter.needs_simplify()
+                    || subq.having.needs_simplify()
+            }
+            Self::CombinatorSubquery { .. }
             | Self::ExprInSubquery { .. }
             | Self::CoverageExt(_) => true,
         }
