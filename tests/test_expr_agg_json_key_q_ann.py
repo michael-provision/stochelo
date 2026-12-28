@@ -1005,6 +1005,56 @@ def _run_q_annotation_and_shadowing_suite(
     )
 
 
+def test_column_expression_reuse_stays_local_to_the_schema(sqlite_db, monkeypatch):
+    from stochelo.bridge import build_native_scalar_expr
+    from stochelo.schema import get_native_schema
+
+    alias, _ = sqlite_db
+
+    def resolve(schema, expression):
+        meta, reason = build_native_scalar_expr(schema, expression, {}, {})
+        assert reason is None and meta is not None
+        return meta
+
+    def read():
+        return list(
+            EajEntry.objects.using(alias).values("id")
+            .annotate(qty=F("id") + 1)
+            .annotate(doubled=F("qty") * 2)
+            .order_by("id")
+        )
+
+    expected = read()
+    with stochelo.patch_django():
+        schema = get_native_schema(EajEntry)
+        field = EajEntry._meta.get_field("qty")
+        qty = resolve(schema, F("qty"))
+        assert resolve(schema, Col(schema.table, field)) is qty
+        assert resolve(schema, F("qty")) is qty
+        assert resolve(schema, F("doc_id")) is resolve(schema, F("doc"))
+        other = resolve(get_native_schema(EajDocument), F("code"))
+        assert other.column_spec is not resolve(schema, F("code")).column_spec
+        stochelo.reset_telemetry()
+        assert read() == expected
+        assert stochelo.get_telemetry().native_executions == 1
+        monkeypatch.setattr(EajEntry._meta, "ordering", ["-id"])
+        updated = get_native_schema(EajEntry)
+        assert updated is not schema
+        assert resolve(updated, F("qty")) is not qty
+
+
+def test_cached_json_column_still_checks_allowed_types():
+    from stochelo.bridge import build_native_scalar_expr
+    from stochelo.schema import get_native_schema
+
+    schema = get_native_schema(EajEntry)
+    column, reason = build_native_scalar_expr(schema, F("meta"), {}, {}, allow_other_col=True)
+    assert reason is None and column.value_kind == "other"
+    assert build_native_scalar_expr(schema, F("meta"), {}, {}) == (
+        None, "has_annotations_or_expressions"
+    )
+
+
 class TestEajSqlite:
     def test_expr_aggregates_sqlite(self, sqlite_db):
         alias, _ = sqlite_db
