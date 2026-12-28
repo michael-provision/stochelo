@@ -2689,14 +2689,16 @@ def _patched_filter_or_exclude_inplace(
         _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
         return
     if self._native_plan is not None and drop_valid_tracked_query(self):
-        if _try_apply_filter_fast_inplace(self, negate, args, kwargs):
-            return
-        args, kwargs = materialize_filter_args_kwargs(args, kwargs)
-        _filter_or_exclude_inplace_materialized(self, negate, args, kwargs)
-        return
+        return _filter_native_inplace(self, negate, args, kwargs)
     if self._query is None or is_tracked_query(self._query):
         _materialize_django_query(self, "direct_query_access")
     _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
+
+
+def _filter_native_inplace(qs: QuerySet, negate: bool, args: Any, kwargs: Any) -> None:
+    if not _try_apply_filter_fast_inplace(qs, negate, args, kwargs):
+        args, kwargs = materialize_filter_args_kwargs(args, kwargs)
+        _filter_or_exclude_inplace_materialized(qs, negate, args, kwargs)
 
 
 def _filter_or_exclude_inplace_materialized(
@@ -2917,9 +2919,10 @@ def _manager_query(original, get_queryset, name, method):
         ):
             if name == "get":
                 return _manager_get(self, kwargs)
-            qs = self.get_queryset()
+            qs = _OBJ_NEW(QuerySet)
+            _patched_init(qs, self.model, None, self._db, self._hints)
             if qs._native_plan is not None and not qs._native_state_mask:
-                _patched_filter_or_exclude_inplace(qs, negate, args, kwargs)
+                _filter_native_inplace(qs, negate, args, kwargs)
                 return qs
             return method(qs, *args, **kwargs)
         return original(self, *args, **kwargs)
