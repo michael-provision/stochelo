@@ -58,7 +58,6 @@ from stochelo._native import (
     hydrate_models_with_relations,
     reset_after_fork as _native_reset_after_fork,
     SqliteRegistryDefaults,
-    sqlite_types_require_cursor,
     wire_close_connections,
     wire_exec_aggregate,
     wire_exec_count,
@@ -588,7 +587,7 @@ def _is_async_unsafe_active() -> bool:
 
 
 _SQLITE_DATE_TYPES = (datetime.date, datetime.datetime)
-_SQLITE_DEFAULT_TYPES: tuple[Any, int, SqliteRegistryDefaults, SqliteRegistryDefaults] | None = None
+_SQLITE_DEFAULT_TYPES: tuple[Any, int, SqliteRegistryDefaults] | None = None
 
 
 def _sqlite_requires_cursor(conn: Any) -> bool:
@@ -619,11 +618,10 @@ def _sqlite_requires_cursor(conn: Any) -> bool:
         _SQLITE_DEFAULT_TYPES = (
             db,
             db.PARSE_DECLTYPES | db.PARSE_COLNAMES,
-            SqliteRegistryDefaults(adapters),
-            SqliteRegistryDefaults(converters),
+            SqliteRegistryDefaults(adapters, converters, Decimal),
         )
 
-    db, flags, adapters, converters = _SQLITE_DEFAULT_TYPES
+    db, flags, defaults = _SQLITE_DEFAULT_TYPES
     options = conn.settings_dict.get("OPTIONS")
     if options and options.get("detect_types", flags) != flags:
         return True
@@ -631,9 +629,7 @@ def _sqlite_requires_cursor(conn: Any) -> bool:
         return True
     if getattr(conn.connection, "row_factory", None) is not None:
         return True
-    return sqlite_types_require_cursor(
-        db.adapters, db.converters, adapters, converters, db.PrepareProtocol, Decimal
-    )
+    return defaults.requires_cursor(db.adapters, db.converters, db.PrepareProtocol)
 
 
 def _session_fallback_reason(session: Any, conn: Any) -> str | None:

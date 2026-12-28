@@ -999,6 +999,9 @@ def test_sqlite_registry_changes_preserve_all_required_defaults(sqlite_file_db, 
     assert not _sqlite_requires_cursor(conn)
 
     with monkeypatch.context() as patches:
+        patches.setitem(sqlite3.adapters, (Decimal, protocol), float)
+        assert _sqlite_requires_cursor(conn)
+    with monkeypatch.context() as patches:
         patches.delitem(sqlite3.adapters, (datetime.date, protocol))
         assert _sqlite_requires_cursor(conn)
     with monkeypatch.context() as patches:
@@ -1008,7 +1011,7 @@ def test_sqlite_registry_changes_preserve_all_required_defaults(sqlite_file_db, 
         patches.delitem(sqlite3.converters, "DATE")
         patches.setitem(sqlite3.converters, "VARCHAR", bytes.upper)
         assert _sqlite_requires_cursor(conn)
-    for key in (str, (str,), (Day, None), ("date", protocol), (int, protocol)):
+    for key in (str, (), (str,), (Day, protocol, None), (Day, None), ("date", protocol), (int, protocol)):
         with monkeypatch.context() as patches:
             patches.setitem(sqlite3.adapters, key, str)
             assert _sqlite_requires_cursor(conn)

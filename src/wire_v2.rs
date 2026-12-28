@@ -5989,63 +5989,64 @@ mod py_wire_v2 {
 
     #[pyclass(frozen)]
     struct SqliteRegistryDefaults {
-        entries: Vec<(Py<PyAny>, Py<PyAny>)>,
+        adapters: Vec<(Py<PyAny>, Py<PyAny>)>,
+        converters: Vec<(Py<PyAny>, Py<PyAny>)>,
+        decimal: Py<PyAny>,
     }
 
     #[pymethods]
     impl SqliteRegistryDefaults {
         #[new]
-        fn new(registry: &Bound<'_, PyDict>) -> Self {
+        fn new(adapters: &Bound<'_, PyDict>, converters: &Bound<'_, PyDict>, decimal: Py<PyAny>) -> Self {
             Self {
-                entries: registry.iter().map(|(k, v)| (k.unbind(), v.unbind())).collect(),
+                adapters: adapters.iter().map(|(k, v)| (k.unbind(), v.unbind())).collect(),
+                converters: converters.iter().map(|(k, v)| (k.unbind(), v.unbind())).collect(),
+                decimal,
             }
         }
-    }
 
-    #[pyfunction]
-    fn sqlite_types_require_cursor(
-        py: Python<'_>,
-        adapters: &Bound<'_, PyDict>,
-        converters: &Bound<'_, PyDict>,
-        standard_adapters: &SqliteRegistryDefaults,
-        standard_converters: &SqliteRegistryDefaults,
-        protocol: &Bound<'_, PyAny>,
-        decimal: &Bound<'_, PyAny>,
-    ) -> PyResult<bool> {
-        if converters.len() != standard_converters.entries.len() + 1
-            || !converters.contains(pyo3::intern!(py, "TIMESTAMP"))?
-            || adapters.len() < standard_adapters.entries.len()
-        {
-            return Ok(true);
-        }
-        for (live, standard) in [
-            (adapters, standard_adapters),
-            (converters, standard_converters),
-        ] {
-            for (key, expected) in &standard.entries {
-                if live.get_item(key.bind(py))?.is_none_or(|value| !value.is(expected)) {
+        fn requires_cursor(
+            &self,
+            py: Python<'_>,
+            adapters: &Bound<'_, PyDict>,
+            converters: &Bound<'_, PyDict>,
+            protocol: &Bound<'_, PyAny>,
+        ) -> PyResult<bool> {
+            if converters.len() != self.converters.len() + 1
+                || !converters.contains(pyo3::intern!(py, "TIMESTAMP"))?
+                || adapters.len() < self.adapters.len()
+            {
+                return Ok(true);
+            }
+            for (live, standard) in [(adapters, &self.adapters), (converters, &self.converters)] {
+                for (key, expected) in standard {
+                    if live.get_item(key.bind(py))?.is_none_or(|value| !value.is(expected)) {
+                        return Ok(true);
+                    }
+                }
+            }
+            if adapters.len() == self.adapters.len() {
+                return Ok(false);
+            }
+            for (key, _) in adapters {
+                let Ok(pair) = key.cast_exact::<PyTuple>() else {
+                    return Ok(true);
+                };
+                let [ty, proto] = pair.as_slice() else {
+                    return Ok(true);
+                };
+                if !proto.is(protocol) {
+                    return Ok(true);
+                }
+                let Ok(ty) = ty.cast::<PyType>() else {
+                    return Ok(true);
+                };
+                if !ty.is(&self.decimal) && !ty.is_subclass_of::<PyDate>()? {
                     return Ok(true);
                 }
             }
+            Ok(false)
         }
-        if adapters.len() == standard_adapters.entries.len() {
-            return Ok(false);
-        }
-        for (key, _) in adapters {
-            let Ok(pair) = key.cast_exact::<PyTuple>() else {
-                return Ok(true);
-            };
-            if pair.len() != 2 || !pair.get_item(1)?.is(protocol) {
-                return Ok(true);
-            }
-            let Ok(ty) = pair.get_item(0)?.cast_into::<PyType>() else {
-                return Ok(true);
-            };
-            if !ty.is(decimal) && !ty.is_subclass_of::<PyDate>()? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     struct SqliteAdapters {
@@ -19529,7 +19530,6 @@ mod py_wire_v2 {
 
     pub fn register_wire_v2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<SqliteRegistryDefaults>()?;
-        m.add_function(wrap_pyfunction!(sqlite_types_require_cursor, m)?)?;
         m.add_class::<SqliteRecompiledRows>()?;
         m.add_class::<RustSqliteSession>()?;
         m.add_class::<PgDumpedParam>()?;
