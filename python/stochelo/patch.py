@@ -5320,9 +5320,20 @@ def _projection_changes_ordering(
     fields: Sequence[Any],
     previous_keys: tuple[str, ...] | None,
 ) -> bool:
-    if previous_keys is None or qs._native_multi_valued_joins:
+    if previous_keys is None:
         return bool(fields)
     annotations = qs._native_annotations
+    if qs._native_multi_valued_joins:
+        schema = qs._native_schema
+        if annotations or schema.is_mti:
+            return bool(fields)
+        for term in fields:
+            if type(term) is not str or "__" in term:
+                return True
+            spec = schema.fields_by_lookup_name.get(term.removeprefix("-"))
+            if spec is None or spec.is_foreign_key:
+                return True
+        return False
     for term in fields:
         if not isinstance(term, str):
             inner = term.expression if isinstance(term, models.OrderBy) else term
