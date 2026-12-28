@@ -816,6 +816,47 @@ def test_deferred_fields_on_direct_wire_all_backends(
         _assert_deferred_fields_on_wire(alias)
 
 
+def test_sqlite_timezone_for_bound_datetimes_and_returned_columns(monkeypatch):
+    import stochelo.wire as wire
+
+    alias = "wrt_sqlite_bound_tz"
+    _register_alias(alias, {"ENGINE": "stochelo.backends.sqlite3", "NAME": ":memory:"})
+    try:
+        with override_settings(USE_TZ=True, TIME_ZONE="UTC"), timezone.override("UTC"):
+            with connections[alias].schema_editor() as editor:
+                editor.create_model(WrtUtcEvent)
+            events = WrtUtcEvent.objects.using(alias)
+            dt = datetime.datetime(2026, 1, 2, 3, 4, tzinfo=datetime.timezone.utc)
+            row = events.create(label="test", happened_at=dt)
+            calls = []
+            original = wire._sqlite_tz_is_utc
+
+            def track_timezone(*args, **kwargs):
+                calls.append(1)
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(wire, "_sqlite_tz_is_utc", track_timezone)
+            with stochelo.patch_django(), stochelo.direct_driver():
+                stochelo.reset_wire_telemetry()
+                events = WrtUtcEvent.objects.using(alias)
+                assert events.get(pk=row.pk).happened_at == dt
+                assert events.filter(pk=row.pk).count() == 1
+                assert events.filter(pk=row.pk).exists()
+                assert list(events.values_list("happened_at", flat=True)) == [dt]
+                assert not calls
+
+                offset = datetime.timezone(datetime.timedelta(hours=-5))
+                local = events.filter(happened_at=dt.astimezone(offset))
+                assert local.count() == 1
+                assert local.exists()
+                assert list(local.values_list("label", flat=True)) == ["test"]
+                assert calls
+                assert stochelo.get_wire_telemetry().direct_wire_executions == 7
+    finally:
+        stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
 def test_use_tz_naive_utc_non_utc_fallback_and_cache_invalidation(tmp_path):
     sq_alias = "wrt_tz_sqlite"
     db_file = tmp_path / "wrt_tz.sqlite3"

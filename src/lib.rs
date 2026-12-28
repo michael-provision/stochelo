@@ -4320,6 +4320,10 @@ pub(crate) mod py_bindings {
             self.clone_with_py(py)
         }
 
+        fn has_opaque_params(&self) -> bool {
+            !self.opaque_values.is_empty()
+        }
+
         fn is_sliced(&self) -> bool {
             self.slice.is_sliced()
         }

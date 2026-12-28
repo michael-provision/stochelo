@@ -5976,19 +5976,34 @@ mod py_wire_v2 {
         }
     }
 
+    #[pyclass(frozen)]
+    struct SqliteRegistryDefaults {
+        entries: Vec<(Py<PyAny>, Py<PyAny>)>,
+    }
+
+    #[pymethods]
+    impl SqliteRegistryDefaults {
+        #[new]
+        fn new(registry: &Bound<'_, PyDict>) -> Self {
+            Self {
+                entries: registry.iter().map(|(k, v)| (k.unbind(), v.unbind())).collect(),
+            }
+        }
+    }
+
     #[pyfunction]
     fn sqlite_types_require_cursor(
         py: Python<'_>,
         adapters: &Bound<'_, PyDict>,
         converters: &Bound<'_, PyDict>,
-        standard_adapters: &Bound<'_, PyDict>,
-        standard_converters: &Bound<'_, PyDict>,
+        standard_adapters: &SqliteRegistryDefaults,
+        standard_converters: &SqliteRegistryDefaults,
         protocol: &Bound<'_, PyAny>,
         decimal: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        if converters.len() != standard_converters.len() + 1
+        if converters.len() != standard_converters.entries.len() + 1
             || !converters.contains(pyo3::intern!(py, "TIMESTAMP"))?
-            || adapters.len() < standard_adapters.len()
+            || adapters.len() < standard_adapters.entries.len()
         {
             return Ok(true);
         }
@@ -5996,13 +6011,13 @@ mod py_wire_v2 {
             (adapters, standard_adapters),
             (converters, standard_converters),
         ] {
-            for (key, expected) in standard {
-                if live.get_item(key)?.is_none_or(|value| !value.is(&expected)) {
+            for (key, expected) in &standard.entries {
+                if live.get_item(key.bind(py))?.is_none_or(|value| !value.is(expected)) {
                     return Ok(true);
                 }
             }
         }
-        if adapters.len() == standard_adapters.len() {
+        if adapters.len() == standard_adapters.entries.len() {
             return Ok(false);
         }
         for (key, _) in adapters {
@@ -19501,6 +19516,7 @@ mod py_wire_v2 {
     }
 
     pub fn register_wire_v2_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_class::<SqliteRegistryDefaults>()?;
         m.add_function(wrap_pyfunction!(sqlite_types_require_cursor, m)?)?;
         m.add_class::<SqliteRecompiledRows>()?;
         m.add_class::<RustSqliteSession>()?;
