@@ -12401,6 +12401,23 @@ def _patched_select_sql(self, with_limits=True, with_col_aliases=False):
     return result
 
 
+def _patched_in_prep_lookup(self):
+    """Keep joins and grouping keys when an IN lookup drops its subquery's ordering."""
+    original = _ORIG_SUBQUERY_METHODS["In.get_prep_lookup"]
+    rhs = self.rhs
+    if (
+        isinstance(rhs, sql.Query) and not rhs.is_sliced and not rhs.combinator
+        and (rhs.group_by is not None or rhs.where.contains_over_clause or has_set_returning_rows(rhs))
+        and (_FAST_NATIVE_OK or not _should_bypass_unprobed_read())
+        and not _shadow.is_in_shadow_stock_eval()
+    ):
+        ordering = rhs.order_by, rhs.extra_order_by, rhs.default_ordering
+        prepared = original(self)
+        rhs.order_by, rhs.extra_order_by, rhs.default_ordering = ordering
+        return prepared
+    return original(self)
+
+
 def _patched_extra_select(self, order_by, select):
     """Give hidden ordering columns unique names before projecting a distinct subquery."""
     extra = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_extra_select"](self, order_by, select)
@@ -13195,6 +13212,8 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
     SQLCompiler.as_sql = _patched_select_sql
     _ORIG_SUBQUERY_METHODS["SQLCompiler.get_extra_select"] = SQLCompiler.get_extra_select
     SQLCompiler.get_extra_select = _patched_extra_select
+    _ORIG_SUBQUERY_METHODS["In.get_prep_lookup"] = django_lookups.In.get_prep_lookup
+    django_lookups.In.get_prep_lookup = _patched_in_prep_lookup
     _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"] = SQLCompiler.get_qualify_sql
     SQLCompiler.get_qualify_sql = _patched_qualify_sql
 
@@ -13308,6 +13327,7 @@ def _uninstall() -> None:
     Exists.__init__ = _ORIG_SUBQUERY_METHODS["Exists.__init__"]
     SQLCompiler.as_sql = _ORIG_SUBQUERY_METHODS["SQLCompiler.as_sql"]
     SQLCompiler.get_extra_select = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_extra_select"]
+    django_lookups.In.get_prep_lookup = _ORIG_SUBQUERY_METHODS["In.get_prep_lookup"]
     SQLCompiler.get_qualify_sql = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"]
     _ORIG_SUBQUERY_METHODS.clear()
 
