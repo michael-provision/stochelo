@@ -1444,6 +1444,22 @@ def test_reorder_explicit_composite_projection(request, fixture):
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_ordered_combination_preserves_composite_key_parts(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+    users = CpiUser.objects.using(stock)
+    by_email = [(user.pk, user.email) for user in users.order_by("-email")]
+    by_key = sorted((key for key, _ in by_email), reverse=True)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        base = CpiUser.objects.using(native).order_by()
+        for branch in (base, base.union(base).order_by(), base.values("pk", "email")):
+            rows = branch.union(branch).order_by("-email")
+            assert list(rows.values_list("pk", "email")) == by_email
+            keys = rows.values_list("pk", flat=True)
+            assert list(keys.iterator()) == [key for key, _ in by_email]
+            assert list(keys.order_by("-pk")) == by_key
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
 def test_combined_composite_projections(request, fixture):
     stock, native, _ = request.getfixturevalue(fixture)
 

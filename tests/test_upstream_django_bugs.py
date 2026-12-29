@@ -800,6 +800,57 @@ def test_reordered_combined_columns_keep_their_names(db_alias, operation, ids):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("nested", [False, True])
+def test_ordered_combination_keeps_requested_fields_on_reuse(db_alias, nested):
+    with stochelo.patch_django(), stochelo.direct_driver():
+        books = UpstreamBugBook.objects.using(db_alias).order_by()
+        first = books.filter(pk__lte=2)
+        if nested:
+            first = first.intersection(first).order_by()
+        rows = first.union(books.filter(pk__gte=2)).order_by("-id")
+        titles = rows.values("title")
+        expected = [{"title": f"B{pk}"} for pk in (3, 2, 1)]
+        assert list(titles.iterator()) == expected
+        assert list(titles.iterator()) == expected
+        assert titles.count() == 3
+        assert list(titles) == expected
+        tuples = [(row["title"],) for row in expected]
+        assert list(rows.values_list("title")) == tuples
+        named = list(rows.values_list("title", named=True))
+        assert named == tuples
+        assert named[0]._fields == ("title",)
+        assert named[0].title == "B3"
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_nested_set_ordering_preserves_membership_before_projection(db_alias):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by().annotate(marker=models.Value(7))
+        tail = books.filter(pk__gte=2)
+        rows = books.filter(pk__lte=2).union(tail.union(tail).order_by())
+        markers = rows.values_list("marker", flat=True).order_by("id")
+        assert markers.count() == 3
+        assert markers.aggregate(n=models.Count("*")) == {"n": 3}
+        assert markers[2:].exists()
+        assert not markers[3:].exists()
+        assert list(markers) == [7, 7, 7]
+
+
+def test_async_ordered_combination_returns_only_requested_tuple_fields():
+    async def read():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS).order_by()
+            for first in (books, books.union(books).order_by()):
+                rows = first.union(books).order_by("id")
+                for named in (False, True):
+                    titles = rows.values_list("title", named=named)
+                    assert [row async for row in titles] == [("B1",), ("B2",), ("B3",)]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 def test_combined_columns_use_first_branch_names_across_models(db_alias):
     with stochelo.patch_django():
         books = UpstreamBugBook.objects.using(db_alias).order_by().values("id", "title")

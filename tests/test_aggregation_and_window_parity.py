@@ -1341,6 +1341,12 @@ def test_combined_unselected_ordering(request, env, shape):
             asyncio.run(verify())
 
 
+def _requested_values(rows):
+    """Compare only the fields requested from Django, ignoring leaked sort columns."""
+    width = len(rows._fields or rows.model._meta.concrete_fields)
+    return [row[:width] if isinstance(row, tuple) else row for row in rows]
+
+
 @pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
 def test_project_sliced_set_operation(pg_env, operation):
     stock, unified, _ = pg_env
@@ -1357,7 +1363,7 @@ def test_project_sliced_set_operation(pg_env, operation):
             combined[2:2].values("pk"),
         )
 
-    expected = [(rows.count(), bool(rows), list(rows)) for rows in queries(stock)]
+    expected = [(rows.count(), bool(rows), _requested_values(rows)) for rows in queries(stock)]
 
     async def verify():
         async with stochelo.aatomic(using=unified):
@@ -2060,7 +2066,7 @@ def test_reuse_combined_projection(pg_env, operation):
             combined.values("pk").order_by("pages", "pk").values_list("pk"),
         )
 
-    expected = [(q.count(), q.exists(), list(q)) for q in queries(stock)]
+    expected = [(q.count(), q.exists(), _requested_values(q)) for q in queries(stock)]
 
     async def verify():
         async with stochelo.aatomic(using=unified):
@@ -4188,7 +4194,7 @@ def test_combined_hidden_related_column(request, env, kind, monkeypatch):
             rows = rows.values("active")
         return rows.reverse()[1:4]
 
-    expected = list(combine(stock))
+    expected = _requested_values(combine(stock))
     assert len(expected) == combine(stock).count() == 3
 
     async def verify():
@@ -4375,7 +4381,7 @@ def test_project_after_combined_annotation_sort(pg_env, operation):
             ordered.values_list("pk", flat=True).order_by("pk"),
         )
 
-    expected = [(q.count(), q.exists(), list(q)) for q in queries(stock)]
+    expected = [(q.count(), q.exists(), _requested_values(q)) for q in queries(stock)]
 
     async def verify():
         async with stochelo.aatomic(using=unified):
@@ -4625,11 +4631,11 @@ def test_grouped_subquery_hidden_ordering(request, env):
             distinct = ranked.distinct()[1:4]
             yield distinct.union(distinct, all=True).order_by("id")
 
-    expected = [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+    expected = [(qs.count(), qs.exists(), _requested_values(qs)) for qs in queries(stock)]
     assert expected[0][2]
     if env == "pg_env":
         assert len(expected[2][2][0]) == 1
-        assert len(expected[3][2][0]) == 3
+        assert all(len(row) == 1 for row in expected[3][2])
 
     async def verify():
         async with stochelo.aatomic(using=unified):
@@ -4921,7 +4927,7 @@ def test_combined_joined_ordering(pg_env, operation):
             getattr(keys, operation)(keys.all()).order_by("book__publisher__pk", "pk"),
         )
 
-    expected = [list(rows) for rows in queries(stock)]
+    expected = [_requested_values(rows) for rows in queries(stock)]
 
     async def verify():
         async with stochelo.aatomic(using=unified):

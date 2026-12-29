@@ -1908,18 +1908,22 @@ def test_projected_combination_default_ordering_tuples(request, fixture):
             with pytest.raises(NotSupportedError):
                 base.union(base).values_list(*fields)
 
-    expected = scenario()
-    assert all(len(row) == 2 for row in expected[0])
-    assert expected[0] == expected[1]
-    assert all(len(row) == 3 for row in expected[2])
-    assert all(len(row) == 5 and row[3] == row[4] for row in expected[3])
+    rows = JogInvoice.objects.using(alias)
+    expected = (
+        list(rows.order_by("id").values_list("status")),
+        list(rows.order_by("id").values_list("status", "pk")),
+        list(rows.order_by("archived", "id").values_list("status")),
+        list(rows.order_by("org_uuid", "cost", "pk", "id").values_list("status")),
+        list(rows.order_by("cost", "id").values_list("status", flat=True)),
+        list(rows.order_by("cost", "id").values("status")),
+    )
     invalid()
     with stochelo.patch_django(), stochelo.direct_driver():
         stochelo.reset_telemetry()
         stochelo.reset_wire_telemetry()
         actual = scenario()
         assert actual == expected
-        assert type(actual[3][0][2]) is type(expected[3][0][2])
+        assert all(len(row) == 1 for row in actual[3])
         if fixture != "sqlite_db":
             assert stochelo.get_wire_telemetry().direct_wire_executions == 3
         assert stochelo.get_telemetry().fallback_executions == 0
@@ -1928,7 +1932,7 @@ def test_projected_combination_default_ordering_tuples(request, fixture):
 
 def test_projected_combination_default_ordering_async_pg_wire(pg_db):
     base = JogInvoice.objects.using(pg_db).order_by()
-    expected = list(base.union(base).order_by("id").values_list("status"))
+    expected = list(base.order_by("id").values_list("status"))
 
     async def scenario():
         with stochelo.patch_django(), stochelo.direct_driver():
@@ -2015,7 +2019,7 @@ def test_combined_first_last_ordering_async_pg_wire(pg_db):
 def test_sliced_combined_in_ordering(request, fixture):
     alias = request.getfixturevalue(fixture)
 
-    def scenario():
+    def scenario(patched=False):
         rows = JogInvoice.objects.using(alias).order_by()
         original = list(rows.order_by("id").values_list("status", flat=True))
         keys = rows.values("id")
@@ -2027,8 +2031,14 @@ def test_sliced_combined_in_ordering(request, fixture):
         assert list(rows.order_by("id").values_list("status", flat=True)) == original
         with pytest.raises(DatabaseError):
             list(rows.filter(Q(id__in=combined.order_by(F("pk").desc())[:1]) | Q(pk=0)))
-        with pytest.raises(DatabaseError):
-            list(rows.exclude(pk__in=rows.union(rows).values_list("pk").order_by("id")[1:3]))
+        page = rows.union(rows).values_list("pk").order_by("id")[1:3]
+        if patched:
+            keys = list(rows.order_by("id").values_list("id", flat=True))
+            remaining = rows.exclude(pk__in=page).order_by("id").values_list("id", flat=True)
+            assert list(remaining) == keys[:1] + keys[3:]
+        else:
+            with pytest.raises(DatabaseError):
+                list(rows.exclude(pk__in=page))
         if django.VERSION >= (6, 1):
             statuses = rows.values("status")
             with pytest.raises(DatabaseError):
@@ -2036,7 +2046,7 @@ def test_sliced_combined_in_ordering(request, fixture):
 
     scenario()
     with stochelo.patch_django(), stochelo.direct_driver():
-        scenario()
+        scenario(patched=True)
         rows = JogInvoice.objects.using(alias).order_by()
         keys = rows.values("id")
         combined = keys.union(keys)
@@ -2050,7 +2060,7 @@ def test_sliced_combined_in_ordering(request, fixture):
 def test_sliced_combined_in_ordering_nested(request, fixture):
     alias = request.getfixturevalue(fixture)
 
-    def scenario():
+    def scenario(patched=False):
         rows = JogInvoice.objects.using(alias).order_by()
         leaf = rows.values("id")
         invalid = leaf.union(leaf).order_by("pk")[1:3]
@@ -2059,15 +2069,19 @@ def test_sliced_combined_in_ordering_nested(request, fixture):
         projected = rows.union(rows).values("id").order_by("pk")[1:3]
         repeated = projected.intersection(projected).order_by("id")
         with transaction.atomic(using=alias):
-            with pytest.raises(IndexError):
-                list(rows.filter(id__in=repeated))
+            if patched:
+                selected = rows.filter(id__in=repeated).order_by("id").values_list("id", flat=True)
+                assert list(selected) == list(rows.order_by("id").values_list("id", flat=True)[1:3])
+            else:
+                with pytest.raises(IndexError):
+                    list(rows.filter(id__in=repeated))
             assert rows.count() == 6
         statuses = rows.union(rows).values("status").union(rows.values("status"))
         assert rows.filter(status__in=statuses).count() == 6
 
     scenario()
     with stochelo.patch_django(), stochelo.direct_driver():
-        scenario()
+        scenario(patched=True)
 
 
 def test_sliced_combined_in_ordering_async_pg_wire(pg_db):
