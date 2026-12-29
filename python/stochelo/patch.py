@@ -128,6 +128,8 @@ from stochelo.bridge import (
     apply_row_converters,
     attach_default_ordering_joins,
     attach_select_related_joins,
+    can_clear_get_ordering,
+    can_clear_native_get_ordering,
     count_function_flags,
     prepare_count_plan,
     prepare_distinct_model_projection,
@@ -8233,6 +8235,22 @@ def _patched_get(self: QuerySet, *args, **kwargs) -> Any:
             _release_read_probe_if_held()
 
 
+def _get_from_django_query(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    query = qs.query
+    if (
+        query.combinator or query.is_sliced or query.distinct_fields
+        or (query.group_by is None and not query.annotations)
+        or (query.select_for_update and not connections[qs.db].features.supports_select_for_update_with_limit)
+    ):
+        return _ORIG_METHODS["get"](qs, *args, **kwargs)
+    clone = qs.filter(*args, **kwargs)
+    if can_clear_get_ordering(clone.query):
+        clone = clone.order_by()
+    clone.query.set_limits(high=MAX_GET_RESULTS)
+    clone._fetch_all()
+    return _get_single_result(qs.model, clone._result_cache, record=False)
+
+
 def _patched_get_impl(
     self: QuerySet,
     args: tuple[Any, ...],
@@ -8255,7 +8273,7 @@ def _patched_get_impl(
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
             return _patched_get_impl(recovered, args, kwargs, fallback_args)
-        return _ORIG_METHODS["get"](self, *args, **kwargs)
+        return _get_from_django_query(self, args, kwargs)
 
     if (
         type(self) is QuerySet
@@ -8402,9 +8420,9 @@ def _patched_get_impl(
     fallback_args[1] = kwargs
     clone = self.filter(*args, **kwargs)
     if clone._native_plan is None:
-        return _ORIG_METHODS["get"](clone)
+        return _get_from_django_query(clone, (), {})
 
-    if not clone._native_plan.is_sliced() and not clone._native_plan.has_distinct_on():
+    if can_clear_native_get_ordering(clone._native_plan):
         clone = clone.order_by()
     if clone._native_plan is not None:
         clone = _clone_native_queryset(

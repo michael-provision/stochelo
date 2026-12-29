@@ -2757,6 +2757,20 @@ def validate_distinct_projection(qs: QuerySet) -> None:
         break
 
 
+def can_clear_native_get_ordering(plan: NativeQueryPlan) -> bool:
+    return not (
+        plan.is_sliced() or plan.has_distinct_on() or plan.has_group_by() or plan.has_qualify()
+    )
+
+
+def can_clear_get_ordering(query: sql.Query) -> bool:
+    """Ordering can supply grouping keys or joins consumed by window filters."""
+    return (
+        query.can_filter() and not query.distinct_fields
+        and query.group_by is None and not query.where.contains_over_clause
+    )
+
+
 def _needs_exists_ordering(plan: NativeQueryPlan) -> bool:
     return plan.has_group_by() or plan.is_sliced() or plan.has_qualify()
 

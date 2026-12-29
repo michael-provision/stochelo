@@ -123,6 +123,8 @@ from stochelo.bridge import (
     apply_row_converters,
     attach_default_ordering_joins,
     attach_select_related_joins,
+    can_clear_get_ordering,
+    can_clear_native_get_ordering,
     count_function_flags,
     has_typed_literal,
     prepare_count_plan,
@@ -5022,7 +5024,8 @@ def _prepare_async_queryset(
         reason = None
         if (
             not for_write and not qs._native_order_explicit and qs._native_schema is not None
-            and qs._native_schema.has_unsupported_default_ordering and plan.has_group_by()
+            and qs._native_schema.has_unsupported_default_ordering
+            and (plan.has_group_by() or plan.has_qualify())
         ):
             reason = "grouped_default_ordering"
         if qs._native_raw_sqls or qs._native_order_raw_sqls:
@@ -7392,7 +7395,10 @@ def _is_compiled_aggregate_projection(qs: QuerySet, *, collection_aggregate: boo
         joined or locked or compiled_filter or combined or projected_aggregate
     ):
         return False
-    grouped = (reason == "grouped_default_ordering" and query.group_by is not None) or (
+    grouped = (
+        reason == "grouped_default_ordering"
+        and (query.group_by is not None or query.where.contains_over_clause)
+    ) or (
         reason == "has_annotations_or_expressions"
         and not query.combinator
         and (
@@ -8415,11 +8421,11 @@ async def patched_aget_impl(self: QuerySet, orig_aget: Any, *args: Any, **kwargs
             plan = getattr(clone, "_native_plan", None)
             if plan is not None or _is_compiled_aggregate_projection(clone):
                 if plan is None:
-                    if clone._query.can_filter() and not clone._query.distinct_fields:
+                    if can_clear_get_ordering(clone._query):
                         clone = clone.order_by()
                     clone._query.set_limits(high=MAX_GET_RESULTS)
                 else:
-                    if not plan.is_sliced() and not plan.has_distinct_on():
+                    if can_clear_native_get_ordering(plan):
                         clone = clone.order_by()
                     clone = clone[:MAX_GET_RESULTS]
                 ok, rows = await try_async_wire_select(clone)
@@ -11283,7 +11289,7 @@ def _upsert_lookup_query(qs: QuerySet, kwargs: dict[str, Any]) -> sql.Query:
         if query.is_sliced:
             raise TypeError("Cannot filter a query once a slice has been taken.")
         query.add_q(models.Q(**kwargs))
-    if query.can_filter() and not query.distinct_fields:
+    if can_clear_get_ordering(query):
         query.clear_ordering(force=True)
     query.set_limits(high=MAX_GET_RESULTS)
     return with_native_join_guards(query) if native else query
