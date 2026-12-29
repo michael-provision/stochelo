@@ -7926,6 +7926,36 @@ def _field_name_exists_on_related(spec: FieldSpec, candidate: str) -> bool:
         return False
 
 
+def _build_lookup_rhs(
+    schema: ModelNativeSchema,
+    value: Any,
+    annotations: dict[str, AnnotationMeta],
+    required_joins: dict[str, JoinEdge],
+    *,
+    allow_multi_valued: bool,
+    outer_ctx: OuterRefContext | None,
+    subquery_dbs: set[str] | None,
+    allow_aggregates: bool | Literal["annotation", "terminal"] = False,
+) -> tuple[ScalarExprMeta | None, str | None]:
+    """Let Django choose joins when an expression can match a missing related row."""
+    rhs_joins = required_joins if type(value) in (F, Value) else {}
+    meta, reason = build_native_scalar_expr(
+        schema,
+        value,
+        annotations,
+        rhs_joins,
+        allow_multi_valued=allow_multi_valued,
+        outer_ctx=outer_ctx,
+        subquery_dbs=subquery_dbs,
+        allow_aggregates=allow_aggregates,
+    )
+    if meta is not None and rhs_joins is not required_joins and rhs_joins:
+        if not meta.is_col and any(edge.nullable for edge in rhs_joins.values()):
+            return None, "has_joins_or_relations"
+        _record_edges(required_joins, list(rhs_joins.values()))
+    return meta, reason
+
+
 def _build_col_vs_expr_filter(
     schema: ModelNativeSchema,
     spec: FieldSpec,
@@ -7947,7 +7977,7 @@ def _build_col_vs_expr_filter(
     lhs_kind = _field_value_kind(spec)
     if lhs_kind == "other":
         return None, "has_annotations_or_expressions"
-    rhs_meta, reason = build_native_scalar_expr(
+    rhs_meta, reason = _build_lookup_rhs(
         schema,
         value,
         annotations,
@@ -8073,7 +8103,7 @@ def _build_col_range_expr_filter(
         if isinstance(raw_b, QuerySet):
             return None, "has_annotations_or_expressions"
         if isinstance(raw_b, (BaseExpression, Combinable)):
-            b_meta, b_reason = build_native_scalar_expr(
+            b_meta, b_reason = _build_lookup_rhs(
                 schema,
                 raw_b,
                 annotations,
