@@ -1961,11 +1961,24 @@ def get_bulk_identity_queryset(qs: QuerySet) -> QuerySet:
         qs._query is None or "pk" not in qs._query.annotations
     ):
         return qs
-    if qs._fields is None:
+    grouped = qs._native_group_by or (qs._query is not None and qs._query.group_by is not None)
+    if qs._fields is None and (not grouped or qs.query.count_active_tables() <= 1):
         return qs.alias(pk=models.F(qs.model._meta.pk.attname))
     target = qs._clone()
     query = qs.query.clone()
-    query.add_annotation(qs.model._meta.pk.get_col(query.get_initial_alias()), "pk", select=False)
+    key = qs.model._meta.pk.get_col(query.get_initial_alias())
+    if query.group_by is not None:
+        if query.order_by:
+            query.order_by = tuple(expr for expr, _ in query.get_compiler(using=qs.db).get_order_by())
+            query.standard_ordering = True
+        if "pk" in query.annotation_select:
+            columns = query.annotations["pk"].get_group_by_cols()
+            if columns:
+                groups = (key,) if query.group_by is True else query.group_by
+                query.group_by = (*groups, *columns)
+        if query.count_active_tables() > 1:
+            query._stochelo_fallback_reason = "has_joins_or_relations"
+    query.add_annotation(key, "pk", select=False)
     target.query = query
     return target
 
@@ -2007,7 +2020,7 @@ def get_window_bulk_queries(
         return None
     if has_native_join_filter(qs):
         query = with_native_join_guards(query)
-    scoped = with_write_subquery(query)
+    scoped = with_write_subquery(query, qs.db)
     if scoped is query:
         return None
     qs._for_write = True

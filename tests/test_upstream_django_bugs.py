@@ -1315,6 +1315,84 @@ def test_delete_signals_see_the_filtered_book_with_a_pk_annotation(db_alias):
             signal.disconnect(capture, sender=UpstreamBugBook)
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["selected", "ordered"])
+def test_grouped_key_alias_after_values_preserves_related_groups(db_alias, shape):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        rows = authors.annotate(n=models.Count("upstreambugbook")).values("name", "n")
+        book = models.F("upstreambugbook__id")
+        if shape == "selected":
+            rows = rows.annotate(id=book).order_by()
+        else:
+            rows = rows.alias(id=book).order_by(models.F("id").asc())
+        target = rows.filter(n__gt=1)
+        assert list(target.all()) == []
+        assert target.update(name="changed") == 0
+        items = [UpstreamBugAuthor(pk=i, name="changed") for i in (1, 2)]
+        assert target.bulk_update(items, ["name"], batch_size=1) == 0
+        assert list(authors.values_list("name", flat=True)) == ["Ada", "Bob"]
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_grouped_key_alias_constant_ordering_uses_group_columns():
+    authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+    with transaction.atomic(using=POSTGRES_ALIAS), stochelo.patch_django():
+        rows = authors.annotate(n=models.Count("id"), pk=models.Value(2))
+        target = rows.filter(n=1).order_by(models.F("pk").asc())
+        assert target.update(name="changed") == 2
+        transaction.set_rollback(True, using=POSTGRES_ALIAS)
+
+
+def _grouped_key_alias(authors, shape):
+    rows = authors.annotate(n=models.Count("upstreambugbook"))
+    book = models.F("upstreambugbook__id")
+    if shape == "selected":
+        return rows.annotate(pk=book).order_by()
+    return rows.alias(pk=book).order_by("-pk")
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["selected", "ordered"])
+def test_grouped_key_alias_uses_original_groups_for_batches(db_alias, shape):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        rows = _grouped_key_alias(authors, shape)
+        items = [UpstreamBugAuthor(pk=i, name="changed") for i in (1, 2)]
+        assert rows.filter(n__gt=1).in_bulk([1, 2]) == {}
+        assert rows.filter(n__gt=1).bulk_update(items, ["name"], batch_size=1) == 0
+        assert list(authors.values_list("name", flat=True)) == ["Ada", "Bob"]
+        found = rows.filter(n=1).in_bulk([1, 2])
+        assert {key: obj.n for key, obj in found.items()} == {1: 1, 2: 1}
+        assert rows.filter(n=1).bulk_update(items, ["name"], batch_size=1) == 2
+        assert list(authors.values_list("name", flat=True)) == ["changed", "changed"]
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_grouped_key_alias_preserves_batch_membership():
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            rows = _grouped_key_alias(authors, "ordered").filter(n__gt=1)
+            assert await rows.ain_bulk([1, 2]) == {}
+            items = [UpstreamBugAuthor(pk=i, name="changed") for i in (1, 2)]
+            assert await rows.abulk_update(items, ["name"], batch_size=1) == 0
+            assert [row.name async for row in authors] == ["Ada", "Bob"]
+            scalar = authors.annotate(n=models.Count("id"), pk=models.Value(2))
+            target = scalar.filter(n=1).order_by(models.F("pk").asc())
+            assert await target.abulk_update(items, ["name"], batch_size=1) == 2
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+    assert UpstreamBugBook.objects.using(POSTGRES_ALIAS).count() == 3
+
+
 def _ordered_authors(db_alias, shape, minimum):
     authors = UpstreamBugAuthor.objects.using(db_alias)
     if shape == "extra":
