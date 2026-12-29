@@ -1669,11 +1669,7 @@ def _can_execute_plan(
     if schema is None:
         return False, "model_inheritance_or_proxy", None
 
-    if (
-        schema.has_unsupported_default_ordering
-        and not qs._native_order_explicit
-        and (not plan.has_group_by() or plan.is_distinct())
-    ):
+    if schema.has_unsupported_default_ordering and not qs._native_order_explicit:
         return False, "has_annotations_or_expressions", None
 
     if db_alias is None:
@@ -3864,7 +3860,10 @@ def _aggregate_needs_join_guards(qs: QuerySet) -> bool:
 
 def _needs_projected_totals(query: sql.Query) -> bool:
     if query.group_by is not None and not query.distinct:
-        return bool(query.order_by or query.extra_order_by or (not query.select and not query.default_cols))
+        return bool(
+            query.order_by or query.extra_order_by or default_ordering_may_join(query)
+            or (not query.select and not query.default_cols)
+        )
     return bool(
         not query.distinct_fields
         and (not query.is_sliced or query.distinct)
@@ -4592,8 +4591,11 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) 
     if combined is not None:
         inner = inner.clone()
     elif (
-        not inner.distinct and inner.group_by is None and not inner.is_sliced
-        and (inner.order_by or inner.extra_order_by or default_ordering_may_join(inner))
+        not inner.distinct and not inner.is_sliced
+        and (
+            (inner.group_by is None and (inner.order_by or inner.extra_order_by))
+            or (inner.group_by is not True and default_ordering_may_join(inner))
+        )
     ):
         inner.get_compiler(using=using).get_order_by()
     members = inner.clone() if _needs_model_membership(inner) else None

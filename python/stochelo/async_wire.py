@@ -5020,6 +5020,11 @@ def _prepare_async_queryset(
     plan = getattr(qs, "_native_plan", None)
     if plan is not None:
         reason = None
+        if (
+            not for_write and not qs._native_order_explicit and qs._native_schema is not None
+            and qs._native_schema.has_unsupported_default_ordering and plan.has_group_by()
+        ):
+            reason = "grouped_default_ordering"
         if qs._native_raw_sqls or qs._native_order_raw_sqls:
             from stochelo.patch import _references_joined_table
 
@@ -7387,7 +7392,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet, *, collection_aggregate: boo
         joined or locked or compiled_filter or combined or projected_aggregate
     ):
         return False
-    grouped = (
+    grouped = (reason == "grouped_default_ordering" and query.group_by is not None) or (
         reason == "has_annotations_or_expressions"
         and not query.combinator
         and (
@@ -7913,11 +7918,7 @@ async def try_async_wire_select(
         return False, None
 
     order_explicit = bool(getattr(qs, "_native_order_explicit", False))
-    if (
-        schema.has_unsupported_default_ordering
-        and not order_explicit
-        and (not plan.has_group_by() or plan.is_distinct())
-    ):
+    if schema.has_unsupported_default_ordering and not order_explicit:
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
         return False, None
 

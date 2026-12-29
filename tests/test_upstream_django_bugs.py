@@ -1867,6 +1867,80 @@ def test_ordering_join_totals_match_model_rows(db_alias, shape):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["model", "extra", "expression", "distinct"])
+@pytest.mark.parametrize("operation", ["update", "bulk", "delete"])
+def test_default_ordering_having_write_targets(db_alias, shape, operation, monkeypatch):
+    order = "upstreambugbook__id"
+    if shape == "expression":
+        order = models.F(order).desc()
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", [order])
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        books.create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        grouped = authors.annotate(n=models.Count("id"))
+        if shape == "extra":
+            grouped = grouped.extra(where=["1 = 1"])
+        elif shape == "distinct":
+            grouped = grouped.distinct()
+        rows = grouped.filter(n=1)
+        keys = [1, 1, 2] if shape == "distinct" else [2]
+        assert sorted(obj.id for obj in rows.all()) == keys
+        assert sorted(obj.id for obj in rows.order_by()) == [1, 2]
+        if shape != "distinct":
+            assert rows.count() == 1
+            assert rows.aggregate(num=models.Count("*"), total=models.Sum("id")) == {"num": 1, "total": 2}
+            projected = authors.values("id").annotate(n=models.Count("id")).filter(n=1)
+            assert projected.aggregate(total=models.Sum("id")) == {"total": 2}
+            assert grouped.filter(n=2).exists()
+            assert authors.order_by().filter(models.Exists(grouped.filter(n=2))).exists()
+        expected = sorted(set(keys))
+        if operation == "delete":
+            assert rows.delete()[1][UpstreamBugAuthor._meta.label] == len(expected)
+            assert list(books.order_by("id").values_list("id", flat=True)) == (
+                [3] if shape == "distinct" else [1, 3, 4]
+            )
+        else:
+            if operation == "bulk":
+                items = [UpstreamBugAuthor(pk=i, name="changed") for i in (1, 2)]
+                changed = rows.bulk_update(items, ["name"], batch_size=1)
+            else:
+                changed = rows.update(name="changed")
+            assert changed == len(expected)
+            assert list(authors.filter(name="changed").order_by("id").values_list("id", flat=True)) == expected
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("shape", ["related", "expression", "local"])
+def test_async_default_ordering_having_write_targets(monkeypatch, shape):
+    order = "upstreambugbook__id"
+    if shape == "expression":
+        order = models.F(order).desc()
+    elif shape == "local":
+        order = models.functions.Lower("name")
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", [order])
+
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            rows = authors.alias(n=models.Count("id")).filter(n=1)
+            expected = [1, 2] if shape == "local" else [2]
+            assert sorted([obj.id async for obj in rows.all()]) == expected
+            assert await rows.acount() == len(expected)
+            assert await rows.aaggregate(total=models.Sum("id")) == {"total": sum(expected)}
+            assert await rows[1:].aexists() == (len(expected) > 1)
+            assert await rows.aupdate(name="changed") == len(expected)
+            assert [obj.id async for obj in authors.order_by("id").filter(name="changed")] == expected
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["model", "values", "extra", "expression"])
 def test_related_default_ordering_preserves_page_and_write_membership(db_alias, shape, monkeypatch):
     order = "upstreambugbook__id"

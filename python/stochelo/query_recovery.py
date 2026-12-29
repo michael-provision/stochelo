@@ -599,10 +599,13 @@ def has_native_join_filter(qs: QuerySet) -> bool:
 
 
 def ordering_group_columns(query: sql.Query, using: str) -> tuple[BaseExpression, ...]:
-    """Resolve the group keys contributed by explicit ordering before dropping the sort."""
-    if not (query.order_by or query.extra_order_by):
+    """Keep ordering joins, adding group keys only for explicit or distinct ordering."""
+    explicit = query.order_by or query.extra_order_by
+    if not explicit and not default_ordering_may_join(query):
         return ()
     ordering = query.get_compiler(using=using).get_order_by()
+    if not explicit and not query.distinct:
+        return ()
     return tuple(col for expr, _ in ordering for col in expr.get_group_by_cols())
 
 
