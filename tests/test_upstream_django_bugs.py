@@ -649,6 +649,54 @@ def test_async_stream_matches_filtered_write(db_alias, mode, exclude):
         transaction.set_rollback(True, using=db_alias)
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["distinct", "slice", "having", "exclude", "difference"])
+@pytest.mark.parametrize("mode", ["native", "shadow_native", "shadow_django"])
+def test_aggregate_fallback_preserves_selected_rows(db_alias, shape, mode):
+    shadow = nullcontext()
+    if mode != "native":
+        shadow = stochelo.shadow_check(sample_rate=0.0, return_native=mode == "shadow_native")
+    with stochelo.patch_django(), shadow:
+        books = UpstreamBugBook.objects.using(db_alias)
+        matching = books.filter(_nullable_author_filter())
+        if shape == "distinct":
+            target = matching.distinct()
+        elif shape == "slice":
+            target = matching.order_by("id")[1:3]
+        elif shape == "having":
+            target = matching.annotate(n=models.Count("author__name")).filter(n=0)
+        elif shape == "exclude":
+            target = books.exclude(pk__in=matching.values("pk")).distinct()
+        else:
+            target = books.order_by().difference(matching.order_by())
+
+        original = target.query
+        selected = [book.pk for book in target.all()]
+        assert target.aggregate(n=models.Count("*")) == {"n": len(selected)}
+        if shape != "difference":
+            expected = {"n": len(selected), "total": sum(selected) if selected else None}
+            aggregates = {"n": models.Count("pk"), "total": models.Sum("pk")}
+            assert target.aggregate(**aggregates) == expected
+            assert async_to_sync(target.aaggregate)(**aggregates) == expected
+        assert target.query is original
+        assert target._result_cache is None
+        assert [book.pk for book in target] == selected
+
+
+def test_async_compiled_aggregate_preserves_selected_rows():
+    async def read():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            matching = books.filter(_nullable_author_filter())
+            missing = matching.annotate(n=models.Count("author__name")).filter(n=0)
+            assert await missing.aaggregate(n=models.Count("id")) == {"n": 1}
+            excluded = books.order_by().difference(matching.order_by())
+            assert await excluded.aaggregate(n_books=models.Count("*")) == {"n_books": 0}
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
+
+
 def test_async_compiled_writes_preserve_native_filters():
     async def write():
         async with stochelo.aatomic(using=POSTGRES_ALIAS):
