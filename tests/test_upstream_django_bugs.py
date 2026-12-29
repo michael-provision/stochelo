@@ -946,6 +946,32 @@ def test_async_count_filtered_writes_target_selected_books(operation):
     assert UpstreamBugBook.objects.using(POSTGRES_ALIAS).get(pk=2).title == "B2"
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("sample_rate", [0.0, 1.0])
+@pytest.mark.parametrize("operation", ["update", "bulk_update", "ranked", "delete"])
+def test_stock_shadow_writes_keep_selected_keys(db_alias, sample_rate, operation):
+    with stochelo.patch_django(), transaction.atomic(using=db_alias):
+        books = UpstreamBugBook.objects.using(db_alias)
+        target = books.alias(pk=models.Value(1)).filter(author__name="Ada").distinct()
+        with stochelo.shadow_check(sample_rate=sample_rate, return_native=False):
+            if operation == "update":
+                assert target.update(title="changed") == 1
+            elif operation == "bulk_update":
+                item = UpstreamBugBook(pk=1, title="changed")
+                assert books.alias(pk=models.Value(1)).bulk_update([item], ["title"]) == 1
+            elif operation == "ranked":
+                matches = _ranked_books(db_alias).filter(position=1)
+                items = [UpstreamBugBook(pk=pk, title="changed") for pk in (1, 2, 3)]
+                assert matches.bulk_update(items, ["title"], batch_size=1) == 1
+            else:
+                assert _count_filtered_books(db_alias).delete()[0] == 1
+        expected = {1: "B1", 3: "B3"} if operation == "delete" else {
+            1: "changed", 2: "B2", 3: "B3",
+        }
+        assert dict(books.values_list("id", "title")) == expected
+        transaction.set_rollback(True, using=db_alias)
+
+
 def _ranked_books(db_alias):
     return UpstreamBugBook.objects.using(db_alias).annotate(
         position=models.Window(

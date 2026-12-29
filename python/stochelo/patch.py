@@ -9918,7 +9918,15 @@ def _patched_bulk_create(
 
 def _patched_bulk_update(self: QuerySet, objs, fields, batch_size=None) -> int:
     if _use_stock_for_filtered_write(self):
-        return _ORIG_METHODS["bulk_update"](self, objs, fields, batch_size=batch_size)
+        if _should_bypass_for_write() or not (
+            self._native_annotations or (self._query is not None and self._query.annotations)
+        ):
+            return _ORIG_METHODS["bulk_update"](self, objs, fields, batch_size=batch_size)
+        target = _build_stock_queryset_for_read(self, "shadow_check")
+        try:
+            return native_bulk_update(target, objs, fields, batch_size, _ORIG_METHODS["bulk_update"])
+        finally:
+            self._for_write = target._for_write
     return native_bulk_update(self, objs, fields, batch_size, _ORIG_METHODS["bulk_update"])
 
 
@@ -10817,7 +10825,9 @@ def _prepare_joined_update(
 
 def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
     method = _ORIG_METHODS[name]
-    guard_joins = has_native_join_filter(qs)
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        return method(qs, *args, **kwargs)
+    guard_joins = not _shadow.use_stock_by_default() and has_native_join_filter(qs)
     if not guard_joins and (name == "delete" or not (qs._query or qs._native_annotations)):
         return method(qs, *args, **kwargs)
     query = qs.query
@@ -10837,7 +10847,7 @@ def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
 
 def _patched_update(self: QuerySet, **kwargs) -> int:
     if _use_stock_for_filtered_write(self):
-        return _ORIG_METHODS["update"](self, **kwargs)
+        return _django_write(self, "update", **kwargs)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "update")
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
@@ -11291,7 +11301,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
 
 def _patched_raw_delete(self: QuerySet, using: str) -> int | None:
     if _use_stock_for_filtered_write(self):
-        return _ORIG_METHODS["_raw_delete"](self, using)
+        return _django_write(self, "_raw_delete", using)
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
     if plan is None and self._native_fallback_reason in (None, "direct_query_access"):
         recovered = try_build_recovered_clone(self, joins_mask=_MASK_JOINS, for_delete=True)
