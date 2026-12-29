@@ -4012,18 +4012,21 @@ def test_change_combined_projection_inside_transaction(pg_env, operation):
             combined.values_list("publisher_id", "id", named=True)[1:3],
         )
 
-    def results():
-        return [(qs.count(), bool(qs), list(qs)) for qs in queries(stock)]
-
-    expected = results()
-    assert expected[0][0] > 1
+    books = AwpBook.objects.using(stock).order_by().values("id", "publisher_id")
+    selected = list(getattr(books, operation)(books.filter(pages__gt=350)).order_by("id"))
+    assert len(selected) > 1
+    expected = (
+        selected,
+        [row["id"] for row in selected],
+        [(row["publisher_id"], row["id"]) for row in selected[1:3]],
+    )
 
     async def verify():
         async with stochelo.aatomic(using=unified):
-            for qs, (count, exists, rows) in zip(queries(unified), expected, strict=True):
-                assert await qs.acount() == count
-                assert await qs.aexists() == exists
-                assert await qs.aaggregate(n=Count("*")) == {"n": count}
+            for qs, rows in zip(queries(unified), expected, strict=True):
+                assert await qs.acount() == len(rows)
+                assert await qs.aexists() == bool(rows)
+                assert await qs.aaggregate(n=Count("*")) == {"n": len(rows)}
                 assert [item async for item in qs.aiterator(chunk_size=2)] == rows
             names = await stochelo.alist(queries(unified)[-1])
             assert names[0]._fields == ("publisher_id", "id")
