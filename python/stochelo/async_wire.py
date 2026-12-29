@@ -168,6 +168,7 @@ from stochelo.combinators import (
     _compile_combinator_exists,
     _has_combinator_order_error,
     _native_first_last_preserves_ordering,
+    _order_by_model_key,
     _needs_django_combined_count,
     _needs_django_combined_functions,
     _needs_django_combined_projection,
@@ -8495,7 +8496,7 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
     if _is_async_wire_active():
         preserves_order = _native_first_last_preserves_ordering(self, "first")
         if getattr(self, "_native_combinator_plan", None) is not None:
-            qs = self if preserves_order else self.order_by("pk")
+            qs = self if preserves_order else _order_by_model_key(self)
             ok, rows = await try_async_wire_select(qs[:1])
             if ok and rows is not None:
                 return rows[0] if rows else None
@@ -8507,7 +8508,7 @@ async def patched_afirst_impl(self: QuerySet, orig_afirst: Any) -> Any:
                 preserves_order = _ungrouped_first_last_preserves_ordering(self, "first")
             elif not preserves_order and self._native_plan.has_group_by():
                 _validate_group_ordering(self, "first")
-            qs = self if preserves_order else self.order_by("pk")
+            qs = self if preserves_order else _order_by_model_key(self)
             ok, rows = await try_async_wire_select(qs[:1])
             if ok and rows is not None:
                 return rows[0] if rows else None
@@ -8521,7 +8522,7 @@ async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
     if _is_async_wire_active():
         preserves_order = _native_first_last_preserves_ordering(self, "last")
         if getattr(self, "_native_combinator_plan", None) is not None:
-            qs = self.reverse() if preserves_order else self.order_by("-pk")
+            qs = self.reverse() if preserves_order else _order_by_model_key(self, descending=True)
             ok, rows = await try_async_wire_select(qs[:1])
             if ok and rows is not None:
                 return rows[0] if rows else None
@@ -8536,7 +8537,7 @@ async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
                 return None
             elif not preserves_order and self._native_plan.has_group_by():
                 _validate_group_ordering(self, "last")
-            qs = self.reverse() if preserves_order else self.order_by("-pk")
+            qs = self.reverse() if preserves_order else _order_by_model_key(self, descending=True)
             ok, rows = await try_async_wire_select(qs[:1])
             if ok and rows is not None:
                 return rows[0] if rows else None
