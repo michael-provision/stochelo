@@ -48,7 +48,9 @@ Compare `Article.objects.filter(published=True)` and `Article.accelerated.filter
 
 [Django includes ordering columns when it decides which rows are distinct](https://docs.djangoproject.com/en/6.0/ref/models/querysets/#distinct). A model's default ordering also applies. If two articles share a title and the query orders by primary key, `values("title").distinct()` can return that title twice.
 
-Stochelo counts and aggregates those rows consistently, even before you load them. This can give a different result from Django's uncached `count()`. To count unique titles alone, clear ordering first.
+Stochelo includes explicit ordering in distinct counts and aggregates. This can give a different result from Django's uncached `count()`. When only the model's default ordering applies, unsliced counts and aggregates follow Django and ignore that ordering. Loading the query first can change the count because Django uses the cached rows.
+
+To count unique titles alone, clear ordering first.
 
 ```python
 unique_titles = Article.accelerated.order_by().values("title").distinct()

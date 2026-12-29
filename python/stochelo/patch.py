@@ -3861,7 +3861,7 @@ def _needs_projected_totals(query: sql.Query) -> bool:
         query.distinct
         and not query.distinct_fields
         and not query.is_sliced
-        and (query.order_by or query.extra_order_by or (query.default_ordering and query.get_meta().ordering))
+        and (query.order_by or query.extra_order_by)
     )
 
 
@@ -4518,7 +4518,9 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query
 
     inner.subquery = True
     inner.set_annotation_mask(inner.annotation_select)
-    if not inner.distinct and not isinstance(inner.group_by, tuple):
+    if not (inner.order_by or inner.extra_order_by) or (
+        not inner.distinct and not isinstance(inner.group_by, tuple)
+    ):
         inner.clear_ordering(force=False)
     if not inner.distinct:
         if inner.default_cols and grouped:
