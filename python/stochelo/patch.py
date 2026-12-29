@@ -206,6 +206,7 @@ from stochelo.combinators import (
     format_explain_rows,
     get_exists_query,
     materialize_combinator_query,
+    needs_exists_projection,
 )
 from stochelo.query_proxy import (
     detach_all_tracked_queries,
@@ -7251,7 +7252,7 @@ def _patched_fetch_all_impl(self: QuerySet) -> None:
         iterable_cls = self._iterable_class
         schema: ModelNativeSchema = self._native_schema
         if plan_check.has_distinct_on():
-            validate_distinct_projection(self, exists=False)
+            validate_distinct_projection(self)
             if plan_check.is_known_empty():
                 validate_deferred_fields(self, include_related=True)
                 record_native_execution(empty_short_circuit=True)
@@ -7589,7 +7590,7 @@ def _patched_count_impl(self: QuerySet) -> int:
     if flags is None:
         has_distinct_on = plan.has_distinct_on()
         if has_distinct_on:
-            validate_distinct_projection(self, exists=False)
+            validate_distinct_projection(self)
             if plan.is_known_empty():
                 record_native_execution(empty_short_circuit=True)
                 if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
@@ -7798,14 +7799,14 @@ def _patched_exists_impl(self: QuerySet) -> bool:
         if recovered is not None:
             return _patched_exists_impl(recovered)
         record_fallback_execution(reason or "direct_query_access")
-        if self._query is not None and self._query.combinator:
+        if self._query is not None and needs_exists_projection(self._query):
             return get_exists_query(self.query).get_compiler(db_alias).has_results()
         return _ORIG_METHODS["exists"](self)
 
     plan: NativeQueryPlan = self._native_plan
     validate_deferred_fields(self)
     if plan.has_distinct_on():
-        validate_distinct_projection(self, exists=True)
+        validate_distinct_projection(self)
         if plan.is_known_empty():
             if plan.is_sliced():
                 validate_deferred_fields(self, include_related=True)
@@ -7828,12 +7829,12 @@ def _patched_exists_impl(self: QuerySet) -> bool:
         exec_plan = prepare_exists_plan(self, plan)
     if exec_plan is None:
         record_fallback_execution("has_unsupported_lookup")
-        return _ORIG_METHODS["exists"](self)
+        return get_exists_query(self.query).get_compiler(db_alias).has_results()
     if self._native_annotations and _needs_sqlite_annotation_fallback(
         self, exec_plan, conn, count=False
     ):
         record_fallback_execution("has_annotations_or_expressions")
-        return _ORIG_METHODS["exists"](self)
+        return get_exists_query(self.query).get_compiler(db_alias).has_results()
     if for_update is not None and conn.features.has_select_for_update:
         ok_fu, fu_args, fu_reason = _resolve_for_update_exec(
             for_update,
@@ -8315,7 +8316,7 @@ def _try_direct_first_or_last(
     deferred: tuple[frozenset[str], bool] = self._native_deferred
 
     if plan.has_distinct_on():
-        validate_distinct_projection(self, exists=False)
+        validate_distinct_projection(self)
         if plan.is_known_empty():
             validate_deferred_fields(self, include_related=True)
             record_native_execution(empty_short_circuit=True)
@@ -8964,7 +8965,7 @@ def _patched_explain_impl(
         iterable_cls = self._iterable_class
         schema: ModelNativeSchema = self._native_schema
         if plan_check.has_distinct_on():
-            validate_distinct_projection(self, exists=False)
+            validate_distinct_projection(self)
             if plan_check.is_known_empty():
                 validate_deferred_fields(self, include_related=True)
                 record_native_execution(empty_short_circuit=True)
@@ -12115,7 +12116,7 @@ def _patched_exists_init(self: Exists, queryset, **kwargs) -> None:
         return
     if type(self) is Exists and isinstance(queryset, QuerySet):
         if queryset._native_combinator_plan is not None or (
-            queryset._query is not None and queryset._query.combinator
+            queryset._query is not None and needs_exists_projection(queryset._query)
         ):
             _patched_subquery_init(self, queryset, **kwargs)
             self.query = get_exists_query(self.query)
@@ -12148,7 +12149,7 @@ def _patched_subquery_query_get(self: Subquery) -> sql.Query:
     q = qs.query.clone()
     q.subquery = True
     if self.__dict__.get("_native_subquery_is_exists", False):
-        q = q.exists()
+        q = get_exists_query(q)
     self.__dict__["query"] = q
     self.__dict__["_native_subquery_qs"] = None
     return q

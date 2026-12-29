@@ -7974,7 +7974,7 @@ async def try_async_wire_select(
         return False, None
 
     if plan.has_distinct_on():
-        validate_distinct_projection(qs, exists=False)
+        validate_distinct_projection(qs)
         if plan.is_known_empty():
             validate_deferred_fields(qs, include_related=True)
             record_native_execution(empty_short_circuit=True)
@@ -8187,7 +8187,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
     conn = target.conn
 
     if plan.has_distinct_on():
-        validate_distinct_projection(qs, exists=False)
+        validate_distinct_projection(qs)
         if plan.is_known_empty():
             record_native_execution(empty_short_circuit=True)
             _ASYNC_WIRE_TELEMETRY.record_execution()
@@ -8323,7 +8323,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
         return False, False
 
     if plan.has_distinct_on():
-        validate_distinct_projection(qs, exists=True)
+        validate_distinct_projection(qs)
         if plan.is_known_empty():
             if plan.is_sliced():
                 validate_deferred_fields(qs, include_related=True)
@@ -8519,7 +8519,7 @@ async def patched_alast_impl(self: QuerySet, orig_alast: Any) -> Any:
             if self._native_plan is None:
                 preserves_order = _ungrouped_first_last_preserves_ordering(self, "last")
             elif self._native_plan.is_force_empty() and not self._native_plan.is_sliced():
-                validate_distinct_projection(self, exists=False)
+                validate_distinct_projection(self)
                 return None
             elif not preserves_order and self._native_plan.has_group_by():
                 _validate_group_ordering(self, "last")

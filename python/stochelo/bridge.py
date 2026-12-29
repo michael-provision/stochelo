@@ -2696,30 +2696,13 @@ def attach_select_related_joins(
     return plan, merged
 
 
-def _distinct_exists_items(
-    keys: tuple[str, ...],
-    items: tuple[tuple[str, Any], ...],
-    packs: tuple[tuple[str, int | tuple[int, ...]], ...] | None,
-) -> tuple[tuple[str, Any], ...]:
-    if packs is None:
-        return tuple(item for name, item in zip(keys, items, strict=True) if name != "a")
-    keep = {
-        index
-        for name, columns in packs
-        if name != "a"
-        for index in (columns if isinstance(columns, tuple) else (columns,))
-    }
-    return tuple(item for i, item in enumerate(items) if i in keep)
-
-
 def prepare_distinct_model_projection(
     qs: QuerySet, plan: NativeQueryPlan, *, exists: bool
 ) -> NativeQueryPlan | None:
     selected = {name: ann for name, ann in qs._native_annotations.items() if ann.selected}
-    shadowed = exists and selected.pop("a", None) is not None
     deferred = qs._native_deferred
     related = qs._native_select_related if exists else ()
-    if not (deferred[0] or related or shadowed or (selected and not plan.has_group_by())):
+    if not (deferred[0] or related or (selected and not plan.has_group_by())):
         return plan
 
     schema = qs._native_schema
@@ -2761,48 +2744,45 @@ def prepare_distinct_model_projection(
     return plan
 
 
-def validate_distinct_projection(qs: QuerySet, *, exists: bool) -> None:
+def validate_distinct_projection(qs: QuerySet) -> None:
     for name in qs._native_distinct_fields:
         ann = qs._native_annotations.get(name)
-        if ann is None or (exists and name == "a"):
-            continue
-        if ann.selected and (not exists or qs._native_plan.is_sliced()):
+        if ann is None or ann.selected:
             continue
         from stochelo.patch import _build_django_query_from_native
 
         query = _build_django_query_from_native(qs)
-        if exists:
-            query = query.exists()
         query.get_compiler(using=qs.db).get_distinct()
         break
 
 
+def _distinct_exists_ordering(
+    plan: NativeQueryPlan,
+    schema: ModelNativeSchema,
+    joins: dict[str, JoinEdge],
+    order_explicit: bool,
+    order_joins: dict[str, JoinEdge],
+) -> NativeQueryPlan | None:
+    if not order_explicit and schema.has_unsupported_default_ordering:
+        return None
+    plan, _ = attach_default_ordering_joins(plan, schema, joins, order_explicit, order_joins)
+    if not order_explicit and plan.has_group_by() and schema.default_ordering:
+        plan = plan.with_order_by(schema.default_ordering)
+    return plan
+
+
 def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan | None:
-    """Preserve sliced distinct projections when Query.exists() adds its constant."""
-    if "a" in qs._native_distinct_fields and "a" in qs._native_annotations:
-        targets, _, _ = build_native_distinct_fields(
-            qs._native_schema,
-            qs._native_distinct_fields,
-            filtered_relations=qs._native_filtered_relations,
-            annotations=qs._native_annotations,
-            exists=True,
+    """Keep the expressions and joins that determine distinct rows."""
+    if plan.is_distinct() and plan.is_sliced() and not plan.has_distinct_on():
+        plan = _distinct_exists_ordering(
+            plan, qs._native_schema, qs._native_joins, qs._native_order_explicit, qs._native_order_joins
         )
-        if targets is None:
+        if plan is None:
             return None
-        plan = plan.with_distinct_on_targets(targets)
-    if qs._fields is None and plan.is_distinct() and plan.is_sliced():
-        return prepare_distinct_model_projection(qs, plan, exists=True)
-    if (
-        qs._fields is not None
-        and plan.is_distinct()
-        and plan.is_sliced()
-        and "a" in qs._native_select_keys
-        and (qs._fields or "a" in qs._native_annotations)
+    if qs._fields is None and plan.is_distinct() and (
+        plan.is_sliced() or (plan.has_distinct_on() and qs._native_annotations)
     ):
-        items = _distinct_exists_items(
-            qs._native_select_keys, qs._native_select_items, qs._native_tuple_packs
-        )
-        return plan.with_select_items(_select_items_to_rust(items))
+        return prepare_distinct_model_projection(qs, plan, exists=plan.is_sliced())
     if (
         qs._fields is not None
         and qs._native_group_by
@@ -3159,8 +3139,11 @@ def _replay_inner_ops_with_outer(
     order_fields: tuple[Any, ...] = ()
     has_expr_order = False
 
+    skip_order = for_exists and not (
+        inner_qs._native_plan.is_distinct() and inner_qs._native_plan.is_sliced()
+    )
     for op_kind, payload in _iter_ops(getattr(inner_qs, "_native_ops", _OPS_EMPTY)):
-        if for_exists and op_kind in ("order_by", "reverse"):
+        if skip_order and op_kind in ("order_by", "reverse"):
             continue
         refresh_order = False
         if op_kind in ("filter", "filter_sticky"):
@@ -3623,9 +3606,7 @@ def _replay_inner_ops_with_outer(
             has_expr_order = non_col
 
     if for_exists and plan.is_distinct() and plan.is_sliced():
-        plan = _distinct_exists_subquery(
-            inner_qs, plan, annotations, select_keys, select_items
-        )
+        plan = _distinct_exists_subquery(inner_qs, plan, annotations)
     return plan, select_items, joins, order_joins, has_values, order_explicit, has_expr_order, None
 
 
@@ -3640,23 +3621,11 @@ def _distinct_exists_subquery(
     qs: QuerySet,
     plan: NativeQueryPlan,
     annotations: dict[str, AnnotationMeta],
-    keys: tuple[str, ...],
-    items: tuple[tuple[str, Any], ...],
-    packs: tuple[tuple[str, int | tuple[int, ...]], ...] | None = None,
 ) -> NativeQueryPlan:
-    if qs._fields is None:
-        if not annotations:
-            return plan
-        selected = {name: ann for name, ann in annotations.items() if name != "a"}
-        _, model_items, _, _ = build_native_select_fields(qs._native_schema, (), selected)
-        if model_items is None:
-            return plan
-        items = model_items
-    elif "a" in keys and (qs._fields or "a" in annotations):
-        items = _distinct_exists_items(keys, items, packs)
-    else:
+    if qs._fields is not None or not annotations:
         return plan
-    return plan.with_select_items(_select_items_to_rust(items))
+    _, items, _, _ = build_native_select_fields(qs._native_schema, (), annotations)
+    return plan.with_select_items(_select_items_to_rust(items)) if items is not None else plan
 
 
 def _is_uncorrelated_subquery(expr: Subquery | QuerySet) -> bool:
@@ -3760,7 +3729,9 @@ def build_native_subquery_plan(
         )
         if reason is not None or inner_plan is None or inner_select_items is None:
             return None, None, reason or "has_annotations_or_expressions"
-        if not for_exists and (not for_in or inner_plan.is_sliced()):
+        if (not for_exists or (inner_plan.is_distinct() and inner_plan.is_sliced())) and (
+            not for_in or inner_plan.is_sliced()
+        ):
             ordering = inner_order_joins.values() if order_explicit else inner_schema.default_ordering_edges
             if ordering and any(
                 edge.target_schema.table == outer_schema.table
@@ -3796,19 +3767,14 @@ def build_native_subquery_plan(
         _SUBQUERY_WIN_TLS.seq = getattr(_SUBQUERY_WIN_TLS, "seq", 0) + 1
 
     if for_exists:
-        if (
-            inner_plan.is_distinct()
-            and inner_plan.is_sliced()
-            and not getattr(inner_qs, "_native_has_outer_ref", False)
-        ):
-            inner_plan = _distinct_exists_subquery(
-                inner_qs,
-                inner_plan,
-                inner_qs._native_annotations,
-                inner_qs._native_select_keys,
-                inner_select_items,
-                inner_qs._native_tuple_packs,
+        if inner_plan.is_distinct() and inner_plan.is_sliced():
+            inner_plan = _distinct_exists_ordering(
+                inner_plan, inner_schema, inner_joins, order_explicit, inner_order_joins
             )
+            if inner_plan is None:
+                return None, None, "has_annotations_or_expressions"
+            if not getattr(inner_qs, "_native_has_outer_ref", False):
+                inner_plan = _distinct_exists_subquery(inner_qs, inner_plan, inner_qs._native_annotations)
         if local_sub_dbs and subquery_dbs is not None:
             subquery_dbs.update(local_sub_dbs)
         return inner_plan, _SubqueryColumn("bool", False, models.BooleanField), None
@@ -11223,8 +11189,6 @@ def build_native_distinct_fields(
     field_names: tuple[Any, ...],
     filtered_relations: dict[str, FilteredRelationMeta] | None = None,
     annotations: dict[str, AnnotationMeta] | None = None,
-    *,
-    exists: bool = False,
 ) -> tuple[list[tuple[str, Any]] | None, dict[str, JoinEdge], str | None]:
     active_fr = _get_active_filtered_relations(filtered_relations)
     ann_map = annotations or {}
@@ -11234,9 +11198,6 @@ def build_native_distinct_fields(
         if not isinstance(item, str) or not item:
             return None, {}, "distinct_on_fields"
         if item in ann_map:
-            if exists and item == "a":
-                targets.append(("alias", item))
-                continue
             ann = ann_map[item]
             if ann.is_agg or ann.scalar is None or ann.scalar.contains_window:
                 return None, {}, "distinct_on_fields"

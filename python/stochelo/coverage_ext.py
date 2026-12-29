@@ -6137,7 +6137,7 @@ def native_queryset_iterator(
             ok = False
             reason = "has_joins_or_relations"
         if ok and plan_check.has_distinct_on():
-            patch_mod.validate_distinct_projection(qs, exists=False)
+            patch_mod.validate_distinct_projection(qs)
             if conn.features.can_distinct_on_fields and (
                 plan_check.has_group_by() or getattr(qs, "_native_has_agg_annotations", False)
             ):

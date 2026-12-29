@@ -1737,7 +1737,7 @@ def test_repeated_composite_projection(pg_read_env, named):
             asyncio.run(verify())
 
 
-def test_sliced_distinct_exists_replaces_alias_with_composite_projection(pg_read_env):
+def test_sliced_distinct_exists_preserves_alias_with_composite_projection(pg_read_env):
     stock, native, _ = pg_read_env
 
     def users(alias):
@@ -1746,15 +1746,16 @@ def test_sliced_distinct_exists_replaces_alias_with_composite_projection(pg_read
             .annotate(a=F("score")).values("user", "a").distinct()
         )
 
-    expected = [users(stock)[i:].exists() for i in (3, 4)]
-    assert expected == [True, False]
+    offsets = (3, 4, 5)
+    expected = [bool(users(stock)[i:]) for i in offsets]
+    assert expected == [True, True, False]
 
     async def verify():
         async with stochelo.aatomic(using=native):
-            assert [await users(native)[i:].aexists() for i in (3, 4)] == expected
+            assert [await users(native)[i:].aexists() for i in offsets] == expected
 
     with stochelo.patch_django(), stochelo.direct_driver():
-        assert [users(native)[i:].exists() for i in (3, 4)] == expected
+        assert [users(native)[i:].exists() for i in offsets] == expected
         asyncio.run(verify())
 
 
