@@ -1229,6 +1229,45 @@ def test_grouped_exists_restricts_write_targets(db_alias, operation):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("kind", ["count", "window"])
+@pytest.mark.parametrize(
+    "operation,projection",
+    [
+        ("update", "extra"), ("bulk", "extra"), ("delete", "extra"),
+        ("update", "annotation"), ("bulk", "annotation"), ("update", "alias"),
+    ],
+)
+def test_extra_id_writes_use_physical_keys(db_alias, kind, operation, projection):
+    books = UpstreamBugBook.objects.using(db_alias)
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        target = books.filter(id=1)
+        if kind == "count":
+            target = target.annotate(n=models.Count("id")).filter(n=1)
+        else:
+            rank = models.Window(models.functions.RowNumber(), order_by="id")
+            target = target.annotate(n=rank).filter(n=1)
+        if projection == "extra":
+            target = target.extra(select={"id": "2"})
+        elif projection == "annotation":
+            target = target.values("title").annotate(id=models.Value(2))
+        else:
+            target = target.values("title").alias(id=models.Value(2))
+        if operation == "bulk":
+            rows = [UpstreamBugBook(pk=i, title="changed") for i in (1, 2)]
+            changed = target.bulk_update(rows, ["title"], batch_size=1)
+        elif operation == "delete":
+            changed = target.delete()[0]
+        else:
+            changed = target.update(title="changed")
+        expected = [(2, "B2"), (3, "B3")]
+        if operation != "delete":
+            expected.insert(0, (1, "changed"))
+        assert list(books.values_list("id", "title")) == expected
+        assert changed == 1
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("kind", ["annotation", "expression", "extra", "column"])
 def test_delete_collects_model_keys_when_projection_shadows_pk(db_alias, kind):
     authors = UpstreamBugAuthor.objects.using(db_alias)

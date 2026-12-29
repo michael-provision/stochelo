@@ -617,6 +617,8 @@ def with_write_subquery(query: sql.Query) -> sql.Query:
             return query
     matching = query.clone()
     matching.select_for_update = False
+    matching.set_extra_mask(())
+    matching.annotations.pop(pk.name, None)
     matching.set_values([pk.name])
     if query.group_by is True:
         matching.group_by += tuple(
@@ -631,7 +633,8 @@ def with_write_subquery(query: sql.Query) -> sql.Query:
         keys = matching
     outer = query.clone()
     outer.clear_where()
-    outer.add_filter(f"{pk.name}__in", keys)
+    column = pk.get_col(outer.get_initial_alias())
+    outer.add_q(Q(column.get_lookup("in")(column, keys)))
     return outer
 
 
