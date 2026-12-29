@@ -34,7 +34,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import connections, models
+from django.db import IntegrityError, connections, models, transaction
 from django.db.models import Q
 import pytest
 
@@ -380,6 +380,61 @@ def test_bug1_stock_django_or_non_commutative(db_alias):
         .count()
         == 3
     )
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("operation", ["update", "bulk_update", "delete", "_raw_delete"])
+@pytest.mark.parametrize("subquery", [False, True])
+@pytest.mark.parametrize("return_native", [False, True])
+@pytest.mark.parametrize("sample_rate", [0.0, 1.0])
+def test_shadow_writes_target_the_rows_returned_by_reads(
+    db_alias, operation, subquery, return_native, sample_rate
+):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).filter(
+            ~Q(author__country=None) | ~Q(author__name="Ada")
+        )
+        if subquery:
+            books = UpstreamBugBook.objects.using(db_alias).filter(pk__in=books.values("pk"))
+        with stochelo.shadow_check(sample_rate=sample_rate, return_native=return_native):
+            selected = list(books.values_list("id", flat=True))
+            assert selected == ([1, 2, 3] if return_native else [1, 2])
+            if operation == "update":
+                affected = books.update(title="changed")
+            elif operation == "bulk_update":
+                rows = [UpstreamBugBook(id=i, title="changed") for i in (1, 2, 3)]
+                affected = books.bulk_update(rows, ["title"])
+            elif operation == "delete":
+                affected, _ = books.delete()
+            else:
+                affected = books._raw_delete(db_alias)
+
+        assert affected == len(selected)
+        remaining = UpstreamBugBook.objects.using(db_alias).exclude(title="changed")
+        assert set(remaining.values_list("id", flat=True)) == {1, 2, 3} - set(selected)
+        assert books.count() == UpstreamBugBook.objects.using(db_alias).count()
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("operation", ["get_or_create", "update_or_create"])
+@pytest.mark.parametrize("return_native", [False, True])
+def test_shadow_upserts_respect_subquery_filters(db_alias, operation, return_native):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        matching = books.filter(~Q(author__country=None) | ~Q(author__name="Ada"))
+        filtered = books.filter(pk__in=matching.values("pk"))
+        with stochelo.shadow_check(return_native=return_native):
+            upsert = getattr(filtered, operation)
+            if return_native:
+                book, created = upsert(pk=3, defaults={"title": "changed"})
+                assert book.pk == 3 and not created
+            else:
+                with pytest.raises(IntegrityError):
+                    upsert(pk=3, defaults={"title": "changed"})
+        changed = return_native and operation == "update_or_create"
+        assert books.get(pk=3).title == ("changed" if changed else "B3")
+        transaction.set_rollback(True, using=db_alias)
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)

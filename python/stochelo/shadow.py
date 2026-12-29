@@ -305,10 +305,12 @@ def force_stock_context() -> Iterator[None]:
             _SHADOW_LOCAL.force_stock_depth = depth
 
 
+def use_stock_by_default() -> bool:
+    return _SHADOW_ENABLED and not _CONFIG.return_native
+
+
 def use_stock_for_single_read() -> bool:
-    return is_in_shadow_stock_eval() or (
-        _SHADOW_ENABLED and not _CONFIG.return_native and not is_in_shadow()
-    )
+    return is_in_shadow_stock_eval() or (use_stock_by_default() and not is_in_shadow())
 
 
 def decide_shadow_action() -> str | _ShadowConfig:
