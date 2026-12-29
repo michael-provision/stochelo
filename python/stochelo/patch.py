@@ -10856,14 +10856,13 @@ def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         return method(qs, *args, **kwargs)
     guard_joins = not _shadow.use_stock_by_default() and has_native_join_filter(qs)
-    if not guard_joins and (name == "delete" or not (qs._query or qs._native_annotations)):
+    if not guard_joins and not (qs._query or qs._native_annotations):
         return method(qs, *args, **kwargs)
     query = qs.query
     adjusted = with_native_join_guards(query) if guard_joins else query
+    adjusted = with_write_subquery(adjusted)
     if name == "update":
         adjusted, kwargs = _prepare_joined_update(adjusted, kwargs)
-    if name != "delete":
-        adjusted = with_write_subquery(adjusted)
     if adjusted is query:
         return method(qs, *args, **kwargs)
     qs._query = adjusted
@@ -11206,7 +11205,7 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
 
 def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
     if _use_stock_for_filtered_write(self):
-        return _ORIG_METHODS["delete"](self)
+        return _django_write(self, "delete")
     if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
         return _ORIG_METHODS["delete"](self)
     if self._native_combinator_op is not None:
@@ -11224,7 +11223,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
                 self._native_fallback_reason or "direct_query_access"
             )
         with suppress_nested_fallback_telemetry():
-            return _ORIG_METHODS["delete"](self)
+            return _django_write(self, "delete")
 
     if plan.is_sliced():
         raise TypeError("Cannot use 'limit' or 'offset' with delete().")

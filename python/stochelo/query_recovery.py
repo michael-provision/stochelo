@@ -597,12 +597,17 @@ def has_native_join_filter(qs: QuerySet) -> bool:
     )
 
 
+class _GroupedWriteKeys(models.Subquery):
+    """Keep Django's IN lookup from clearing ordering that defines the groups."""
+
+
 def with_write_subquery(query: sql.Query) -> sql.Query:
     """Apply HAVING and window predicates while selecting the keys for a write."""
     if query.is_sliced or query.combinator:
         return query
     windowed = query.where.contains_over_clause
-    if not windowed and (not query.where.contains_aggregate or query.count_active_tables() > 1):
+    having = query.where.contains_aggregate
+    if not windowed and not having:
         return query
     pk = query.get_meta().pk
     if not windowed or query.group_by is not None:
@@ -611,12 +616,22 @@ def with_write_subquery(query: sql.Query) -> sql.Query:
         ):
             return query
     matching = query.clone()
-    matching.clear_ordering(force=True)
     matching.select_for_update = False
     matching.set_values([pk.name])
+    if query.group_by is True:
+        matching.group_by += tuple(
+            col for expr in query.annotation_select.values() for col in expr.get_group_by_cols()
+        )
+    if having and (query.order_by or query.extra_order_by):
+        if not matching.distinct_fields:
+            matching.distinct = False
+        keys = _GroupedWriteKeys(matching)
+    else:
+        matching.clear_ordering(force=True)
+        keys = matching
     outer = query.clone()
     outer.clear_where()
-    outer.add_filter(f"{pk.name}__in", matching)
+    outer.add_filter(f"{pk.name}__in", keys)
     return outer
 
 
