@@ -2502,6 +2502,144 @@ def test_ranked_membership_keeps_joins_before_ranking(db_alias, shape):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["first", "second", "mixed", "alias", "selected", "extra"])
+def test_contains_uses_the_returned_model_keys(db_alias, shape):
+    from django.test.utils import CaptureQueriesContext
+
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        position = models.Window(models.functions.RowNumber(), order_by="id")
+        ranked = books.annotate(position=position)
+        if shape == "first":
+            rows = ranked.filter(position=1)
+            expected = [1]
+        elif shape == "second":
+            rows = books.alias(position=position).filter(position=2)
+            expected = [2]
+        elif shape == "mixed":
+            rows = ranked.filter(Q(position=1) | Q(id=3))
+            expected = [1, 3]
+        elif shape == "extra":
+            rows = ranked.extra(where=["1 = 1"]).filter(position__gt=1)
+            expected = [2, 3]
+        else:
+            stored = books.filter(id=2)
+            if shape == "alias":
+                rows = stored.alias(pk=models.Value(1))
+            else:
+                rows = stored.annotate(pk=models.Value(1))
+            assert rows.filter(pk=1).exists()
+            expected = [2]
+
+        objects = [UpstreamBugBook(pk=pk) for pk in (1, 2, 3)]
+        with CaptureQueriesContext(connections[db_alias]) as queries:
+            uncached = [book.pk for book in objects if rows.contains(book)]
+        assert len(queries) == 3
+        assert rows._result_cache is None
+        assert [book.pk for book in rows] == expected
+        with CaptureQueriesContext(connections[db_alias]) as queries:
+            cached = [book.pk for book in objects if rows.contains(book)]
+        assert len(queries) == 0
+        assert uncached == cached == expected
+
+
+@pytest.mark.parametrize("ranked", [False, True])
+def test_contains_keeps_generated_rows(ranked):
+    def candidates():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+        series = _Series(1, models.F("id") - 1)
+        rows = books.annotate(__key0=models.Value(1))
+        if ranked:
+            position = models.Window(models.functions.RowNumber(), order_by="id")
+            return rows.annotate(n=position, generated=series).filter(n__lte=2)
+        return rows.annotate(pk=series)
+
+    async def lookup():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            rows = candidates()
+            return [pk for pk in (1, 2, 3) if await rows.acontains(UpstreamBugBook(pk=pk))]
+
+    expected = [2] if ranked else [2, 3]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows = candidates()
+        assert sorted({book.pk for book in rows.all()}) == expected
+        assert [pk for pk in (1, 2, 3) if rows.contains(UpstreamBugBook(pk=pk))] == expected
+        assert asyncio.run(lookup()) == expected
+
+
+@pytest.mark.parametrize("page, expected", [(False, [2, 3]), (True, [3])])
+def test_implicit_membership_projects_keys_after_generating_rows(page, expected):
+    with transaction.atomic(using=POSTGRES_ALIAS), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS).order_by("id")
+        rows = books.annotate(n=_Series(1, models.F("id") - 1))
+        assert list(books.filter(pk__in=rows.values("id")).values_list("id", flat=True)) == [1, 2, 3]
+        assert list(books.filter(pk__in=rows.values("n")).values_list("id", flat=True)) == [1, 2]
+        if page:
+            rows = rows[1:2]
+        assert sorted({book.id for book in rows.all()}) == expected
+        assert books.filter(pk__in=rows).update(title="changed") == len(expected)
+        assert list(books.filter(title="changed").values_list("id", flat=True)) == expected
+        transaction.set_rollback(True, using=POSTGRES_ALIAS)
+
+
+def test_implicit_generated_membership_respects_database_alias():
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+        rows = books.using(SQLITE_ALIAS).annotate(n=_Series(1, models.F("id") - 1))
+        with pytest.raises(ValueError) as error:
+            books.filter(pk__in=rows).exists()
+        assert "different databases" in str(error.value)
+
+
+def test_async_implicit_membership_projects_keys_after_generating_rows():
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS).order_by("id")
+            rows = books.annotate(pk=_Series(1, models.F("id") - 1))
+            assert await books.filter(pk__in=rows).aupdate(title="changed") == 2
+            assert [book.id async for book in books.filter(title="changed")] == [2, 3]
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+
+
+def test_contains_respects_the_distinct_on_representative():
+    with transaction.atomic(using=POSTGRES_ALIAS), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+        extra = books.create(pk=4, author_id=1, title="extra")
+        rows = books.order_by("author_id", "id").distinct("author_id")
+        first = UpstreamBugBook(pk=1)
+        assert rows.contains(first)
+        assert not rows.contains(extra)
+        assert not rows.reverse().contains(first)
+        assert rows.reverse().contains(extra)
+        transaction.set_rollback(True, using=POSTGRES_ALIAS)
+
+
+def test_async_contains_uses_the_returned_model_keys():
+    async def lookup():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            extra = await books.acreate(pk=4, author_id=1, title="extra")
+            position = models.Window(models.functions.RowNumber(), order_by="id")
+            first = UpstreamBugBook(pk=1)
+            second = books.alias(position=position).filter(position=2)
+            assert not await second.acontains(first)
+            assert await second.acontains(UpstreamBugBook(pk=2))
+            assert await books.filter(id=1).alias(pk=models.Value(2)).acontains(first)
+            distinct = books.order_by("author_id", "-id").distinct("author_id")
+            assert not await distinct.acontains(first)
+            assert await distinct.acontains(extra)
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(lookup())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("extra", [False, True])
 def test_grouped_get_respects_default_join(db_alias, extra, monkeypatch):
     monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", ["upstreambugbook__id"])

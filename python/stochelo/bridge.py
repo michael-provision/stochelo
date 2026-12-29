@@ -2758,6 +2758,24 @@ def validate_distinct_projection(qs: QuerySet) -> None:
         break
 
 
+def needs_membership_subquery(qs: QuerySet, plan: NativeQueryPlan | None) -> bool:
+    if plan is not None:
+        return not plan.is_sliced() and (
+            plan.has_qualify() or plan.has_distinct_on() or "pk" in qs._native_annotations
+        )
+    query = qs._query
+    return bool(
+        query is not None and not query.combinator and not query.is_sliced
+        and (query.distinct_fields or query.where.contains_over_clause or "pk" in query.annotations)
+    )
+
+
+def model_membership_query(qs: QuerySet, pk: Any) -> QuerySet:
+    """Compare stored keys after window filters and DISTINCT ON have chosen the rows."""
+    outer = QuerySet(model=qs.model, using=qs.db).order_by()
+    return outer.filter(pk=pk, pk__in=qs)
+
+
 def can_clear_native_get_ordering(plan: NativeQueryPlan) -> bool:
     return not (
         plan.is_sliced() or plan.has_distinct_on() or plan.has_group_by() or plan.has_qualify()

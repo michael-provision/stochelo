@@ -130,6 +130,8 @@ from stochelo.bridge import (
     attach_select_related_joins,
     can_clear_get_ordering,
     can_clear_native_get_ordering,
+    model_membership_query,
+    needs_membership_subquery,
     count_function_flags,
     prepare_count_plan,
     prepare_distinct_model_projection,
@@ -8897,6 +8899,8 @@ def _patched_contains_impl(self: QuerySet, obj: Any) -> bool:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
             return _patched_contains_impl(recovered, obj)
+    subquery = needs_membership_subquery(self, plan)
+    if plan is None and not subquery:
         return _ORIG_METHODS["contains"](self, obj)
     if self._fields is not None:
         _raise_django_api_error(
@@ -8915,6 +8919,8 @@ def _patched_contains_impl(self: QuerySet, obj: Any) -> bool:
         )
     if self._result_cache is not None:
         return obj in self._result_cache
+    if subquery:
+        return model_membership_query(self, obj.pk).exists()
     return self.filter(pk=obj.pk).exists()
 
 
@@ -12425,16 +12431,39 @@ def _patched_select_sql(self, with_limits=True, with_col_aliases=False):
     return result
 
 
+def _generated_membership_keys(query: sql.Query) -> Subquery:
+    """Generate the model rows before projecting their keys for an implicit IN lookup."""
+    keys = Subquery(query, output_field=query.get_meta().pk)
+    keys._db = getattr(query, "_db", None)
+    used = set(query.annotations) | set(query.extra)
+    used.update(field.column for field in query.get_meta().concrete_fields)
+    aliases = (f"__key{i}" for i in count() if f"__key{i}" not in used)
+    names = []
+    for field in query.get_meta().pk_fields:
+        name = next(aliases)
+        keys.query.add_annotation(field.get_col(keys.query.get_initial_alias()), name)
+        names.append(name)
+    keys.template = f"(SELECT {', '.join(names)} FROM (%(subquery)s) member_rows)"
+    return keys
+
+
 def _patched_in_prep_lookup(self):
-    """Keep joins and grouping keys when an IN lookup drops its subquery's ordering."""
+    """Keep the rows that supply keys to an IN lookup."""
     original = _ORIG_SUBQUERY_METHODS["In.get_prep_lookup"]
     rhs = self.rhs
     if (
-        isinstance(rhs, sql.Query) and not rhs.is_sliced and not rhs.combinator
+        isinstance(rhs, sql.Query) and not rhs.combinator
         and (rhs.group_by is not None or rhs.where.contains_over_clause or has_set_returning_rows(rhs))
         and (_FAST_NATIVE_OK or not _should_bypass_unprobed_read())
         and not _shadow.is_in_shadow_stock_eval()
     ):
+        if not rhs.has_select_fields and rhs.default_cols and any(
+            getattr(expr, "set_returning", False) for expr in rhs.annotation_select.values()
+        ):
+            keys = _generated_membership_keys(rhs)
+            original(self)
+            self.rhs = keys
+            return keys
         ordering = rhs.order_by, rhs.extra_order_by, rhs.default_ordering
         prepared = original(self)
         rhs.order_by, rhs.extra_order_by, rhs.default_ordering = ordering
