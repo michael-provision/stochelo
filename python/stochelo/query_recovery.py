@@ -8,11 +8,13 @@ import math
 from typing import Any
 import uuid
 
+import django
 from django.db import models
 from django.db.models import Q, lookups as django_lookups, sql
 from django.db.models.expressions import Col
 from django.db.models.fields import related_lookups
 from django.db.models.query import ModelIterable, QuerySet
+from django.db.models.sql.constants import LOUTER
 from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.where import AND, OR, NothingNode, WhereNode
 
@@ -583,6 +585,58 @@ def extract_recoverable_django_query(
         select_related_paths=sr_paths,
         order_by_terms=order_by_terms,
     )
+
+
+def with_native_join_guards(query: sql.Query) -> sql.Query:
+    """Retain native null handling when a join becomes outer after Django builds a negated lookup."""
+
+    def guard(node, negated=False):
+        if isinstance(node, sql.Query):
+            return with_native_join_guards(node)
+        if isinstance(node, WhereNode):
+            negated ^= node.negated
+        elif not isinstance(node, (django_lookups.Lookup, models.Subquery)):
+            return node
+
+        children = list(node.get_source_expressions())
+        changed = False
+        for i, child in enumerate(children):
+            replacement = guard(child, negated)
+            if (
+                negated
+                and isinstance(node, WhereNode)
+                and isinstance(child, django_lookups.Lookup)
+                and child.lookup_name != "isnull"
+                and type(child.lhs) is Col
+                and not child.lhs.target.null
+                and child.rhs is not None
+                and getattr(query.alias_map.get(child.lhs.alias), "join_type", None) == LOUTER
+            ):
+                includes_null = (
+                    django.VERSION >= (6, 1)
+                    and child.lookup_name == "in"
+                    and isinstance(child.rhs, (list, tuple))
+                    and any(item is None for item in child.rhs)
+                )
+                condition = django_lookups.IsNull(child.lhs, includes_null)
+                connector = OR if includes_null else AND
+                if node.connector != connector or condition not in children:
+                    replacement = WhereNode([replacement, condition], connector=connector)
+            if replacement is not child:
+                children[i] = replacement
+                changed = True
+        if not changed:
+            return node
+        result = node.clone() if isinstance(node, WhereNode) else node.copy()
+        result.set_source_expressions(children)
+        return result
+
+    where = guard(query.where)
+    if where is query.where:
+        return query
+    adjusted = query.clone()
+    adjusted.where = where
+    return adjusted
 
 
 def can_recover_clean_queryset(qs: QuerySet) -> ModelNativeSchema | None:

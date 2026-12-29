@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -435,6 +436,108 @@ def test_shadow_upserts_respect_subquery_filters(db_alias, operation, return_nat
         changed = return_native and operation == "update_or_create"
         assert books.get(pk=3).title == ("changed" if changed else "B3")
         transaction.set_rollback(True, using=db_alias)
+
+
+def _nullable_author_filter():
+    return ~Q(author__country=None) | ~Q(author__name="Ada")
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["distinct", "exclude", "exists", "having", "in_with_null"])
+@pytest.mark.parametrize("operation", ["update", "delete"])
+def test_native_filter_survives_django_write_fallback(db_alias, shape, operation):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        matching = books.filter(_nullable_author_filter())
+        if shape == "exclude":
+            target = books.exclude(pk__in=matching.values("pk")).annotate(marker=models.Value(1))
+        elif shape == "exists":
+            subquery = matching.filter(pk=models.OuterRef("pk"))
+            target = books.filter(models.Exists(subquery)).distinct()
+        elif shape == "having":
+            target = matching.annotate(n=models.Count("author__name")).filter(n=0)
+        elif shape == "in_with_null":
+            target = books.filter(
+                ~Q(author__country=None) | ~Q(author__name__in=["Bob", None])
+            ).distinct()
+        else:
+            target = matching.distinct()
+
+        selected = {book.pk for book in target}
+        assert selected == {
+            "distinct": {1, 2, 3},
+            "exclude": set(),
+            "exists": {1, 2, 3},
+            "having": {3},
+            "in_with_null": {1} if django.VERSION >= (6, 1) else {1, 3},
+        }[shape]
+        original = target.query
+        sql = original.get_compiler(using=db_alias).as_sql()
+        if operation == "update":
+            affected = target.update(title="changed")
+        else:
+            affected, _ = target.delete()
+        assert affected == len(selected)
+        assert set(books.exclude(title="changed").values_list("id", flat=True)) == {1, 2, 3} - selected
+        assert original.get_compiler(using=db_alias).as_sql() == sql
+        assert target.query is original
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_delete_signal_fallback_restores_filter_on_error(db_alias):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        target = books.filter(_nullable_author_filter()).annotate(marker=models.Value("tag"))
+        original = target.query
+        sql = original.get_compiler(using=db_alias).as_sql()
+
+        def veto(instance, origin, **kwargs):
+            assert origin is target
+            assert instance.marker == "tag"
+            if instance.pk == 3:
+                raise ValueError("veto")
+
+        models.signals.pre_delete.connect(veto, sender=UpstreamBugBook)
+        try:
+            with pytest.raises(ValueError, match="veto"), transaction.atomic(using=db_alias):
+                target.delete()
+        finally:
+            models.signals.pre_delete.disconnect(veto, sender=UpstreamBugBook)
+
+        assert target.query is original
+        assert original.get_compiler(using=db_alias).as_sql() == sql
+        assert target.count() == 3
+        assert books.count() == 3
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("return_native", [False, True])
+def test_single_shadow_read_preserves_chosen_filter(db_alias, return_native):
+    with stochelo.patch_django(), stochelo.shadow_check(return_native=return_native):
+        books = UpstreamBugBook.objects.using(db_alias)
+        target = books.filter(_nullable_author_filter()).order_by("?")
+        assert sorted(book.pk for book in target) == ([1, 2, 3] if return_native else [1, 2])
+
+
+def test_async_compiled_writes_preserve_native_filters():
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            ids = books.filter(_nullable_author_filter()).values("pk")
+            excluded = books.exclude(pk__in=ids).annotate(marker=models.Value(1))
+            assert await excluded.distinct().aupdate(title="unexpected") == 0
+            assert (await excluded.adelete())[0] == 0
+            matching = books.filter(pk__in=ids).annotate(marker=models.Value(1))
+            book, created = await matching.aupdate_or_create(pk=3, defaults={"title": "changed"})
+            assert not created and book.title == "changed"
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+    assert UpstreamBugBook.objects.using(POSTGRES_ALIAS).get(pk=3).title == "B3"
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)

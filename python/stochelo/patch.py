@@ -265,6 +265,7 @@ from stochelo.query_recovery import (
     collect_unrestricted_select_related,
     try_build_recovered_clone,
     try_recover_native_plan_on_clone,
+    with_native_join_guards,
 )
 from stochelo.telemetry import (
     record_circuit_breaker_open,
@@ -7055,12 +7056,17 @@ def _read_action(
 def _stock_read(qs: QuerySet) -> Iterator[QuerySet]:
     if not _shadow._SHADOW_ENABLED:
         with _fail_open_stock_context():
-            yield _build_stock_queryset_for_read(qs, "fail_open")
+            stock_qs = _build_stock_queryset_for_read(qs, "fail_open")
+            if qs._native_plan is not None:
+                stock_qs._query = with_native_join_guards(stock_qs._query)
+            yield stock_qs
         return
     stock_qs = qs._clone()
     with _shadow.force_stock_context():
         if stock_qs._query is None:
             _materialize_django_query(stock_qs, "shadow_check")
+        if qs._native_plan is not None and not _shadow.use_stock_by_default():
+            stock_qs._query = with_native_join_guards(stock_qs._query)
         yield stock_qs
 
 
@@ -10703,6 +10709,27 @@ def _execute_queryset_update(
     return int(rows_affected)
 
 
+def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
+    method = _ORIG_METHODS[name]
+    plan = qs._native_plan
+    if (
+        plan is None
+        or not plan.has_filters()
+        or not (plan.has_joins() or plan.subquery_depth())
+        or has_non_shadow_query(qs)
+    ):
+        return method(qs, *args, **kwargs)
+    query = qs.query
+    adjusted = with_native_join_guards(query)
+    if adjusted is query:
+        return method(qs, *args, **kwargs)
+    qs._query = adjusted
+    try:
+        return method(qs, *args, **kwargs)
+    finally:
+        qs._query = query
+
+
 def _patched_update(self: QuerySet, **kwargs) -> int:
     if _use_stock_for_filtered_write(self):
         return _ORIG_METHODS["update"](self, **kwargs)
@@ -10832,7 +10859,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
                             return rc_cpk
         if not _is_nested_fallback():
             record_fallback_execution("has_joins_or_relations")
-        return _ORIG_METHODS["update"](self, **kwargs)
+        return _django_write(self, "update", **kwargs)
 
     if schema.is_mti:
         if (
@@ -10851,7 +10878,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
                 return mti_rows
         if not _is_nested_fallback():
             record_fallback_execution("model_inheritance_or_proxy")
-        return _ORIG_METHODS["update"](self, **kwargs)
+        return _django_write(self, "update", **kwargs)
 
     if (
         plan.is_distinct()
@@ -10866,7 +10893,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
                 if (plan.is_distinct() or plan.has_distinct_on())
                 else "has_annotations_or_expressions"
             )
-        return _ORIG_METHODS["update"](self, **kwargs)
+        return _django_write(self, "update", **kwargs)
 
     if not kwargs:
         self._result_cache = None
@@ -10922,7 +10949,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     if reason is not None or assignments is None:
         if not _is_nested_fallback():
             record_fallback_execution(reason or "unsupported_filter_or_value")
-        return _ORIG_METHODS["update"](self, **kwargs)
+        return _django_write(self, "update", **kwargs)
     if not assignments:
         self._result_cache = None
         record_native_execution(empty_short_circuit=True)
@@ -10933,12 +10960,12 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     if all_sub_dbs and any(sdb != db_alias for sdb in all_sub_dbs):
         if not _is_nested_fallback():
             record_fallback_execution("cross_db_subquery")
-        return _ORIG_METHODS["update"](self, **kwargs)
+        return _django_write(self, "update", **kwargs)
     conn = connections[db_alias]
     if not is_supported_native_vendor(conn):
         if not _is_nested_fallback():
             record_fallback_execution("unsupported_vendor")
-        return _ORIG_METHODS["update"](self, **kwargs)
+        return _django_write(self, "update", **kwargs)
 
     function_flags = plan.function_flags(False, False)
     for _col, val in assignments:
@@ -10954,7 +10981,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     is_empty, sql_str, params = plan.compile_update(conn.vendor, assignments)
     if is_empty:
         if any(type(value) in (NativeExpr, DeferredDbPrep) for _, value in assignments):
-            return _ORIG_METHODS["update"](self, **kwargs)
+            return _django_write(self, "update", **kwargs)
         self._result_cache = None
         record_native_execution(empty_short_circuit=True)
         return 0
@@ -11078,7 +11105,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
                 else "has_annotations_or_expressions"
             )
         with suppress_nested_fallback_telemetry():
-            return _ORIG_METHODS["delete"](self)
+            return _django_write(self, "delete")
 
     if type(self) is QuerySet or type(self).db is _ORIG_QS_DB_PROP:
         db_alias = _resolve_qs_db(self, for_write=True)
@@ -11092,7 +11119,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
         if not _is_nested_fallback():
             record_fallback_execution("cross_db_subquery")
         with suppress_nested_fallback_telemetry():
-            return _ORIG_METHODS["delete"](self)
+            return _django_write(self, "delete")
 
     ok_del, reason = can_native_delete(schema)
     if not ok_del:
@@ -11104,14 +11131,14 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
         if not _is_nested_fallback():
             record_fallback_execution(reason or "has_cascade_or_private_relations")
         with suppress_nested_fallback_telemetry():
-            return _ORIG_METHODS["delete"](self)
+            return _django_write(self, "delete")
 
     conn = connections[db_alias]
     if not is_supported_native_vendor(conn):
         if not _is_nested_fallback():
             record_fallback_execution("unsupported_vendor")
         with suppress_nested_fallback_telemetry():
-            return _ORIG_METHODS["delete"](self)
+            return _django_write(self, "delete")
 
     plan = _prepare_function_plan(plan, conn, for_write=True)
     if plan.has_joins():
@@ -11119,7 +11146,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
             if not _is_nested_fallback():
                 record_fallback_execution("has_joins_or_relations")
             with suppress_nested_fallback_telemetry():
-                return _ORIG_METHODS["delete"](self)
+                return _django_write(self, "delete")
         is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
         is_empty, sql_str, params = plan.compile_delete(conn.vendor)
@@ -11178,20 +11205,20 @@ def _patched_raw_delete(self: QuerySet, using: str) -> int | None:
         or self._native_has_outer_ref
         or (self._native_raw_sqls and _references_joined_table(self))
     ):
-        return _ORIG_METHODS["_raw_delete"](self, using)
+        return _django_write(self, "_raw_delete", using)
 
     sub_dbs = self._native_subquery_dbs
     if sub_dbs and any(sdb != using for sdb in sub_dbs):
-        return _ORIG_METHODS["_raw_delete"](self, using)
+        return _django_write(self, "_raw_delete", using)
 
     conn = connections[using]
     if not is_supported_native_vendor(conn):
-        return _ORIG_METHODS["_raw_delete"](self, using)
+        return _django_write(self, "_raw_delete", using)
 
     if plan.has_joins():
         plan = _prepare_function_plan(plan, conn)
         if not conn.features.delete_can_self_reference_subquery:
-            return _ORIG_METHODS["_raw_delete"](self, using)
+            return _django_write(self, "_raw_delete", using)
         is_empty, sql_str, params = compile_joined_delete(plan, schema, conn)
     else:
         plan = _prepare_function_plan(plan, conn)
