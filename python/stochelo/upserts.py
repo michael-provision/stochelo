@@ -1,4 +1,5 @@
 from contextlib import contextmanager, nullcontext
+import copy
 from dataclasses import dataclass, field
 import datetime
 from decimal import Decimal
@@ -1954,6 +1955,43 @@ def _execute_upsert_lookup(
     )
 
 
+def get_bulk_identity_queryset(qs: QuerySet) -> QuerySet:
+    """Keep resolved filters and bind internal batch lookups to the model key."""
+    if "pk" not in qs._native_annotations and (
+        qs._query is None or "pk" not in qs._query.annotations
+    ):
+        return qs
+    if qs._fields is None:
+        return qs.alias(pk=models.F(qs.model._meta.pk.attname))
+    target = qs._clone()
+    query = qs.query.clone()
+    query.add_annotation(qs.model._meta.pk.get_col(query.get_initial_alias()), "pk", select=False)
+    target.query = query
+    return target
+
+
+def prepare_bulk_identity(
+    qs: QuerySet, objs: tuple[Any, ...], fields: list[models.Field],
+) -> tuple[QuerySet, tuple[Any, ...]]:
+    target = get_bulk_identity_queryset(qs)
+    if target is qs:
+        return qs, objs
+    qs._for_write = True
+    source = qs.query.clone()
+    prepared = []
+    for obj in objs:
+        item = obj
+        for field in fields:
+            expr = obj.__dict__.get(field.attname)
+            if hasattr(expr, "resolve_expression"):
+                if item is obj:
+                    item = copy.copy(obj)
+                value = expr.resolve_expression(source, allow_joins=False, for_save=True)
+                setattr(item, field.attname, value)
+        prepared.append(item)
+    return target, tuple(prepared)
+
+
 def get_window_bulk_queries(
     qs: QuerySet, objs: tuple[Any, ...], field_count: int, batch_size: int | None,
     *, async_wire: bool = False,
@@ -2025,6 +2063,8 @@ def native_bulk_update(
     if not objs_tuple:
         record_native_execution(empty_short_circuit=True)
         return 0
+
+    qs, objs_tuple = prepare_bulk_identity(qs, objs_tuple, field_objs)
 
     def _fallback(reason: str) -> int:
         record_fallback_execution(reason)

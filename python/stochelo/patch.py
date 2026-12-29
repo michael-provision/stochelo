@@ -284,6 +284,7 @@ from stochelo.upserts import (
     _is_nested_fallback,
     bulk_create_batch_steps,
     execute_bulk_create_returning_group,
+    get_bulk_identity_queryset,
     mark_write_error,
     native_bulk_create_with_conflicts,
     native_bulk_update,
@@ -8971,15 +8972,6 @@ def _patched_explain_impl(
     return exp_res
 
 
-def _bulk_identity_queryset(qs: QuerySet) -> QuerySet:
-    """Keep resolved filters and bind internal batch lookups to the model key."""
-    if "pk" not in qs._native_annotations and (
-        qs._query is None or "pk" not in qs._query.annotations
-    ):
-        return qs
-    return qs.alias(pk=F(qs.model._meta.pk.attname))
-
-
 def _patched_in_bulk(
     self: QuerySet, id_list: Any = None, *, field_name: str = "pk"
 ) -> dict[Any, Any]:
@@ -9002,7 +8994,7 @@ def _patched_in_bulk(
             return _ORIG_METHODS["in_bulk"](target, id_list=id_list, field_name=field_name)
 
     if field_name == "pk" and issubclass(self._iterable_class, ModelIterable):
-        self = _bulk_identity_queryset(self)
+        self = get_bulk_identity_queryset(self)
     fallback_id_list = [id_list]
     try:
         return _patched_in_bulk_impl(self, id_list, field_name, fallback_id_list)
@@ -9863,7 +9855,7 @@ def _patched_bulk_create(
 def _patched_bulk_update(self: QuerySet, objs, fields, batch_size=None) -> int:
     if _use_stock_for_filtered_write(self):
         return _ORIG_METHODS["bulk_update"](self, objs, fields, batch_size=batch_size)
-    return native_bulk_update(_bulk_identity_queryset(self), objs, fields, batch_size, _ORIG_METHODS["bulk_update"])
+    return native_bulk_update(self, objs, fields, batch_size, _ORIG_METHODS["bulk_update"])
 
 
 def _patched_get_or_create(self: QuerySet, defaults=None, **kwargs) -> tuple[Any, bool]:
@@ -12240,7 +12232,7 @@ async def _patched_ain_bulk(
         if target is not None:
             return await _ASYNC_QS_FALLBACKS["ain_bulk"](target, id_list=id_list, field_name=field_name)
     if field_name == "pk" and issubclass(self._iterable_class, ModelIterable):
-        self = _bulk_identity_queryset(self)
+        self = get_bulk_identity_queryset(self)
     return await patched_ain_bulk_impl(
         self, _ASYNC_QS_FALLBACKS["ain_bulk"], id_list=id_list, field_name=field_name
     )
@@ -12330,7 +12322,7 @@ async def _patched_abulk_update(self: QuerySet, objs, fields, batch_size=None) -
             self, objs, fields, batch_size=batch_size
         )
     return await patched_abulk_update_impl(
-        _bulk_identity_queryset(self),
+        self,
         _ASYNC_QS_FALLBACKS["abulk_update"],
         objs,
         fields,

@@ -272,6 +272,7 @@ from stochelo.upserts import (
     needs_bulk_returning_plan,
     prepare_bulk_create_groups,
     prepare_bulk_create_returning_group,
+    prepare_bulk_identity,
     prepare_save_insert,
     requires_model_init,
     try_fast_create_instance_and_params,
@@ -10773,6 +10774,7 @@ async def patched_abulk_update_impl(
             self, objs_tuple, [f.name for f in field_objs], batch_size=batch_size
         )
 
+    self, objs_tuple = prepare_bulk_identity(self, objs_tuple, field_objs)
     source = self
 
     def _fb(reason: str) -> Any:
