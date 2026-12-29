@@ -174,6 +174,7 @@ from stochelo.combinators import (
     build_combinator_django_query,
     check_not_supported_on_combinator,
     get_exists_query,
+    has_set_returning_default,
 )
 from stochelo.coverage_ext import make_initial_plan
 from stochelo.oplog import _OPS_EMPTY
@@ -8165,9 +8166,9 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
     validate_deferred_fields(qs)
     order_explicit = bool(getattr(qs, "_native_order_explicit", False))
     if (
-        (plan.is_sliced() or plan.has_distinct_on())
-        and schema.has_unsupported_default_ordering
+        schema.has_unsupported_default_ordering
         and not order_explicit
+        and (plan.is_sliced() or plan.has_distinct_on() or has_set_returning_default(qs))
         and (not plan.has_group_by() or plan.is_distinct())
     ):
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")
@@ -8286,9 +8287,9 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
     validate_deferred_fields(qs)
     order_explicit = bool(getattr(qs, "_native_order_explicit", False))
     if (
-        (plan.is_sliced() or plan.has_distinct_on())
-        and schema.has_unsupported_default_ordering
+        schema.has_unsupported_default_ordering
         and not order_explicit
+        and (plan.is_sliced() or plan.has_distinct_on() or has_set_returning_default(qs))
         and not plan.has_group_by()
     ):
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_default_ordering")

@@ -1994,11 +1994,39 @@ def _needs_exists_groups(query: sql.Query) -> bool:
     )
 
 
+def has_set_returning_rows(query: sql.Query) -> bool:
+    """Selected or ordered set-returning functions can change the number of rows."""
+    if query.annotations and any(
+        getattr(expr, "set_returning", False) for expr in query.annotation_select.values()
+    ):
+        return True
+    ordering = query.extra_order_by or query.order_by
+    if not ordering and query.default_ordering and query.model:
+        ordering = query.get_meta().ordering
+    for term in ordering or ():
+        expr = term.expression if isinstance(term, OrderBy) else term
+        if isinstance(expr, F):
+            expr = expr.name
+        if isinstance(expr, str):
+            expr = query.annotations.get(expr.removeprefix("-"))
+        if getattr(expr, "set_returning", False):
+            return True
+    return False
+
+
+def has_set_returning_default(qs: QuerySet) -> bool:
+    return (
+        qs._native_schema is not None and qs._native_schema.has_unsupported_default_ordering
+        and not qs._native_order_explicit and has_set_returning_rows(qs.query)
+    )
+
+
 def needs_exists_projection(query: sql.Query) -> bool:
     return bool(
         query.combinator or query.distinct_fields or (query.distinct and query.is_sliced)
         or ((query.order_by or query.extra_order_by) and (query.low_mark or query.where.contains_over_clause))
         or _needs_exists_groups(query)
+        or has_set_returning_rows(query)
     )
 
 
@@ -2018,7 +2046,7 @@ def _can_drop_union_columns(query: sql.Query, *, keep_count: bool = False) -> bo
             continue
         if (
             part.group_by is not None or part.where.contains_over_clause
-            or any(getattr(expr, "set_returning", False) for expr in part.annotation_select.values())
+            or has_set_returning_rows(part)
         ):
             return False
         if keep_count and (
@@ -2047,9 +2075,20 @@ def get_exists_query(query: sql.Query) -> sql.Query:
         (not limited.low_mark or limited.distinct_fields)
         and not needs_combined_ordering(limited)
         and not _needs_exists_groups(limited)
+        and not has_set_returning_rows(limited)
         and not limited.where.contains_over_clause
     ):
         limited.clear_ordering(force=True)
+    if (
+        limited.annotations and not limited.combinator and not limited.distinct
+        and limited.group_by is None and not limited.where.contains_over_clause
+    ):
+        generated = [
+            name for name, expr in limited.annotation_select.items()
+            if getattr(expr, "set_returning", False)
+        ]
+        if generated:
+            limited.set_annotation_mask(generated)
     limited.set_limits(high=1)
     return limited
 
