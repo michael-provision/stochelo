@@ -1775,6 +1775,27 @@ def test_composite_window_orders_by_both_key_parts(request, fixture):
             transaction.set_rollback(True, using=native)
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_ranked_composite_bulk_lookup_preserves_positions(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+    keys = [user.pk for user in CpiUser.objects.using(stock).order_by("email")]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rank = models.Window(models.functions.RowNumber(), order_by="email")
+        rows = CpiUser.objects.using(native).annotate(position=rank)
+        selected = rows.filter(position__gte=2)
+        assert selected.in_bulk(keys[1:2])[keys[1]].position == 2
+        if django.VERSION >= (6, 1):
+            projected = selected.values_list("position", flat=True)
+            assert projected.in_bulk(keys[2:3]) == {keys[2]: 3}
+        if fixture == "pg_read_env":
+            async def lookup():
+                async with stochelo.aatomic(using=native):
+                    result = await selected.ain_bulk(keys[2:3])
+                    assert result[keys[2]].position == 3
+
+            asyncio.run(lookup())
+
+
 def test_implicit_generated_membership_selects_complete_keys(pg_read_env):
     class Series(models.Func):
         function = "generate_series"
