@@ -4022,7 +4022,7 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn compile_count_compiled(&self, dialect: Dialect) -> CompiledQuery {
-            let (items, groups) = self.select_grouping(dialect, self.slice.is_sliced());
+            let (items, groups) = self.select_grouping(dialect, self.distinct || self.slice.is_sliced());
             if matches!(*self.qualify, FilterNode::AlwaysTrue)
                 && let Some(cached) = crate::plan_cache::compile_count_cached(
                     &self.schema,

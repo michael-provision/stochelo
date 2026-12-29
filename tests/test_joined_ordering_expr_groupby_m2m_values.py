@@ -1272,6 +1272,8 @@ def test_grouped_counts_preserve_explicit_ordering(request, fixture):
         )
 
     expected = counts()
+    distinct_size = len(_invoice_groups(alias).order_by("id").distinct())
+    expected = (*expected[:7], distinct_size, *expected[8:])
     if django.VERSION >= (6, 1):
         assert expected[0] == len(_invoice_groups(alias).order_by("id")) == 6
     with stochelo.patch_django():
@@ -1284,7 +1286,7 @@ def test_grouped_counts_preserve_explicit_ordering(request, fixture):
 def test_distinct_counts_with_hidden_ordering(request, fixture):
     alias = request.getfixturevalue(fixture)
 
-    def counts():
+    def queries():
         totals = _invoice_groups(alias).values_list("total", flat=True).distinct()
         orgs = (
             JogInvoice.objects.using(alias)
@@ -1294,15 +1296,18 @@ def test_distinct_counts_with_hidden_ordering(request, fixture):
             .distinct()
         )
         return (
-            totals.order_by("status", "-archived").count(),
-            totals.order_by("status").count(),
-            totals.order_by(F("status").asc()).count(),
-            orgs.order_by("-n").count(),
-            totals.order_by("status", "-archived")[1:6].count(),
+            totals.order_by("status", "-archived"),
+            totals.order_by("status"),
+            totals.order_by(F("status").asc()),
+            orgs.order_by("-n"),
+            totals.order_by("status", "-archived")[1:6],
         )
 
-    expected = counts()
-    assert expected == ((5, 1, 2, 3, 4) if django.VERSION >= (6, 1) else (1, 1, 1, 2, 4))
+    def counts():
+        return tuple(rows.count() for rows in queries())
+
+    expected = tuple(len(rows) for rows in queries())
+    assert expected == (5, 2, 2, 3, 4)
     with stochelo.patch_django():
         assert counts() == expected
         with stochelo.direct_driver():
@@ -1320,7 +1325,7 @@ def test_distinct_count_hidden_ordering_async_pg_wire(pg_db):
             .distinct()
         )
 
-    expected = totals().count()
+    expected = len(totals())
 
     async def count():
         with stochelo.patch_django(), stochelo.direct_driver():

@@ -798,12 +798,6 @@ def _run_distinct_unselected_order_and_annotations_suite(
             for o in W9Item.objects.using(db).only("priority").distinct()
         ],
         # distinct().count() unsliced + sliced + joined duplicate column names + annotations.
-        lambda db: W9Item.objects.using(db).values("group_id", "priority").distinct().count(),
-        lambda db: W9Item.objects.using(db)
-        .values("group_id", "priority")
-        .order_by("created_at")
-        .distinct()
-        .count(),
         lambda db: W9Item.objects.using(db)
         .values("group_id", "priority")
         .order_by("created_at")
@@ -884,14 +878,20 @@ def _run_distinct_unselected_order_and_annotations_suite(
             .order_by("created_at").distinct()
         )
 
+    def defaults(db):
+        return W9Item.objects.using(db).values("group_id", "priority").distinct()
+
     selected = list(pages(stock_alias or alias))
+    default_size = defaults(stock_alias or alias).count()
     with stochelo.patch_django(), stochelo.direct_driver() if use_direct_driver else nullcontext():
         stochelo.reset_telemetry()
+        assert defaults(alias).count() == default_size
+        assert pages(alias).count() == len(selected)
         for offset in (3, 4, len(selected)):
             assert pages(alias)[offset:6].exists() is bool(selected[offset:6])
         snap = stochelo.get_telemetry()
         assert snap.fallback_executions == 0
-        assert snap.native_executions >= 2
+        assert snap.native_executions >= 4
 
 
 def _run_case_order_by_nulls_and_iterator_suite(

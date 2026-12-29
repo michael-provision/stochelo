@@ -44,6 +44,19 @@ class Article(models.Model):
 
 Compare `Article.objects.filter(published=True)` and `Article.accelerated.filter(published=True)`. Use an explicit ordering when comparing lists.
 
+## Count distinct values
+
+[Django includes ordering columns when it decides which rows are distinct](https://docs.djangoproject.com/en/6.0/ref/models/querysets/#distinct). A model's default ordering also applies. If two articles share a title and the query orders by primary key, `values("title").distinct()` can return that title twice.
+
+Stochelo includes explicit ordering in distinct counts and aggregates. This can give a different result from Django's uncached `count()`. When only the model's default ordering applies, unsliced counts and aggregates follow Django and ignore that ordering. Loading the query first can change the count because Django uses the cached rows.
+
+To count unique titles alone, clear ordering first.
+
+```python
+unique_titles = Article.accelerated.order_by().values("title").distinct()
+total = unique_titles.count()
+```
+
 ## Compare reads before rollout
 
 Add Stochelo to `INSTALLED_APPS` and set these options in `settings.py` to sample 5% of eligible reads. Stochelo runs those reads through both engines and logs differences. Django supplies the read results to your application.

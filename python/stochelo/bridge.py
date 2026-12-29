@@ -2823,6 +2823,8 @@ def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
             elif ann.scalar is not None:
                 items.append(("expr", (name, ann.scalar)))
         plan = plan.with_group_by([pk]).with_select_items(_select_items_to_rust(tuple(items)))
+    if plan.is_distinct() and not (qs._native_order_explicit or plan.is_sliced() or plan.has_distinct_on()):
+        return plan.with_order_by([])
     preserve_groups = (
         _DJANGO_61
         and qs._fields is not None
@@ -2837,7 +2839,7 @@ def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
             )
         plan = plan.with_ordering_columns_in_group_by(has_order_by_wrapper)
     if (
-        (preserve_groups or plan.is_sliced() or plan.has_distinct_on())
+        (preserve_groups or plan.is_distinct() or plan.is_sliced() or plan.has_distinct_on())
         and (
             (qs._native_schema.default_ordering_edges and not qs._native_order_explicit)
             or qs._native_order_joins

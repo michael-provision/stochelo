@@ -1882,10 +1882,10 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
 
     if _needs_django_combined_count(qs, comb_plan):
         from django.db.models import Count
-        from stochelo.patch import _combined_aggregate
+        from stochelo.patch import _aggregate_projected_rows
 
         record_fallback_execution("unsupported_default_ordering")
-        return _combined_aggregate(qs, (), {"__count": Count("*")})["__count"]
+        return _aggregate_projected_rows(qs, (), {"__count": Count("*")})["__count"]
     err_code, is_empty, sql_str, params = _compile_combinator_count(qs, comb_plan, conn.vendor)
     if err_code is not None:
         _raise_combinator_compile_error(err_code)

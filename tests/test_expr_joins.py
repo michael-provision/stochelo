@@ -666,8 +666,9 @@ def test_multi_valued_order_by_reverse_fk_and_m2m(db_env):
         lambda: W10Parent.objects.using(alias).order_by("id", "children__id").count()
     ) == 3
     assert _run_parity(
-        lambda: W10Parent.objects.using(alias).order_by("id", "children__id").distinct().count()
-    ) == 3
+        lambda: W10Parent.objects.using(alias).order_by("id", "children__id").distinct().count(),
+        stock_fn=lambda: len(W10Parent.objects.using(alias).order_by("id", "children__id").distinct()),
+    ) == 4
     assert _run_parity(
         lambda: W10Parent.objects.using(alias)
         .order_by("id", "children__id")

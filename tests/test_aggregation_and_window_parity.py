@@ -2563,6 +2563,8 @@ def test_group_by_hidden_order_expression(request, env):
         return [(qs.count(), qs.exists(), list(qs)) for qs in queries(alias)]
 
     expected = results(stock)
+    distinct_rows = expected[-1][2]
+    expected[-1] = len(distinct_rows), bool(distinct_rows), distinct_rows
     assert len(expected[1][2]) > 2
 
     async def verify():
