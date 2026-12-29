@@ -1152,6 +1152,32 @@ def test_async_window_filtered_writes_keep_the_same_rank_across_batches():
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("op", ["union", "intersection", "difference"])
+def test_ordered_combination_totals_include_hidden_columns(db_alias, op):
+    def pages():
+        rows = UpstreamBugBook.objects.using(db_alias).order_by().annotate(n=models.Value(7))
+        left, right = rows.filter(pk__lte=2), rows.filter(pk__gte=2)
+        return getattr(left, op)(right).values_list("n", flat=True).order_by("id")
+
+    values = list(pages())
+    assert values == [7] * (3 if op == "union" else 1)
+    totals = {"size": models.Count("*"), "amount": models.Sum("n")}
+    expected = {"size": len(values), "amount": sum(values)}
+
+    async def verify():
+        async with stochelo.aatomic(using=db_alias):
+            assert await pages().acount() == len(values)
+            assert await pages().aaggregate(**totals) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert list(pages()) == values
+        assert pages().count() == pages()[:10].count() == len(values)
+        assert pages().aggregate(**totals) == expected
+        if db_alias == POSTGRES_ALIAS:
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["union", "all", "nested", "projection", "empty"])
 def test_combined_exists_respects_offset_and_duplicates(db_alias, shape):
     with stochelo.patch_django():

@@ -1837,7 +1837,7 @@ def _compile_combinator_count(qs: QuerySet, plan: NativeCombinatorPlan, vendor: 
         )
     ):
         raise DatabaseError("ORDER BY term does not match any column in the result set.")
-    return plan.compile_count(vendor, clear_branches, qs._native_combinator_visible_cols)
+    return plan.compile_count(vendor, clear_branches)
 
 
 def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:

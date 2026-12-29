@@ -990,22 +990,6 @@ def _run_all_proxy_bitwise_union_checks(db: str, *, is_pg: bool) -> None:
             .values("order")
             .order_by("-name", "pk")
         ),
-        lambda: (
-            W14Item.objects.using(db)
-            .filter(order__gte=6)
-            .union(W14Item.objects.using(db).filter(order__lte=5))
-            .values_list("order", flat=True)
-            .order_by("-pk")
-            .count()
-        ),
-        lambda: (
-            W14Item.objects.using(db)
-            .filter(order__gte=6)
-            .union(W14Item.objects.using(db).filter(order__lte=5))
-            .values_list("order", flat=True)
-            .order_by("-pk")[:10]
-            .count()
-        ),
         lambda: list(
             W14Item.objects.using(db)
             .filter(order__gte=6)
@@ -1018,6 +1002,23 @@ def _run_all_proxy_bitwise_union_checks(db: str, *, is_pg: bool) -> None:
     ]
     for case in combinator_in_cases:
         _assert_parity_zero_fallback(case)
+
+    def projected_orders():
+        items = W14Item.objects.using(db)
+        return (
+            items.filter(order__gte=6).union(items.filter(order__lte=5))
+            .values_list("order", flat=True).order_by("-pk")
+        )
+
+    expected_orders = list(projected_orders())
+    assert len(expected_orders) > len(set(expected_orders))
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        assert projected_orders().count() == len(expected_orders)
+        assert projected_orders()[:10].count() == len(expected_orders[:10])
+        snap = stochelo.get_telemetry()
+        assert snap.fallback_executions == 0
+        assert snap.native_executions == 2
 
     def _combined_filter_errors():
         items = W14Item.objects.using(db).defer("score")
