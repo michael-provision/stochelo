@@ -266,8 +266,8 @@ from stochelo.query_recovery import (
     has_native_join_filter,
     try_build_recovered_clone,
     try_recover_native_plan_on_clone,
-    with_aggregate_write_filter,
     with_native_join_guards,
+    with_write_subquery,
 )
 from stochelo.telemetry import (
     record_circuit_breaker_open,
@@ -10746,7 +10746,7 @@ def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
     query = qs.query
     adjusted = with_native_join_guards(query) if guard_joins else query
     if name != "delete":
-        adjusted = with_aggregate_write_filter(adjusted)
+        adjusted = with_write_subquery(adjusted)
     if adjusted is query:
         return method(qs, *args, **kwargs)
     qs._query = adjusted
