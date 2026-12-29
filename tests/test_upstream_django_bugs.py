@@ -2501,6 +2501,125 @@ def test_ranked_membership_keeps_joins_before_ranking(db_alias, shape):
         transaction.set_rollback(True, using=db_alias)
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("extra", [False, True])
+def test_grouped_get_respects_default_join(db_alias, extra, monkeypatch):
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", ["upstreambugbook__id"])
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        if extra:
+            authors = authors.extra(where=["1 = 1"])
+        rows = authors.alias(n=models.Count("id")).filter(n=1)
+        assert [obj.id for obj in rows.all()] == [2]
+        assert rows.get().pk == rows.get(pk=2).pk == 2
+        assert rows.order_by().get(pk=1).pk == 1
+        with pytest.raises(UpstreamBugAuthor.DoesNotExist):
+            rows.get(pk=1)
+        with pytest.raises(IntegrityError), transaction.atomic(using=db_alias):
+            rows.get_or_create(pk=1, defaults={"name": "changed"})
+        assert authors.order_by().get(pk=1).name == "Ada"
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_grouped_update_or_create_leaves_excluded_keys_alone(extra, monkeypatch):
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", ["upstreambugbook__id"])
+    with transaction.atomic(using=SQLITE_ALIAS), stochelo.patch_django():
+        UpstreamBugBook.objects.using(SQLITE_ALIAS).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(SQLITE_ALIAS)
+        rows = authors.annotate(n=models.Count("id")).filter(n=1)
+        if extra:
+            rows = rows.extra(where=["1 = 1"])
+        with pytest.raises(IntegrityError), transaction.atomic(using=SQLITE_ALIAS):
+            rows.update_or_create(pk=1, defaults={"name": "wrong"})
+        obj, created = rows.update_or_create(pk=2, defaults={"name": "changed"})
+        assert obj.pk == 2 and not created
+        assert list(authors.order_by("id").values_list("name", flat=True)) == ["Ada", "changed"]
+        transaction.set_rollback(True, using=SQLITE_ALIAS)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("extra", [False, True])
+def test_get_keeps_grouping_expressions(db_alias, extra):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        books.create(pk=4, author_id=1, title="extra")
+        books.create(pk=5, author_id=1, title="third")
+        rows = UpstreamBugAuthor.objects.using(db_alias).order_by(models.F("upstreambugbook__id") % 2)
+        if extra:
+            rows = rows.extra(where=["1 = 1"])
+        grouped = rows.annotate(n=models.Count("id"))
+        assert grouped.get(pk=1, n__gt=1).n == 2
+        assert grouped.filter(n__gt=1).values_list("id", "n").get() == (1, 2)
+        with pytest.raises(UpstreamBugAuthor.MultipleObjectsReturned):
+            grouped.filter(n__gte=1).get(pk=1)
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("extra", [False, True])
+def test_get_keeps_window_filter_joins(db_alias, extra):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        rows = UpstreamBugAuthor.objects.using(db_alias).order_by("upstreambugbook__id")
+        if extra:
+            rows = rows.extra(where=["1 = 1"])
+        numbered = rows.annotate(n=models.Window(models.functions.RowNumber(), order_by="id"))
+        assert numbered.get(pk=1, n=2).n == 2
+        ranked = rows.annotate(n=models.Window(models.functions.Rank(), order_by="id")).filter(n=1)
+        with pytest.raises(UpstreamBugAuthor.MultipleObjectsReturned):
+            ranked.get_or_create(pk=1)
+        assert rows.get(pk=1).pk == 1
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_get_keeps_default_expression_for_window_filter(monkeypatch):
+    order = models.F("upstreambugbook__id") % 2
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", [order])
+
+    async def lookup():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            numbered = authors.annotate(n=models.Window(models.functions.RowNumber(), order_by="id"))
+            second = numbered.filter(n=2)
+            assert (await numbered.aget(pk=1, n=2)).pk == 1
+            assert await second.acontains(UpstreamBugAuthor(pk=1))
+            assert not await second.acontains(UpstreamBugAuthor(pk=2))
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(lookup())
+
+
+def test_async_get_keeps_grouping_and_window_joins(monkeypatch):
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", ["upstreambugbook__id"])
+
+    async def lookup():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            rows = authors.alias(n=models.Count("id")).filter(n=1)
+            with pytest.raises(UpstreamBugAuthor.DoesNotExist):
+                await rows.aget(pk=1)
+            assert (await rows.aget(pk=2)).pk == 2
+            explicit = authors.order_by("upstreambugbook__id")
+            ranked = explicit.annotate(n=models.Window(models.functions.Rank(), order_by="id"))
+            with pytest.raises(UpstreamBugAuthor.MultipleObjectsReturned):
+                await ranked.aget(pk=1, n=1)
+            with pytest.raises(UpstreamBugAuthor.MultipleObjectsReturned):
+                await ranked.filter(n=1).aget_or_create(pk=1)
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(lookup())
+
+
 @pytest.mark.parametrize("shape", ["explicit", "default", "alias"])
 def test_set_returning_ordering_limits_membership(shape, monkeypatch):
     order = _Series(1, models.F("id") - 1)
