@@ -1039,6 +1039,43 @@ def test_window_bulk_update_respects_sqlite_parameter_limit():
         transaction.set_rollback(True, using=SQLITE_ALIAS)
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("joined", [False, True])
+def test_update_keeps_window_filter_after_replacing_annotation(db_alias, joined):
+    books = UpstreamBugBook.objects.using(db_alias)
+    with stochelo.patch_django(), transaction.atomic(using=db_alias):
+        matches = _ranked_books(db_alias).filter(position=1).alias(position=models.Value(7))
+        if joined:
+            matches = matches.filter(author__name__isnull=False)
+        assert [row.pk for row in matches.all()] == [1]
+        assert matches.update(title="changed") == 1
+        assert dict(books.values_list("pk", "title")) == {1: "changed", 2: "B2", 3: "B3"}
+        transaction.set_rollback(True, using=db_alias)
+    assert books.get(pk=1).title == "B1"
+
+
+@pytest.mark.parametrize("batch_size", [None, 1, 3])
+def test_async_update_keeps_window_filter_after_replacing_annotation(batch_size):
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            matches = _ranked_books(POSTGRES_ALIAS).filter(position=1).annotate(
+                position=models.F("id"),
+            )
+            if batch_size is None:
+                assert await matches.aupdate(title="changed") == 1
+            else:
+                items = [UpstreamBugBook(pk=pk, title="changed") for pk in (1, 2, 3)]
+                assert await matches.abulk_update(items, ["title"], batch_size=batch_size) == 1
+            assert {b.pk: b.title async for b in books} == {1: "changed", 2: "B2", 3: "B3"}
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+    assert UpstreamBugBook.objects.using(POSTGRES_ALIAS).get(pk=1).title == "B1"
+
+
 def test_async_window_filtered_writes_keep_the_same_rank_across_batches():
     async def write():
         async with stochelo.aatomic(using=POSTGRES_ALIAS):

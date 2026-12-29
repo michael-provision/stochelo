@@ -9585,7 +9585,7 @@ async def patched_aupdate_impl(
     source._for_write = True
     validate_update_fields(schema, kwargs)
     update_annotations = getattr(self, "_native_annotations", {})
-    has_blocking_annotations = retained_query is not None or bool(
+    has_blocking_annotations = retained_query is not None or plan.has_qualify() or bool(
         update_annotations
         and any(
             ann.is_agg
@@ -9833,7 +9833,7 @@ def _materialized_write_query(qs: QuerySet) -> sql.Query | None:
         )
     ):
         reason = getattr(query, "_stochelo_fallback_reason", None)
-        if reason == "has_joins_or_relations" or _has_compilable_filter(query):
+        if reason in ("has_joins_or_relations", "window_bulk_update") or _has_compilable_filter(query):
             return query
         if reason == "has_annotations_or_expressions" and any(
             expr.contains_over_clause or (qs._fields is not None and expr.contains_aggregate)

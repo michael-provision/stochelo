@@ -2013,7 +2013,7 @@ def get_window_bulk_queries(
     qs._for_write = True
     target = qs._clone()
     target._db = qs.db
-    scoped._stochelo_fallback_reason = "has_annotations_or_expressions"
+    scoped._stochelo_fallback_reason = "window_bulk_update" if async_wire else "has_annotations_or_expressions"
     target.query = scoped
 
     opts = qs.model._meta
