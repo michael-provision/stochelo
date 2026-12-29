@@ -251,6 +251,7 @@ from stochelo.schema import (
     can_native_delete,
     compute_auto_now_value,
     get_fast_save_meta,
+    default_ordering_may_join,
     get_native_schema,
     get_rust_schema_meta,
     has_standard_manager,
@@ -1668,11 +1669,7 @@ def _can_execute_plan(
     if schema is None:
         return False, "model_inheritance_or_proxy", None
 
-    if (
-        schema.has_unsupported_default_ordering
-        and not qs._native_order_explicit
-        and (not plan.has_group_by() or plan.is_distinct())
-    ):
+    if schema.has_unsupported_default_ordering and not qs._native_order_explicit:
         return False, "has_annotations_or_expressions", None
 
     if db_alias is None:
@@ -3863,11 +3860,17 @@ def _aggregate_needs_join_guards(qs: QuerySet) -> bool:
 
 def _needs_projected_totals(query: sql.Query) -> bool:
     if query.group_by is not None and not query.distinct:
-        return bool(query.order_by or query.extra_order_by or (not query.select and not query.default_cols))
+        return bool(
+            query.order_by or query.extra_order_by or default_ordering_may_join(query)
+            or (not query.select and not query.default_cols)
+        )
     return bool(
         not query.distinct_fields
         and (not query.is_sliced or query.distinct)
-        and (query.order_by or query.extra_order_by or has_set_returning_rows(query))
+        and (
+            query.order_by or query.extra_order_by or has_set_returning_rows(query)
+            or (not query.distinct and default_ordering_may_join(query))
+        )
     )
 
 
@@ -4028,7 +4031,7 @@ def _patched_aggregate_impl(
         return {}
 
     validate_deferred_fields(self)
-    if self._native_order_joins:
+    if self._native_order_joins or schema.has_multi_valued_default_ordering:
         plan = with_multi_valued_ordering_joins(self, plan)
     filtered_relations = self._native_filtered_relations
     if (
@@ -4588,8 +4591,11 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) 
     if combined is not None:
         inner = inner.clone()
     elif (
-        not inner.distinct and inner.group_by is None and not inner.is_sliced
-        and (inner.order_by or inner.extra_order_by)
+        not inner.distinct and not inner.is_sliced
+        and (
+            (inner.group_by is None and (inner.order_by or inner.extra_order_by))
+            or (inner.group_by is not True and default_ordering_may_join(inner))
+        )
     ):
         inner.get_compiler(using=using).get_order_by()
     members = inner.clone() if _needs_model_membership(inner) else None
@@ -4744,7 +4750,7 @@ def prepare_aggregate_for_async(
         return ("empty", plan, [], (), (), (), True, 0, None)
 
     validate_deferred_fields(qs)
-    if not over_select and qs._native_order_joins:
+    if not over_select and (qs._native_order_joins or schema.has_multi_valued_default_ordering):
         plan = with_multi_valued_ordering_joins(qs, plan)
     filtered_relations = qs._native_filtered_relations
     if not over_select and not all_annotations and not filtered_relations:
@@ -7746,7 +7752,8 @@ def _patched_count_impl(self: QuerySet) -> int:
     plan: NativeQueryPlan = self._native_plan
     validate_deferred_fields(self)
     exec_plan = plan
-    flags = None if self._native_order_joins else plan.simple_count_flags()
+    ordering_joins = self._native_order_joins or self._native_schema.has_multi_valued_default_ordering
+    flags = None if ordering_joins else plan.simple_count_flags()
     if flags is None:
         has_distinct_on = plan.has_distinct_on()
         if has_distinct_on:
@@ -7987,7 +7994,10 @@ def _patched_exists_impl(self: QuerySet) -> bool:
     exec_plan = plan
     if (
         self._native_distinct_fields or self._native_group_by or plan.is_distinct()
-        or (self._native_order_joins and (plan.is_sliced() or plan.has_qualify()))
+        or (
+            (self._native_order_joins or self._native_schema.has_multi_valued_default_ordering)
+            and (plan.is_sliced() or plan.has_qualify())
+        )
     ):
         exec_plan = prepare_exists_plan(self, plan)
     if exec_plan is None:

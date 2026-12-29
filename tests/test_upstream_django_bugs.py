@@ -1569,12 +1569,18 @@ def _ranked_authors(db_alias, function):
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("operation", ["update", "bulk", "delete"])
-def test_related_ordering_before_ranked_writes(db_alias, operation):
+@pytest.mark.parametrize("default", [False, True])
+def test_related_ordering_before_ranked_writes(db_alias, operation, default, monkeypatch):
+    if default:
+        monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", ["upstreambugbook__id"])
     with transaction.atomic(using=db_alias), stochelo.patch_django():
         books = UpstreamBugBook.objects.using(db_alias)
         books.create(pk=4, author_id=1, title="extra")
         authors = UpstreamBugAuthor.objects.using(db_alias)
-        ranked = _ranked_authors(db_alias, models.functions.RowNumber())
+        if default:
+            ranked = authors.annotate(pos=models.Window(models.functions.RowNumber(), order_by="id"))
+        else:
+            ranked = _ranked_authors(db_alias, models.functions.RowNumber())
         assert ranked.filter(pos=3).exists()
         assert not ranked.order_by().filter(pos=3).exists()
         target = ranked.filter(pos__lte=2)
@@ -1590,7 +1596,7 @@ def test_related_ordering_before_ranked_writes(db_alias, operation):
             else:
                 changed = target.update(name="changed")
             assert changed == 1
-            assert list(authors.values_list("name", flat=True)) == ["changed", "Bob"]
+            assert list(authors.order_by("id").values_list("name", flat=True)) == ["changed", "Bob"]
         transaction.set_rollback(True, using=db_alias)
 
 
@@ -1858,6 +1864,148 @@ def test_ordering_join_totals_match_model_rows(db_alias, shape):
         assert rows._result_cache is None
         assert len(rows) == rows.count() == 3
         transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["model", "extra", "expression", "distinct"])
+@pytest.mark.parametrize("operation", ["update", "bulk", "delete"])
+def test_default_ordering_having_write_targets(db_alias, shape, operation, monkeypatch):
+    order = "upstreambugbook__id"
+    if shape == "expression":
+        order = models.F(order).desc()
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", [order])
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        books.create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        grouped = authors.annotate(n=models.Count("id"))
+        if shape == "extra":
+            grouped = grouped.extra(where=["1 = 1"])
+        elif shape == "distinct":
+            grouped = grouped.distinct()
+        rows = grouped.filter(n=1)
+        keys = [1, 1, 2] if shape == "distinct" else [2]
+        assert sorted(obj.id for obj in rows.all()) == keys
+        assert sorted(obj.id for obj in rows.order_by()) == [1, 2]
+        if shape != "distinct":
+            assert rows.count() == 1
+            assert rows.aggregate(num=models.Count("*"), total=models.Sum("id")) == {"num": 1, "total": 2}
+            projected = authors.values("id").annotate(n=models.Count("id")).filter(n=1)
+            assert projected.aggregate(total=models.Sum("id")) == {"total": 2}
+            assert grouped.filter(n=2).exists()
+            assert authors.order_by().filter(models.Exists(grouped.filter(n=2))).exists()
+        expected = sorted(set(keys))
+        if operation == "delete":
+            assert rows.delete()[1][UpstreamBugAuthor._meta.label] == len(expected)
+            assert list(books.order_by("id").values_list("id", flat=True)) == (
+                [3] if shape == "distinct" else [1, 3, 4]
+            )
+        else:
+            if operation == "bulk":
+                items = [UpstreamBugAuthor(pk=i, name="changed") for i in (1, 2)]
+                changed = rows.bulk_update(items, ["name"], batch_size=1)
+            else:
+                changed = rows.update(name="changed")
+            assert changed == len(expected)
+            assert list(authors.filter(name="changed").order_by("id").values_list("id", flat=True)) == expected
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("shape", ["related", "expression", "local"])
+def test_async_default_ordering_having_write_targets(monkeypatch, shape):
+    order = "upstreambugbook__id"
+    if shape == "expression":
+        order = models.F(order).desc()
+    elif shape == "local":
+        order = models.functions.Lower("name")
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", [order])
+
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            rows = authors.alias(n=models.Count("id")).filter(n=1)
+            expected = [1, 2] if shape == "local" else [2]
+            assert sorted([obj.id async for obj in rows.all()]) == expected
+            assert await rows.acount() == len(expected)
+            assert await rows.aaggregate(total=models.Sum("id")) == {"total": sum(expected)}
+            assert await rows[1:].aexists() == (len(expected) > 1)
+            assert await rows.aupdate(name="changed") == len(expected)
+            assert [obj.id async for obj in authors.order_by("id").filter(name="changed")] == expected
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["model", "values", "extra", "expression"])
+def test_related_default_ordering_preserves_page_and_write_membership(db_alias, shape, monkeypatch):
+    order = "upstreambugbook__id"
+    if shape == "expression":
+        order = models.functions.Lower("upstreambugbook__title")
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", [order])
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        rows = authors.all()
+        if shape == "values":
+            rows = rows.values("id")
+        elif shape == "extra":
+            rows = rows.extra(where=["1 = 1"])
+        assert sorted(rows.values_list("id", flat=True)) == [1, 1, 2]
+        assert rows.count() == 3
+        assert rows.aggregate(n=models.Count("*"), total=models.Sum("id")) == {"n": 3, "total": 4}
+        assert rows[2:].exists()
+        assert not rows[3:].exists()
+        assert rows.order_by().count() == rows.order_by("id").count() == 2
+        second = rows.filter(id=models.OuterRef("pk"))[1:]
+        target = authors.order_by().filter(~models.Exists(second))
+        assert target.update(name="changed") == 1
+        assert list(authors.order_by("id").values_list("name", flat=True)) == ["Ada", "changed"]
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_related_default_ordering_expression_count(monkeypatch):
+    order = models.functions.Lower("upstreambugbook__title")
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", [order])
+
+    async def read():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            assert await authors.acount() == 3
+            assert await authors.order_by().acount() == 2
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(read())
+
+
+def test_async_related_default_ordering_limits_writes(monkeypatch):
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", ["upstreambugbook__id"])
+
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            rows = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS).all()
+            assert await rows.acount() == 3
+            assert await rows.aaggregate(total=models.Sum("id")) == {"total": 4}
+            assert await rows[2:].aexists()
+            second = rows.filter(id=models.OuterRef("pk"))[1:]
+            target = rows.order_by().filter(~models.Exists(second))
+            assert (await target.adelete())[0] == 2
+            assert [book.id async for book in books.order_by("id")] == [1, 3, 4]
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)

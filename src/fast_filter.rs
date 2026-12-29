@@ -3192,6 +3192,12 @@ pub mod py_fast_filter {
                 && (inner_plan.plan_is_distinct()
                     || inner_qs
                         .getattr(intern!(self.py, "_native_order_explicit"))?
+                        .is_truthy()?
+                    || inner_schema
+                        .getattr(intern!(self.py, "has_multi_valued_default_ordering"))?
+                        .is_truthy()?
+                    || inner_schema
+                        .getattr(intern!(self.py, "has_unsupported_default_ordering"))?
                         .is_truthy()?)
             {
                 return Ok(None);
