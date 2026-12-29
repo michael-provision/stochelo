@@ -882,7 +882,7 @@ def _run_distinct_unselected_order_and_annotations_suite(
         return W9Item.objects.using(db).values("group_id", "priority").distinct()
 
     selected = list(pages(stock_alias or alias))
-    default_size = len(defaults(stock_alias or alias))
+    default_size = defaults(stock_alias or alias).count()
     with stochelo.patch_django(), stochelo.direct_driver() if use_direct_driver else nullcontext():
         stochelo.reset_telemetry()
         assert defaults(alias).count() == default_size

@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import nullcontext
 from copy import deepcopy
 from decimal import Decimal
 import os
@@ -815,11 +814,10 @@ def _run_joined_ordering_suite(alias: str, *, use_direct_wire: bool = False) -> 
             Permission.objects.using(alias).values_list("codename", flat=True).distinct()
         )
         d_sliced_cnt = Permission.objects.using(alias).distinct()[:2].count()
-        return d_model, d_vals, d_sliced_cnt
+        d_unsliced_cnt = Permission.objects.using(alias).values_list("codename").distinct().count()
+        return d_model, d_vals, d_sliced_cnt, d_unsliced_cnt
 
-    _, codes, _ = _assert_parity_allow_fallback(run_distinct_fallback_cases, use_direct_wire=use_direct_wire)
-    with stochelo.patch_django(), stochelo.direct_driver() if use_direct_wire else nullcontext():
-        assert Permission.objects.using(alias).values_list("codename").distinct().count() == len(codes)
+    _assert_parity_allow_fallback(run_distinct_fallback_cases, use_direct_wire=use_direct_wire)
 
     # Combinator with default ordering active: SQLite raises DatabaseError, PG runs cleanly
     if is_pg:
@@ -1477,8 +1475,8 @@ def test_grouped_distinct_default_ordering_projection(request, fixture):
     expected = scenario()
     page = list(_invoice_groups(alias).distinct()[4:])
     assert len(page) == 2
-    expected = (len(expected[4]), expected[1], bool(page), *expected[3:])
-    assert expected[:4] == (6, 3, True, False)
+    expected = (*expected[:2], bool(page), *expected[3:])
+    assert expected[:4] == (2, 3, True, False)
     assert expected[5:] == ([1] * 6, [3], [1] * 6, [1] * 6, 3)
     with stochelo.patch_django():
         assert scenario() == expected
