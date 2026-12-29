@@ -1514,7 +1514,10 @@ def test_async_aggregate_over_subquery(pg_aliases, shape):
 
     stock, metrics = query(standard)
     before = stock.aggregate(**metrics)
-    expected = {"rows": len(stock)} if shape == "distinct_group" else before
+    if shape in {"distinct_group", "distinct_alias"}:
+        expected = {next(iter(metrics)): len(stock)}
+    else:
+        expected = before
 
     async def read(alias):
         async with stochelo.aatomic(using=alias):
@@ -1955,12 +1958,11 @@ def test_replaced_annotation_used_for_ordering(pg_aliases):
     def rows(alias):
         return W14Schedule.objects.using(alias).annotate(item=Count("id")).order_by("item")[:2]
 
-    with pytest.raises(FieldError) as stock:
-        rows(standard).aggregate(item=Count("id"))
+    expected = {"item": len(rows(standard))}
+    assert expected == {"item": 2}
     with stochelo.patch_django(), stochelo.direct_driver():
-        with pytest.raises(FieldError) as patched:
-            asyncio.run(rows(native).aaggregate(item=Count("id")))
-    assert str(patched.value) == str(stock.value)
+        assert rows(native).aggregate(item=Count("id")) == expected
+        assert asyncio.run(rows(native).aaggregate(item=Count("id"))) == expected
 
 
 def test_aggregate_over_hidden_grouping_key(pg_aliases):

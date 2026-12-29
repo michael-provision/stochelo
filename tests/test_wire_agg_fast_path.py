@@ -503,9 +503,9 @@ def test_aggregate_alias_reuses_annotation(sqlite_unified_alias):
     def total():
         return W12LedgerEntry.objects.using(alias).annotate(k=Value(2)).aggregate(k=Sum("k"))
 
-    expected = total()
+    expected = 2 * W12LedgerEntry.objects.using(alias).count()
     with stochelo.patch_django(), stochelo.direct_driver():
-        assert total() == expected
+        assert total() == {"k": expected}
 
 
 @pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])

@@ -1808,6 +1808,67 @@ def test_grouped_totals_without_selected_keys(db_alias, shape):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("case", ["group", "page", "field", "internal"])
+def test_aggregate_result_names_preserve_inputs(db_alias, case):
+    async def read():
+        async with stochelo.aatomic(using=db_alias):
+            return await rows.aaggregate(**totals)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        authors = UpstreamBugAuthor.objects.using(db_alias).order_by()
+        books = UpstreamBugBook.objects.using(db_alias).order_by()
+        if case == "group":
+            rows = books.values("author_id").annotate(n=models.Count("id")).order_by("n")
+            totals = {"n": models.Sum("n")}
+            expected = {"n": 3}
+        elif case == "page":
+            rows = books.annotate(mark=models.F("id") + 1).order_by("-mark")[:2]
+            totals = {"mark": models.Sum("mark")}
+            expected = {"mark": 7}
+        elif case == "field":
+            rows = books.values("id").distinct()
+            totals = {"id": models.Count("*")}
+            expected = {"id": 3}
+        else:
+            rows = authors.annotate(col1=models.Value(7), __col1=models.Value(8)).distinct()
+            totals = {"x": models.Sum("col1"), "y": models.Sum("__col1"), "ids": models.Sum("id")}
+            expected = {"x": 14, "y": 16, "ids": 3}
+        assert rows.aggregate(**totals) == expected
+        if db_alias == POSTGRES_ALIAS:
+            assert asyncio.run(read()) == expected
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_related_totals_respect_the_selected_page(db_alias):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        books.filter(pk=2).update(author_id=1)
+        books.filter(pk=3).update(author_id=2)
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        related = "upstreambugbook__id"
+        metrics = {"total": models.Sum(related), "n": models.Count(related)}
+        first = authors.order_by("id")[:1]
+        assert first.aggregate(**metrics) == {"total": 3, "n": 2}
+        grouped = authors.annotate(n=models.Count("upstreambugbook"))
+        assert grouped.filter(n__gt=1).aggregate(**metrics) == {"total": 3, "n": 2}
+        assert grouped.order_by("n", "id")[:1].aggregate(**metrics) == {"total": 3, "n": 1}
+        assert authors.order_by(related)[:1].aggregate(**metrics) == {"total": 1, "n": 1}
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_aggregate_result_name_preserves_author_groups(db_alias):
+    with transaction.atomic(using=db_alias):
+        UpstreamBugBook.objects.using(db_alias).filter(pk=2).update(author_id=1)
+        with stochelo.patch_django():
+            authors = UpstreamBugAuthor.objects.using(db_alias).order_by()
+            groups = authors.annotate(n=models.Count("upstreambugbook"))
+            assert sorted(a.n for a in groups) == [0, 2]
+            assert groups.all().aggregate(n=models.Count("*")) == {"n": 2}
+        transaction.set_rollback(True, using=db_alias)
+
+
 @pytest.mark.parametrize("ordering", ["book", "lower", "title"])
 def test_distinct_aggregate_names_hidden_ordering_columns(ordering):
     order = {
