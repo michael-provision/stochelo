@@ -2237,6 +2237,32 @@ def test_intersection_exists_matches_hidden_order_columns(db_alias):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("keep_duplicates", [False, True])
+def test_union_existence_skips_unused_expressions(db_alias, keep_duplicates):
+    class UnsupportedColumn(models.Func):
+        output_field = models.IntegerField()
+
+        def as_sql(self, compiler, connection):
+            raise NotImplementedError("unsupported result column")
+
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by()
+        rows = books.values_list(UnsupportedColumn(), flat=True)
+        combined = rows.filter(id=1).union(rows.filter(id=2), all=keep_duplicates)
+        assert combined.exists()
+        assert books.filter(models.Exists(combined)).exists()
+        assert not rows.filter(id=8).union(rows.filter(id=9), all=keep_duplicates).exists()
+        if keep_duplicates:
+            assert combined[1:].exists()
+            assert not combined[2:].exists()
+        else:
+            with pytest.raises(NotImplementedError, match="unsupported result column"):
+                combined[1:].exists()
+        with pytest.raises(NotImplementedError, match="unsupported result column"):
+            list(combined)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["union", "all", "nested", "projection", "empty"])
 def test_combined_exists_respects_offset_and_duplicates(db_alias, shape):
     with stochelo.patch_django():

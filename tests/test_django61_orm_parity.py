@@ -1706,6 +1706,39 @@ def test_uuid4_uuid7_parity_postgres(pg_aliases, mode):
 
 
 @pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
+def test_exists_validates_only_required_uuid_columns(pg_aliases, monkeypatch):
+    alias, _ = pg_aliases
+    features = type(connections[alias].features)
+    monkeypatch.setattr(features, "is_postgresql_18", property(lambda self: False))
+    monkeypatch.setattr(features, "supports_uuid7_function", property(lambda self: False))
+    rows = W23UuidRow.objects.using(alias)
+    rows.all().delete()
+    rows.create(label="first")
+    rows.create(label="second")
+
+    async def verify():
+        async with stochelo.aatomic(using=alias):
+            column = rows.order_by().values_list(UUID7(), flat=True)
+            repeated = column.union(column, all=True).union(column, all=True)
+            assert await repeated[5:].aexists()
+            assert not await repeated[6:].aexists()
+            assert await rows.filter(models.Exists(column[1:])).aexists()
+            with pytest.raises(NotSupportedError, match="UUID7 requires PostgreSQL"):
+                await column.union(column)[1:].aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        column = rows.order_by().values_list(UUID7(), flat=True)
+        checks = rows.annotate(found=models.Exists(column[1:])).values_list("found", flat=True)
+        assert list(checks) == [True, True]
+        assert not rows.filter(models.Exists(column[2:])).exists()
+        with pytest.raises(NotSupportedError, match="UUID7 requires PostgreSQL"):
+            rows.filter(uid__in=column).exists()
+        with pytest.raises(NotSupportedError, match="UUID7 requires PostgreSQL"):
+            column.union(column)[1:].exists()
+        asyncio.run(verify())
+
+
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1 UUID expressions required")
 def test_combined_uuid_functions_legacy_postgres(pg_aliases, monkeypatch):
     alias, _ = pg_aliases
     conn = connections[alias]

@@ -2002,9 +2002,36 @@ def needs_exists_projection(query: sql.Query) -> bool:
     )
 
 
+def _can_drop_union_columns(query: sql.Query, *, keep_count: bool = False) -> bool:
+    """Keep columns when removing duplicates could change which rows reach the page."""
+    keep_count = keep_count or bool(query.low_mark)
+    if query.combinator != "union" or (keep_count and not query.combinator_all):
+        return False
+    if query.distinct and query.is_sliced:
+        return False
+    for part in query.combined_queries:
+        if part.is_sliced:
+            return False
+        if part.combinator:
+            if not _can_drop_union_columns(part, keep_count=keep_count):
+                return False
+            continue
+        if (
+            part.group_by is not None or part.where.contains_over_clause
+            or any(getattr(expr, "set_returning", False) for expr in part.annotation_select.values())
+        ):
+            return False
+        if keep_count and (
+            part.distinct or part.order_by or part.extra_order_by
+            or (part.default_ordering and part.get_meta().ordering)
+        ):
+            return False
+    return True
+
+
 def get_exists_query(query: sql.Query) -> sql.Query:
     """Keep the input columns that determine set membership and pagination."""
-    if not needs_exists_projection(query):
+    if not needs_exists_projection(query) or _can_drop_union_columns(query):
         return query.exists()
     if (
         query.subquery and (query.distinct or query.combinator_all)
@@ -2091,7 +2118,10 @@ def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
     conn = connections[db_alias]
     if not _supports_combinator(comb_plan, conn):
         record_fallback_execution("unsupported_vendor")
-        return orig_exists(qs)
+        if not is_supported_native_vendor(conn):
+            return orig_exists(qs)
+        query = get_exists_query(build_combinator_django_query(qs))
+        return query.get_compiler(db_alias).has_results()
 
     keep_projection = _union_exists_projection(qs, comb_plan)
     if keep_projection is None:
