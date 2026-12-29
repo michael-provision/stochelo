@@ -2477,6 +2477,125 @@ def test_union_exists_keeps_ordering_of_limited_branches(nested):
             assert bool(list(page)) is expected
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["keys", "models", "limited"])
+def test_ranked_membership_keeps_joins_before_ranking(db_alias, shape):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        rows = (
+            authors.order_by("upstreambugbook__id")
+            .annotate(pos=models.Window(models.functions.RowNumber(), order_by="id"))
+            .filter(pos__lte=2)
+        )
+        if shape == "keys":
+            inner = rows.values_list("id", flat=True)
+            assert list(inner.all()) == [1, 1]
+        else:
+            inner = rows.distinct()
+            if shape == "limited":
+                inner = inner[:2]
+            assert [obj.id for obj in inner.all()] == [1, 1]
+        assert authors.filter(id__in=inner).update(name="changed") == 1
+        assert list(authors.values_list("name", flat=True)) == ["changed", "Bob"]
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("shape", ["explicit", "default", "alias"])
+def test_set_returning_ordering_limits_membership(shape, monkeypatch):
+    order = _Series(1, models.F("id") - 1)
+    if shape == "default":
+        monkeypatch.setattr(UpstreamBugBook._meta, "ordering", [order])
+    with transaction.atomic(using=POSTGRES_ALIAS), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+        rows = books.all()
+        if shape == "explicit":
+            rows = rows.order_by(order)
+        elif shape == "alias":
+            rows = rows.alias(n=order).order_by("n")
+        keys = rows.values_list("id", flat=True)
+        assert sorted(keys.all()) == [2, 3, 3]
+        assert books.order_by().filter(pk__in=keys).update(title="changed") == 2
+        assert list(books.order_by("id").values_list("title", flat=True)) == ["B1", "changed", "changed"]
+        transaction.set_rollback(True, using=POSTGRES_ALIAS)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["default", "expression", "extra", "explicit"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_grouped_membership_keeps_ordering_joins(db_alias, shape, wrapped, monkeypatch):
+    from django.db.models.lookups import In
+
+    original = In.get_prep_lookup
+    order = "upstreambugbook__id"
+    if shape in ("default", "expression"):
+        term = order if shape == "default" else models.F(order).desc()
+        monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", [term])
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        books.create(pk=4, author_id=1, title="extra")
+        books.create(pk=5, author_id=1, title="third")
+        rows = UpstreamBugAuthor.objects.using(db_alias)
+        if shape in ("extra", "explicit"):
+            rows = rows.order_by(models.F(order) % 2)
+            if shape == "extra":
+                rows = rows.extra(where=["1 = 1"])
+        keys = rows.values("id").annotate(n=models.Count("id")).filter(n__gt=1).values("id")
+        authors = rows.order_by("id")
+        assert list(keys.all()) == [{"id": 1}]
+        assert not keys.order_by().exists()
+        target = authors.filter(pk__in=models.Subquery(keys) if wrapped else keys)
+        assert list(target.values_list("id", flat=True)) == [1]
+        assert target.update(name="changed") == 1
+        assert list(authors.values_list("name", flat=True)) == ["changed", "Bob"]
+        transaction.set_rollback(True, using=db_alias)
+    assert In.get_prep_lookup is original
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("distinct", [False, True])
+def test_grouped_scalar_subquery_preserves_default_ordering_keys(db_alias, distinct, monkeypatch):
+    order = "upstreambugbook__id"
+    term = order if distinct else models.F(order).desc()
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", [term])
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        grouped = authors.annotate(n=models.Count("id")).filter(n__gt=1)
+        if distinct:
+            grouped = grouped.distinct()
+        expected = [] if distinct else [1]
+        assert [obj.id for obj in grouped.all()] == expected
+        inner = grouped.filter(pk=models.OuterRef("pk")).values("id")[:1]
+        outer = authors.order_by("id").annotate(matched=models.Subquery(inner))
+        assert [obj.id for obj in outer if obj.matched == obj.pk] == expected
+        target = authors.order_by().filter(pk__in=models.Subquery(inner))
+        assert target.update(name="changed") == len(expected)
+        assert list(authors.order_by().filter(name="changed").values_list("id", flat=True)) == expected
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_grouped_membership_preserves_default_ordering_keys(monkeypatch):
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", ["upstreambugbook__id"])
+
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            keys = authors.annotate(n=models.Count("id")).filter(n__gt=1).values("id")
+            target = authors.order_by().filter(pk__in=keys)
+            assert await target.aupdate(name="changed") == 1
+            assert [obj.id async for obj in authors.order_by().filter(name="changed")] == [1]
+            second = keys.distinct().filter(pk=models.OuterRef("pk"))[:1]
+            assert await authors.order_by().filter(pk__in=models.Subquery(second)).aupdate(name="bad") == 0
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+
+
 @pytest.mark.parametrize("field", ["id", "__order0"])
 def test_distinct_ordering_columns_stay_hidden_in_scalar_subqueries(field):
     from django.db.models.sql.compiler import SQLCompiler

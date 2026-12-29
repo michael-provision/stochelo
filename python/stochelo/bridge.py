@@ -111,6 +111,7 @@ from stochelo._native import (
 from stochelo.combinators import (
     _can_use_combined_in_ordering,
     build_antijoin_exists_filter,
+    has_set_returning_default,
 )
 from stochelo.coverage_ext import (
     _TUPLE_CMP_LOOKUP_MAP,
@@ -3800,16 +3801,18 @@ def build_native_subquery_plan(
             subquery_dbs.update(local_sub_dbs)
         return inner_plan, _SubqueryColumn("bool", False, models.BooleanField), None
 
-    if (
-        inner_plan.is_sliced()
-        and inner_schema.has_unsupported_default_ordering
-        and not order_explicit
-        and (not inner_plan.has_group_by() or inner_plan.is_distinct())
+    grouped = inner_plan.has_group_by()
+    if not order_explicit and (
+        (
+            inner_schema.has_unsupported_default_ordering
+            and (grouped or inner_plan.is_sliced() or not for_in or has_set_returning_default(inner_qs))
+        )
+        or (grouped and inner_plan.is_distinct() and inner_schema.default_ordering)
     ):
         return None, None, "has_annotations_or_expressions"
 
     if for_in:
-        if not inner_plan.is_sliced():
+        if not inner_plan.is_sliced() and not grouped:
             inner_plan = inner_plan.with_order_by([])
             inner_order_joins = {}
             order_explicit = True
@@ -3846,12 +3849,6 @@ def build_native_subquery_plan(
 
     # Scalar Subquery(qs)
     if not has_values or len(inner_select_items) != 1:
-        return None, None, "has_annotations_or_expressions"
-    if (
-        inner_schema.has_unsupported_default_ordering
-        and not order_explicit
-        and (not inner_plan.has_group_by() or inner_plan.is_distinct())
-    ):
         return None, None, "has_annotations_or_expressions"
     inner_plan, inner_joins = attach_default_ordering_joins(
         inner_plan, inner_schema, inner_joins, order_explicit, inner_order_joins

@@ -2515,7 +2515,7 @@ pub mod py_fast_filter {
             Ok(AtomCompileResult::Fallback)
         }
 
-        fn check_inner_qs_sliced_guards(
+        fn check_inner_ordering(
             &self,
             inner_qs: &Bound<'py, PyAny>,
             inner_schema: &Bound<'py, PyAny>,
@@ -2529,17 +2529,26 @@ pub mod py_fast_filter {
                 .getattr(intern!(self.py, "_native_has_expr_order"))?
                 .is_truthy()?;
 
+            if !order_explicit
+                && inner_schema
+                    .getattr(intern!(self.py, "has_unsupported_default_ordering"))?
+                    .is_truthy()?
+            {
+                return Ok(None);
+            }
+            if inner_plan.plan_has_group_by()
+                && (order_explicit
+                    || inner_schema
+                        .getattr(intern!(self.py, "default_ordering"))?
+                        .is_truthy()?)
+            {
+                return Ok(None);
+            }
             if !inner_plan.plan_is_sliced() {
                 return Ok(Some((order_explicit, has_expr_order)));
             }
 
             if !has_values && has_expr_order {
-                return Ok(None);
-            }
-            let has_unsupported_ord = inner_schema
-                .getattr(intern!(self.py, "has_unsupported_default_ordering"))?
-                .is_truthy()?;
-            if has_unsupported_ord && !order_explicit && !inner_plan.plan_has_group_by() {
                 return Ok(None);
             }
             if order_explicit {
@@ -2696,7 +2705,7 @@ pub mod py_fast_filter {
 
             let inner_fields = inner_qs.getattr(intern!(self.py, "_fields"))?;
             let has_values = !inner_fields.is_none();
-            let Some((_order_explicit, has_expr_order)) = self.check_inner_qs_sliced_guards(
+            let Some((_order_explicit, has_expr_order)) = self.check_inner_ordering(
                 inner_qs,
                 &inner_schema,
                 &inner_plan,
