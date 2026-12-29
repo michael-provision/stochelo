@@ -2026,10 +2026,11 @@ def get_window_bulk_queries(
     if step >= len(objs):
         return target, step, []
     span = limit // step * step
+    column = opts.pk.get_col(scoped.get_initial_alias())
     selections = []
     for start in range(0, len(objs), span):
         keys = [obj.pk for obj in objs[start : start + span]]
-        rows = target.filter(pk__in=keys).order_by().values_list(opts.pk.name, flat=True)
+        rows = target.filter(pk__in=keys).order_by().values_list(column, flat=True)
         selections.append(rows)
     target.query.clear_where()
     return target, span, selections
