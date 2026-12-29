@@ -70,6 +70,7 @@ from django.db.models.query import (
     create_namedtuple_class,
 )
 from django.db.models.query_utils import FilteredRelation, RegisterLookupMixin
+from django.db.models.sql.compiler import SQLCompiler
 from django.db.models.sql.query import EXPLAIN_OPTIONS_PATTERN
 from django.utils.functional import empty as _EMPTY_SETTING
 from django.db.models.signals import class_prepared, post_delete, post_save, pre_delete, pre_save
@@ -12177,6 +12178,20 @@ def _patched_subquery_init(self: Subquery, queryset, output_field=None, **extra)
     _ORIG_SUBQUERY_METHODS["Subquery.__init__"](self, queryset, output_field=output_field, **extra)
 
 
+def _patched_qualify_sql(self):
+    original = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"]
+    if (
+        (not _FAST_NATIVE_OK and _should_bypass_unprobed_read())
+        or _shadow.is_in_shadow_stock_eval()
+        or type(self) not in (SQLCompiler, PostgreSQLCompiler, _DistinctRowsCompiler)
+        or not is_supported_native_vendor(self.connection)
+    ):
+        return original(self)
+    from stochelo.ranked_projection import ranked_projection
+
+    return ranked_projection(self, original)
+
+
 def _patched_exists_init(self: Exists, queryset, **kwargs) -> None:
     if not _FAST_NATIVE_OK and _should_bypass_for_builder():
         if isinstance(queryset, QuerySet) and (
@@ -12945,6 +12960,8 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
     Subquery.__deepcopy__ = _patched_subquery_deepcopy
     Subquery.query = property(_patched_subquery_query_get, _patched_subquery_query_set)
     Exists.__init__ = _patched_exists_init
+    _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"] = SQLCompiler.get_qualify_sql
+    SQLCompiler.get_qualify_sql = _patched_qualify_sql
 
     _ORIG_PREFETCH_FUNCS["models"] = models.prefetch_related_objects
     _ORIG_PREFETCH_FUNCS["query"] = django_query.prefetch_related_objects
@@ -13054,6 +13071,7 @@ def _uninstall() -> None:
     else:
         Subquery.query = _ORIG_SUBQUERY_METHODS["Subquery.query"]
     Exists.__init__ = _ORIG_SUBQUERY_METHODS["Exists.__init__"]
+    SQLCompiler.get_qualify_sql = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"]
     _ORIG_SUBQUERY_METHODS.clear()
 
     models.prefetch_related_objects = _ORIG_PREFETCH_FUNCS["models"]
