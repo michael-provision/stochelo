@@ -930,6 +930,13 @@ def _ensure_stock_query(qs: QuerySet, reason: str = "runtime_disabled") -> None:
         _materialize_django_query(qs, reason)
 
 
+def _use_stock_for_filtered_write(qs: QuerySet) -> bool:
+    if not _FAST_NATIVE_OK and _should_bypass_for_write():
+        _ensure_stock_query(qs, _bypass_reason())
+        return True
+    return _shadow.use_stock_by_default()
+
+
 def _build_stock_queryset_for_read(qs: QuerySet, reason: str) -> QuerySet:
     stock_qs = _OBJ_NEW(type(qs))
     d = qs.__dict__.copy()
@@ -9819,15 +9826,13 @@ def _patched_bulk_create(
 
 
 def _patched_bulk_update(self: QuerySet, objs, fields, batch_size=None) -> int:
-    if not _FAST_NATIVE_OK and _should_bypass_for_write():
-        _ensure_stock_query(self, _bypass_reason())
+    if _use_stock_for_filtered_write(self):
         return _ORIG_METHODS["bulk_update"](self, objs, fields, batch_size=batch_size)
     return native_bulk_update(self, objs, fields, batch_size, _ORIG_METHODS["bulk_update"])
 
 
 def _patched_get_or_create(self: QuerySet, defaults=None, **kwargs) -> tuple[Any, bool]:
-    if not _FAST_NATIVE_OK and _should_bypass_for_write():
-        _ensure_stock_query(self, _bypass_reason())
+    if _use_stock_for_filtered_write(self):
         return _ORIG_METHODS["get_or_create"](self, defaults=defaults, **kwargs)
     orig_save = _ORIG_MODEL_METHODS.get("save", models.Model.save)
     return native_get_or_create(
@@ -9844,8 +9849,7 @@ def _patched_get_or_create(self: QuerySet, defaults=None, **kwargs) -> tuple[Any
 def _patched_update_or_create(
     self: QuerySet, defaults=None, create_defaults=None, **kwargs
 ) -> tuple[Any, bool]:
-    if not _FAST_NATIVE_OK and _should_bypass_for_write():
-        _ensure_stock_query(self, _bypass_reason())
+    if _use_stock_for_filtered_write(self):
         return _ORIG_METHODS["update_or_create"](
             self, defaults=defaults, create_defaults=create_defaults, **kwargs
         )
@@ -10700,10 +10704,7 @@ def _execute_queryset_update(
 
 
 def _patched_update(self: QuerySet, **kwargs) -> int:
-    if not _FAST_NATIVE_OK and _should_bypass_for_write():
-        _ensure_stock_query(self, _bypass_reason())
-        return _ORIG_METHODS["update"](self, **kwargs)
-    if _shadow.use_stock_by_default():
+    if _use_stock_for_filtered_write(self):
         return _ORIG_METHODS["update"](self, **kwargs)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "update")
@@ -11034,10 +11035,7 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
 
 
 def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
-    if not _FAST_NATIVE_OK and _should_bypass_for_write():
-        _ensure_stock_query(self, _bypass_reason())
-        return _ORIG_METHODS["delete"](self)
-    if _shadow.use_stock_by_default():
+    if _use_stock_for_filtered_write(self):
         return _ORIG_METHODS["delete"](self)
     if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
         return _ORIG_METHODS["delete"](self)
@@ -11160,10 +11158,7 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
 
 
 def _patched_raw_delete(self: QuerySet, using: str) -> int | None:
-    if not _FAST_NATIVE_OK and _should_bypass_for_write():
-        _ensure_stock_query(self, _bypass_reason())
-        return _ORIG_METHODS["_raw_delete"](self, using)
-    if _shadow.use_stock_by_default():
+    if _use_stock_for_filtered_write(self):
         return _ORIG_METHODS["_raw_delete"](self, using)
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
     if plan is None and self._native_fallback_reason in (None, "direct_query_access"):
