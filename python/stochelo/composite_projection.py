@@ -20,6 +20,8 @@ def _component_ordering(query, ordering):
             yield term
             continue
         for col in field:
+            if query.combinator:
+                col = col.target.get_col(col.alias)
             if isinstance(term, OrderBy):
                 part = term.copy()
                 part.expression = col
