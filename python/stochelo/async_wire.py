@@ -7703,24 +7703,6 @@ async def _try_async_wire_combinator_select(
             )
             if result is not None and custom_converters:
                 result = _apply_flat_converters_fast(result, custom_converters[0], conn)
-        elif iterable_cls is NamedValuesListIterable:
-            raw_rows = await _target_exec_values_list(
-                target,
-                sql_str,
-                resolved_params,
-                coercions_b,
-                False,
-            )
-            if raw_rows is None:
-                result = None
-            else:
-                if custom_converters and raw_rows:
-                    raw_rows = _apply_row_converters_fast(raw_rows, custom_converters, conn)
-                tuple_cls = create_namedtuple_class(*qs._native_select_keys)
-                width = len(raw_rows[0]) if raw_rows and (extend_ordering or expanded_tuple) else len(exec_items)
-                result = hydrate_named_values_list(
-                    tuple_cls, [False] * width, raw_rows
-                )
         else:
             result = await _target_exec_values_list(
                 target,
@@ -7729,8 +7711,14 @@ async def _try_async_wire_combinator_select(
                 coercions_b,
                 False,
             )
+            width = visible_cols or len(exec_items)
+            if result and len(result[0]) > width:
+                result = [row[:width] for row in result]
             if result is not None and custom_converters:
                 result = _apply_row_converters_fast(result, custom_converters, conn)
+            if result is not None and iterable_cls is NamedValuesListIterable:
+                tuple_cls = create_namedtuple_class(*qs._native_select_keys)
+                result = hydrate_named_values_list(tuple_cls, [False] * width, result)
 
     if result is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("async_wire_exec_fallback")
@@ -8754,7 +8742,7 @@ async def patched_ain_bulk_impl(
             and not _has_sync_transaction(_get_same_thread_sync_conn(self.db))
         ):
             return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)
-        retained = self.query
+        retained = build_combinator_django_query(self) if self._native_combinator_plan else self.query
         schema = get_native_schema(self.model)
         if schema is None:
             return await orig_ain_bulk(self, id_list=id_list, field_name=field_name)

@@ -696,8 +696,12 @@ def build_combinator_django_query(qs: QuerySet) -> Any:
 
     if qs._result_cache is not None:
         primary_query.get_initial_alias()
-    if type(primary_query) is sql.Query and _can_extend_combined_ordering(qs):
-        return primary_query.chain(CombinedProjectionQuery)
+    if type(primary_query) is sql.Query and (
+        _can_extend_combined_ordering(qs)
+        or needs_combined_ordering(primary_query)
+        or (primary_query.selected and primary_query.get_meta().is_composite_pk)
+    ):
+        return _combined_projection(primary_query)
     return primary_query
 
 
@@ -940,8 +944,9 @@ def _resolve_combinator_order_index(
     keys: tuple[str, ...] = qs._native_select_keys or ()
     if raw_name in keys:
         index = keys.index(raw_name)
-        if qs._native_tuple_packs and isinstance(qs._native_tuple_packs[index][1], tuple):
-            return None
+        if qs._native_tuple_packs:
+            position = qs._native_tuple_packs[index][1]
+            return None if isinstance(position, tuple) else position
         return index
     if (
         not schema.is_composite_pk
@@ -1244,51 +1249,110 @@ def _repeat_combinator_projection(
     return projected
 
 
+def _column_key(col):
+    return (col.alias, col.target) if isinstance(col, Col) else None
+
+
+def _combined_columns(query):
+    columns = {}
+    by_field = {}
+    components = (f"_part{i}" for i in count() if f"_part{i}" not in query.selected)
+    for name, index in query.selected.items():
+        field = query.select[index] if isinstance(index, int) else None
+        if isinstance(field, ColPairs):
+            labels = tuple(next(components) for _ in field)
+            columns[name] = labels
+            by_field.update(zip(map(_column_key, field), labels))
+        else:
+            columns[name] = (name,)
+            if isinstance(field, Col):
+                by_field[_column_key(field)] = name
+    return columns, by_field
+
+
 class _CombinedProjectionCompiler(SQLCompiler):
+    """Keep sort columns inside the set operation and return only the requested fields."""
+
     def _order_by_pairs(self):
-        original = self.query.combined_queries[0].selected
+        first = self.query.combined_queries[0]
+        original = first if first.selected else self.query
+        composite = self.query.get_meta().is_composite_pk and bool(original.selected)
+        if composite:
+            columns, by_field = _combined_columns(original)
         for order, is_ref in super()._order_by_pairs():
             source = order.expression
-            if not is_ref and isinstance(source, F) and source.name in original:
+            if composite and isinstance(source, F) and source.name == "pk":
+                for field in self.query.get_meta().pk.fields:
+                    component = order.copy()
+                    ref = F(field.attname)
+                    col = ref.resolve_expression(self.query)
+                    label = by_field.get(_column_key(col))
+                    component.expression = Ref(label, col) if label is not None else ref
+                    yield component, label is not None
+                continue
+            if composite and isinstance(source, Ref) and source.refs in columns:
                 order = order.copy()
-                order.expression = Ref(source.name, source.resolve_expression(self.query))
+                order.expression = Ref(source.refs, source.source)
                 is_ref = True
+            elif not is_ref and isinstance(source, F):
+                if first.selected and source.name in first.selected:
+                    order = order.copy()
+                    order.expression = Ref(source.name, source.resolve_expression(self.query))
+                    is_ref = True
+                elif composite:
+                    col = source.resolve_expression(self.query)
+                    if (label := by_field.get(_column_key(col))) is not None:
+                        order = order.copy()
+                        order.expression = Ref(label, col)
+                        is_ref = True
             yield order, is_ref
 
     def get_combinator_sql(self, combinator, all):
         parts, params = super().get_combinator_sql(combinator, all)
         first = self.query.combined_queries[0]
         quote = self.connection.ops.quote_name
-        columns = {}
-        by_field = {}
-        components = (f"_part{i}" for i in count() if f"_part{i}" not in first.selected)
-        for name, index in first.selected.items():
-            field = first.select[index] if isinstance(index, int) else None
-            if isinstance(field, ColPairs):
-                labels = [quote(next(components)) for _ in field]
-                columns[name] = ", ".join(labels)
-                by_field.update(zip(field, labels))
-            else:
-                columns[name] = quote(name)
-                if isinstance(field, Col):
-                    by_field[field] = columns[name]
+        if not first.selected and not any(isinstance(field, ColPairs) for field in self.query.select):
+            if self.query.selected and len(self.query.selected) <= self.col_count:
+                return parts, params
+            output = ", ".join(quote(alias) for _, _, alias in self.select)
+            return ["SELECT", output, "FROM (", *parts, ") stochelo_rows"], params
 
+        columns, by_field = _combined_columns(first if first.selected else self.query)
+        inputs = [quote(label) for group in columns.values() for label in group]
         output = []
-        for name, index in self.query.selected.items():
+        for name in list(self.query.selected)[:self.col_count]:
             if name in columns:
-                output.append(columns[name])
+                output.extend(map(quote, columns[name]))
                 continue
+            index = self.query.selected[name]
             field = self.query.select[index] if isinstance(index, int) else None
-            if field not in by_field:
+            if (label := by_field.get(_column_key(field))) is None:
                 raise FieldError(f"Cannot select '{name}' outside the combined projection.")
-            output.append(f"{by_field[field]} AS {quote(name)}")
+            output.append(f"{quote(label)} AS {quote(name)}")
         return [
-            "WITH stochelo_rows (", ", ".join(columns.values()), ") AS (", *parts, ")",
+            "WITH stochelo_rows (", ", ".join(inputs), ") AS (", *parts, ")",
             "SELECT", ", ".join(output), "FROM stochelo_rows",
         ], params
 
 
+def _combined_projection(query):
+    projected = query.chain(CombinedProjectionQuery)
+    projected.combined_queries = tuple(
+        _combined_projection(part) if type(part) is sql.Query and part.combinator else part
+        for part in projected.combined_queries
+    )
+    return projected
+
+
 class CombinedProjectionQuery(sql.Query):
+    def add_annotation(self, annotation, alias, select=True):
+        super().add_annotation(annotation, alias, select)
+        if select and self.combinator and self.selected is None:
+            for part in self.combined_queries:
+                if part.has_select_fields:
+                    raise DatabaseError("ORDER BY term does not match any column in the result set.")
+                part.add_annotation(annotation, alias)
+
     def add_select_col(self, col, name):
         if self.selected is not None or not self.combinator:
             super().add_select_col(col, name)
@@ -1301,12 +1365,17 @@ class CombinedProjectionQuery(sql.Query):
 
     def get_compiler(self, using=None, connection=None, elide_empty=True):
         connection = connections[using] if using else connection
-        if self.combinator and self.selected and connection is not None and is_supported_native_vendor(connection):
+        if (
+            self.combinator and (self.selected or self.values_select)
+            and connection is not None and is_supported_native_vendor(connection)
+        ):
             if self.combinator in ("union", "difference") and not self.combinator_all:
                 elide_empty = False
             first = self.combined_queries[0].selected
-            if first and tuple(first) != tuple(self.selected):
-                return _CombinedProjectionCompiler(self, connection, using, elide_empty)
+            if not first or (
+                self.selected and (self.get_meta().is_composite_pk or tuple(first) != tuple(self.selected))
+            ):
+                return _CombinedProjectionCompiler(self.clone(), connection, using, elide_empty)
         return super().get_compiler(using, connection, elide_empty)
 
 
@@ -1323,8 +1392,8 @@ def align_combined_projection(qs: QuerySet) -> QuerySet:
     query = qs._query
     if type(query) is sql.Query and query.combinator and query.selected:
         first = query.combined_queries[0].selected
-        if first and tuple(first) != tuple(query.selected):
-            qs._query = query.chain(CombinedProjectionQuery)
+        if not first or query.get_meta().is_composite_pk or tuple(first) != tuple(query.selected):
+            qs._query = _combined_projection(query)
     return qs
 
 
@@ -1605,9 +1674,6 @@ def _pack_projection_rows(qs: QuerySet, rows: list[Any]) -> list[Any]:
     if qs._iterable_class is ValuesIterable:
         fields = tuple(zip(qs._native_select_keys, getters))
         return [{name: get(row) for name, get in fields} for row in rows]
-    visible = qs._native_combinator_visible_cols
-    if visible is not None:
-        getters += tuple(itemgetter(i) for i in range(visible, len(qs._native_select_items)))
     if qs._iterable_class is NamedValuesListIterable:
         row_type = create_namedtuple_class(*qs._native_select_keys)
         return [tuple.__new__(row_type, (get(row) for get in getters)) for row in rows]
@@ -1740,8 +1806,9 @@ def execute_combinator_fetch(
         cursor.execute(sql_str, resolve_db_params(params, conn))
         rows = cursor.fetchall()
 
-    if visible_cols is not None and iterable_cls in (ValuesIterable, FlatValuesListIterable):
-        rows = [r[:visible_cols] for r in rows]
+    if visible_cols is not None or expanded_tuple:
+        width = visible_cols or len(qs._native_select_items)
+        rows = [row[:width] for row in rows]
 
     is_sqlite = conn.vendor == "sqlite"
     if iterable_cls is ModelIterable and not ann_aliases:
@@ -1755,10 +1822,6 @@ def execute_combinator_fetch(
         bool_mask, converters, coercions = resolve_items_converters_fn(
             schema, items[:visible_cols], joins_by_key, conn
         )
-        if expanded_tuple and rows:
-            bool_mask.extend([False] * (len(rows[0]) - len(bool_mask)))
-        elif visible_cols is not None:
-            bool_mask.extend([False] * (len(items) - visible_cols))
 
     if converters:
         rows = apply_row_converters_fn(rows, converters, conn)

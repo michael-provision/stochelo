@@ -63,6 +63,12 @@ unique_titles = Article.accelerated.order_by().values("title").distinct()
 total = unique_titles.count()
 ```
 
+## Choose columns after combining queries
+
+For a union, intersection or difference, the columns used to sort rows can affect which rows are distinct. Stochelo keeps those columns in the query and returns one value per field requested by [`values_list()`](https://docs.djangoproject.com/en/6.0/ref/models/querysets/#values-list). Some Django versions also return the sort columns.
+
+For example, `first.union(second).order_by("id").values_list("title")` returns one-element tuples. To include the ID, ask for `values_list("title", "id")`. Two rows with the same title and different IDs can still appear in either result.
+
 ## Compare reads before rollout
 
 Add Stochelo to `INSTALLED_APPS` and set these options in `settings.py` to sample 5% of eligible reads. Stochelo runs those reads through both engines and logs differences. Django supplies the read results to your application.
