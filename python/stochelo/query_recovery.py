@@ -626,6 +626,8 @@ def with_write_subquery(query: sql.Query, using: str) -> sql.Query:
         for expr in query.annotation_select.values():
             groups.extend(expr.get_group_by_cols())
         groups.extend(ordering_group_columns(matching, using))
+    elif query.order_by or query.extra_order_by:
+        matching.get_compiler(using=using).get_order_by()
     matching.set_extra_mask(())
     matching.annotations.pop(pk.name, None)
     matching.set_values([pk.name])
