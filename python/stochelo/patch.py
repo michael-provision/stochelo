@@ -206,6 +206,7 @@ from stochelo.combinators import (
     format_explain_rows,
     get_exists_query,
     materialize_combinator_query,
+    needs_combined_ordering,
     needs_exists_projection,
 )
 from stochelo.query_proxy import (
@@ -4478,7 +4479,7 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query
     aggregates = {name: inner.annotations.pop(name) for name in expressions}
     if combined is not None:
         combined.subquery = True
-        if not combined.selected or combined.combined_queries[0].selected:
+        if not needs_combined_ordering(combined):
             combined.clear_ordering(force=False)
         outer = AggregateQuery(combined.model, combined)
         outer.annotations = aggregates
@@ -7582,6 +7583,8 @@ def _patched_count_impl(self: QuerySet) -> int:
         if recovered is not None:
             return _patched_count_impl(recovered)
         record_fallback_execution(reason or "direct_query_access")
+        if self._query is not None and needs_combined_ordering(self._query):
+            return _combined_aggregate(self, (), {"__count": models.Count("*")})["__count"]
         return _ORIG_METHODS["count"](self)
 
     plan: NativeQueryPlan = self._native_plan
