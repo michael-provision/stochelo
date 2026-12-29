@@ -2812,6 +2812,14 @@ def count_function_flags(qs: QuerySet, plan: NativeQueryPlan) -> int:
     return flags
 
 
+def with_multi_valued_ordering_joins(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
+    """Keep joins that can return several rows for one model, even after removing the sort."""
+    joins = qs._native_order_joins
+    if qs._native_order_explicit and joins and any(edge.is_multi_valued for edge in joins.values()):
+        plan, _, _ = _attach_joins_local(plan, qs._native_joins, joins)
+    return plan
+
+
 def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
     if (
         qs._fields is None
@@ -2855,6 +2863,8 @@ def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
             qs._native_order_explicit,
             qs._native_order_joins,
         )
+    elif qs._native_order_joins:
+        plan = with_multi_valued_ordering_joins(qs, plan)
     return plan
 
 
