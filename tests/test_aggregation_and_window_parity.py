@@ -4686,7 +4686,7 @@ def test_reverse_default_ordering(request, env, path, monkeypatch):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
-def test_sliced_window_exists_ignores_related_ordering(request, env):
+def test_sliced_window_exists_preserves_related_ordering(request, env):
     stock, unified, _ = request.getfixturevalue(env)
 
     def queries(alias):
@@ -4698,11 +4698,12 @@ def test_sliced_window_exists_ignores_related_ordering(request, env):
         return (
             ranked.order_by("publisher__name")[3:],
             ranked.order_by("-reviews__score")[4:],
+            ranked.order_by("-reviews__score")[5:],
             ranked.values("active").order_by(F("reviews__score") + 1)[1:3],
         )
 
-    expected = [qs.exists() for qs in queries(stock)]
-    assert expected == [True, False, True]
+    expected = [bool(qs) for qs in queries(stock)]
+    assert expected == [True, True, False, True]
 
     async def verify():
         async with stochelo.aatomic(using=unified):
@@ -4739,16 +4740,20 @@ def test_sliced_exists_preserves_grouping(request, env):
 
     expected = [list(qs) for qs in queries(stock)]
     books = AwpBook.objects.using(stock)
+    expected[1] = []
     for index, book in enumerate(books.order_by("pk")):
+        has_another = bool(books.filter(pk=book.pk).order_by("reviews__score")[1:])
+        if has_another:
+            expected[1].append(book.pk)
         peers = books.filter(publisher_id=book.publisher_id)
         groups = peers.values("publisher_id").annotate(n=Count("reviews"))
         expected[0][index] = (
-            expected[0][index][0],
+            has_another,
             bool(groups.order_by("pk")[1:]),
             bool(groups.order_by(F("reviews__score") + 1)[1:]),
         )
-    assert expected[0] == [(False, True, True)] * 5
-    assert expected[1] == []
+    assert expected[0] == [(True, True, True)] + [(False, True, True)] * 4
+    assert expected[1] == [books.order_by("pk").first().pk]
     assert expected[2] == expected[3]
 
     async def verify():
