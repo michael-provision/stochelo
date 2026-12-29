@@ -348,6 +348,26 @@ jobs:
             .venv/bin/pytest -q "$suite"
           done
 
+      - name: Run Django 6.1 ORM regression tests
+        run: |
+          .venv/bin/pip install --target "$RUNNER_TEMP/django61" "django==6.1.4"
+          export PYTHONPATH="$RUNNER_TEMP/django61"
+          .venv/bin/python -c 'import django; assert django.VERSION[:3] == (6, 1, 4), django.VERSION'
+          for suite in \
+            tests/test_django61_orm_parity.py \
+            tests/test_upstream_django_bugs.py \
+            tests/test_composite_pk_and_inheritance_parity.py \
+            tests/test_converters_and_async_parity.py \
+            tests/test_joined_ordering_expr_groupby_m2m_values.py \
+            tests/test_aggregation_and_window_parity.py \
+            tests/test_fast_prefetch.py \
+            tests/test_async_and_pipelined_prefetch.py \
+            tests/test_async_transactions_rust.py
+          do
+            echo "=== Running $suite ==="
+            .venv/bin/python -m pytest -q "$suite"
+          done
+
       - name: Check server binding with older Psycopg drivers
         run: |
           .venv/bin/pip install --target "$RUNNER_TEMP/pg-python" "psycopg==3.1.12"
