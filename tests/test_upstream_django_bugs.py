@@ -386,6 +386,75 @@ def test_bug1_stock_django_or_non_commutative(db_alias):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("operation", ["update", "delete"])
+def test_joined_expression_exclusion_writes_only_selected_books(db_alias, operation):
+    with transaction.atomic(using=db_alias):
+        with stochelo.patch_django():
+            books = UpstreamBugBook.objects.using(db_alias)
+            fallback = models.functions.Coalesce("author__country", models.Value("B3"))
+            match = books.filter(title=fallback)
+            target = books.exclude(pk__in=match.values("pk")).annotate(marker=models.Value(1))
+            selected = {book.pk for book in target}
+            if operation == "update":
+                affected = target.update(title="changed")
+            else:
+                affected, _ = target.delete()
+
+        unchanged = UpstreamBugBook.objects.using(db_alias).exclude(title="changed")
+        actual = {1, 2, 3} - set(unchanged.values_list("pk", flat=True))
+        assert actual == selected
+        assert affected == len(selected)
+        assert selected == {1, 2, 3}
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("annotated_lhs", [False, True])
+@pytest.mark.parametrize("lookup", ["exact", "iexact", "range", "case", "concat", "nested"])
+def test_joined_expression_matches_django(db_alias, annotated_lhs, lookup):
+    fallback = models.functions.Coalesce("author__country", models.Value("B3"))
+    if lookup == "case":
+        value = models.Case(
+            models.When(author__country=None, then=models.Value("B3")), default="title"
+        )
+        lookup = "exact"
+    elif lookup == "nested":
+        value = models.functions.Upper(fallback)
+        lookup = "exact"
+    elif lookup == "concat":
+        value = models.functions.Concat("author__country", models.Value("B3"))
+        lookup = "exact"
+    elif lookup == "range":
+        value = (fallback, models.Value("Z"))
+    else:
+        value = fallback
+
+    def ids():
+        books = UpstreamBugBook.objects.using(db_alias)
+        field = "title"
+        if annotated_lhs:
+            books = books.alias(label=models.functions.Upper("title"))
+            field = "label"
+        return {book.pk for book in books.filter(**{f"{field}__{lookup}": value})}
+
+    expected = ids()
+    assert (3 in expected) == annotated_lhs
+    with stochelo.patch_django():
+        assert ids() == expected
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_joined_expression_keeps_optional_joins(db_alias):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        fallback = models.functions.Coalesce("author__country", models.Value("B3"))
+        alias = books.alias(label=fallback).filter(title=models.F("label"))
+        assert {book.pk for book in alias} == {3}
+        assert {book.pk for book in books.filter(Q(title=fallback) | Q(pk=1))} == {1, 3}
+        assert books.filter(title=models.F("author__name"))._native_plan is not None
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("operation", ["update", "bulk_update", "delete", "_raw_delete"])
 @pytest.mark.parametrize("subquery", [False, True])
 @pytest.mark.parametrize("return_native", [False, True])
@@ -578,6 +647,54 @@ def test_async_stream_matches_filtered_write(db_alias, mode, exclude):
         assert target.update(title="changed") == len(expected)
         assert list(books.filter(title="changed").values_list("pk", flat=True)) == expected
         transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["distinct", "slice", "having", "exclude", "difference"])
+@pytest.mark.parametrize("mode", ["native", "shadow_native", "shadow_django"])
+def test_aggregate_fallback_preserves_selected_rows(db_alias, shape, mode):
+    shadow = nullcontext()
+    if mode != "native":
+        shadow = stochelo.shadow_check(sample_rate=0.0, return_native=mode == "shadow_native")
+    with stochelo.patch_django(), shadow:
+        books = UpstreamBugBook.objects.using(db_alias)
+        matching = books.filter(_nullable_author_filter())
+        if shape == "distinct":
+            target = matching.distinct()
+        elif shape == "slice":
+            target = matching.order_by("id")[1:3]
+        elif shape == "having":
+            target = matching.annotate(n=models.Count("author__name")).filter(n=0)
+        elif shape == "exclude":
+            target = books.exclude(pk__in=matching.values("pk")).distinct()
+        else:
+            target = books.order_by().difference(matching.order_by())
+
+        original = target.query
+        selected = [book.pk for book in target.all()]
+        assert target.aggregate(n=models.Count("*")) == {"n": len(selected)}
+        if shape != "difference":
+            expected = {"n": len(selected), "total": sum(selected) if selected else None}
+            aggregates = {"n": models.Count("pk"), "total": models.Sum("pk")}
+            assert target.aggregate(**aggregates) == expected
+            assert async_to_sync(target.aaggregate)(**aggregates) == expected
+        assert target.query is original
+        assert target._result_cache is None
+        assert [book.pk for book in target] == selected
+
+
+def test_async_compiled_aggregate_preserves_selected_rows():
+    async def read():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            matching = books.filter(_nullable_author_filter())
+            missing = matching.annotate(n=models.Count("author__name")).filter(n=0)
+            assert await missing.aaggregate(n=models.Count("id")) == {"n": 1}
+            excluded = books.order_by().difference(matching.order_by())
+            assert await excluded.aaggregate(n_books=models.Count("*")) == {"n_books": 0}
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
 
 
 def test_async_compiled_writes_preserve_native_filters():
