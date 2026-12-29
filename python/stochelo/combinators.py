@@ -696,11 +696,7 @@ def build_combinator_django_query(qs: QuerySet) -> Any:
 
     if qs._result_cache is not None:
         primary_query.get_initial_alias()
-    if (
-        type(primary_query) is sql.Query
-        and primary_query.selected
-        and _can_extend_combined_ordering(qs)
-    ):
+    if type(primary_query) is sql.Query and _can_extend_combined_ordering(qs):
         return primary_query.chain(CombinedProjectionQuery)
     return primary_query
 
@@ -1293,6 +1289,10 @@ class _CombinedProjectionCompiler(SQLCompiler):
 
 
 class CombinedProjectionQuery(sql.Query):
+    def add_select_col(self, col, name):
+        if self.selected is not None or not self.combinator:
+            super().add_select_col(col, name)
+
     def clone(self):
         query = super().clone()
         if self.selected is not None:
@@ -1311,7 +1311,11 @@ class CombinedProjectionQuery(sql.Query):
 
 
 def needs_combined_ordering(query: sql.Query) -> bool:
-    return bool(query.combinator and query.selected and not query.combined_queries[0].selected)
+    return bool(
+        query.combinator
+        and (query.selected or isinstance(query, CombinedProjectionQuery))
+        and not query.combined_queries[0].selected
+    )
 
 
 def align_combined_projection(qs: QuerySet) -> QuerySet:
@@ -1833,11 +1837,21 @@ def _clear_count_branch_ordering(qs: QuerySet, plan: NativeCombinatorPlan) -> bo
 
 
 def _needs_django_combined_count(qs: QuerySet, plan: NativeCombinatorPlan) -> bool:
-    if qs._fields is not None:
-        return _can_extend_combined_ordering(qs)
-    return plan.is_sliced() and (
-        _can_extend_combined_ordering(qs) or (not _DJANGO_61 and plan.is_ordered())
-    )
+    if not _can_extend_combined_ordering(qs):
+        return False
+    if qs._fields is not None or plan.is_sliced() or not qs._native_order_explicit:
+        return True
+    for op, fields in reversed(qs._native_combinator_ops):
+        if op == "order_by":
+            for name, _ in _parse_combinator_order_items(fields) or ():
+                try:
+                    field = qs.model._meta.get_field(name.split("__", 1)[0])
+                except FieldDoesNotExist:
+                    continue
+                if field.is_relation:
+                    return True
+            break
+    return False
 
 
 def _compile_combinator_count(qs: QuerySet, plan: NativeCombinatorPlan, vendor: str):
@@ -1867,13 +1881,11 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
         return orig_count(qs)
 
     if _needs_django_combined_count(qs, comb_plan):
-        record_fallback_execution("unsupported_default_ordering")
-        if qs._fields is not None:
-            from django.db.models import Count
-            from stochelo.patch import _combined_aggregate
+        from django.db.models import Count
+        from stochelo.patch import _combined_aggregate
 
-            return _combined_aggregate(qs, (), {"__count": Count("*")})["__count"]
-        return orig_count(qs)
+        record_fallback_execution("unsupported_default_ordering")
+        return _combined_aggregate(qs, (), {"__count": Count("*")})["__count"]
     err_code, is_empty, sql_str, params = _compile_combinator_count(qs, comb_plan, conn.vendor)
     if err_code is not None:
         _raise_combinator_compile_error(err_code)

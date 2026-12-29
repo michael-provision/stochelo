@@ -2026,11 +2026,7 @@ def test_combined_deferred_fields(pg_env, operation):
             titles, priced, _ = queries(unified)
             projected = titles.order_by("-pages", "pk").values_list("pk", flat=True)
             assert await stochelo.alist(projected) == expected_keys
-            if django.VERSION < (6, 1):
-                with pytest.raises(TypeError):
-                    await priced[:2].acount()
-            else:
-                assert await priced[:2].acount() == len(expected[1][:2])
+            assert await priced[:2].acount() == len(expected[1][:2])
 
     titles, priced, _ = queries(stock)
     expected_keys = list(titles.order_by("-pages", "pk").values_list("pk", flat=True))
@@ -2039,6 +2035,8 @@ def test_combined_deferred_fields(pg_env, operation):
             priced[:2].count()
 
     with stochelo.patch_django(), stochelo.direct_driver():
+        _, priced, _ = queries(unified)
+        assert priced[:2].count() == len(expected[1][:2])
         assert [snapshot(rows) for rows in queries(unified)] == expected
         asyncio.run(verify())
 
@@ -5553,14 +5551,11 @@ def test_combined_annotated_prefetch(pg_env, operation):
             combined = query(unified)
             assert await combined.acount() == total
             ordered = combined.order_by("pk")[:2]
-            if django.VERSION < (6, 1):
-                with pytest.raises(TypeError):
-                    await ordered.acount()
-            else:
-                assert await ordered.acount() == len(expected)
+            assert await ordered.acount() == len(expected)
             assert snapshot(await stochelo.alist(ordered)) == expected
 
     with stochelo.patch_django(), stochelo.direct_driver():
+        assert query(unified).order_by("pk")[:2].count() == len(expected)
         asyncio.run(verify())
 
 
