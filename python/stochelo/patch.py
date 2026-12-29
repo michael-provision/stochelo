@@ -3872,7 +3872,8 @@ def _combined_aggregate(
     if not expressions:
         return {}
     using = qs.db
-    query = _aggregate_query(qs.query.chain(), expressions, using)
+    query = _aggregate_query(qs.query.chain(), expressions)
+    _bind_combined_columns(query, using)
     columns = query.annotation_select
     compiler = query.get_compiler(using, elide_empty=False)
     result = compiler.execute_sql(SINGLE)
@@ -4412,7 +4413,7 @@ def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.
     if not all(can_compile(expr) for expr in expressions.values()):
         return None
     if qs._native_plan is None and qs._native_combinator_plan is None:
-        return _aggregate_query(qs._query.clone(), expressions, qs.db)
+        return _aggregate_query(qs._query.clone(), expressions)
     return _django_aggregate_query(qs, expressions)
 
 
@@ -4420,10 +4421,33 @@ def _django_aggregate_query(qs: QuerySet, expressions: dict[str, Any]) -> sql.Qu
     query = _build_django_query_from_native(qs)
     if _aggregate_needs_join_guards(qs):
         query = with_native_join_guards(query)
-    return _aggregate_query(query, expressions, qs.db)
+    return _aggregate_query(query, expressions)
 
 
-def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) -> sql.Query:
+def _bind_combined_columns(query: sql.Query, using: str) -> None:
+    """Refer to the columns emitted by the branches without adding to the projection."""
+    from django.db.models.expressions import Ref
+
+    combined = query.inner_query
+    columns = set(combined._gen_cols(query.annotations.values(), resolve_refs=False))
+    if not columns:
+        return
+    selection = combined.get_compiler(using).get_select(with_col_aliases=True)[0]
+    projected = {
+        col: Ref(alias, col)
+        for col, _, alias in selection
+        if isinstance(col, Col) and alias not in combined.annotation_select
+    }
+    for col in columns:
+        if col not in projected:
+            raise FieldError(
+                f"Cannot aggregate over '{col.target.name}' outside the combined projection."
+            )
+    for name, expr in query.annotations.items():
+        query.annotations[name] = expr.replace_expressions(projected)
+
+
+def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query:
     from django.db.models.expressions import Ref
     from django.db.models.sql.subqueries import AggregateQuery
 
@@ -4451,19 +4475,7 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) 
         combined.subquery = True
         combined.clear_ordering(force=False)
         outer = AggregateQuery(combined.model, combined)
-        selection = combined.get_compiler(using).get_select(with_col_aliases=True)[0]
-        projected = {
-            col: Ref(alias, col)
-            for col, _, alias in selection
-            if isinstance(col, Col) and alias not in combined.annotation_select
-        }
-        for name, expr in aggregates.items():
-            for col in combined._gen_cols([expr], resolve_refs=False):
-                if col not in projected:
-                    raise FieldError(
-                        f"Cannot aggregate over '{col.target.name}' outside the combined projection."
-                    )
-            outer.annotations[name] = expr.replace_expressions(projected)
+        outer.annotations = aggregates
         return outer
 
     inner.set_annotation_mask(mask)

@@ -8155,9 +8155,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         if target is not None:
             from stochelo.patch import _aggregate_query
 
-            query = _aggregate_query(
-                qs._query.clone(), {"__count": models.Count("*")}, target.conn.alias
-            )
+            query = _aggregate_query(qs._query.clone(), {"__count": models.Count("*")})
             result = await _execute_compiled_aggregate(target, query)
             return True, result["__count"]
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
@@ -9259,6 +9257,10 @@ async def _execute_compiled_aggregate(target: _AsyncExecTarget, query: sql.Query
     )
     compiler = query.get_compiler(using=target.conn.alias, elide_empty=elide_empty)
     await _ensure_async_pg_version(target, compiler_connection=compiler.connection)
+    if inner and inner.combinator:
+        from stochelo.patch import _bind_combined_columns
+
+        _bind_combined_columns(query, target.conn.alias)
     try:
         statement, params = compiler.as_sql()
     except EmptyResultSet:
