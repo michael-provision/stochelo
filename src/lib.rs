@@ -6248,24 +6248,18 @@ pub(crate) mod py_bindings {
             )
         }
 
-        #[pyo3(signature = (vendor, clear_branches=false, visible_columns=None))]
+        #[pyo3(signature = (vendor, clear_branches=false))]
         fn compile_count<'py>(
             &self,
             py: Python<'py>,
             vendor: &str,
             clear_branches: bool,
-            visible_columns: Option<usize>,
         ) -> PyResult<(Option<&'static str>, bool, String, Bound<'py, PyTuple>)> {
             let dialect = Dialect::from_vendor(vendor)
                 .ok_or_else(|| PyValueError::new_err(format!("unsupported vendor: {vendor}")))?;
             Self::compile_result_to_py(
                 py,
-                compile_combinator_count_with_ordering(
-                    &self.plan,
-                    dialect,
-                    clear_branches,
-                    visible_columns,
-                ),
+                compile_combinator_count_with_ordering(&self.plan, dialect, clear_branches),
                 &self.opaque_values,
             )
         }

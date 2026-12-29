@@ -387,26 +387,18 @@ pub fn compile_combinator_count(
     plan: &CombinatorPlan,
     dialect: Dialect,
 ) -> Result<CompiledQuery, CombinatorCompileError> {
-    compile_combinator_count_with_ordering(plan, dialect, false, None)
+    compile_combinator_count_with_ordering(plan, dialect, false)
 }
 
 pub(crate) fn compile_combinator_count_with_ordering(
     plan: &CombinatorPlan,
     dialect: Dialect,
     clear_branches: bool,
-    visible_columns: Option<usize>,
 ) -> Result<CompiledQuery, CombinatorCompileError> {
     let mut inner_plan = plan.clone();
     if !inner_plan.slice.is_sliced() {
         inner_plan.order_by.clear();
         inner_plan.reversed = false;
-        if let Some(visible) = visible_columns {
-            for branch in &mut inner_plan.branches {
-                if let CombinatorBranch::Leaf(leaf) = branch {
-                    leaf.select_items.truncate(visible);
-                }
-            }
-        }
         if clear_branches {
             inner_plan.clear_branch_ordering();
         }
@@ -688,7 +680,7 @@ mod tests {
             compile_combinator_select(&plan, Dialect::Sqlite),
             Err(CombinatorCompileError::OrderByInCompoundSubquery)
         );
-        assert!(compile_combinator_count_with_ordering(&plan, Dialect::Sqlite, true, None)
+        assert!(compile_combinator_count_with_ordering(&plan, Dialect::Sqlite, true)
             .unwrap()
             .empty_result_set);
         assert!(compile_combinator_select(&plan, Dialect::Postgres)
@@ -806,16 +798,10 @@ mod tests {
         assert!(cnt.sql.starts_with("SELECT COUNT(*) FROM (SELECT "));
         assert!(!cnt.sql.contains("ORDER BY"));
 
-        let visible_count = compile_combinator_count_with_ordering(
-            &union_plan,
-            Dialect::Sqlite,
-            false,
-            Some(1),
-        )
-        .unwrap();
-        assert!(!visible_count.sql.contains("\"num\" AS \"col2\""));
+        let cleared = compile_combinator_count_with_ordering(&union_plan, Dialect::Sqlite, true)
+            .unwrap();
         assert_eq!(cnt.sql.matches("\"num\" AS \"col2\"").count(), 2);
-        assert_eq!(visible_count.params, cnt.params);
+        assert_eq!(cleared, cnt);
 
         let ex_union = compile_combinator_exists(&union_plan, Dialect::Sqlite).unwrap();
         assert!(!ex_union.sql.contains("\"id\""));

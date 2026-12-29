@@ -4478,7 +4478,8 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query
     aggregates = {name: inner.annotations.pop(name) for name in expressions}
     if combined is not None:
         combined.subquery = True
-        combined.clear_ordering(force=False)
+        if not combined.selected or combined.combined_queries[0].selected:
+            combined.clear_ordering(force=False)
         outer = AggregateQuery(combined.model, combined)
         outer.annotations = aggregates
         return outer
