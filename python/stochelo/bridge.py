@@ -112,6 +112,7 @@ from stochelo.combinators import (
     _can_use_combined_in_ordering,
     build_antijoin_exists_filter,
     has_set_returning_default,
+    has_set_returning_rows,
 )
 from stochelo.coverage_ext import (
     _TUPLE_CMP_LOOKUP_MAP,
@@ -2768,6 +2769,7 @@ def can_clear_get_ordering(query: sql.Query) -> bool:
     return (
         query.can_filter() and not query.distinct_fields
         and query.group_by is None and not query.where.contains_over_clause
+        and not has_set_returning_rows(query)
     )
 
 

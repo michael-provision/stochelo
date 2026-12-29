@@ -2858,6 +2858,90 @@ def test_distinct_on_keeps_set_returning_order_for_offset():
         assert books.filter(models.Exists(page)).exists() is expected
 
 
+@pytest.mark.parametrize("shape", ["default", "explicit", "alias", "extra", "two"])
+@pytest.mark.parametrize("direct", [False, True])
+def test_get_preserves_set_returning_ordering(shape, direct, monkeypatch):
+    from django.db import NotSupportedError
+
+    order = _Series(1, models.F("id") - 1)
+    if shape == "default":
+        monkeypatch.setattr(UpstreamBugBook._meta, "ordering", [order])
+    with (
+        transaction.atomic(using=POSTGRES_ALIAS),
+        stochelo.patch_django(),
+        stochelo.direct_driver() if direct else nullcontext(),
+    ):
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+        rows = books.all()
+        if shape == "explicit":
+            rows = rows.order_by(order.desc())
+        elif shape == "alias":
+            rows = rows.alias(n=order).order_by("n")
+        elif shape == "extra":
+            rows = rows.extra(where=["1 = 1"]).order_by(order)
+        elif shape == "two":
+            rows = rows.annotate(n=order).order_by(_Series(1, models.F("id")))
+        expected = [1, 2, 2, 3, 3, 3] if shape == "two" else [2, 3, 3]
+        assert sorted(obj.pk for obj in rows.all()) == expected
+        if shape == "two":
+            with pytest.raises(UpstreamBugBook.MultipleObjectsReturned):
+                rows.get(pk=2)
+            assert rows.get(pk=1).pk == 1
+            return
+        with pytest.raises(UpstreamBugBook.DoesNotExist):
+            rows.get(pk=1)
+        assert rows.get(pk=2).pk == 2
+        with pytest.raises(UpstreamBugBook.MultipleObjectsReturned):
+            rows.filter(pk=3).get()
+        with pytest.raises(UpstreamBugBook.MultipleObjectsReturned):
+            rows.get_or_create(pk=3)
+        with pytest.raises(IntegrityError), transaction.atomic(using=POSTGRES_ALIAS):
+            rows.get_or_create(pk=1, defaults={"title": "wrong"})
+        with pytest.raises(NotSupportedError) as error, transaction.atomic(using=POSTGRES_ALIAS):
+            rows.update_or_create(pk=1, defaults={"title": "wrong"})
+        assert "FOR UPDATE" in str(error.value)
+        assert rows.order_by().get(pk=1).title == "B1"
+
+
+def test_manager_get_preserves_set_returning_default(monkeypatch):
+    term = _Series(1, models.F("id") - 1).desc()
+    monkeypatch.setattr(UpstreamBugBook._meta, "ordering", [term])
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.db_manager(POSTGRES_ALIAS)
+        with pytest.raises(UpstreamBugBook.DoesNotExist):
+            books.get(pk=1)
+        with pytest.raises(UpstreamBugBook.MultipleObjectsReturned):
+            books.get(pk=3)
+        assert books.order_by("id").get(pk=1).pk == 1
+
+
+@pytest.mark.parametrize("default", [False, True])
+def test_async_get_preserves_set_returning_ordering(default, monkeypatch):
+    from django.db import NotSupportedError
+
+    order = _Series(1, models.F("id") - 1)
+    if default:
+        monkeypatch.setattr(UpstreamBugBook._meta, "ordering", [order])
+
+    async def lookup():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            rows = books if default else books.alias(n=order).order_by("n")
+            with pytest.raises(UpstreamBugBook.DoesNotExist):
+                await rows.aget(pk=1)
+            assert (await rows.aget(pk=2)).pk == 2
+            with pytest.raises(UpstreamBugBook.MultipleObjectsReturned):
+                await rows.aget_or_create(pk=3)
+            with pytest.raises(NotSupportedError) as error:
+                async with stochelo.aatomic(using=POSTGRES_ALIAS):
+                    await rows.aupdate_or_create(pk=1, defaults={"title": "wrong"})
+            assert "FOR UPDATE" in str(error.value)
+            assert (await books.order_by().aget(pk=1)).title == "B1"
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(lookup())
+
+
 def test_set_returning_default_ordering(monkeypatch):
     monkeypatch.setattr(UpstreamBugBook._meta, "ordering", [_Series(1, models.F("id") - 1)])
     with stochelo.patch_django(), stochelo.direct_driver():

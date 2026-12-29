@@ -8168,7 +8168,10 @@ def _manager_get(manager: Manager, kwargs: dict[str, Any]) -> Any:
         and (alias := _unrouted_get_alias(manager)) is not None
     ):
         schema = get_native_schema(manager.model)
-        if schema is not None and schema._base_native_plan is not None and not schema.is_composite_pk:
+        if (
+            schema is not None and schema._base_native_plan is not None
+            and not schema.is_composite_pk and not schema.has_unsupported_default_ordering
+        ):
             ((key, value),) = kwargs.items()
             if (
                 schema.fields_by_lookup_name.get(key) is schema.pk_spec
@@ -8239,7 +8242,7 @@ def _get_from_django_query(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str
     query = qs.query
     if (
         query.combinator or query.is_sliced or query.distinct_fields
-        or (query.group_by is None and not query.annotations)
+        or (query.group_by is None and not query.annotations and not has_set_returning_rows(query))
         or (query.select_for_update and not connections[qs.db].features.supports_select_for_update_with_limit)
     ):
         return _ORIG_METHODS["get"](qs, *args, **kwargs)
@@ -8286,7 +8289,10 @@ def _patched_get_impl(
         and not self._defer_next_filter
     ):
         schema: ModelNativeSchema | None = self._native_schema
-        if schema is not None and not schema.is_composite_pk:
+        if (
+            schema is not None and not schema.is_composite_pk
+            and (self._native_order_explicit or not schema.has_unsupported_default_ordering)
+        ):
             ((k, v),) = kwargs.items()
             matched = _match_fast_single_exact_kwarg(schema, k, v)
             if matched is not None:
@@ -8422,7 +8428,7 @@ def _patched_get_impl(
     if clone._native_plan is None:
         return _get_from_django_query(clone, (), {})
 
-    if can_clear_native_get_ordering(clone._native_plan):
+    if can_clear_native_get_ordering(clone._native_plan) and not has_set_returning_default(clone):
         clone = clone.order_by()
     if clone._native_plan is not None:
         clone = _clone_native_queryset(

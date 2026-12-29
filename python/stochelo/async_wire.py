@@ -177,6 +177,7 @@ from stochelo.combinators import (
     check_not_supported_on_combinator,
     get_exists_query,
     has_set_returning_default,
+    has_set_returning_rows,
 )
 from stochelo.coverage_ext import make_initial_plan
 from stochelo.oplog import _OPS_EMPTY
@@ -5025,9 +5026,11 @@ def _prepare_async_queryset(
         if (
             not for_write and not qs._native_order_explicit and qs._native_schema is not None
             and qs._native_schema.has_unsupported_default_ordering
-            and (plan.has_group_by() or plan.has_qualify())
         ):
-            reason = "grouped_default_ordering"
+            if plan.has_group_by() or plan.has_qualify():
+                reason = "grouped_default_ordering"
+            elif has_set_returning_default(qs):
+                reason = "has_annotations_or_expressions"
         if qs._native_raw_sqls or qs._native_order_raw_sqls:
             from stochelo.patch import _references_joined_table
 
@@ -7403,6 +7406,7 @@ def _is_compiled_aggregate_projection(qs: QuerySet, *, collection_aggregate: boo
         and not query.combinator
         and (
             (collection_aggregate and bool(query.annotations))
+            or has_set_returning_rows(query)
             or (
                 query.group_by is True
                 and bool(query.order_by)
@@ -11262,6 +11266,7 @@ def _needs_compiled_upsert(qs: QuerySet, plan: Any) -> bool:
     return bool(
         plan is None
         or plan.has_group_by()
+        or has_set_returning_default(qs)
         or plan.is_sliced()
         or qs._native_filtered_relations
         or plan.is_distinct()

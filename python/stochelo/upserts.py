@@ -75,6 +75,7 @@ from stochelo.bridge import (
     validate_pg_write_bindings,
 )
 from stochelo.cascade import compile_joined_delete
+from stochelo.combinators import has_set_returning_default
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
     HAS_FETCH_MODES,
@@ -3015,6 +3016,7 @@ def native_get_or_create(
         getattr(qs, "_deferred_filter", None) is not None
         or plan.has_joins()
         or plan.has_group_by()
+        or has_set_returning_default(qs)
         or plan.is_sliced()
         or plan.is_distinct()
         or plan.has_distinct_on()
@@ -3230,6 +3232,7 @@ def native_update_or_create(
         getattr(qs, "_deferred_filter", None) is not None
         or plan.has_joins()
         or plan.has_group_by()
+        or has_set_returning_default(qs)
         or plan.is_sliced()
         or plan.is_distinct()
         or plan.has_distinct_on()
