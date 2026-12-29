@@ -4564,13 +4564,7 @@ class _SQLiteDistinctRowsCompiler(_DistinctSelection, SQLCompiler):
 
 
 class _DistinctRowsCompiler(_DistinctSelection, PostgreSQLCompiler):
-    def get_extra_select(self, order_by, select):
-        extra = super().get_extra_select(order_by, select)
-        if not extra:
-            return extra
-        used = {alias for _, _, alias in select}
-        names = (f"__order{i}" for i in count() if f"__order{i}" not in used)
-        return [(expr, compiled, next(names)) for expr, compiled, _ in extra]
+    pass
 
 
 class _DistinctRowsQuery(sql.Query):
@@ -12407,6 +12401,19 @@ def _patched_select_sql(self, with_limits=True, with_col_aliases=False):
     return result
 
 
+def _patched_extra_select(self, order_by, select):
+    """Give hidden ordering columns unique names before projecting a distinct subquery."""
+    extra = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_extra_select"](self, order_by, select)
+    if (
+        not extra or not self.query.subquery or self.connection.vendor != "postgresql"
+        or not _uses_projection_compiler(self)
+    ):
+        return extra
+    used = {alias or (expr.target.column if isinstance(expr, Col) else None) for expr, _, alias in select}
+    names = (f"__order{i}" for i in count() if f"__order{i}" not in used)
+    return [(expr, compiled, next(names)) for expr, compiled, _ in extra]
+
+
 def _patched_qualify_sql(self):
     original = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"]
     if not _uses_projection_compiler(self):
@@ -13186,6 +13193,8 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
     Exists.__init__ = _patched_exists_init
     _ORIG_SUBQUERY_METHODS["SQLCompiler.as_sql"] = SQLCompiler.as_sql
     SQLCompiler.as_sql = _patched_select_sql
+    _ORIG_SUBQUERY_METHODS["SQLCompiler.get_extra_select"] = SQLCompiler.get_extra_select
+    SQLCompiler.get_extra_select = _patched_extra_select
     _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"] = SQLCompiler.get_qualify_sql
     SQLCompiler.get_qualify_sql = _patched_qualify_sql
 
@@ -13298,6 +13307,7 @@ def _uninstall() -> None:
         Subquery.query = _ORIG_SUBQUERY_METHODS["Subquery.query"]
     Exists.__init__ = _ORIG_SUBQUERY_METHODS["Exists.__init__"]
     SQLCompiler.as_sql = _ORIG_SUBQUERY_METHODS["SQLCompiler.as_sql"]
+    SQLCompiler.get_extra_select = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_extra_select"]
     SQLCompiler.get_qualify_sql = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"]
     _ORIG_SUBQUERY_METHODS.clear()
 

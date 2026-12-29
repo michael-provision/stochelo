@@ -2477,6 +2477,55 @@ def test_union_exists_keeps_ordering_of_limited_branches(nested):
             assert bool(list(page)) is expected
 
 
+@pytest.mark.parametrize("field", ["id", "__order0"])
+def test_distinct_ordering_columns_stay_hidden_in_scalar_subqueries(field):
+    from django.db.models.sql.compiler import SQLCompiler
+
+    original = SQLCompiler.get_extra_select
+    with transaction.atomic(using=POSTGRES_ALIAS), stochelo.patch_django(), stochelo.direct_driver():
+        UpstreamBugBook.objects.using(POSTGRES_ALIAS).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+        rows = authors.extra(where=["1 = 1"]).order_by("upstreambugbook__id")
+        if field != "id":
+            rows = rows.annotate(**{field: models.F("id")})
+        second = rows.filter(pk=models.OuterRef("pk")).values(field).distinct()[1:2]
+        values = authors.annotate(other=models.Subquery(second)).values_list("id", "other")
+        assert list(values) == [(1, 1), (2, None)]
+        assert authors.filter(id__in=models.Subquery(second)).update(name="changed") == 1
+        assert list(authors.values_list("name", flat=True)) == ["changed", "Bob"]
+        transaction.set_rollback(True, using=POSTGRES_ALIAS)
+    assert SQLCompiler.get_extra_select is original
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["model", "values", "default", "grouped", "alias"])
+def test_distinct_exists_with_two_id_columns(db_alias, shape, monkeypatch):
+    order = "upstreambugbook__id"
+    if shape == "default":
+        monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", [models.F(order).desc()])
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        rows = authors.all()
+        if shape != "default":
+            rows = rows.extra(where=["1 = 1"]).order_by(order)
+        if shape == "values":
+            rows = rows.values("id")
+        elif shape == "alias":
+            rows = rows.values("name").annotate(id=models.F("name")).values("id")
+        elif shape == "grouped":
+            rows = rows.annotate(n=models.Count("id")).filter(n=1)
+        pages = rows.distinct()
+        assert len(list(pages.all())) == 3
+        outer = authors.order_by("id")
+        possible = pages.filter(pk=models.OuterRef("pk"))
+        assert list(outer.filter(models.Exists(possible)).values_list("id", flat=True)) == [1, 2]
+        assert not outer.filter(models.Exists(possible[2:])).exists()
+        assert outer.filter(models.Exists(possible[1:])).update(name="changed") == 1
+        assert list(outer.values_list("name", flat=True)) == ["changed", "Bob"]
+        transaction.set_rollback(True, using=db_alias)
+
+
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["alias", "constant", "ordered", "group", "extra"])
 def test_distinct_page_exists_matches_selected_rows(db_alias, shape):
