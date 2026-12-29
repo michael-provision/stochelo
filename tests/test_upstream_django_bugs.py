@@ -1228,6 +1228,54 @@ def test_grouped_exists_restricts_write_targets(db_alias, operation):
         transaction.set_rollback(True, using=db_alias)
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("kind", ["annotation", "expression", "extra", "column"])
+def test_delete_collects_model_keys_when_projection_shadows_pk(db_alias, kind):
+    authors = UpstreamBugAuthor.objects.using(db_alias)
+    books = UpstreamBugBook.objects.using(db_alias)
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        target = authors.filter(id=1)
+        if kind == "extra":
+            target = target.extra(select={"pk": "2"})
+        elif kind == "column":
+            target = target.extra(select={"id": "2"})
+        elif kind == "expression":
+            target = target.annotate(pk=models.F("id") + 1).filter(pk=2)
+        else:
+            target = target.annotate(pk=models.Value(2))
+        original = target.query
+        assert target.delete() == (
+            2, {UpstreamBugAuthor._meta.label: 1, UpstreamBugBook._meta.label: 1}
+        )
+        assert target.query is original
+        assert list(authors.values_list("id", flat=True)) == [2]
+        assert list(books.values_list("id", flat=True)) == [2, 3]
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_delete_signals_see_the_filtered_book_with_a_pk_annotation(db_alias):
+    seen = []
+
+    def capture(sender, instance, signal, using, **kwargs):
+        seen.append((signal, using, instance.pk, instance.title, instance.label))
+
+    signals = (models.signals.pre_delete, models.signals.post_delete)
+    books = UpstreamBugBook.objects.using(db_alias)
+    for signal in signals:
+        signal.connect(capture, sender=UpstreamBugBook)
+    try:
+        with transaction.atomic(using=db_alias), stochelo.patch_django():
+            target = books.annotate(pk=models.Value(2), label=models.Value("note")).filter(id=1)
+            assert target.delete() == (1, {UpstreamBugBook._meta.label: 1})
+            assert seen == [(signal, db_alias, 1, "B1", "note") for signal in signals]
+            assert list(books.values_list("id", flat=True)) == [2, 3]
+            transaction.set_rollback(True, using=db_alias)
+    finally:
+        for signal in signals:
+            signal.disconnect(capture, sender=UpstreamBugBook)
+
+
 def _ordered_authors(db_alias, shape, minimum):
     authors = UpstreamBugAuthor.objects.using(db_alias)
     if shape == "extra":

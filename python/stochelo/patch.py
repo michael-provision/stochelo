@@ -10851,6 +10851,21 @@ def _prepare_joined_update(
     return source, resolved
 
 
+def _delete_projection(query: sql.Query) -> sql.Query:
+    """Keep projected aliases from overwriting the model key used by the deletion collector."""
+    if "pk" not in query.annotation_select and not query.extra_select:
+        return query
+    identity = {"pk"}
+    for field in query.get_meta().pk_fields:
+        identity.update((field.name, field.attname))
+    if identity.isdisjoint(query.annotation_select) and identity.isdisjoint(query.extra_select):
+        return query
+    source = query.clone()
+    source.set_annotation_mask(query.annotation_select.keys() - identity)
+    source.set_extra_mask(query.extra_select.keys() - identity)
+    return source
+
+
 def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
     method = _ORIG_METHODS[name]
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
@@ -10863,6 +10878,8 @@ def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
     adjusted = with_write_subquery(adjusted)
     if name == "update":
         adjusted, kwargs = _prepare_joined_update(adjusted, kwargs)
+    elif name == "delete":
+        adjusted = _delete_projection(adjusted)
     if adjusted is query:
         return method(qs, *args, **kwargs)
     qs._query = adjusted
