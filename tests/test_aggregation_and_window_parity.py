@@ -1746,10 +1746,11 @@ def test_order_by_promoted_related_expression(request, env):
         assert rows(native).annotate(latest=Coalesce("books__pages", 0)).first().name == "South House"
 
 
-def test_duplicate_related_expressions_follow_projection_order(pg_env):
+@pytest.mark.parametrize("distinct_first", [False, True])
+def test_duplicate_related_expressions_follow_projection_order(pg_env, distinct_first):
     stock, native, _ = pg_env
 
-    def pairs(alias, keys, distinct_first):
+    def pairs(alias, keys):
         publishers = AwpPublisher.objects.using(alias)
         rows = publishers.annotate(original=F("books__pages") + 1).filter(books__active=True)
         rows = rows.annotate(current=F("books__pages") + 1).values("pk", *keys)
@@ -1761,12 +1762,12 @@ def test_duplicate_related_expressions_follow_projection_order(pg_env):
         return [(row["original"], row["current"]) for row in rows]
 
     keys = ("original", "current")
-    expected = pairs(stock, keys, True)
-    swapped = pairs(stock, keys[::-1], False)
+    expected = pairs(stock, keys)
+    swapped = pairs(stock, keys[::-1])
     assert expected != swapped
     with stochelo.patch_django(), stochelo.direct_driver():
-        assert pairs(native, keys, True) == expected
-        assert pairs(native, keys[::-1], False) == swapped
+        assert pairs(native, keys) == expected
+        assert pairs(native, keys[::-1]) == swapped
 
 
 def test_aggregation_and_window_parity_sqlite(sqlite_env):

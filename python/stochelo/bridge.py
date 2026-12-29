@@ -10795,7 +10795,7 @@ def _selected_order_expression(
     if not annotations or not isinstance(expr, BaseExpression):
         return expr
     names = selected_fields or annotations
-    ordered_names = names if _DJANGO_61 and distinct_on else reversed(names)
+    ordered_names = names if distinct_on and django.VERSION >= (6, 1, 1) else reversed(names)
     for name in ordered_names:
         ann = annotations.get(name)
         if ann and ann.selected and ann.order_source is not None and ann.order_source == expr:
