@@ -872,8 +872,10 @@ def combine_querysets(
         if shared_projection:
             other_qs = tuple(mat_primary if q is primary else q for q in other_qs)
         if combinator == "union":
-            return orig_fn(mat_primary, *other_qs, all=all)
-        return orig_fn(mat_primary, *other_qs)
+            combined = orig_fn(mat_primary, *other_qs, all=all)
+        else:
+            combined = orig_fn(mat_primary, *other_qs)
+        return align_combined_projection(combined)
 
     primary = branches[0]
     branch_plans = [_get_branch_plan(b) for b in branches]
@@ -1282,37 +1284,37 @@ class _CombinedProjectionCompiler(SQLCompiler):
             columns, by_field = _combined_columns(original)
         for order, is_ref in super()._order_by_pairs():
             source = order.expression
-            if composite and isinstance(source, F) and source.name == "pk":
-                for field in self.query.get_meta().pk.fields:
-                    component = order.copy()
-                    ref = F(field.attname)
-                    col = ref.resolve_expression(self.query)
-                    label = by_field.get(_column_key(col))
-                    component.expression = Ref(label, col) if label is not None else ref
-                    yield component, label is not None
-                continue
             if composite and isinstance(source, Ref) and source.refs in columns:
                 order = order.copy()
                 order.expression = Ref(source.refs, source.source)
                 is_ref = True
             elif not is_ref and isinstance(source, F):
-                if first.selected and source.name in first.selected:
+                selected = first.selected and source.name in first.selected
+                if not composite and not selected:
+                    yield order, is_ref
+                    continue
+                field = source.resolve_expression(self.query)
+                if composite and isinstance(field, ColPairs):
+                    for col in field:
+                        component = order.copy()
+                        label = by_field.get(_column_key(col))
+                        component.expression = Ref(label, col) if label is not None else F(col.target.attname)
+                        yield component, label is not None
+                    continue
+                label = source.name if selected else by_field.get(_column_key(field))
+                if label is not None:
                     order = order.copy()
-                    order.expression = Ref(source.name, source.resolve_expression(self.query))
+                    order.expression = Ref(label, field)
                     is_ref = True
-                elif composite:
-                    col = source.resolve_expression(self.query)
-                    if (label := by_field.get(_column_key(col))) is not None:
-                        order = order.copy()
-                        order.expression = Ref(label, col)
-                        is_ref = True
             yield order, is_ref
 
     def get_combinator_sql(self, combinator, all):
         parts, params = super().get_combinator_sql(combinator, all)
         first = self.query.combined_queries[0]
         quote = self.connection.ops.quote_name
-        if not first.selected and not any(isinstance(field, ColPairs) for field in self.query.select):
+        if not first.selected and not any(
+            isinstance(field, ColPairs) for field in (*self.query.select, *self.query.annotation_select.values())
+        ):
             if self.query.selected and len(self.query.selected) <= self.col_count:
                 return parts, params
             output = ", ".join(quote(alias) for _, _, alias in self.select)

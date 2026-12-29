@@ -12077,7 +12077,7 @@ def _patched_union(self: QuerySet, *other_qs, all: bool = False) -> QuerySet:
     if _has_qualify_in_combinator_args(self, other_qs):
         clone = self._chain()
         _materialize_django_query(clone, "has_annotations_or_expressions")
-        return _ORIG_METHODS["union"](clone, *other_qs, all=all)
+        return align_combined_projection(_ORIG_METHODS["union"](clone, *other_qs, all=all))
     return combine_querysets(
         self,
         "union",
@@ -12114,7 +12114,7 @@ def _patched_intersection(self: QuerySet, *other_qs) -> QuerySet:
     if _has_qualify_in_combinator_args(self, other_qs):
         clone = self._chain()
         _materialize_django_query(clone, "has_annotations_or_expressions")
-        return _ORIG_METHODS["intersection"](clone, *other_qs)
+        return align_combined_projection(_ORIG_METHODS["intersection"](clone, *other_qs))
     return combine_querysets(
         self,
         "intersection",
@@ -12151,7 +12151,7 @@ def _patched_difference(self: QuerySet, *other_qs) -> QuerySet:
     if _has_qualify_in_combinator_args(self, other_qs):
         clone = self._chain()
         _materialize_django_query(clone, "has_annotations_or_expressions")
-        return _ORIG_METHODS["difference"](clone, *other_qs)
+        return align_combined_projection(_ORIG_METHODS["difference"](clone, *other_qs))
     return combine_querysets(
         self,
         "difference",

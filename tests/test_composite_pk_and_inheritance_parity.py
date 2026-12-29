@@ -1476,6 +1476,38 @@ def test_order_combined_models_by_composite_key(request, fixture):
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_combined_order_includes_every_selected_key_component(request, fixture):
+    _, native, seed = request.getfixturevalue(fixture)
+    keys = sorted(user.pk for user in seed["users"])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        users = CpiUser.objects.using(native).order_by()
+        repeated = users.values_list("id", "pk", "email")
+        rows = repeated.union(repeated).order_by("-pk")
+        assert [(item_id, key) for item_id, key, _ in rows] == [(k[1], k) for k in keys[::-1]]
+        named = users.annotate(identity=F("pk"))
+        pairs = named.values_list("email", "identity")
+        matches = pairs.intersection(pairs).order_by("identity")
+        assert [key for _, key in matches] == keys
+        selected = named.union(named).values_list("identity", flat=True)
+        assert list(selected.order_by(F("identity").desc())) == keys[::-1]
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_order_projected_composite_keys_from_ranked_branches(request, fixture):
+    _, native, seed = request.getfixturevalue(fixture)
+    by_email = sorted(seed["users"], key=lambda user: user.email)
+    expected = sorted(user.pk for user in by_email[:3])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        users = CpiUser.objects.using(native).order_by()
+        rank = models.Window(models.functions.RowNumber(), order_by="email")
+        keys = users.alias(pos=rank).filter(pos__lte=3).values_list("pk", flat=True)
+        assert list(keys.union(keys).order_by("pk")) == expected
+        assert list(keys.intersection(keys).order_by("-pk")) == expected[::-1]
+        one = users.filter(pk=expected[1]).values_list("pk", flat=True)
+        assert list(keys.difference(one).order_by("pk")) == [expected[0], expected[2]]
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
 def test_ordered_combination_preserves_composite_key_parts(request, fixture):
     stock, native, _ = request.getfixturevalue(fixture)
     users = CpiUser.objects.using(stock)
