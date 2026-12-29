@@ -172,6 +172,7 @@ from stochelo.combinators import (
     _union_exists_projection,
     build_combinator_django_query,
     check_not_supported_on_combinator,
+    get_exists_query,
 )
 from stochelo.coverage_ext import make_initial_plan
 from stochelo.oplog import _OPS_EMPTY
@@ -7776,7 +7777,7 @@ def _compile_async_combined_exists(
 ) -> tuple[bool, str, tuple[Any, ...] | None]:
     projection = _union_exists_projection(qs, plan) if plan is not None else None
     if projection is None:
-        query = build_combinator_django_query(qs).exists()
+        query = get_exists_query(build_combinator_django_query(qs))
         try:
             sql, params = query.get_compiler(connection=conn).as_sql()
         except EmptyResultSet:
@@ -8271,7 +8272,7 @@ async def try_async_wire_exists(qs: QuerySet) -> tuple[bool, bool]:
     if plan is None or schema is None:
         target = await _compiled_aggregate_target(qs)
         if target is not None:
-            query = qs._query.exists()
+            query = get_exists_query(qs._query)
             await _ensure_async_pg_version(target, compiler_connection=target.conn)
             try:
                 conn = _async_compiler_connection(query, target)

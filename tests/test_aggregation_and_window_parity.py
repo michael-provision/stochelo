@@ -958,24 +958,13 @@ def test_projected_distinct_combined_exists(pg_env, operation):
         right = rows.filter(score__lt=5)
         return getattr(left, operation)(right).values_list("pk", flat=True).order_by("pk")
 
-    def exists(rows):
-        try:
-            return rows.exists()
-        except FieldError as exc:
-            return str(exc)
-
-    expected = [exists(query(stock)[offset:]) for offset in (1, 20)]
+    expected = [bool(query(stock)[offset:]) for offset in (1, 20)]
 
     async def verify():
         async with stochelo.aatomic(using=unified):
             rows = query(unified)
             for offset, result in zip((1, 20), expected, strict=True):
-                if isinstance(result, str):
-                    with pytest.raises(FieldError) as exc:
-                        await rows[offset:].aexists()
-                    assert str(exc.value) == result
-                else:
-                    assert await rows[offset:].aexists() is result
+                assert await rows[offset:].aexists() is result
             if operation == "union":
                 count = await rows.acount()
                 assert not await rows[count:].aexists()
@@ -1368,7 +1357,7 @@ def test_project_sliced_set_operation(pg_env, operation):
             combined[2:2].values("pk"),
         )
 
-    expected = [(rows.count(), rows.exists(), list(rows)) for rows in queries(stock)]
+    expected = [(rows.count(), bool(rows), list(rows)) for rows in queries(stock)]
 
     async def verify():
         async with stochelo.aatomic(using=unified):
@@ -4024,7 +4013,7 @@ def test_change_combined_projection_inside_transaction(pg_env, operation):
         )
 
     def results():
-        return [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+        return [(qs.count(), bool(qs), list(qs)) for qs in queries(stock)]
 
     expected = results()
     assert expected[0][0] > 1
@@ -5229,7 +5218,7 @@ def test_sliced_distinct_exists_replaces_annotation_a(request, env):
             asyncio.run(verify())
 
 
-def test_union_exists_replaces_branch_annotation_a(pg_env):
+def test_union_exists_preserves_branch_annotation_a(pg_env):
     stock, unified, _ = pg_env
 
     def queries(alias):
@@ -5242,12 +5231,12 @@ def test_union_exists_replaces_branch_annotation_a(pg_env):
         return (
             values.union(values),
             models.union(models, all=True),
-            grouped.union(grouped).union(grouped),
+            grouped.union(grouped).order_by().union(grouped),
             scores.union(scores),
         )
 
-    expected = [qs.exists() for qs in queries(stock)]
-    assert expected == [False, False, False, True]
+    expected = [bool(qs.order_by()) for qs in queries(stock)]
+    assert expected == [True, True, True, True]
 
     async def verify():
         async with stochelo.aatomic(using=unified):

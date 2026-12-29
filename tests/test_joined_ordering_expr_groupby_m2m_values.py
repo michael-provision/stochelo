@@ -1659,8 +1659,10 @@ def test_union_exists_offsets(request, fixture):
             statuses.union(statuses).order_by().count(),
         )
 
-    expected = scenario()
-    assert expected == (True, False, True, False, False, True, False, False, False, False, 2, 2)
+    invoices = JogInvoice.objects.using(alias).order_by()
+    statuses = list(invoices.values_list("status", flat=True))
+    assert len(statuses) == 6 and len(set(statuses)) == 2
+    expected = (True, True, True, True, False, True, False, True, True, True, 2, 2)
     with stochelo.patch_django():
         assert scenario() == expected
         with stochelo.direct_driver():
@@ -1677,18 +1679,17 @@ def test_nested_union_exists_selected_fields(request, fixture):
     def scenario():
         names = JogInvoice.objects.using(alias).order_by().values_list("status", flat=True).distinct()
         intersection = names.intersection(names).order_by()
-        with pytest.raises(DatabaseError):
-            names.union(intersection)[1:].exists()
+        assert names.union(intersection)[1:].exists()
         if pg:
             inner = names.union(names).order_by()[1:2]
-            with pytest.raises(DatabaseError, match="same number of columns"):
-                names.union(inner).exists()
+            assert names.union(inner).exists()
             assert names.union(inner)[1:].exists()
             assert not names.union(inner)[2:].exists()
             assert names[:1].union(inner).exists()
         assert names.union(names.union(names).order_by())[1:].exists()
 
-    scenario()
+    statuses = JogInvoice.objects.using(alias).order_by().values_list("status", flat=True)
+    assert len(set(statuses)) == 2
     with stochelo.patch_django():
         scenario()
         with stochelo.direct_driver():
@@ -1702,12 +1703,11 @@ def test_nested_union_exists_selected_fields(request, fixture):
             fields = tuple(f.attname for f in JogInvoice._meta.concrete_fields)
             implicit = rows.values_list()
             inner = rows.values_list(*fields).union(implicit).order_by()[:2]
-            with pytest.raises(DatabaseError, match="same number of columns"):
-                implicit.union(inner).exists()
+            return implicit.union(inner)
 
-        mixed_fields()
+        assert list(mixed_fields().order_by())
         with stochelo.patch_django(), stochelo.direct_driver():
-            mixed_fields()
+            assert mixed_fields().exists()
 
 
 def test_nested_union_exists_selected_fields_async_pg_wire(pg_db):
@@ -1749,31 +1749,36 @@ def test_projected_set_exists(request, fixture):
             list(common),
         )
 
-    def sliced_distinct():
-        left, right = _invoice_sets(alias)
-        with pytest.raises(FieldError):
-            left.distinct().difference(right).values("status")[:1].exists()
-
-    expected = scenario()
-    assert expected == (True, True, False, False, False, False, True, [], [{"status": "open"}])
-    sliced_distinct()
+    left, right = _invoice_sets(alias)
+    assert set(left.values_list("status", flat=True)) == {"open"}
+    assert set(right.values_list("status", flat=True)) == {"open"}
+    has_slice = bool(left.distinct().difference(right).values("status")[:1])
+    expected = (False, False, False, True, False, False, True, [], [{"status": "open"}])
     with stochelo.patch_django():
         assert scenario() == expected
         with stochelo.direct_driver():
             stochelo.reset_telemetry()
             assert scenario() == expected
             assert stochelo.get_telemetry().fallback_executions == 0
-            sliced_distinct()
+            left, right = _invoice_sets(alias)
+            assert left.distinct().difference(right).values("status")[:1].exists() is has_slice
 
 
 def test_projected_set_exists_async_pg_wire(pg_db):
+    left, right = _invoice_sets(pg_db)
+    has_second = bool(left.difference(right).values("status")[1:])
+    has_common = bool(left.intersection(right).values_list("status", flat=True))
+
     async def scenario():
         with stochelo.patch_django(), stochelo.direct_driver():
             left, right = _invoice_sets(pg_db)
             stochelo.reset_async_wire_telemetry()
-            assert await left.difference(right).values("status")[1:].aexists()
-            assert not await left.intersection(right).values_list("status", flat=True).aexists()
-            assert stochelo.get_async_wire_telemetry().async_wire_executions == 2
+            assert await left.difference(right).values("status")[1:].aexists() is has_second
+            common = left.intersection(right).values_list("status", flat=True)
+            assert await common.aexists() is has_common
+            assert not await left.difference(right).order_by().values("status").aexists()
+            assert await common.order_by().aexists()
+            assert stochelo.get_async_wire_telemetry().async_wire_executions == 4
 
     asyncio.run(scenario())
 
@@ -2078,7 +2083,7 @@ def test_union_exists_async_pg_wire(pg_db):
             rows = JogInvoice.objects.using(pg_db).order_by().values_list("id", flat=True)
             stochelo.reset_async_wire_telemetry()
             assert await rows.union(rows).aexists()
-            assert not await rows.union(rows)[1:].aexists()
+            assert await rows.union(rows)[1:].aexists()
             assert await rows.union(rows, all=True)[1:].aexists()
             assert stochelo.get_async_wire_telemetry().async_wire_executions == 3
 
