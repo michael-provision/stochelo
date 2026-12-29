@@ -7478,7 +7478,6 @@ async def _execute_compiled_projection(
     iterator_cursor: "_AsyncLockingCursor | None" = None,
     *,
     record_execution: bool = True,
-    preserve_model_key: bool = False,
 ) -> tuple[bool, list[Any] | None]:
     await _ensure_async_pg_version(target, compiler_connection=target.conn)
     compiler = query.get_compiler(connection=_async_compiler_connection(query, target))
@@ -7516,9 +7515,7 @@ async def _execute_compiled_projection(
         converted = list(rows)
         model_rows = converted
         annotations = compiler.annotation_col_map or {}
-        if query.extra_select or (preserve_model_key and "pk" in annotations):
-            if preserve_model_key:
-                annotations = {name: pos for name, pos in annotations.items() if name != "pk"}
+        if query.extra_select or "pk" in query.annotation_select:
             positions = (*fields, *annotations.values())
             model_rows = [tuple(row[i] for i in positions) for row in converted]
         mode = getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE)
@@ -9938,9 +9935,7 @@ async def patched_adelete_impl(
             lookup._native_for_update = None
             if retained_query is not None:
                 lookup._query.select_for_update = False
-                ok, selected = await _execute_compiled_projection(
-                    lookup, target, lookup._query, preserve_model_key=True,
-                )
+                ok, selected = await _execute_compiled_projection(lookup, target, lookup._query)
             else:
                 ok, selected = await try_async_wire_select(lookup)
             if not ok or selected is None:

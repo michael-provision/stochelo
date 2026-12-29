@@ -930,6 +930,89 @@ def test_bulk_operations_use_model_identity_when_pk_is_an_alias(db_alias, method
         transaction.set_rollback(True, using=db_alias)
 
 
+def test_model_key_projection_follows_patch_lifetime():
+    def read():
+        books = UpstreamBugBook.objects.using(SQLITE_ALIAS)
+        return books.extra(select={"id": "2"}).get(id=1).pk
+
+    stock = read()
+    with stochelo.patch_django():
+        assert read() == 1
+        stochelo.set_enabled(False)
+        try:
+            assert read() == stock
+        finally:
+            stochelo.set_enabled(True)
+    assert read() == stock
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("alias", ["pk", "id"])
+@pytest.mark.parametrize("method", ["get", "get_or_create", "update_or_create"])
+def test_model_key_survives_extra_columns(db_alias, alias, method):
+    books = UpstreamBugBook.objects.using(db_alias)
+    with stochelo.patch_django(), transaction.atomic(using=db_alias):
+        rows = books.extra(select={alias: "2", "marker": "77"}).filter(id=1)
+        if method == "get":
+            book = rows.get()
+        else:
+            book, created = getattr(rows, method)(defaults={"title": "changed"})
+            assert not created
+        if method != "update_or_create":
+            book.title = "changed"
+            book.save(update_fields=["title"])
+        assert dict(books.values_list("id", "title")) == {1: "changed", 2: "B2", 3: "B3"}
+        assert (book.pk, book.marker) == (1, 77)
+        assert rows.values_list(alias, "marker").get() == (2, 77)
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_annotated_model_key_keeps_alias_for_filtering_and_values(db_alias):
+    seen = []
+
+    def capture(sender, instance, **kwargs):
+        seen.append(instance.pk)
+
+    books = UpstreamBugBook.objects.using(db_alias)
+    models.signals.post_init.connect(capture, sender=UpstreamBugBook)
+    try:
+        with stochelo.patch_django(), transaction.atomic(using=db_alias):
+            rows = books.annotate(pk=models.F("id") + 1, marker=models.Value(77)).filter(pk=2)
+            book = next(rows.iterator())
+            assert seen == [1]
+            assert (book.pk, book.marker) == (1, 77)
+            assert rows.values("pk", "marker").get() == {"pk": 2, "marker": 77}
+            book.delete()
+            assert list(books.order_by("id").values_list("id", flat=True)) == [2, 3]
+            transaction.set_rollback(True, using=db_alias)
+    finally:
+        models.signals.post_init.disconnect(capture, sender=UpstreamBugBook)
+
+
+@pytest.mark.parametrize("method", ["aget_or_create", "aupdate_or_create"])
+def test_async_upsert_retains_model_key_under_annotation(method):
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            rows = books.annotate(pk=models.F("id") + 1, marker=models.Value(77))
+            book, created = await getattr(rows, method)(pk=2, defaults={"title": "changed"})
+            assert not created
+            if method == "aget_or_create":
+                book.title = "changed"
+                await book.asave(update_fields=["title"])
+            assert [b.pk async for b in books.filter(title="changed")] == [1]
+            assert (book.pk, book.marker) == (1, 77)
+            assert await rows.values("pk", "marker").aget(id=1) == {"pk": 2, "marker": 77}
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+    books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+    assert dict(books.values_list("id", "title")) == {1: "B1", 2: "B2", 3: "B3"}
+
+
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("alias", ["pk", "id"])
 @pytest.mark.parametrize("field_name", ["pk", "id"])

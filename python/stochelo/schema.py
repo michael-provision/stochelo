@@ -1972,7 +1972,10 @@ def hydrate_models_from_db(
     base_bool_indices = tuple(i for i in range(n_fields) if bool_mask[i])
 
     ann_entries: tuple[tuple[int, str, bool], ...] = (
-        tuple((n_fields + i, alias, bool_mask[n_fields + i]) for i, alias in enumerate(ann_aliases))
+        tuple(
+            (n_fields + i, alias, bool_mask[n_fields + i])
+            for i, alias in enumerate(ann_aliases) if alias != "pk"
+        )
         if ann_aliases
         else ()
     )
