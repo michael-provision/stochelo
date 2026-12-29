@@ -443,7 +443,13 @@ def _nullable_author_filter():
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
-@pytest.mark.parametrize("shape", ["distinct", "exclude", "exists", "having", "in_with_null"])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "distinct", "exclude", "exists", "not_exists", "difference", "case_projection",
+        "filtered_count", "having", "in_with_null",
+    ],
+)
 @pytest.mark.parametrize("operation", ["update", "delete"])
 def test_native_filter_survives_django_write_fallback(db_alias, shape, operation):
     with transaction.atomic(using=db_alias), stochelo.patch_django():
@@ -454,6 +460,19 @@ def test_native_filter_survives_django_write_fallback(db_alias, shape, operation
         elif shape == "exists":
             subquery = matching.filter(pk=models.OuterRef("pk"))
             target = books.filter(models.Exists(subquery)).distinct()
+        elif shape == "not_exists":
+            subquery = matching.filter(pk=models.OuterRef("pk"))
+            target = books.filter(~models.Exists(subquery)).distinct()
+        elif shape == "difference":
+            ids = books.order_by().values("pk").difference(matching.order_by().values("pk"))
+            target = books.filter(pk__in=ids).distinct()
+        elif shape == "case_projection":
+            key = models.Case(models.When(_nullable_author_filter(), then="pk"), default=-1)
+            ids = books.order_by().annotate(key=key).values("key")
+            target = books.filter(pk__in=ids).distinct()
+        elif shape == "filtered_count":
+            count = models.Count("pk", filter=_nullable_author_filter())
+            target = books.annotate(n=count).filter(n=1)
         elif shape == "having":
             target = matching.annotate(n=models.Count("author__name")).filter(n=0)
         elif shape == "in_with_null":
@@ -468,6 +487,10 @@ def test_native_filter_survives_django_write_fallback(db_alias, shape, operation
             "distinct": {1, 2, 3},
             "exclude": set(),
             "exists": {1, 2, 3},
+            "not_exists": set(),
+            "difference": set(),
+            "case_projection": {1, 2, 3},
+            "filtered_count": {1, 2, 3},
             "having": {3},
             "in_with_null": {1} if django.VERSION >= (6, 1) else {1, 3},
         }[shape]

@@ -11219,7 +11219,8 @@ def _needs_compiled_upsert(qs: QuerySet, plan: Any) -> bool:
 def _upsert_lookup_query(qs: QuerySet, kwargs: dict[str, Any]) -> sql.Query:
     from stochelo.patch import _build_django_query_from_native
 
-    if getattr(qs, "_native_plan", None) is None and getattr(qs, "_native_combinator_plan", None) is None:
+    native = getattr(qs, "_native_plan", None) is not None
+    if not native and getattr(qs, "_native_combinator_plan", None) is None:
         query = qs._query.chain()
     else:
         query = _build_django_query_from_native(qs).chain()
@@ -11234,7 +11235,7 @@ def _upsert_lookup_query(qs: QuerySet, kwargs: dict[str, Any]) -> sql.Query:
     if query.can_filter() and not query.distinct_fields:
         query.clear_ordering(force=True)
     query.set_limits(high=MAX_GET_RESULTS)
-    return with_native_join_guards(query) if qs._native_plan is not None else query
+    return with_native_join_guards(query) if native else query
 
 
 async def _fetch_compiled_upsert_rows(

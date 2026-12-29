@@ -11,7 +11,7 @@ import uuid
 import django
 from django.db import models
 from django.db.models import Q, lookups as django_lookups, sql
-from django.db.models.expressions import Col
+from django.db.models.expressions import BaseExpression, Col
 from django.db.models.fields import related_lookups
 from django.db.models.query import ModelIterable, QuerySet
 from django.db.models.sql.constants import LOUTER
@@ -595,7 +595,9 @@ def with_native_join_guards(query: sql.Query) -> sql.Query:
             return with_native_join_guards(node)
         if isinstance(node, WhereNode):
             negated ^= node.negated
-        elif not isinstance(node, (django_lookups.Lookup, models.Subquery)):
+        elif isinstance(node, BaseExpression):
+            negated = False
+        else:
             return node
 
         children = list(node.get_source_expressions())
@@ -604,7 +606,6 @@ def with_native_join_guards(query: sql.Query) -> sql.Query:
             replacement = guard(child, negated)
             if (
                 negated
-                and isinstance(node, WhereNode)
                 and isinstance(child, django_lookups.Lookup)
                 and child.lookup_name != "isnull"
                 and type(child.lhs) is Col
@@ -632,10 +633,18 @@ def with_native_join_guards(query: sql.Query) -> sql.Query:
         return result
 
     where = guard(query.where)
-    if where is query.where:
+    combined = tuple(with_native_join_guards(q) for q in query.combined_queries)
+    annotations = {alias: guard(expr) for alias, expr in query.annotations.items()}
+    if (
+        where is query.where
+        and all(new is old for new, old in zip(combined, query.combined_queries))
+        and all(expr is query.annotations[alias] for alias, expr in annotations.items())
+    ):
         return query
     adjusted = query.clone()
     adjusted.where = where
+    adjusted.combined_queries = combined
+    adjusted.annotations = annotations
     return adjusted
 
 
