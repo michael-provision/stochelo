@@ -184,6 +184,7 @@ from stochelo.combinators import (
     COMBINATOR_ATTRS,
     _can_use_combined_in_ordering,
     _combinator_has_group_by,
+    align_combined_projection,
     apply_combinator_getitem,
     apply_combinator_none,
     apply_combinator_order_by,
@@ -5697,9 +5698,10 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
     if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
         return _ORIG_METHODS["values"](self, *fields, **expressions)
     if _ensure_native_combinator_plan(self) is not None:
-        return apply_combinator_values(
+        projected = apply_combinator_values(
             self, fields, expressions, _ORIG_METHODS["values"], _materialize_django_query
         )
+        return align_combined_projection(projected)
     plan = (
         self._native_plan
         if (self._deferred_filter is None and self._query is None)
@@ -5709,7 +5711,8 @@ def _patched_values(self: QuerySet, *fields, **expressions) -> QuerySet:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
             return _patched_values(recovered, *fields, **expressions)
-        return _ORIG_METHODS["values"](self, *fields, **expressions)
+        projected = _ORIG_METHODS["values"](self, *fields, **expressions)
+        return align_combined_projection(projected)
     if not expressions:
         fast = _try_fast_local_values_clone(self, plan, fields, ValuesIterable, False, False)
         if fast is not None:
@@ -5842,9 +5845,10 @@ def _patched_values_list(
         fields = (self.model._meta.concrete_fields[0].attname,)
 
     if _ensure_native_combinator_plan(self) is not None:
-        return apply_combinator_values_list(
+        projected = apply_combinator_values_list(
             self, fields, flat, named, _ORIG_METHODS["values_list"], _materialize_django_query
         )
+        return align_combined_projection(projected)
 
     plan = (
         self._native_plan
@@ -5855,7 +5859,8 @@ def _patched_values_list(
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
             return _patched_values_list(recovered, *fields, flat=flat, named=named)
-        return _ORIG_METHODS["values_list"](self, *fields, flat=flat, named=named)
+        projected = _ORIG_METHODS["values_list"](self, *fields, flat=flat, named=named)
+        return align_combined_projection(projected)
 
     iter_cls = (
         NamedValuesListIterable

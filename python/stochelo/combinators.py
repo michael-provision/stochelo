@@ -1,5 +1,6 @@
 import django
 import json
+from itertools import count
 from operator import itemgetter
 from typing import Any, Callable
 
@@ -7,7 +8,7 @@ from django.core.exceptions import FieldDoesNotExist, FieldError
 from django.db import DatabaseError, NotSupportedError, connections
 from django.db.models import F, sql
 from django.db.models.base import ModelState
-from django.db.models.expressions import OrderBy
+from django.db.models.expressions import Col, ColPairs, OrderBy, Ref
 from django.db.models.query import (
     EmptyQuerySet,
     FlatValuesListIterable,
@@ -18,6 +19,7 @@ from django.db.models.query import (
     ValuesIterable,
     ValuesListIterable,
 )
+from django.db.models.sql.compiler import SQLCompiler
 from django.db.models.utils import create_namedtuple_class
 
 from stochelo._native import (
@@ -1238,6 +1240,68 @@ def _repeat_combinator_projection(
     projected = clone_combinator_queryset(qs, qs._native_combinator_plan, ops)
     projected._iterable_class = iterable_class
     return projected
+
+
+class _CombinedProjectionCompiler(SQLCompiler):
+    def _order_by_pairs(self):
+        original = self.query.combined_queries[0].selected
+        for order, is_ref in super()._order_by_pairs():
+            source = order.expression
+            if not is_ref and isinstance(source, F) and source.name in original:
+                order = order.copy()
+                order.expression = Ref(source.name, source.resolve_expression(self.query))
+                is_ref = True
+            yield order, is_ref
+
+    def get_combinator_sql(self, combinator, all):
+        parts, params = super().get_combinator_sql(combinator, all)
+        first = self.query.combined_queries[0]
+        quote = self.connection.ops.quote_name
+        columns = {}
+        by_field = {}
+        components = (f"_part{i}" for i in count() if f"_part{i}" not in first.selected)
+        for name, index in first.selected.items():
+            field = first.select[index] if isinstance(index, int) else None
+            if isinstance(field, ColPairs):
+                labels = [quote(next(components)) for _ in field]
+                columns[name] = ", ".join(labels)
+                by_field.update(zip(field, labels))
+            else:
+                columns[name] = quote(name)
+                if isinstance(field, Col):
+                    by_field[field] = columns[name]
+
+        output = []
+        for name, index in self.query.selected.items():
+            if name in columns:
+                output.append(columns[name])
+                continue
+            field = self.query.select[index] if isinstance(index, int) else None
+            if field not in by_field:
+                raise FieldError(f"Cannot select '{name}' outside the combined projection.")
+            output.append(f"{by_field[field]} AS {quote(name)}")
+        return [
+            "WITH stochelo_rows (", ", ".join(columns.values()), ") AS (", *parts, ")",
+            "SELECT", ", ".join(output), "FROM stochelo_rows",
+        ], params
+
+
+class CombinedProjectionQuery(sql.Query):
+    def get_compiler(self, using=None, connection=None, elide_empty=True):
+        connection = connections[using] if using else connection
+        if self.combinator and self.selected and connection is not None and is_supported_native_vendor(connection):
+            return _CombinedProjectionCompiler(self, connection, using, elide_empty)
+        return super().get_compiler(using, connection, elide_empty)
+
+
+def align_combined_projection(qs: QuerySet) -> QuerySet:
+    """Project after the set operation so hidden columns still determine membership."""
+    query = qs._query
+    if type(query) is sql.Query and query.combinator and query.selected:
+        first = query.combined_queries[0].selected
+        if first and tuple(first) != tuple(query.selected):
+            qs._query = query.chain(CombinedProjectionQuery)
+    return qs
 
 
 def apply_combinator_values(

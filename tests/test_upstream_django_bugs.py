@@ -781,6 +781,62 @@ def test_aggregate_preserves_combined_projection_and_multiplicity(db_alias):
         }
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize(
+    ("operation", "ids"),
+    [("union", [1, 2, 3]), ("intersection", [2]), ("difference", [1])],
+)
+def test_reordered_combined_columns_keep_their_names(db_alias, operation, ids):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by().values("id", "title")
+        rows = getattr(books.filter(pk__lte=2), operation)(books.filter(pk__gte=2)).order_by()
+        assert list(rows.order_by("id").values("title", "id")) == [
+            {"title": f"B{pk}", "id": pk} for pk in ids
+        ]
+        titles = rows.values_list("title", flat=True)
+        assert sorted(titles) == [f"B{pk}" for pk in ids]
+        assert list(books.filter(title__in=titles).order_by("id").values_list("id", flat=True)) == ids
+        assert list(rows.order_by("id")) == [{"id": pk, "title": f"B{pk}"} for pk in ids]
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_combined_columns_use_first_branch_names_across_models(db_alias):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by().values("id", "title")
+        authors = UpstreamBugAuthor.objects.using(db_alias).order_by().values("id", "name")
+        rows = books.union(authors, all=True).order_by("title")
+        named = list(rows.values_list("title", "id", named=True))
+        assert [(item.title, item.id) for item in named] == [
+            ("Ada", 1), ("B1", 1), ("B2", 2), ("B3", 3), ("Bob", 2),
+        ]
+        assert [row["title"] for row in rows.values("title")] == [item.title for item in named]
+        empty = books.filter(pk__in=[])
+        assert list(empty.union(authors).order_by("id").values_list("title", flat=True)) == ["Ada", "Bob"]
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_combined_projection_matches_field_aliases(db_alias):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by().values("title", "id", "author_id")
+        rows = books.union(books).order_by("id")
+        assert list(rows.values_list("pk", "author")) == [(1, 1), (2, 2), (3, None)]
+        assert rows.values("pk").aggregate(n=models.Sum("pk")) == {"n": 6}
+        titles = books.values("title")
+        with pytest.raises(FieldError, match="combined projection"):
+            list(titles.union(titles).order_by().values("pk"))
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_combined_annotation_projection_matches_aggregate(db_alias):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by()
+        first = books.annotate(weight=models.F("id") * 2).values("id", "weight")
+        second = books.annotate(weight=models.F("id") * 3).values("id", "weight")
+        weights = first.union(second).order_by().values_list("weight", flat=True)
+        assert sorted(weights) == [2, 3, 4, 6, 6, 9]
+        assert weights.aggregate(total=models.Sum("weight")) == {"total": sum(weights)}
+
+
 def test_async_combined_aggregate_uses_output_columns():
     async def read():
         async with stochelo.aatomic(using=POSTGRES_ALIAS):

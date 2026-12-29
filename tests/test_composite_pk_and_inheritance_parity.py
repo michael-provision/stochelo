@@ -1433,6 +1433,17 @@ def _run_mti_write_suite(stock_alias: str, native_alias: str, *, is_pg: bool) ->
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_reorder_explicit_composite_projection(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+    expected = sorted(CpiUser.objects.using(stock).values_list("pk", "email"))
+    with stochelo.patch_django():
+        base = CpiUser.objects.using(native).order_by().values("email", "pk")
+        rows = base.union(base).order_by()
+        assert sorted(rows.values_list("pk", "email")) == expected
+        assert sorted(rows.values_list("pk", flat=True)) == [pk for pk, _ in expected]
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
 def test_combined_composite_projections(request, fixture):
     stock, native, _ = request.getfixturevalue(fixture)
 

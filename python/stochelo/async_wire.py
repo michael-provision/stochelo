@@ -155,6 +155,7 @@ from stochelo.cascade import (
     supports_native_delete_pk,
 )
 from stochelo.combinators import (
+    CombinedProjectionQuery,
     _can_extend_combined_ordering,
     _combined_model_attnames,
     _combined_related_columns,
@@ -7333,7 +7334,7 @@ def _has_compilable_filter(query: sql.Query) -> bool:
 
 
 def _is_compilable_set_branch(query: sql.Query) -> bool:
-    if type(query) is not sql.Query and not is_tracked_query(query):
+    if type(query) not in (sql.Query, CombinedProjectionQuery) and not is_tracked_query(query):
         return False
     if query.extra or query.select_for_update:
         return False
@@ -7345,7 +7346,7 @@ def _is_compilable_set_branch(query: sql.Query) -> bool:
 
 def _is_compiled_aggregate_projection(qs: QuerySet, *, collection_aggregate: bool = False) -> bool:
     query = qs._query
-    if type(qs) is not QuerySet or type(query) is not sql.Query or query.extra:
+    if type(qs) is not QuerySet or type(query) not in (sql.Query, CombinedProjectionQuery) or query.extra:
         return False
     reason = getattr(query, "_stochelo_fallback_reason", None)
     multiple_parents = (
