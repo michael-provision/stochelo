@@ -761,6 +761,69 @@ def test_async_compiled_aggregate_preserves_selected_rows():
         asyncio.run(read())
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("method", ["alias", "annotate"])
+def test_bulk_operations_use_model_identity_when_pk_is_an_alias(db_alias, method):
+    books = UpstreamBugBook.objects.using(db_alias)
+    with stochelo.patch_django(), transaction.atomic(using=db_alias):
+        target = getattr(books, method)(pk=models.Value(1))
+        original = target.query
+        assert {key: obj.title for key, obj in target.in_bulk([1]).items()} == {1: "B1"}
+        assert target.bulk_update([UpstreamBugBook(pk=1, title="changed")], ["title"]) == 1
+        assert dict(books.values_list("id", "title")) == {1: "changed", 2: "B2", 3: "B3"}
+        assert target.query is original
+        assert target.filter(pk=1).count() == 3
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_bulk_update_preserves_existing_filter_on_pk_alias(db_alias):
+    books = UpstreamBugBook.objects.using(db_alias)
+    with stochelo.patch_django(), transaction.atomic(using=db_alias):
+        target = books.alias(pk=models.F("id") + 1).filter(pk=2)
+        assert sorted(target.in_bulk([1, 2])) == [1]
+        items = [UpstreamBugBook(pk=i, title=f"new{i}") for i in (1, 2, 3)]
+        assert target.bulk_update(items, ["title"], batch_size=1) == 1
+        assert dict(books.values_list("id", "title")) == {1: "new1", 2: "B2", 3: "B3"}
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("project", [False, True])
+def test_bulk_update_keeps_explicit_pk_expression(db_alias, project):
+    books = UpstreamBugBook.objects.using(db_alias)
+    with stochelo.patch_django(), transaction.atomic(using=db_alias):
+        target = books.annotate(pk=models.Value("label"))
+        if project:
+            target = target.values("pk", "title")
+        item = UpstreamBugBook(pk=2, title=models.F("pk"))
+        assert target.bulk_update([item], ["title"]) == 1
+        assert item.title == models.F("pk")
+        assert dict(books.values_list("id", "title")) == {1: "B1", 2: "label", 3: "B3"}
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_bulk_operations_use_model_identity_with_pk_alias():
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            target = books.alias(pk=models.Value(1))
+            assert sorted(await target.ain_bulk([2])) == [2]
+            items = [UpstreamBugBook(pk=i, title=f"new{i}") for i in (1, 2)]
+            assert await target.abulk_update(items, ["title"]) == 2
+            assert {book.id: book.title async for book in books} == {1: "new1", 2: "new2", 3: "B3"}
+            target = books.alias(pk=models.Value("label"))
+            item = UpstreamBugBook(pk=3, title=models.F("pk"))
+            assert await target.abulk_update([item], ["title"]) == 1
+            assert (await books.aget(id=3)).title == "label"
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+    assert UpstreamBugBook.objects.using(POSTGRES_ALIAS).get(pk=1).title == "B1"
+
+
 def _count_filtered_books(db_alias):
     return UpstreamBugBook.objects.using(db_alias).annotate(
         n=models.Count("pk", filter=Q(pk=2))

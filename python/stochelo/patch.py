@@ -284,6 +284,7 @@ from stochelo.upserts import (
     _is_nested_fallback,
     bulk_create_batch_steps,
     execute_bulk_create_returning_group,
+    get_bulk_identity_queryset,
     mark_write_error,
     native_bulk_create_with_conflicts,
     native_bulk_update,
@@ -9056,6 +9057,8 @@ def _patched_in_bulk(
             )
             return _ORIG_METHODS["in_bulk"](target, id_list=id_list, field_name=field_name)
 
+    if field_name == "pk" and issubclass(self._iterable_class, ModelIterable):
+        self = get_bulk_identity_queryset(self)
     fallback_id_list = [id_list]
     try:
         return _patched_in_bulk_impl(self, id_list, field_name, fallback_id_list)
@@ -12292,6 +12295,8 @@ async def _patched_ain_bulk(
         target = _get_async_read_fallback(self)
         if target is not None:
             return await _ASYNC_QS_FALLBACKS["ain_bulk"](target, id_list=id_list, field_name=field_name)
+    if field_name == "pk" and issubclass(self._iterable_class, ModelIterable):
+        self = get_bulk_identity_queryset(self)
     return await patched_ain_bulk_impl(
         self, _ASYNC_QS_FALLBACKS["ain_bulk"], id_list=id_list, field_name=field_name
     )
