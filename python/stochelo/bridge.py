@@ -2779,8 +2779,10 @@ def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan 
         )
         if plan is None:
             return None
-    if qs._fields is None and plan.is_distinct() and (plan.is_sliced() or plan.has_distinct_on()):
-        return prepare_distinct_model_projection(qs, plan, exists=True)
+    if qs._fields is None and plan.is_distinct() and (
+        plan.is_sliced() or (plan.has_distinct_on() and qs._native_annotations)
+    ):
+        return prepare_distinct_model_projection(qs, plan, exists=plan.is_sliced())
     if (
         qs._fields is not None
         and qs._native_group_by

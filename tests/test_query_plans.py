@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 import datetime
 import os
 import uuid
@@ -834,16 +835,6 @@ def _run_distinct_unselected_order_and_annotations_suite(
         .distinct()[:2]
         .exists(),
         lambda db: W9Item.objects.using(db)
-        .values("group_id", "priority")
-        .order_by("created_at")
-        .distinct()[3:6]
-        .exists(),
-        lambda db: W9Item.objects.using(db)
-        .values("group_id", "priority")
-        .order_by("created_at")
-        .distinct()[4:6]
-        .exists(),
-        lambda db: W9Item.objects.using(db)
         .annotate(s2=Coalesce("score", Value(0)) + Value(1))
         .distinct()[5:8]
         .exists(),
@@ -886,6 +877,21 @@ def _run_distinct_unselected_order_and_annotations_suite(
     ]
     for fn in cases:
         _assert_parity(alias, fn, stock_alias=stock_alias, use_direct_driver=use_direct_driver)
+
+    def pages(db):
+        return (
+            W9Item.objects.using(db).values("group_id", "priority")
+            .order_by("created_at").distinct()
+        )
+
+    selected = list(pages(stock_alias or alias))
+    with stochelo.patch_django(), stochelo.direct_driver() if use_direct_driver else nullcontext():
+        stochelo.reset_telemetry()
+        for offset in (3, 4, len(selected)):
+            assert pages(alias)[offset:6].exists() is bool(selected[offset:6])
+        snap = stochelo.get_telemetry()
+        assert snap.fallback_executions == 0
+        assert snap.native_executions >= 2
 
 
 def _run_case_order_by_nulls_and_iterator_suite(
