@@ -3842,6 +3842,19 @@ def _resolve_empty_aggregate_filters(items: list[AggregateItemMeta], conn: Any) 
         items[index] = replace(item, native_expr=value)
 
 
+def _aggregate_needs_join_guards(qs: QuerySet) -> bool:
+    return not _shadow.use_stock_for_single_read() and (
+        has_native_join_filter(qs) or _ensure_native_combinator_plan(qs) is not None
+    )
+
+
+def _django_aggregate(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+    if _aggregate_needs_join_guards(qs):
+        qs = _build_stock_queryset_for_read(qs, "has_joins_or_relations")
+        qs._query = with_native_join_guards(qs._query)
+    return _ORIG_METHODS["aggregate"](qs, *args, **kwargs)
+
+
 def _patched_aggregate_impl(
     self: QuerySet,
     args: tuple[Any, ...],
@@ -3855,7 +3868,7 @@ def _patched_aggregate_impl(
         if recovered is not None:
             return _patched_aggregate_impl(recovered, args, kwargs, fallback_args)
         record_fallback_execution(reason or "direct_query_access")
-        return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+        return _django_aggregate(self, args, kwargs)
 
     plan: NativeQueryPlan = self._native_plan
     schema: ModelNativeSchema = self._native_schema
@@ -3876,7 +3889,7 @@ def _patched_aggregate_impl(
         )
     ):
         record_fallback_execution("has_annotations_or_expressions")
-        return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+        return _django_aggregate(self, args, kwargs)
 
     if not args and not kwargs:
         record_native_execution(empty_short_circuit=True)
@@ -3913,7 +3926,7 @@ def _patched_aggregate_impl(
             ) = fast_agg
             if sub_dbs is not None and any(sdb != db_alias for sdb in sub_dbs):
                 record_fallback_execution("cross_db_subquery")
-                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+                return _django_aggregate(self, args, kwargs)
             exec_plan = plan if updated_plan is None else updated_plan
             if _FAIL_OPEN_ENABLED and (
                 not _can_repeat_query_sql(self) or any(
@@ -3960,7 +3973,7 @@ def _patched_aggregate_impl(
         for val in (*args, *kwargs.values()):
             if not isinstance(val, (BaseExpression, Combinable)):
                 record_fallback_execution("has_annotations_or_expressions")
-                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+                return _django_aggregate(self, args, kwargs)
 
         agg_kwargs = dict(kwargs)
         for arg in args:
@@ -3968,14 +3981,14 @@ def _patched_aggregate_impl(
                 alias = arg.default_alias
             except (AttributeError, TypeError):
                 record_fallback_execution("has_annotations_or_expressions")
-                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+                return _django_aggregate(self, args, kwargs)
             agg_kwargs[alias] = arg
 
     if _aggregate_alias_conflict(all_annotations, agg_kwargs) or (
         plan.is_known_empty(aggregate=True) and any(map(has_typed_literal, agg_kwargs.values()))
     ):
         record_fallback_execution("has_annotations_or_expressions")
-        return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+        return _django_aggregate(self, args, kwargs)
 
     if all_annotations:
         annotations: dict[str, AnnotationMeta] = {
@@ -4008,7 +4021,7 @@ def _patched_aggregate_impl(
 
             if any(_refs_subquery_ann(expr) for expr in agg_kwargs.values()):
                 record_fallback_execution("has_annotations_or_expressions")
-                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+                return _django_aggregate(self, args, kwargs)
     else:
         annotations = _EMPTY_DICT
 
@@ -4057,7 +4070,7 @@ def _patched_aggregate_impl(
                     continue
             if not _is_safe_native_alias(alias):
                 record_fallback_execution("has_annotations_or_expressions")
-                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+                return _django_aggregate(self, args, kwargs)
             prev_joins_len = len(required_joins)
             prev_subq_len = len(agg_subquery_dbs)
             agg_meta, agg_reason = build_native_agg(
@@ -4073,7 +4086,7 @@ def _patched_aggregate_impl(
             )
             if agg_reason is not None or agg_meta is None:
                 record_fallback_execution(agg_reason or "has_annotations_or_expressions")
-                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+                return _django_aggregate(self, args, kwargs)
             item_meta = AggregateItemMeta(
                 alias=agg_meta.alias,
                 kind="agg",
@@ -4104,7 +4117,7 @@ def _patched_aggregate_impl(
         else:
             if not _is_safe_native_alias(alias):
                 record_fallback_execution("has_annotations_or_expressions")
-                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+                return _django_aggregate(self, args, kwargs)
             scalar_meta, agg_reason = build_native_scalar_expr(
                 schema,
                 expr,
@@ -4125,7 +4138,7 @@ def _patched_aggregate_impl(
                 or scalar_meta.value_kind in ("other", "null")
             ):
                 record_fallback_execution(agg_reason or "has_annotations_or_expressions")
-                return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+                return _django_aggregate(self, args, kwargs)
             empty_val = expr_empty_result_set_value(expr)
             elidable = empty_val is not NotImplemented
             if scalar_meta.coerce_kind is not None:
@@ -4168,11 +4181,11 @@ def _patched_aggregate_impl(
         for m in agg_metas
     ):
         record_fallback_execution("has_annotations_or_expressions")
-        return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+        return _django_aggregate(self, args, kwargs)
 
     if agg_subquery_dbs and any(sdb != db_alias for sdb in agg_subquery_dbs):
         record_fallback_execution("cross_db_subquery")
-        return _ORIG_METHODS["aggregate"](self, *args, **kwargs)
+        return _django_aggregate(self, args, kwargs)
 
     if _shadow._SHADOW_ENABLED or _FAIL_OPEN_ENABLED:
         action = _read_action(self, agg_metas)
@@ -4374,7 +4387,10 @@ def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.
 
 
 def _django_aggregate_query(qs: QuerySet, expressions: dict[str, Any]) -> sql.Query:
-    return _aggregate_query(_build_django_query_from_native(qs), expressions)
+    query = _build_django_query_from_native(qs)
+    if _aggregate_needs_join_guards(qs):
+        query = with_native_join_guards(query)
+    return _aggregate_query(query, expressions)
 
 
 def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query:
