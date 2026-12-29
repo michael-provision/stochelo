@@ -42,6 +42,7 @@ struct JoinShape {
 enum LookupShape {
     IntegerOverflow(ExprCmpOp, bool, bool),
     ExactNull,
+    ExactBool(bool),
     ExactVal,
     IExact,
     Gt,
@@ -456,6 +457,10 @@ fn hash_joins(h: &mut FastHasher, joins: &[JoinSpec]) -> bool {
 
 fn hash_lookup(h: &mut FastHasher, lookup: &Lookup) -> bool {
     match lookup {
+        Lookup::Exact(SqlParam::Bool(value)) => {
+            h.write_u8(20);
+            h.write_bool(*value);
+        }
         Lookup::Exact(p) => {
             if p.is_null() {
                 h.write_u8(1);
@@ -859,7 +864,10 @@ fn matches_lookup(shape: &LookupShape, lookup: &Lookup) -> bool {
             *shape == build_lookup_shape(lookup)
         }
         (LookupShape::ExactNull, Lookup::Exact(p)) => p.is_null(),
-        (LookupShape::ExactVal, Lookup::Exact(p)) => !p.is_null(),
+        (LookupShape::ExactBool(a), Lookup::Exact(SqlParam::Bool(b))) => a == b,
+        (LookupShape::ExactVal, Lookup::Exact(p)) => {
+            !p.is_null() && !matches!(p, SqlParam::Bool(_))
+        }
         (LookupShape::IExact, Lookup::IExact(_))
         | (LookupShape::Gt, Lookup::Gt(_))
         | (LookupShape::Gte, Lookup::Gte(_))
@@ -1118,6 +1126,7 @@ fn build_lookup_shape(lookup: &Lookup) -> LookupShape {
             overflow.sqlite_value.is_some(),
         ),
         Lookup::Exact(p) if p.is_null() => LookupShape::ExactNull,
+        Lookup::Exact(SqlParam::Bool(value)) => LookupShape::ExactBool(*value),
         Lookup::Exact(_) => LookupShape::ExactVal,
         Lookup::IExact(_) => LookupShape::IExact,
         Lookup::Gt(_) => LookupShape::Gt,
@@ -1388,6 +1397,7 @@ fn extract_filter_params(node: &FilterNode, dialect: Dialect, out: &mut Vec<SqlP
     match node {
         FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => {}
         FilterNode::Atom { lookup, .. } => match lookup {
+            Lookup::Exact(SqlParam::Bool(_)) if dialect == Dialect::Sqlite => {}
             Lookup::Exact(p) => {
                 if !p.is_null() {
                     out.push(p.clone());
@@ -2710,6 +2720,56 @@ mod tests {
                 r#"SELECT DISTINCT ON ("books"."id") %s AS "marker", 1 AS "a" FROM "books" LIMIT 1 OFFSET 1"#
             );
             assert_eq!(query.params, vec![SqlParam::Int(value)]);
+        }
+    }
+
+    #[test]
+    fn cached_boolean_filters_keep_values_and_parameter_positions() {
+        let schema = test_schema(true);
+        let select = base_select();
+        for dialect in [Dialect::Sqlite, Dialect::Postgres] {
+            for (value, id) in [(true, 1), (false, 2), (true, 3), (false, 4)] {
+                let filter = FilterNode::And(
+                    Box::new(FilterNode::Atom {
+                        col_ref: ColRef::base("score"),
+                        lookup: Lookup::Exact(SqlParam::Bool(value)),
+                    }),
+                    Box::new(FilterNode::Atom {
+                        col_ref: ColRef::base("id"),
+                        lookup: Lookup::Gt(SqlParam::Int(id)),
+                    }),
+                );
+                let compiled = compile_count_cached(
+                    &schema,
+                    &[],
+                    dialect,
+                    &select,
+                    &filter,
+                    &[],
+                    &FilterNode::AlwaysTrue,
+                    &[],
+                    false,
+                    false,
+                    &[],
+                    SliceSpec::default(),
+                    false,
+                )
+                .expect("cacheable count");
+                if dialect == Dialect::Sqlite {
+                    let predicate = if value {
+                        "\"score\" = 1"
+                    } else {
+                        "\"score\" = 0"
+                    };
+                    assert!(compiled.sql.contains(predicate));
+                    assert_eq!(compiled.params, vec![SqlParam::Int(id)]);
+                } else {
+                    assert_eq!(
+                        compiled.params,
+                        vec![SqlParam::Bool(value), SqlParam::Int(id)]
+                    );
+                }
+            }
         }
     }
 
