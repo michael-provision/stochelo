@@ -8165,9 +8165,9 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
 
     validate_deferred_fields(qs)
     order_explicit = bool(getattr(qs, "_native_order_explicit", False))
+    unsupported_order = schema.has_unsupported_default_ordering and not order_explicit
     if (
-        schema.has_unsupported_default_ordering
-        and not order_explicit
+        unsupported_order
         and (plan.is_sliced() or plan.has_distinct_on() or has_set_returning_default(qs))
         and (not plan.has_group_by() or plan.is_distinct())
     ):
@@ -8178,6 +8178,12 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
     if reason is not None or target is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback(reason or "guard_rejected")
         return False, 0
+    if unsupported_order and not plan.has_group_by() and not plan.is_distinct():
+        from stochelo.patch import _django_aggregate_query
+
+        query = _django_aggregate_query(qs, {"__count": models.Count("*")})
+        result = await _execute_compiled_aggregate(target, query)
+        return True, result["__count"]
     conn = target.conn
 
     if plan.has_distinct_on():

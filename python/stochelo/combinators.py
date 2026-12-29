@@ -43,6 +43,7 @@ from stochelo.schema import (
     ModelNativeSchema,
     apply_fetch_mode_to_models,
     can_hydrate_model_natively,
+    default_ordering_may_join,
     get_native_schema,
     hydrate_models_from_db,
     is_supported_native_vendor,
@@ -2024,7 +2025,10 @@ def has_set_returning_default(qs: QuerySet) -> bool:
 def needs_exists_projection(query: sql.Query) -> bool:
     return bool(
         query.combinator or query.distinct_fields or (query.distinct and query.is_sliced)
-        or ((query.order_by or query.extra_order_by) and (query.low_mark or query.where.contains_over_clause))
+        or (
+            (query.low_mark or query.where.contains_over_clause)
+            and (query.order_by or query.extra_order_by or default_ordering_may_join(query))
+        )
         or _needs_exists_groups(query)
         or has_set_returning_rows(query)
     )

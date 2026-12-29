@@ -2767,10 +2767,12 @@ def _exists_ordering(
     order_explicit: bool,
     order_joins: dict[str, JoinEdge],
 ) -> NativeQueryPlan | None:
-    if not order_explicit and not plan.is_distinct():
-        return plan
     if not order_explicit and schema.has_unsupported_default_ordering:
         return None
+    if not order_explicit and not plan.is_distinct():
+        if schema.has_multi_valued_default_ordering:
+            plan, _ = attach_default_ordering_joins(plan, schema, joins, False)
+        return plan
     plan, _ = attach_default_ordering_joins(plan, schema, joins, order_explicit, order_joins)
     if not order_explicit and plan.has_group_by() and schema.default_ordering:
         plan = plan.with_order_by(schema.default_ordering)
@@ -2815,7 +2817,9 @@ def count_function_flags(qs: QuerySet, plan: NativeQueryPlan) -> int:
 def with_multi_valued_ordering_joins(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
     """Keep joins that can return several rows for one model, even after removing the sort."""
     joins = qs._native_order_joins
-    if qs._native_order_explicit and joins and any(edge.is_multi_valued for edge in joins.values()):
+    if not qs._native_order_explicit and qs._native_schema.has_multi_valued_default_ordering:
+        plan, _ = attach_default_ordering_joins(plan, qs._native_schema, qs._native_joins, False)
+    elif qs._native_order_explicit and joins and any(edge.is_multi_valued for edge in joins.values()):
         plan, _, _ = _attach_joins_local(plan, qs._native_joins, joins)
     return plan
 
@@ -2863,7 +2867,7 @@ def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
             qs._native_order_explicit,
             qs._native_order_joins,
         )
-    elif qs._native_order_joins:
+    elif qs._native_order_joins or qs._native_schema.has_multi_valued_default_ordering:
         plan = with_multi_valued_ordering_joins(qs, plan)
     return plan
 
@@ -2878,7 +2882,7 @@ def attach_default_ordering_joins(
     if not order_explicit:
         if not schema.default_ordering_edges or (
             plan.has_group_by() and not plan.is_distinct()
-            and not any(edge.is_multi_valued for edge in schema.default_ordering_edges)
+            and not schema.has_multi_valued_default_ordering
         ):
             return plan, existing_joins
         if not plan.has_projected_default_ordering():

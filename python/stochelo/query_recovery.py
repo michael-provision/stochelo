@@ -29,6 +29,7 @@ from stochelo.schema import (
     ModelNativeSchema,
     build_mti_target_parent_edges,
     can_join_mti_target,
+    default_ordering_may_join,
     get_native_schema,
     resolve_mti_join_key,
 )
@@ -636,7 +637,7 @@ def with_write_subquery(query: sql.Query, using: str) -> sql.Query:
         for expr in query.annotation_select.values():
             groups.extend(expr.get_group_by_cols())
         groups.extend(ordering_group_columns(matching, using))
-    elif query.order_by or query.extra_order_by:
+    elif query.order_by or query.extra_order_by or default_ordering_may_join(query):
         matching.get_compiler(using=using).get_order_by()
     matching.set_extra_mask(())
     matching.annotations.pop(pk.name, None)

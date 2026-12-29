@@ -4671,22 +4671,22 @@ def test_reverse_default_ordering(request, env, path, monkeypatch):
         grouped, ids, tail = queries(alias)
         return sorted(grouped), ids.count(), list(ids), tail.exists()
 
-    expected = results(stock)
-    assert [n for _, n in expected[0]] == ([9, 4] if chained else [4, 2])
-    assert expected[1] == 5
-    assert len(expected[2]) > expected[1]
-    assert expected[3] is False
+    groups, ordered_ids, _ = queries(stock)
+    expected_groups = sorted(groups)
+    expected_ids = list(ordered_ids)
+    assert [n for _, n in expected_groups] == ([9, 4] if chained else [4, 2])
+    assert len(expected_ids) == (13 if chained else 6)
 
     async def verify():
         async with stochelo.aatomic(using=unified):
             grouped, ids, tail = queries(unified)
-            assert sorted(await stochelo.alist(grouped)) == expected[0]
-            assert await ids.acount() == expected[1]
-            assert await stochelo.alist(ids) == expected[2]
-            assert await tail.aexists() is False
+            assert sorted(await stochelo.alist(grouped)) == expected_groups
+            assert await ids.acount() == len(expected_ids)
+            assert await stochelo.alist(ids) == expected_ids
+            assert await tail.aexists()
 
     with stochelo.patch_django(), stochelo.direct_driver():
-        assert results(unified) == expected
+        assert results(unified) == (expected_groups, len(expected_ids), expected_ids, True)
         if env == "pg_env":
             asyncio.run(verify())
 

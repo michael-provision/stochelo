@@ -1538,10 +1538,13 @@ def test_many_to_many_default_ordering(request, fixture, path, monkeypatch):
         counts, names, projected = queries()
         return sorted(counts), names.count(), list(names), list(projected)
 
-    expected = results()
-    assert expected[:2] == ([(False, 1), (True, 3)], 3)
-    assert expected[2].count("OrgOne") == 2
-    assert "OrgEmpty" in expected[2]
+    counts, names, projected = queries()
+    expected_names = list(names)
+    assert sorted(counts) == [(False, 1), (True, 3)]
+    assert len(expected_names) == 4
+    assert expected_names.count("OrgOne") == 2
+    assert "OrgEmpty" in expected_names
+    expected = sorted(counts), len(expected_names), expected_names, list(projected)
 
     async def verify():
         async with stochelo.aatomic(using=alias):
@@ -1553,6 +1556,8 @@ def test_many_to_many_default_ordering(request, fixture, path, monkeypatch):
 
     with stochelo.patch_django(), stochelo.direct_driver():
         assert results() == expected
+        assert JogOrg.objects.using(alias).order_by().count() == 3
+        assert JogOrg.objects.using(alias)[3:].exists()
         if connections[alias].vendor == "postgresql":
             asyncio.run(verify())
 

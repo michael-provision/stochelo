@@ -15,7 +15,7 @@ import weakref
 from django.conf import settings
 from django.db import models
 from django.db.backends.utils import format_number as _format_decimal_number
-from django.db.models import lookups as django_lookups
+from django.db.models import lookups as django_lookups, sql
 from django.db.models.base import ModelBase, ModelState
 from django.db.models.deletion import DO_NOTHING, get_candidate_relations_to_delete
 try:
@@ -712,6 +712,7 @@ class ModelNativeSchema:
     all_fields_without_pk_rich_ok: bool = False
     has_tz_sensitive_field: bool = False
     default_ordering_edges: tuple[JoinEdge, ...] = ()
+    has_multi_valued_default_ordering: bool = False
     order_by_expressions: dict[int, bool | None] = field(default_factory=dict)
     fixed_ordering: set[int] = field(default_factory=set)
     _ordering_deps: tuple[tuple[Any, Any], ...] = ()
@@ -2528,6 +2529,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
 
     schema.default_ordering = tuple(default_ordering)
     schema.default_ordering_edges = tuple(default_ordering_edges)
+    schema.has_multi_valued_default_ordering = any(edge.is_multi_valued for edge in default_ordering_edges)
     schema.has_unsupported_default_ordering = has_unsupported_default_ordering
     schema._ordering_deps = tuple(ordering_deps)
     local_col_pairs = [(spec.column, spec.nullable) for spec in local_specs]
@@ -2662,6 +2664,15 @@ def get_native_schema(model: type[models.Model] | None) -> ModelNativeSchema | N
     ord_deps = schema._ordering_deps if schema is not None else ()
     setattr(model, "_stochelo_schema_entry", (schema, meta, ord_snap, ord_deps))
     return schema
+
+
+def default_ordering_may_join(query: sql.Query) -> bool:
+    if query.order_by or query.extra_order_by or not query.default_ordering or not query.model:
+        return False
+    if not query.get_meta().ordering:
+        return False
+    schema = get_native_schema(query.model)
+    return schema is None or schema.has_unsupported_default_ordering or schema.has_multi_valued_default_ordering
 
 
 def _get_single_column_target(field: Any) -> Any:
