@@ -1442,6 +1442,36 @@ def test_related_ordering_before_ranked_distinct_pages(db_alias):
         transaction.set_rollback(True, using=db_alias)
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_async_ranked_cascade_uses_model_key_with_joined_pk_alias(grouped, prefetch):
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.filter(id=2).aupdate(author_id=1)
+            rows = authors.order_by()
+            if grouped:
+                rows = rows.annotate(n=models.Count("upstreambugbook")).filter(n=1)
+            position = models.Window(models.functions.RowNumber(), order_by="id")
+            target = rows.annotate(pos=position).filter(pos__lte=2)
+            target = target.annotate(pk=models.F("upstreambugbook__id"))
+            if prefetch:
+                target = target.prefetch_related("upstreambugbook_set")
+            deleted, counts = await target.adelete()
+            assert deleted == 3
+            assert counts[UpstreamBugAuthor._meta.label] == 1
+            assert counts[UpstreamBugBook._meta.label] == 2
+            assert [obj.id async for obj in authors] == [2]
+            assert [obj.id async for obj in books] == [3]
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+    assert list(UpstreamBugAuthor.objects.using(POSTGRES_ALIAS).values_list("id", flat=True)) == [1, 2]
+
+
 def test_async_related_ordering_before_ranked_cascade():
     async def write():
         async with stochelo.aatomic(using=POSTGRES_ALIAS):
