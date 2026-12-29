@@ -3854,7 +3854,38 @@ def _django_aggregate(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any
     if _aggregate_needs_join_guards(qs):
         qs = _build_stock_queryset_for_read(qs, "has_joins_or_relations")
         qs._query = with_native_join_guards(qs._query)
+    if (
+        qs._query is not None
+        and qs._query.combinator
+        and not _shadow.use_stock_for_single_read()
+    ):
+        return _combined_aggregate(qs, args, kwargs)
     return _ORIG_METHODS["aggregate"](qs, *args, **kwargs)
+
+
+def _combined_aggregate(
+    qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    from django.db.models.sql.constants import SINGLE
+
+    if qs.query.distinct_fields:
+        raise NotImplementedError("aggregate() + distinct(fields) not implemented.")
+    expressions = _aggregate_expressions(qs, args, kwargs)
+    if not expressions:
+        return {}
+    using = qs.db
+    query = _aggregate_query(qs.query.chain(), expressions)
+    _bind_combined_columns(query, using)
+    columns = query.annotation_select
+    compiler = query.get_compiler(using, elide_empty=False)
+    result = compiler.execute_sql(SINGLE)
+    if result is None:
+        return {name: expr.empty_result_set_value for name, expr in columns.items()}
+    converters = compiler.get_converters(columns.values())
+    rows = compiler.apply_converters((result,), converters)
+    if compiler.has_composite_fields(columns.values()):
+        rows = compiler.composite_fields_to_tuples(rows, columns.values())
+    return dict(zip(columns, next(rows)))
 
 
 def _patched_aggregate_impl(
@@ -4340,7 +4371,7 @@ def _aggregate_subquery_plan(
     return plan if plan.is_sliced() else plan.with_order_by([])
 
 
-def _async_aggregate_expressions(
+def _aggregate_expressions(
     qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> dict[str, Any]:
     args, kwargs = materialize_annotate_args_kwargs(args, kwargs)
@@ -4395,10 +4426,36 @@ def _django_aggregate_query(qs: QuerySet, expressions: dict[str, Any]) -> sql.Qu
     return _aggregate_query(query, expressions)
 
 
+def _bind_combined_columns(query: sql.Query, using: str) -> None:
+    """Refer to the columns emitted by the branches without adding to the projection."""
+    from django.db.models.expressions import Ref
+
+    combined = query.inner_query
+    columns = set(combined._gen_cols(query.annotations.values(), resolve_refs=False))
+    if not columns:
+        return
+    selection = combined.get_compiler(using).get_select(with_col_aliases=True)[0]
+    projected = {
+        col: Ref(alias, col)
+        for col, _, alias in selection
+        if isinstance(col, Col) and alias not in combined.annotation_select
+    }
+    for col in columns:
+        if col not in projected:
+            raise FieldError(
+                f"Cannot aggregate over '{col.target.name}' outside the combined projection."
+            )
+    for name, expr in query.annotations.items():
+        query.annotations[name] = expr.replace_expressions(projected)
+
+
 def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query:
     from django.db.models.expressions import Ref
     from django.db.models.sql.subqueries import AggregateQuery
 
+    combined = inner if inner.combinator else None
+    if combined is not None:
+        inner = inner.clone()
     mask = inner.annotation_select_mask
     replacements = {}
     referenced_subquery = False
@@ -4416,6 +4473,13 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query
         inner.annotations[name] = resolved
         replacements[Ref(name, resolved)] = resolved
     aggregates = {name: inner.annotations.pop(name) for name in expressions}
+    if combined is not None:
+        combined.subquery = True
+        combined.clear_ordering(force=False)
+        outer = AggregateQuery(combined.model, combined)
+        outer.annotations = aggregates
+        return outer
+
     inner.set_annotation_mask(mask)
     _, having, qualify = inner.where.split_having_qualify()
     grouped = having or any(e.contains_aggregate for e in inner.annotations.values())
@@ -4423,7 +4487,7 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query
     inner.select_related = False
 
     if not (
-        inner.is_sliced or inner.distinct or inner.combinator or isinstance(inner.group_by, tuple)
+        inner.is_sliced or inner.distinct or isinstance(inner.group_by, tuple)
         or grouped or qualify or referenced_subquery
     ):
         inner.select = ()
@@ -4445,7 +4509,7 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query
         if inner.default_cols and grouped:
             inner.group_by = (inner.model._meta.pk.get_col(inner.get_initial_alias()),)
         inner.default_cols = False
-        if not qualify and not inner.combinator:
+        if not qualify:
             selected = {
                 name for name, expr in inner.annotation_select.items()
                 if expr.get_group_by_cols() or getattr(expr, "set_returning", False)
@@ -4492,7 +4556,7 @@ def prepare_aggregate_for_async(
     | None
 ):
     if qs._native_combinator_plan is not None:
-        expressions = _async_aggregate_expressions(qs, args, kwargs)
+        expressions = _aggregate_expressions(qs, args, kwargs)
         if not expressions:
             return ("empty", qs._native_combinator_plan, [], (), (), (), True, 0, None)
         return _compiled_async_aggregate(qs, expressions)
@@ -4559,7 +4623,7 @@ def prepare_aggregate_for_async(
                 None,
             )
 
-    agg_kwargs = _async_aggregate_expressions(qs, args, kwargs)
+    agg_kwargs = _aggregate_expressions(qs, args, kwargs)
 
     if _aggregate_alias_conflict(all_annotations, agg_kwargs) or (
         plan.is_known_empty(aggregate=True) and any(map(has_typed_literal, agg_kwargs.values()))

@@ -3197,6 +3197,13 @@ def test_grouped_projection_inside_transaction(pg_env):
         asyncio.run(verify())
 
 
+def _bulk_update_selected_books(rows, books):
+    selected = [book.pk for book in rows]
+    assert len(selected) == 2
+    targets = AwpBook.objects.using(rows.db).filter(pk__in=selected)
+    return targets.bulk_update(books, ["bonus"], batch_size=3)
+
+
 @pytest.mark.parametrize("bulk", [False, True])
 def test_ranked_update_inside_transaction(pg_env, bulk):
     stock, unified, _ = pg_env
@@ -3219,7 +3226,7 @@ def test_ranked_update_inside_transaction(pg_env, bulk):
     with transaction.atomic(using=stock):
         rows = ranked(stock)
         if bulk:
-            expected = rows.bulk_update(books, ["bonus"], batch_size=3)
+            expected = _bulk_update_selected_books(rows, books)
         else:
             expected = rows.update(bonus=F("pages") + 2)
         after = list(result(stock))
@@ -3500,7 +3507,7 @@ def test_ranked_writes_on_sync_session(pg_env, method):
         if method == "delete":
             expected = rows.delete()
         elif method == "bulk_update":
-            expected = rows.bulk_update(books, ["bonus"], batch_size=3)
+            expected = _bulk_update_selected_books(rows, books)
         else:
             expected = rows.update(bonus=F("pages") + 1)
         pending = list(snapshot(stock))

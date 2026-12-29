@@ -37,6 +37,7 @@ if not settings.configured:
     )
     django.setup()
 
+from django.core.exceptions import FieldError
 from django.db import IntegrityError, connections, models, transaction
 from django.db.models import Q
 import pytest
@@ -673,7 +674,7 @@ def test_aggregate_fallback_preserves_selected_rows(db_alias, shape, mode):
         original = target.query
         selected = [book.pk for book in target.all()]
         assert target.aggregate(n=models.Count("*")) == {"n": len(selected)}
-        if shape != "difference":
+        if shape != "difference" or mode != "shadow_django":
             expected = {"n": len(selected), "total": sum(selected) if selected else None}
             aggregates = {"n": models.Count("pk"), "total": models.Sum("pk")}
             assert target.aggregate(**aggregates) == expected
@@ -681,6 +682,69 @@ def test_aggregate_fallback_preserves_selected_rows(db_alias, shape, mode):
         assert target.query is original
         assert target._result_cache is None
         assert [book.pk for book in target] == selected
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize(
+    ("operation", "ids"),
+    [("union", [1, 2, 3]), ("intersection", [2]), ("difference", [1])],
+)
+def test_aggregate_uses_combined_columns(db_alias, operation, ids):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by()
+        combined = getattr(books.filter(pk__lte=2), operation)(books.filter(pk__gte=2))
+        assert combined.aggregate(
+            models.Sum("pk"),
+            authors=models.Count("author_id"),
+            latest=models.Max("title"),
+            weight=models.Sum(models.F("id") + 1, filter=Q(pk__gte=2), default=0),
+        ) == {
+            "pk__sum": sum(ids),
+            "authors": sum(pk != 3 for pk in ids),
+            "latest": f"B{max(ids)}",
+            "weight": sum(pk + 1 for pk in ids if pk >= 2),
+        }
+        assert sorted(book.pk for book in combined) == ids
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_aggregate_preserves_combined_projection_and_multiplicity(db_alias):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by()
+        projected = books.annotate(weight=models.F("pk") * 10).values("weight", "pk")
+        combined = projected.union(projected.filter(pk=2), all=True)
+        assert combined.order_by("-pk")[1:3].aggregate(
+            total=models.Sum("pk"), weight_sum=models.Sum("weight")
+        ) == {"total": 4, "weight_sum": 40}
+        assert combined.aggregate(total=models.Sum("pk")) == {"total": 8}
+        assert books.union(books).values_list("title", "pk").aggregate(
+            total=models.Sum("pk")
+        ) == {"total": 6}
+        titles = books.values("title")
+        with pytest.raises(FieldError, match="combined projection"):
+            titles.union(titles).aggregate(total=models.Sum("pk"))
+        first = books.filter(pk__in=[]).values("pk")
+        assert first.union(books.values("author_id")).aggregate(total=models.Sum("pk")) == {
+            "total": 3,
+        }
+        empty = books.difference(books)
+        assert empty.aggregate(models.Count("pk"), total=models.Sum("pk", default=42)) == {
+            "pk__count": 0,
+            "total": 42,
+        }
+
+
+def test_async_combined_aggregate_uses_output_columns():
+    async def read():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS).order_by()
+            combined = books.union(books.filter(pk=2), all=True)
+            assert await combined.aaggregate(
+                models.Sum("id"), authors=models.Count("author_id")
+            ) == {"id__sum": 8, "authors": 3}
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
 
 
 def test_async_compiled_aggregate_preserves_selected_rows():
