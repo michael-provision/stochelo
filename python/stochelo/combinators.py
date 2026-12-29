@@ -5,7 +5,7 @@ from typing import Any, Callable
 
 from django.core.exceptions import FieldDoesNotExist, FieldError
 from django.db import DatabaseError, NotSupportedError, connections
-from django.db.models import F
+from django.db.models import F, sql
 from django.db.models.base import ModelState
 from django.db.models.expressions import OrderBy
 from django.db.models.query import (
@@ -1815,6 +1815,17 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
     return int(row[0]) if row else 0
 
 
+def get_exists_query(query: sql.Query) -> sql.Query:
+    """Keep the input columns that determine set membership and pagination."""
+    if not query.combinator:
+        return query.exists()
+    limited = query.clone()
+    if not limited.low_mark:
+        limited.clear_ordering(force=True)
+    limited.set_limits(high=1)
+    return limited
+
+
 def _union_exists_projection(
     qs: QuerySet, plan: NativeCombinatorPlan, inherited: bool = False
 ) -> bool | None:
@@ -1850,19 +1861,7 @@ def _combinator_exists_plan(
 ) -> NativeCombinatorPlan | None:
     if _projects_nested_combination(qs):
         return None
-    if qs._native_combinator_op == "union" or qs._fields is None:
-        return plan
-    branches = qs._native_combinator_branches
-    if branches[0]._fields is not None:
-        return plan
-    if qs._fields and plan.keeps_distinct_fields():
-        return None
-    return NativeCombinatorPlan.make(
-        qs._native_combinator_op,
-        False,
-        [_get_branch_plan(branch) for branch in branches],
-        inherit_from=plan,
-    )
+    return plan
 
 
 def _compile_combinator_exists(
@@ -1882,7 +1881,7 @@ def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
     if comb_plan is None:
         materialize_combinator_query(qs, "has_annotations_or_expressions")
         record_fallback_execution("has_annotations_or_expressions")
-        return orig_exists(qs)
+        return get_exists_query(qs.query).get_compiler(qs.db).has_results()
     db_alias = qs.db
     sub_dbs = getattr(qs, "_native_subquery_dbs", ())
     if sub_dbs and any(sdb != db_alias for sdb in sub_dbs):
@@ -1897,7 +1896,7 @@ def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
     if keep_projection is None:
         materialize_combinator_query(qs, "has_annotations_or_expressions")
         record_fallback_execution("has_annotations_or_expressions")
-        return orig_exists(qs)
+        return get_exists_query(qs.query).get_compiler(qs.db).has_results()
     err_code, is_empty, sql_str, params = _compile_combinator_exists(
         qs, comb_plan, conn.vendor, keep_projection
     )

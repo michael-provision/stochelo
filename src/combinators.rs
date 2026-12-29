@@ -228,7 +228,13 @@ pub(crate) enum Projection {
 
 impl Projection {
     fn for_plan(self, plan: &CombinatorPlan) -> Self {
-        if !matches!(plan.op, CombinatorOp::Union | CombinatorOp::UnionAll) {
+        if !matches!(plan.op, CombinatorOp::Union | CombinatorOp::UnionAll)
+            || plan.slice.start != 0
+            || plan.branches.iter().any(|branch| match branch {
+                CombinatorBranch::Compound(_) => true,
+                CombinatorBranch::Leaf(query) => query.distinct && query.slice.is_sliced(),
+            })
+        {
             return Self::Rows;
         }
         if matches!(self, Self::Exists { has_fields: true }) && plan.keeps_distinct_fields() {
@@ -422,12 +428,15 @@ fn clear_union_ordering(plan: &mut CombinatorPlan) {
     if matches!(plan.op, CombinatorOp::Union | CombinatorOp::UnionAll) {
         for branch in &mut plan.branches {
             match branch {
-                CombinatorBranch::Leaf(subq) => {
+                CombinatorBranch::Leaf(subq) if !subq.slice.is_sliced() => {
                     subq.order_by.clear();
                     subq.reversed = false;
                     subq.schema.default_ordering.clear();
                 }
-                CombinatorBranch::Compound(child) => clear_union_ordering(child),
+                CombinatorBranch::Compound(child) if !child.slice.is_sliced() => {
+                    clear_union_ordering(child);
+                }
+                _ => {}
             }
         }
     }
@@ -824,7 +833,8 @@ mod tests {
             });
         }
         let exists = compile_combinator_exists(&sliced, Dialect::Sqlite).unwrap();
-        assert!(exists.sql.starts_with("SELECT DISTINCT 1 AS \"a\" FROM "));
+        assert!(exists.sql.starts_with("SELECT DISTINCT "));
+        assert_eq!(exists.sql.matches("\"id\" AS \"col1\"").count(), 2);
         assert!(!exists.sql.contains("ORDER BY"));
         assert!(exists.sql.ends_with(" LIMIT 1 OFFSET 2"));
         assert_eq!(sliced.order_by.len(), 1);
@@ -832,16 +842,15 @@ mod tests {
             compile_combinator_exists_with_projection(&sliced, Dialect::Postgres, true, false)
                 .unwrap();
         assert!(projected.sql.contains("\"id\" AS \"col1\""));
-        assert_eq!(projected.sql.matches("1 AS \"a\"").count(), 2);
+        assert!(!projected.sql.contains("1 AS \"a\""));
 
         let mut nested = union_plan.clone();
         nested.branches[1] = CombinatorBranch::Compound(Box::new(sliced));
         let exists =
             compile_combinator_exists_with_projection(&nested, Dialect::Postgres, true, false)
                 .unwrap();
-        assert!(exists.sql.starts_with("(SELECT 1 AS \"a\" FROM "));
-        assert_eq!(exists.sql.matches("\"id\" AS \"col1\"").count(), 2);
-        assert_eq!(exists.sql.matches("1 AS \"a\"").count(), 3);
+        assert_eq!(exists.sql.matches("\"id\" AS \"col1\"").count(), 3);
+        assert!(!exists.sql.contains("1 AS \"a\""));
 
         let inter_plan = CombinatorPlan {
             op: CombinatorOp::Intersection,

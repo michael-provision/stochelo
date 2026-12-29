@@ -203,6 +203,7 @@ from stochelo.combinators import (
     execute_combinator_get,
     execute_combinator_last,
     format_explain_rows,
+    get_exists_query,
     materialize_combinator_query,
 )
 from stochelo.query_proxy import (
@@ -7792,6 +7793,8 @@ def _patched_exists_impl(self: QuerySet) -> bool:
         if recovered is not None:
             return _patched_exists_impl(recovered)
         record_fallback_execution(reason or "direct_query_access")
+        if self._query is not None and self._query.combinator:
+            return get_exists_query(self.query).get_compiler(db_alias).has_results()
         return _ORIG_METHODS["exists"](self)
 
     plan: NativeQueryPlan = self._native_plan
@@ -12106,6 +12109,12 @@ def _patched_exists_init(self: Exists, queryset, **kwargs) -> None:
         _ORIG_SUBQUERY_METHODS["Exists.__init__"](self, queryset, **kwargs)
         return
     if type(self) is Exists and isinstance(queryset, QuerySet):
+        if queryset._native_combinator_plan is not None or (
+            queryset._query is not None and queryset._query.combinator
+        ):
+            _patched_subquery_init(self, queryset, **kwargs)
+            self.query = get_exists_query(self.query)
+            return
         if (
             getattr(queryset, "_native_plan", None) is not None
             and not has_non_shadow_query(queryset)

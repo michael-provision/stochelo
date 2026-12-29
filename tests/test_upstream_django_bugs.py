@@ -1095,6 +1095,74 @@ def test_async_window_filtered_writes_keep_the_same_rank_across_batches():
     assert UpstreamBugBook.objects.using(POSTGRES_ALIAS).count() == 3
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["union", "all", "nested", "projection", "empty"])
+def test_combined_exists_respects_offset_and_duplicates(db_alias, shape):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by()
+        left, right = books.filter(pk__lte=2), books.filter(pk__gte=2)
+        if shape == "all":
+            combined = left.distinct().union(right, all=True)
+        elif shape == "nested":
+            combined = left.intersection(right).order_by().union(left)
+        elif shape == "projection":
+            first = left.values("id", "title")
+            combined = first.union(right.values("id", "title")).values("title", "id")
+        elif shape == "empty":
+            combined = left.union(books.filter(pk__in=[]))
+        else:
+            combined = left.union(right)
+        combined = combined.order_by()
+        count = len(list(combined.all()))
+        assert count > 1
+        for offset in (0, 1, count - 1, count):
+            page = combined[offset:offset + 1]
+            expected = offset < count
+            assert page.exists() is expected
+            assert page._result_cache is None
+            assert books.filter(models.Exists(page)).exists() is expected
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("operation", ["intersection", "difference"])
+def test_combined_exists_compares_the_projected_columns(db_alias, operation):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by()
+        left = books.filter(pk=1).annotate(weight=models.F("id") * 2)
+        right = books.filter(pk=2).annotate(weight=models.F("id"))
+        result = getattr(left, operation)(right).order_by().values_list("weight", flat=True)
+        assert list(result.all()) == ([2] if operation == "intersection" else [])
+        assert result.exists() is (operation == "intersection")
+        assert books.filter(models.Exists(result)).exists() is (operation == "intersection")
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_union_exists_keeps_ordering_of_limited_branches(nested):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS).order_by()
+        base = books.union(books) if nested else books
+        for order, expected in (("pk", True), ("-pk", False)):
+            first = base.order_by(order)[:1]
+            page = first.union(books.filter(pk=3)).order_by()[1:]
+            assert page.exists() is expected
+            assert bool(list(page)) is expected
+
+
+def test_async_combined_exists_preserves_rows_before_offset():
+    async def read():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS).order_by()
+            for rows in (books, books.values("id", "title")):
+                combined = rows.filter(pk__lte=2).union(rows.filter(pk__gte=2)).order_by()
+                if rows._fields:
+                    combined = combined.values_list("title", "id")
+                assert await combined[2:3].aexists()
+                assert not await combined[3:].aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
+
+
 def test_async_compiled_writes_preserve_native_filters():
     async def write():
         async with stochelo.aatomic(using=POSTGRES_ALIAS):
