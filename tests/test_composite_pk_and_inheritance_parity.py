@@ -1775,6 +1775,38 @@ def test_composite_window_orders_by_both_key_parts(request, fixture):
             transaction.set_rollback(True, using=native)
 
 
+def test_implicit_generated_membership_selects_complete_keys(pg_read_env):
+    class Series(models.Func):
+        function = "generate_series"
+        output_field = models.IntegerField()
+        set_returning = True
+
+    stock, native, _ = pg_read_env
+    expected = [u.pk for u in CpiUser.objects.using(stock) if u.id > 1]
+    assert expected
+    with stochelo.patch_django(), stochelo.direct_driver():
+        users = CpiUser.objects.using(native)
+        generated = users.annotate(n=Series(1, F("id") - 1))
+        assert [u.pk for u in users.filter(pk__in=generated)] == expected
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_contains_checks_ranked_composite_keys(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+    keys = [user.pk for user in CpiUser.objects.using(stock).order_by("email")]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rank = models.Window(models.functions.RowNumber(), order_by="email")
+        rows = CpiUser.objects.using(native).annotate(pos=rank).filter(pos=2)
+        assert [u.pk for u in rows.all()] == keys[1:2]
+        assert [pk for pk in keys if rows.contains(CpiUser(pk=pk))] == keys[1:2]
+        if fixture == "pg_read_env":
+            async def lookup():
+                async with stochelo.aatomic(using=native):
+                    return [pk for pk in keys if await rows.acontains(CpiUser(pk=pk))]
+
+            assert asyncio.run(lookup()) == keys[1:2]
+
+
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
 def test_composite_annotation_keeps_following_columns(request, fixture):
     stock, native, _ = request.getfixturevalue(fixture)

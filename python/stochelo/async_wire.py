@@ -125,6 +125,8 @@ from stochelo.bridge import (
     attach_select_related_joins,
     can_clear_get_ordering,
     can_clear_native_get_ordering,
+    model_membership_query,
+    needs_membership_subquery,
     count_function_flags,
     has_typed_literal,
     prepare_count_plan,
@@ -9031,12 +9033,14 @@ async def patched_acontains_impl(
         raise ValueError("QuerySet.contains() cannot be used on unsaved objects.")
     if self._result_cache is not None:
         return obj in self._result_cache
+    source = self
     self = _prepare_async_queryset(self, "contains")
     plan = getattr(self, "_native_plan", None)
-    if plan is not None or _is_compiled_aggregate_projection(self):
+    subquery = needs_membership_subquery(self, plan)
+    if subquery or plan is not None or _is_compiled_aggregate_projection(self):
         if plan is not None and plan.is_sliced():
             raise TypeError("Cannot filter a query once a slice has been taken.")
-        filtered = self.filter(pk=obj.pk)
+        filtered = model_membership_query(source, obj.pk) if subquery else self.filter(pk=obj.pk)
         ok, exists_val = await try_async_wire_exists(filtered)
         if ok:
             return exists_val
