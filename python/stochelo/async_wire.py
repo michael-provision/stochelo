@@ -197,6 +197,7 @@ from stochelo.prefetch import (
 )
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query, is_tracked_query
 from stochelo.query_recovery import (
+    groups_by_model_key,
     has_native_join_filter,
     with_native_join_guards,
     with_write_subquery,
@@ -9567,7 +9568,13 @@ async def patched_aupdate_impl(
     if plan is None or schema is None or has_non_shadow_query(self):
         retained_query = _materialized_write_query(self)
         schema = get_native_schema(self.model) if retained_query is not None else None
-        if retained_query is None or schema is None or schema.is_composite_pk:
+        if retained_query is None or schema is None or (
+            schema.is_composite_pk and (
+                retained_query.count_active_tables() > 1
+                or not retained_query.where.contains_aggregate
+                or not groups_by_model_key(retained_query)
+            )
+        ):
             _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
             return await orig_aupdate(source, **kwargs)
 
@@ -9593,7 +9600,7 @@ async def patched_aupdate_impl(
     )
     if (
         schema.is_mti
-        or (schema.is_composite_pk and plan.has_joins())
+        or (schema.is_composite_pk and retained_query is None and plan.has_joins())
         or getattr(self, "_native_has_outer_ref", False)
     ):
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_update_plan")
