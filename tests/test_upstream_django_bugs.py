@@ -1178,6 +1178,68 @@ def test_ordered_combination_totals_include_hidden_columns(db_alias, op):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("op", ["union", "intersection", "difference", "empty"])
+def test_combined_membership_keeps_related_ordering(db_alias, op):
+    def pages():
+        books = UpstreamBugBook.objects.using(db_alias).order_by().annotate(n=models.Value(7))
+        if op == "empty":
+            combined = books.difference(books.filter(pk__in=[]))
+        else:
+            left, right = books.filter(pk__lte=2), books.filter(pk__gte=2)
+            combined = getattr(left, op)(right)
+        return combined.values_list("n", flat=True).order_by("author__country")
+
+    size = 2 if op in ("empty", "union") else 1
+    expected = [7] * size
+
+    async def verify():
+        async with stochelo.aatomic(using=db_alias):
+            assert await stochelo.alist(pages()) == expected
+            assert await pages().acount() == size
+            assert await pages()[size - 1:].aexists()
+            assert not await pages()[size:].aexists()
+            assert await pages().aaggregate(total=models.Sum("n")) == {"total": sum(expected)}
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        books = UpstreamBugBook.objects.using(db_alias)
+        rows = pages()
+        assert rows.count() == rows[:10].count() == size
+        assert rows.exists()
+        assert rows.aggregate(total=models.Sum("n")) == {"total": sum(expected)}
+        assert list(rows) == expected
+        for offset in (0, size - 1, size):
+            assert pages()[offset:].exists() is (offset < size)
+            assert books.filter(models.Exists(pages()[offset:])).exists() is (offset < size)
+        if db_alias == POSTGRES_ALIAS:
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("first", [True, False])
+def test_union_all_exists_keeps_distinct_branch(db_alias, first):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by()
+        rows = books.annotate(n=models.Value(7)).values_list("n", flat=True)
+        left, right = (rows.distinct(), rows) if first else (rows, rows.distinct())
+        combined = left.union(right, all=True).order_by()
+        assert list(combined.all()) == [7] * 4
+        assert books.filter(models.Exists(combined[3:])).exists()
+        assert not books.filter(models.Exists(combined[4:])).exists()
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_intersection_exists_matches_hidden_order_columns(db_alias):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by()
+        left = books.filter(pk=1).annotate(n=models.Value(7))
+        right = books.filter(pk=2).annotate(n=models.Value(7))
+        combined = left.intersection(right).values("n").order_by("id")
+        assert list(combined.all()) == []
+        assert not combined.exists()
+        assert not books.filter(models.Exists(combined)).exists()
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["union", "all", "nested", "projection", "empty"])
 def test_combined_exists_respects_offset_and_duplicates(db_alias, shape):
     with stochelo.patch_django():

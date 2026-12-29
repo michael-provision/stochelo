@@ -696,6 +696,12 @@ def build_combinator_django_query(qs: QuerySet) -> Any:
 
     if qs._result_cache is not None:
         primary_query.get_initial_alias()
+    if (
+        type(primary_query) is sql.Query
+        and primary_query.selected
+        and _can_extend_combined_ordering(qs)
+    ):
+        return primary_query.chain(CombinedProjectionQuery)
     return primary_query
 
 
@@ -1287,11 +1293,25 @@ class _CombinedProjectionCompiler(SQLCompiler):
 
 
 class CombinedProjectionQuery(sql.Query):
+    def clone(self):
+        query = super().clone()
+        if self.selected is not None:
+            query.selected = self.selected.copy()
+        return query
+
     def get_compiler(self, using=None, connection=None, elide_empty=True):
         connection = connections[using] if using else connection
         if self.combinator and self.selected and connection is not None and is_supported_native_vendor(connection):
-            return _CombinedProjectionCompiler(self, connection, using, elide_empty)
+            if self.combinator in ("union", "difference") and not self.combinator_all:
+                elide_empty = False
+            first = self.combined_queries[0].selected
+            if first and tuple(first) != tuple(self.selected):
+                return _CombinedProjectionCompiler(self, connection, using, elide_empty)
         return super().get_compiler(using, connection, elide_empty)
+
+
+def needs_combined_ordering(query: sql.Query) -> bool:
+    return bool(query.combinator and query.selected and not query.combined_queries[0].selected)
 
 
 def align_combined_projection(qs: QuerySet) -> QuerySet:
@@ -1813,16 +1833,10 @@ def _clear_count_branch_ordering(qs: QuerySet, plan: NativeCombinatorPlan) -> bo
 
 
 def _needs_django_combined_count(qs: QuerySet, plan: NativeCombinatorPlan) -> bool:
-    if (
-        _DJANGO_61
-        and _projects_nested_combination(qs)
-        and _can_extend_combined_ordering(qs)
-        and not _clear_count_branch_ordering(qs, plan)
-    ):
-        return True
+    if qs._fields is not None:
+        return _can_extend_combined_ordering(qs)
     return plan.is_sliced() and (
-        _can_extend_combined_ordering(qs)
-        or (not _DJANGO_61 and qs._fields is None and plan.is_ordered())
+        _can_extend_combined_ordering(qs) or (not _DJANGO_61 and plan.is_ordered())
     )
 
 
@@ -1854,6 +1868,11 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
 
     if _needs_django_combined_count(qs, comb_plan):
         record_fallback_execution("unsupported_default_ordering")
+        if qs._fields is not None:
+            from django.db.models import Count
+            from stochelo.patch import _combined_aggregate
+
+            return _combined_aggregate(qs, (), {"__count": Count("*")})["__count"]
         return orig_count(qs)
     err_code, is_empty, sql_str, params = _compile_combinator_count(qs, comb_plan, conn.vendor)
     if err_code is not None:
@@ -1879,7 +1898,7 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
     return int(row[0]) if row else 0
 
 
-class _DistinctExistsQuery(sql.Query):
+class _DistinctExistsQuery(CombinedProjectionQuery):
     """Keep SQLite from discarding DISTINCT below EXISTS with an offset."""
 
     def as_sql(self, compiler, connection):
@@ -1897,11 +1916,16 @@ def get_exists_query(query: sql.Query) -> sql.Query:
     """Keep the input columns that determine set membership and pagination."""
     if not needs_exists_projection(query):
         return query.exists()
-    if query.distinct and query.low_mark and query.subquery and type(query) is sql.Query:
+    if (
+        query.low_mark and query.subquery and (query.distinct or query.combinator_all)
+        and type(query) in (sql.Query, CombinedProjectionQuery)
+    ):
         limited = query.chain(_DistinctExistsQuery)
+    elif query.combinator and query.selected and type(query) is sql.Query:
+        limited = query.chain(CombinedProjectionQuery)
     else:
         limited = query.clone()
-    if not limited.low_mark or limited.distinct_fields:
+    if (not limited.low_mark or limited.distinct_fields) and not needs_combined_ordering(limited):
         limited.clear_ordering(force=True)
     limited.set_limits(high=1)
     return limited
@@ -1940,7 +1964,7 @@ def _union_exists_projection(
 def _combinator_exists_plan(
     qs: QuerySet, plan: NativeCombinatorPlan
 ) -> NativeCombinatorPlan | None:
-    if _projects_nested_combination(qs):
+    if _projects_nested_combination(qs) or _can_extend_combined_ordering(qs):
         return None
     return plan
 
