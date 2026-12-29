@@ -192,6 +192,7 @@ from stochelo.combinators import (
     COMBINATOR_ATTRS,
     _can_use_combined_in_ordering,
     _combinator_has_group_by,
+    _order_by_model_key,
     align_combined_projection,
     apply_combinator_getitem,
     apply_combinator_none,
@@ -8643,6 +8644,17 @@ def _first_last_preserves_ordering(qs: QuerySet, is_ordered: bool) -> bool:
     return bool(getattr(qs, "_native_order_explicit", False))
 
 
+def _fallback_first_last(qs: QuerySet, method: str) -> Any:
+    query = qs.query
+    if (
+        ("pk" in query.annotations or "pk" in query.extra)
+        and not _first_last_preserves_ordering(qs, qs.ordered)
+    ):
+        qs._check_ordering_first_last_queryset_aggregation(method=method)
+        qs = _order_by_model_key(qs)
+    return _ORIG_METHODS[method](qs)
+
+
 def _patched_first_impl(self: QuerySet) -> Any:
     if _ensure_native_combinator_plan(self) is not None:
         comb_res = execute_combinator_first(self)
@@ -8658,7 +8670,7 @@ def _patched_first_impl(self: QuerySet) -> Any:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
             return _patched_first_impl(recovered)
-        return _ORIG_METHODS["first"](self)
+        return _fallback_first_last(self, "first")
     handled, res = _try_direct_first_or_last(self, plan, is_last=False)
     if handled:
         return res
@@ -8668,7 +8680,7 @@ def _patched_first_impl(self: QuerySet) -> Any:
         _validate_group_ordering(self, "first")
     if preserves_order and self._result_cache is not None:
         return self._result_cache[0] if self._result_cache else None
-    queryset = self if preserves_order else self.order_by("pk")
+    queryset = self if preserves_order else _order_by_model_key(self)
     for obj in queryset[:1]:
         return obj
     return None
@@ -8722,7 +8734,7 @@ def _patched_last_impl(self: QuerySet) -> Any:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
             return _patched_last_impl(recovered)
-        return _ORIG_METHODS["last"](self)
+        return _fallback_first_last(self, "last")
     handled, res = _try_direct_first_or_last(self, plan, is_last=True)
     if handled:
         return res
@@ -8730,7 +8742,7 @@ def _patched_last_impl(self: QuerySet) -> Any:
     preserves_order = _first_last_preserves_ordering(self, is_ordered)
     if plan.has_group_by() and not preserves_order:
         _validate_group_ordering(self, "last")
-    queryset = self.reverse() if preserves_order else self.order_by("-pk")
+    queryset = self.reverse() if preserves_order else _order_by_model_key(self, descending=True)
     for obj in queryset[:1]:
         return obj
     return None
