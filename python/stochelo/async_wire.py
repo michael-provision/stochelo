@@ -196,8 +196,8 @@ from stochelo.prefetch import (
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query, is_tracked_query
 from stochelo.query_recovery import (
     has_native_join_filter,
-    with_aggregate_write_filter,
     with_native_join_guards,
+    with_write_subquery,
 )
 from stochelo.related_defer import resolve_deferred_projection, validate_deferred_fields
 from stochelo.schema import (
@@ -266,6 +266,7 @@ from stochelo.upserts import (
     build_insert_returning_sql,
     bulk_create_returning_specs,
     clear_refresh_caches,
+    get_window_bulk_queries,
     iter_bulk_create_statements,
     mark_write_error,
     needs_bulk_returning_plan,
@@ -9507,7 +9508,7 @@ def _compile_update_statement(
     source = _materialized_write_query(qs)
     if source is None:
         source = with_native_join_guards(_build_django_query_from_native(qs))
-    query = with_aggregate_write_filter(source).chain(UpdateQuery)
+    query = with_write_subquery(source).chain(UpdateQuery)
     if django.VERSION >= (6, 1) and query.distinct_fields:
         raise TypeError("Cannot call update() after .distinct(*fields).")
     query.add_update_values(values)
@@ -9999,7 +10000,7 @@ async def patched_adelete_impl(
         query = retained_query
         if query is None:
             query = with_native_join_guards(_build_django_query_from_native(del_qs))
-        query = with_aggregate_write_filter(query).chain(sql.DeleteQuery)
+        query = with_write_subquery(query).chain(sql.DeleteQuery)
         query.select_for_update = False
         query.select_related = False
         query.clear_ordering(force=True)
@@ -10912,10 +10913,23 @@ async def patched_abulk_update_impl(
                 await _ensure_async_pg_version(target, compiler_connection=conn)
                 rows_updated = 0
                 async with _write_scope(target):
+                    window = get_window_bulk_queries(
+                        self, objs_tuple, len(field_objs), size, async_wire=True
+                    )
+                    eligible = []
+                    if window is not None:
+                        self, span, selections = window
+                        size = min(size, span)
+                        for keys in selections:
+                            ok, selected = await _execute_compiled_projection(keys, target, keys.query)
+                            if not ok or selected is None:
+                                return await _fb("unsupported_filter_or_value")
+                            eligible.append(self.filter(pk__in=selected))
                     for start in range(0, len(objs_list), size):
                         batch = objs_list[start : start + size]
+                        source_qs = eligible[start // span] if eligible else self
                         compiled = _bulk_update_expression_statements(
-                            self, schema, batch, field_specs, size, target, use_compiler=True
+                            source_qs, schema, batch, field_specs, size, target, use_compiler=True
                         )
                         if compiled is None:
                             return await _fb("unsupported_filter_or_value")

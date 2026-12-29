@@ -46,6 +46,11 @@ from stochelo._native import (
 )
 from stochelo.oplog import _OPS_EMPTY, _has_op_not_in, _has_ops
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query
+from stochelo.query_recovery import (
+    has_native_join_filter,
+    with_native_join_guards,
+    with_write_subquery,
+)
 from stochelo.bridge import (
     I64_MAX,
     DeferredDbPrep,
@@ -1949,6 +1954,49 @@ def _execute_upsert_lookup(
     )
 
 
+def get_window_bulk_queries(
+    qs: QuerySet, objs: tuple[Any, ...], field_count: int, batch_size: int | None,
+    *, async_wire: bool = False,
+) -> tuple[QuerySet, int, list[QuerySet]] | None:
+    """Apply batch limits outside the window and read all ranks before any updates."""
+    plan = qs._native_plan
+    if plan is not None and not plan.has_qualify():
+        return None
+    if plan is None and qs._query is None:
+        return None
+    query = qs.query
+    if not query.where.contains_over_clause:
+        return None
+    if has_native_join_filter(qs):
+        query = with_native_join_guards(query)
+    scoped = with_write_subquery(query)
+    if scoped is query:
+        return None
+    qs._for_write = True
+    target = qs._clone()
+    target._db = qs.db
+    scoped._stochelo_fallback_reason = "has_annotations_or_expressions"
+    target.query = scoped
+
+    opts = qs.model._meta
+    width = _bulk_update_row_width(len(opts.pk_fields), field_count) + len(opts.pk_fields)
+    limit = _get_bulk_update_batch_size(
+        connections[target.db], len(objs), width, 0, async_wire=async_wire,
+    )
+    limit = max(1, limit)
+    step = min(batch_size or limit, limit)
+    if step >= len(objs):
+        return target, step, []
+    span = limit // step * step
+    selections = []
+    for start in range(0, len(objs), span):
+        keys = [obj.pk for obj in objs[start : start + span]]
+        rows = target.filter(pk__in=keys).order_by().values_list(opts.pk.name, flat=True)
+        selections.append(rows)
+    target.query.clear_where()
+    return target, span, selections
+
+
 def native_bulk_update(
     qs: QuerySet,
     objs: Any,
@@ -1981,7 +2029,23 @@ def native_bulk_update(
     def _fallback(reason: str) -> int:
         record_fallback_execution(reason)
         with suppress_nested_fallback_telemetry():
-            return orig_bulk_update(qs, objs_tuple, [f.name for f in field_objs], batch_size=batch_size)
+            names = [f.name for f in field_objs]
+            window = get_window_bulk_queries(qs, objs_tuple, len(names), batch_size)
+            if window is None:
+                return orig_bulk_update(qs, objs_tuple, names, batch_size=batch_size)
+            target, span, selections = window
+            if not selections:
+                return orig_bulk_update(target, objs_tuple, names, batch_size=batch_size)
+            with transaction.atomic(using=target.db, savepoint=False):
+                eligible = [list(rows) for rows in selections]
+                affected = 0
+                for index, keys in enumerate(eligible):
+                    start = index * span
+                    batch = objs_tuple[start : start + span]
+                    affected += orig_bulk_update(
+                        target.filter(pk__in=keys), batch, names, batch_size=batch_size,
+                    )
+                return affected
 
     if (
         getattr(qs, "_deferred_filter", None) is not None
