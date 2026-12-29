@@ -12508,9 +12508,36 @@ def _patched_in_prep_lookup(self):
     return original(self)
 
 
+def _patched_group_order_by(self):
+    """Resolve ordering joins before omitting the model sort on a single aggregate row."""
+    ordering = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_order_by"](self)
+    query = self.query
+    if (
+        query.group_by == () and self._meta_ordering and not query.distinct
+        and (
+            query.where.contains_aggregate
+            or any(expr.contains_aggregate for expr in query.annotation_select.values())
+        )
+        and _uses_projection_compiler(self)
+    ):
+        return [item for item in ordering if getattr(item[0].expression, "set_returning", False)]
+    return ordering
+
+
 def _patched_extra_select(self, order_by, select):
-    """Give hidden ordering columns unique names before projecting a distinct subquery."""
+    """Keep aggregate and distinct projections valid without widening their visible results.
+
+    SQLite requires an aggregate in the SELECT list for HAVING without GROUP BY.
+    Wrapping a constant keeps its value even on empty input and preserves UNION arity.
+    """
     extra = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_extra_select"](self, order_by, select)
+    if (
+        self.query.group_by == () and self.connection.vendor == "sqlite" and getattr(self, "having", None)
+        and select and not extra and _uses_projection_compiler(self)
+        and not any(expr.contains_aggregate or expr.get_group_by_cols() for expr, _, _ in select)
+    ):
+        expr, (text, params), alias = select[0]
+        select[0] = expr, (f"CASE WHEN COUNT(*) IS NOT NULL THEN {text} END", params), alias
     if (
         not extra or not self.query.subquery or self.connection.vendor != "postgresql"
         or not _uses_projection_compiler(self)
@@ -13300,6 +13327,8 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
     Exists.__init__ = _patched_exists_init
     _ORIG_SUBQUERY_METHODS["SQLCompiler.as_sql"] = SQLCompiler.as_sql
     SQLCompiler.as_sql = _patched_select_sql
+    _ORIG_SUBQUERY_METHODS["SQLCompiler.get_order_by"] = SQLCompiler.get_order_by
+    SQLCompiler.get_order_by = _patched_group_order_by
     _ORIG_SUBQUERY_METHODS["SQLCompiler.get_extra_select"] = SQLCompiler.get_extra_select
     SQLCompiler.get_extra_select = _patched_extra_select
     _ORIG_SUBQUERY_METHODS["In.get_prep_lookup"] = django_lookups.In.get_prep_lookup
@@ -13416,6 +13445,7 @@ def _uninstall() -> None:
         Subquery.query = _ORIG_SUBQUERY_METHODS["Subquery.query"]
     Exists.__init__ = _ORIG_SUBQUERY_METHODS["Exists.__init__"]
     SQLCompiler.as_sql = _ORIG_SUBQUERY_METHODS["SQLCompiler.as_sql"]
+    SQLCompiler.get_order_by = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_order_by"]
     SQLCompiler.get_extra_select = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_extra_select"]
     django_lookups.In.get_prep_lookup = _ORIG_SUBQUERY_METHODS["In.get_prep_lookup"]
     SQLCompiler.get_qualify_sql = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"]

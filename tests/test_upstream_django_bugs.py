@@ -1846,6 +1846,81 @@ def test_async_correlated_group_offset_selects_the_write_targets():
     ]
 
 
+def _single_group_total(rows):
+    return (
+        rows.annotate(bucket=models.Value(1))
+        .values("bucket")
+        .annotate(total=models.Count("pk"))
+        .values_list("total", flat=True)
+    )
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("extra", [False, True])
+def test_single_group_total_ignores_model_ordering(db_alias, extra):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        if extra:
+            books = books.extra(where=["1 = 1"])
+        rows = _single_group_total(books)
+        assert list(rows.all()) == [3]
+        assert rows.count() == 1
+        assert rows.exists()
+        assert not rows[1:].exists()
+        assert list(rows.filter(total__gte=3)) == [3]
+        assert not rows.filter(total__gt=3).exists()
+        assert list(_single_group_total(books.filter(pk__lt=0))) == [0]
+        assert rows.aggregate(total=models.Sum("total")) == {"total": 3}
+        assert list(rows.order_by("id")) == [1, 1, 1]
+        assert list(rows.distinct()) == [1, 1, 1]
+        assert list(rows.all()) == [3]
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_single_group_total_hidden_by_alias_preserves_projection(db_alias):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        hidden = books.annotate(bucket=models.Value(1)).values("bucket").alias(n=models.Count("id"))
+        match = hidden.filter(n=3)
+        assert list(match.all()) == [{"bucket": 1}]
+        assert list(match.annotate(label=models.Value("kept"))) == [{"bucket": 1, "label": "kept"}]
+        assert list(hidden.filter(id__lt=0, n=0)) == [{"bucket": 1}]
+        assert match.count() == 1
+        assert not hidden.filter(n=2).exists()
+        assert list(books.filter(id__in=match).values_list("id", flat=True)) == [1]
+        left = match.order_by().values_list("bucket", flat=True)
+        right = books.filter(pk=2).order_by().values_list("id", flat=True)
+        assert sorted(left.union(right, all=True).order_by()) == [1, 2]
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_single_group_total_keeps_default_ordering_joins(db_alias, monkeypatch):
+    monkeypatch.setattr(UpstreamBugAuthor._meta, "ordering", ["upstreambugbook__id"])
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        rows = _single_group_total(authors)
+        assert list(rows.all()) == [3]
+        assert list(rows.order_by()) == [2]
+        assert list(rows.order_by("upstreambugbook__id")) == [1, 1, 1]
+        assert rows.aggregate(s=models.Sum("total")) == {"s": 3}
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_single_group_total_ignores_model_ordering():
+    async def verify():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            rows = _single_group_total(UpstreamBugBook.objects.using(POSTGRES_ALIAS))
+            assert [v async for v in rows.all()] == [3]
+            assert await rows.acount() == 1
+            assert await rows.aexists()
+            assert not await rows[1:].aexists()
+            assert await rows.aaggregate(s=models.Sum("total")) == {"s": 3}
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["model", "flat", "extra"])
 def test_ordering_join_totals_match_model_rows(db_alias, shape):
@@ -3016,6 +3091,18 @@ class _Series(models.Func):
     function = "generate_series"
     output_field = models.IntegerField()
     set_returning = True
+
+
+@pytest.mark.parametrize("size", [0, 3])
+def test_single_group_total_keeps_generated_rows(size, monkeypatch):
+    monkeypatch.setattr(UpstreamBugBook._meta, "ordering", ["id", _Series(1, size).desc()])
+    with stochelo.patch_django():
+        rows = _single_group_total(UpstreamBugBook.objects.using(POSTGRES_ALIAS))
+        assert list(rows.all()) == [3] * size
+        assert rows.count() == size
+        assert rows.exists() is bool(size)
+        assert rows[1:].exists() is (size > 1)
+        assert rows.aggregate(s=models.Sum("total")) == {"s": 3 * size if size else None}
 
 
 @pytest.mark.parametrize("book_id, expected", [(1, []), (3, [1, 2])])
