@@ -686,7 +686,7 @@ fn render_subquery_body(
         }
     };
 
-    let distinct_offset = exists_mode && subq.distinct && subq.slice.start > 0;
+    let distinct_offset = exists_mode && subq.exists_needs_order_columns();
     let preserve_distinct = distinct_offset && dialect == Dialect::Sqlite;
     if preserve_distinct {
         out.push_str("SELECT 1 FROM (");
@@ -696,7 +696,7 @@ fn render_subquery_body(
     if wrapped {
         push_visible_columns(out, subq.select_items.len(), false);
     }
-    let constant_only = exists_mode && !(subq.distinct && subq.slice.is_sliced());
+    let constant_only = exists_mode && !subq.exists_needs_projection();
     if constant_only {
         out.push_str("SELECT 1 AS \"a\"");
     } else {

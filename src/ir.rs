@@ -164,6 +164,14 @@ pub struct SubqueryPlan {
 }
 
 impl SubqueryPlan {
+    pub(crate) fn exists_needs_projection(&self) -> bool {
+        self.distinct && self.slice.is_sliced()
+    }
+
+    pub(crate) fn exists_needs_order_columns(&self) -> bool {
+        self.distinct && self.slice.start > 0
+    }
+
     pub(crate) fn combinator_projection_ordering(&self) -> &[OrderTerm] {
         if self.distinct && !self.group_by.is_empty() && self.order_by.is_empty() {
             &self.schema.default_ordering

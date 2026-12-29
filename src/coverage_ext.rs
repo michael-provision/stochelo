@@ -5978,9 +5978,8 @@ pub(crate) fn function_flags_in_scalar(expr: &ScalarExpr) -> u8 {
             }
             acc |= function_flags_in_scalar(default);
         }
-        ScalarExpr::Subquery(subq) | ScalarExpr::Exists(subq) => {
-            acc |= function_flags_in_subquery(subq);
-        }
+        ScalarExpr::Subquery(subq) => acc |= function_flags_in_subquery(subq),
+        ScalarExpr::Exists(subq) => acc |= subquery_function_flags(subq, true),
         ScalarExpr::Agg(agg) => {
             acc |= function_flags_in_agg(agg);
         }
@@ -6145,9 +6144,8 @@ pub(crate) fn function_flags_in_filter(node: &FilterNode) -> u8 {
             function_flags_in_scalar(lhs) | function_flags_in_subquery(subq)
         }
         FilterNode::AggCmp { agg, .. } => function_flags_in_agg(agg),
-        FilterNode::Exists(subq) | FilterNode::InSubquery { subq, .. } => {
-            function_flags_in_subquery(subq)
-        }
+        FilterNode::Exists(subq) => subquery_function_flags(subq, true),
+        FilterNode::InSubquery { subq, .. } => function_flags_in_subquery(subq),
         FilterNode::Xor(nodes) => nodes
             .iter()
             .fold(0, |flags, n| flags | function_flags_in_filter(n)),
@@ -6182,6 +6180,10 @@ pub(crate) fn function_flags_in_combinator(plan: &crate::combinators::Combinator
 }
 
 pub(crate) fn function_flags_in_subquery(subq: &SubqueryPlan) -> u8 {
+    subquery_function_flags(subq, false)
+}
+
+fn subquery_function_flags(subq: &SubqueryPlan, exists_mode: bool) -> u8 {
     let mut f = function_flags_in_filter(&subq.having);
     if f & FUNCTION_ANY_VALUE != 0 && subq.is_statically_empty() {
         f &= !FUNCTION_ANY_VALUE;
@@ -6192,17 +6194,22 @@ pub(crate) fn function_flags_in_subquery(subq: &SubqueryPlan) -> u8 {
             f |= function_flags_in_filter(eo);
         }
     }
-    for item in &subq.select_items {
-        match item {
-            SelectItem::Col(_) => {}
-            SelectItem::Expr { expr, .. } => f |= function_flags_in_scalar(expr),
-            SelectItem::Agg(agg) => f |= function_flags_in_agg(agg),
+    if !exists_mode || subq.exists_needs_projection() {
+        for item in &subq.select_items {
+            match item {
+                SelectItem::Col(_) => {}
+                SelectItem::Expr { expr, .. } => f |= function_flags_in_scalar(expr),
+                SelectItem::Agg(agg) => f |= function_flags_in_agg(agg),
+            }
         }
     }
     for g in &subq.group_by {
         if let GroupByTerm::Expr(e) = g {
             f |= function_flags_in_scalar(e);
         }
+    }
+    if exists_mode && !subq.exists_needs_order_columns() {
+        return f;
     }
     for o in &subq.order_by {
         match &o.target {
@@ -6463,6 +6470,50 @@ mod tests {
             default_ordering: vec![],
             pk_column: "id".to_string(),
         }
+    }
+
+    #[test]
+    fn exists_uses_only_the_functions_in_the_rendered_subquery() {
+        let mut branch = SubqueryPlan {
+            schema: sample_schema(),
+            joins: vec![],
+            select_items: vec![SelectItem::Expr {
+                alias: "uuid".into(),
+                expr: ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Uuid7(None))),
+            }],
+            filter: FilterNode::AlwaysTrue,
+            group_by: vec![],
+            having: FilterNode::AlwaysTrue,
+            order_by: vec![OrderTerm {
+                target: OrderTarget::Expr(ScalarExpr::CoverageExt(Box::new(CoverageExtExpr::Now))),
+                descending: false,
+                nulls_first: None,
+            }],
+            reversed: false,
+            distinct: false,
+            slice: SliceSpec::default(),
+            force_empty: false,
+        };
+        let flags = |plan: &SubqueryPlan| {
+            let subquery = Box::new(plan.clone());
+            let filter = FilterNode::Exists(subquery.clone());
+            let column = ScalarExpr::Exists(subquery);
+            let flags = function_flags_in_filter(&filter);
+            assert_eq!(flags, function_flags_in_scalar(&column));
+            flags
+        };
+        let both = FUNCTION_UUID7 | FUNCTION_VOLATILE;
+        assert_eq!(function_flags_in_subquery(&branch), both);
+        assert_eq!(flags(&branch), 0);
+        branch.slice.start = 1;
+        assert_eq!(flags(&branch), 0);
+        branch.distinct = true;
+        assert_eq!(flags(&branch), both);
+        branch.slice = SliceSpec {
+            start: 0,
+            stop: Some(1),
+        };
+        assert_eq!(flags(&branch), FUNCTION_UUID7);
     }
 
     #[test]
