@@ -10703,6 +10703,8 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
         return _ORIG_METHODS["update"](self, **kwargs)
+    if _shadow.use_stock_by_default():
+        return _ORIG_METHODS["update"](self, **kwargs)
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "update")
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
@@ -11035,6 +11037,8 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
         return _ORIG_METHODS["delete"](self)
+    if _shadow.use_stock_by_default():
+        return _ORIG_METHODS["delete"](self)
     if type(self) is not QuerySet and not _has_standard_qs_methods(self, _CLONE_METHODS):
         return _ORIG_METHODS["delete"](self)
     if self._native_combinator_op is not None:
@@ -11158,6 +11162,8 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
 def _patched_raw_delete(self: QuerySet, using: str) -> int | None:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
+        return _ORIG_METHODS["_raw_delete"](self, using)
+    if _shadow.use_stock_by_default():
         return _ORIG_METHODS["_raw_delete"](self, using)
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
     if plan is None and self._native_fallback_reason in (None, "direct_query_access"):

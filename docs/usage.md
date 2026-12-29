@@ -58,7 +58,9 @@ STOCHELO = {
 
 Sampling adds database work. Start in staging and check `stochelo.get_shadow_telemetry()` for `checked`, `matched`, `mismatched` and `native_errors`. Concurrent writes can change rows between the two reads. Set `SHADOW_ON_MISMATCH` to `"raise"` in tests or pass a callable to record differences.
 
-**Shadow mode compares reads only.** Writes still run. Remove the shadow settings and restart when you're ready for Stochelo to serve reads.
+**Shadow mode compares reads only. Writes still run.** With `SHADOW_RETURN_NATIVE=False`, Django also applies the filters for `QuerySet.update()` and `QuerySet.delete()`, even when a read isn't sampled. Stochelo never replays a write for comparison.
+
+Remove the shadow settings and restart when you're ready for Stochelo to serve reads.
 
 ### Which reads can run twice?
 
