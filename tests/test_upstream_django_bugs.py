@@ -1457,6 +1457,52 @@ def test_async_author_writes_preserve_related_groups(operation):
     assert UpstreamBugBook.objects.using(POSTGRES_ALIAS).count() == 3
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["model", "extra", "flat"])
+@pytest.mark.parametrize("operation", ["update", "delete"])
+def test_ordered_offset_exists_preserves_correlated_write_targets(db_alias, shape, operation):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        books.create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        ordered = authors.order_by("upstreambugbook__id")
+        if shape == "extra":
+            ordered = ordered.extra(where=["1 = 1"])
+        elif shape == "flat":
+            ordered = ordered.values_list("id", flat=True)
+        assert ordered[2:].exists()
+        assert not ordered[3:].exists()
+        second = ordered.filter(id=models.OuterRef("pk"))[1:]
+        assert list(authors.filter(models.Exists(second)).values_list("id", flat=True)) == [1]
+        target = authors.filter(~models.Exists(second))
+        if operation == "update":
+            assert target.update(name="changed") == 1
+            assert list(authors.values_list("name", flat=True)) == ["Ada", "changed"]
+        else:
+            assert target.delete()[0] == 2
+            assert list(authors.values_list("id", flat=True)) == [1]
+            assert list(books.values_list("id", flat=True)) == [1, 3, 4]
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_ordered_offset_exists_preserves_correlated_write_targets():
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            ordered = authors.order_by("upstreambugbook__id")
+            assert await ordered[2:].aexists()
+            second = ordered.filter(id=models.OuterRef("pk"))[1:]
+            assert await authors.filter(~models.Exists(second)).aupdate(name="changed") == 1
+            assert [a.name async for a in authors] == ["Ada", "changed"]
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+
+
 def test_async_correlated_group_offset_selects_the_write_targets():
     async def write():
         async with stochelo.aatomic(using=POSTGRES_ALIAS):

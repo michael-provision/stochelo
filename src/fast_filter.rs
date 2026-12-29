@@ -3188,12 +3188,11 @@ pub mod py_fast_filter {
                 return Ok(None);
             }
 
-            if (inner_plan.plan_is_sliced() && inner_plan.plan_is_distinct())
-                || (inner_plan.plan_has_group_by()
-                    && (inner_plan.plan_is_distinct()
-                        || inner_qs
-                            .getattr(intern!(self.py, "_native_order_explicit"))?
-                            .is_truthy()?))
+            if (inner_plan.plan_is_sliced() || inner_plan.plan_has_group_by())
+                && (inner_plan.plan_is_distinct()
+                    || inner_qs
+                        .getattr(intern!(self.py, "_native_order_explicit"))?
+                        .is_truthy()?)
             {
                 return Ok(None);
             }

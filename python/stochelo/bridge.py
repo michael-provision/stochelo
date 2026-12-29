@@ -2757,7 +2757,7 @@ def validate_distinct_projection(qs: QuerySet) -> None:
 
 
 def _needs_exists_ordering(plan: NativeQueryPlan) -> bool:
-    return plan.has_group_by() or (plan.is_distinct() and plan.is_sliced())
+    return plan.has_group_by() or plan.is_sliced()
 
 
 def _exists_ordering(

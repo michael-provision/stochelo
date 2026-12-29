@@ -7849,7 +7849,10 @@ def _patched_exists_impl(self: QuerySet) -> bool:
 
     for_update = self._native_for_update
     exec_plan = plan
-    if self._native_distinct_fields or self._native_group_by or plan.is_distinct():
+    if (
+        self._native_distinct_fields or self._native_group_by or plan.is_distinct()
+        or (self._native_order_joins and plan.is_sliced())
+    ):
         exec_plan = prepare_exists_plan(self, plan)
     if exec_plan is None:
         record_fallback_execution("has_unsupported_lookup")

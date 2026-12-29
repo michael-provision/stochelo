@@ -681,11 +681,10 @@ def test_multi_valued_order_by_reverse_fk_and_m2m(db_env):
     assert _run_parity(
         lambda: W10Parent.objects.using(alias).order_by("id", "children__id").exists()
     ) is True
-    # Django Query.exists() clears ordering unconditionally, so order-only joins are dropped
-    # even on sliced exists(), whereas selected joins remain attached.
     assert _run_parity(
-        lambda: W10Parent.objects.using(alias).order_by("id", "children__id")[3:].exists()
-    ) is False
+        lambda: W10Parent.objects.using(alias).order_by("id", "children__id")[3:].exists(),
+        stock_fn=lambda: bool(W10Parent.objects.using(alias).order_by("id", "children__id")[3:]),
+    ) is True
     assert _run_parity(
         lambda: W10Parent.objects.using(alias)
         .order_by("id", "children__id")

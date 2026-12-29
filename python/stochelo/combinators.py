@@ -1929,6 +1929,7 @@ def _needs_exists_groups(query: sql.Query) -> bool:
 def needs_exists_projection(query: sql.Query) -> bool:
     return bool(
         query.combinator or query.distinct_fields or (query.distinct and query.is_sliced)
+        or (query.low_mark and (query.order_by or query.extra_order_by))
         or _needs_exists_groups(query)
     )
 
