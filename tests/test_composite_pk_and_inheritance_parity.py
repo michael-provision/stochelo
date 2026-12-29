@@ -1433,6 +1433,21 @@ def _run_mti_write_suite(stock_alias: str, native_alias: str, *, is_pg: bool) ->
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_ranked_composite_ordering_without_projecting_pk(request, fixture):
+    _, native, seed = request.getfixturevalue(fixture)
+    expected = sorted((u.pk, u.email) for u in seed["users"])[:-1]
+    with stochelo.patch_django():
+        users = CpiUser.objects.using(native).extra(where=["1=1"])
+        rank = models.Window(models.functions.RowNumber(), order_by=F("email").desc())
+        ranked = users.annotate(n=rank).filter(n__gte=2)
+        assert [u.pk for u in ranked.order_by("pk")] == [pk for pk, _ in expected]
+        assert ranked.order_by("-pk").first().pk == expected[-1][0]
+        emails = users.alias(n=rank).filter(n__gte=2).values_list("email", flat=True)
+        assert list(emails.order_by(F("pk").asc())) == [email for _, email in expected]
+        assert list(emails.order_by("-pk")) == [email for _, email in reversed(expected)]
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
 def test_reorder_explicit_composite_projection(request, fixture):
     stock, native, _ = request.getfixturevalue(fixture)
     expected = sorted(CpiUser.objects.using(stock).values_list("pk", "email"))

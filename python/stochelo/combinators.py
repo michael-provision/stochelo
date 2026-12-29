@@ -1597,15 +1597,36 @@ def _native_first_last_preserves_ordering(qs: QuerySet, method: str) -> bool:
     return False
 
 
+def _order_by_model_key(qs: QuerySet, *, descending: bool = False) -> QuerySet:
+    """Keep the implicit first/last order independent of an alias named pk."""
+    query = qs._query
+    annotations = query.annotations if query is not None else qs._native_annotations
+    extra = query.extra if query is not None else ()
+    if "pk" not in annotations and "pk" not in extra:
+        return qs.order_by("-pk" if descending else "pk")
+    fields = qs.model._meta.pk_fields
+    if any(f.attname in annotations or f.attname in extra for f in fields):
+        alias = qs.query.clone().get_initial_alias()
+        return qs.order_by(*(OrderBy(f.get_col(alias), descending=descending) for f in fields))
+    prefix = "-" if descending else ""
+    return qs.order_by(*(prefix + f.attname for f in fields))
+
+
 def execute_combinator_first(qs: QuerySet) -> Any:
-    queryset = qs if _native_first_last_preserves_ordering(qs, "first") else qs.order_by("pk")
+    queryset = (
+        qs if _native_first_last_preserves_ordering(qs, "first")
+        else _order_by_model_key(qs)
+    )
     for obj in queryset[:1]:
         return obj
     return None
 
 
 def execute_combinator_last(qs: QuerySet) -> Any:
-    queryset = qs.reverse() if _native_first_last_preserves_ordering(qs, "last") else qs.order_by("-pk")
+    queryset = (
+        qs.reverse() if _native_first_last_preserves_ordering(qs, "last")
+        else _order_by_model_key(qs, descending=True)
+    )
     for obj in queryset[:1]:
         return obj
     return None

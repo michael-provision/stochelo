@@ -506,6 +506,58 @@ def test_django60_and_61_compat_baseline(sqlite_aliases):
                 vl_qs.in_bulk([b.pk for b in books])
 
 
+@pytest.mark.parametrize("fixture", ["sqlite_aliases", "pg_aliases"])
+def test_implicit_order_uses_stored_key_despite_pk_alias(request, fixture):
+    stock, unified = request.getfixturevalue(fixture)
+    _seed_library(stock)
+    ids = list(W23Book.objects.using(stock).order_by("id").values_list("id", flat=True))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        books = W23Book.objects.using(unified)
+        alias = books.alias(pk=-F("id"))
+        selected = books.annotate(pk=-F("id"))
+        for rows in (
+            alias,
+            alias.only("title"),
+            alias.extra(where=["1=1"]),
+            selected.annotate(total=models.Count("*")),
+            selected.union(selected),
+            books.extra(select={"pk": "0"}),
+        ):
+            assert rows.first().pk == ids[0]
+            assert rows.last().pk == ids[-1]
+            list(rows)
+            assert rows.first().pk == ids[0]
+            assert rows.last().pk == ids[-1]
+        assert alias.order_by("pk").first().pk == ids[-1]
+        assert alias.order_by("pk").last().pk == ids[0]
+        projected = selected.values_list("pk", flat=True)
+        assert projected.first() == -ids[0]
+        assert projected.last() == -ids[-1]
+        both = books.values("title").annotate(pk=-F("pages"), id=models.Value(0))
+        assert both.first() == {"title": "B1", "pk": -100, "id": 0}
+        assert both.last() == {"title": "B4", "pk": -400, "id": 0}
+
+
+def test_async_implicit_order_uses_stored_key_despite_pk_alias(pg_aliases):
+    stock, unified = pg_aliases
+    _seed_library(stock)
+    ids = list(W23Book.objects.using(stock).order_by("id").values_list("id", flat=True))
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            books = W23Book.objects.using(unified)
+            await books.filter(id=ids[0]).aupdate(pages=42)
+            rows = books.alias(pk=-F("id"))
+            assert (await rows.afirst()).pages == 42
+            assert (await rows.alast()).pk == ids[-1]
+            assert (await rows.order_by("pk").afirst()).pk == ids[-1]
+            selected = books.annotate(pk=-F("id"))
+            assert (await selected.union(selected).afirst()).pages == 42
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 @pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1+ only")
 @pytest.mark.parametrize("fixture", ["sqlite_aliases", "pg_aliases"])
 @pytest.mark.parametrize("shape", ["dict", "named", "tuple", "flat", "extra"])
