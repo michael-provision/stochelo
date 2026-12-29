@@ -9313,8 +9313,6 @@ def _aliased_bulk_projection(
     candidates = (f"stochelo_bulk_key{i}" for i in count())
     name = next(k for k in candidates if k not in used and not hasattr(qs.model, k))
     column = field.get_col(query.clone().get_initial_alias())
-    if not qs._cloning_enabled:
-        qs = qs._clone()
     rows = qs.annotate(**{name: column}).values_list(name, *selected)
     if isinstance(column, ColPairs) and qs._native_plan is not None and rows._native_plan is None:
         rows.query._stochelo_fallback_reason = "composite_bulk_projection"
@@ -9338,7 +9336,14 @@ def _aliased_bulk_projection(
 def _prepare_in_bulk_projection(
     qs: QuerySet, field_name: str, query: sql.Query | None = None,
 ) -> tuple[QuerySet, Callable, Callable, str]:
+    def _identity_obj(obj: Any) -> Any:
+        return obj
+
     iter_cls = qs._iterable_class
+    if issubclass(iter_cls, ModelIterable):
+        return qs, operator.attrgetter(field_name), _identity_obj, field_name
+    if not qs._cloning_enabled:
+        qs = qs._clone()
     selected_fields = qs._native_select_keys if query is None else tuple(
         query.selected or (*query.extra_select, *query.values_select, *query.annotation_select)
     )
@@ -9347,10 +9352,6 @@ def _prepare_in_bulk_projection(
     ):
         return _aliased_bulk_projection(qs, field_name, selected_fields, query or qs.query)
     qs_vals: QuerySet = qs
-
-    def _identity_obj(obj: Any) -> Any:
-        return obj
-
     get_obj: Any = _identity_obj
     if issubclass(iter_cls, ValuesIterable):
         values_select = query.values_select if query is not None else (
@@ -9388,6 +9389,37 @@ def _prepare_in_bulk_projection(
     return qs_vals, get_key, get_obj, field_name
 
 
+def _needs_outer_bulk_filter(qs: QuerySet, lookup: str) -> bool:
+    plan = qs._native_plan
+    if plan is not None:
+        return bool(
+            qs._native_state_mask & _MASK_HAS_WINDOW or plan.has_qualify()
+            or (plan.has_distinct_on() and lookup not in qs._native_distinct_fields)
+        )
+    query = qs._query
+    return bool(
+        query is not None and not query.combinator and (
+            (query.distinct_fields and lookup not in query.distinct_fields)
+            or query.where.contains_over_clause
+            or any(expr.contains_over_clause for expr in query.annotation_select.values())
+        )
+    )
+
+
+def _filter_bulk_keys(qs: QuerySet, lookup: str, ids: tuple[Any, ...]) -> QuerySet:
+    """Use Django's QUALIFY wrapper to apply each batch after ranking or DISTINCT ON."""
+    name = f"{lookup}__in"
+    if not _needs_outer_bulk_filter(qs, lookup):
+        return qs.filter(**{name: ids})
+    target = qs._clone()
+    query = _materialize_django_query(target, "has_annotations_or_expressions")
+    batch, _ = query.build_filter((name, ids))
+    for predicate in batch.leaves():
+        predicate.contains_over_clause = True
+    query.where = type(query.where)([query.where, batch])
+    return target
+
+
 def _patched_in_bulk_impl(
     self: QuerySet,
     id_list: Any,
@@ -9402,8 +9434,11 @@ def _patched_in_bulk_impl(
         if recovered is not None:
             return _patched_in_bulk_impl(recovered, id_list, field_name, fallback_id_list)
         if not (
-            HAS_FETCH_MODES and self._fields is not None and self._query is not None
-            and _has_bulk_key_alias(self._query, field_name)
+            (id_list is not None and _needs_outer_bulk_filter(self, field_name))
+            or (
+                HAS_FETCH_MODES and self._fields is not None and self._query is not None
+                and _has_bulk_key_alias(self._query, field_name)
+            )
         ):
             return _ORIG_METHODS["in_bulk"](self, id_list=id_list, field_name=field_name)
         retained = self.query
@@ -9473,7 +9508,9 @@ def _patched_in_bulk_impl(
     db_alias = _resolve_qs_db(self)
     conn_in_bulk = connections[db_alias]
 
-    if not is_model_iter:
+    if not is_model_iter or retained is not None or (
+        id_tuple is not None and _needs_outer_bulk_filter(self, field_name)
+    ):
         qs_vals, get_key, get_obj, lookup = _prepare_in_bulk_projection(self, field_name, retained)
         if id_tuple is not None:
             batch_size = conn_in_bulk.ops.bulk_batch_size(list(opts.pk_fields), id_tuple)
@@ -9481,9 +9518,9 @@ def _patched_in_bulk_impl(
                 rows_acc: list[Any] = []
                 for offset in range(0, len(id_tuple), batch_size):
                     batch = id_tuple[offset : offset + batch_size]
-                    rows_acc.extend(qs_vals.filter(**{f"{lookup}__in": batch}))
+                    rows_acc.extend(_filter_bulk_keys(qs_vals, lookup, batch))
                 return {get_key(obj): get_obj(obj) for obj in rows_acc}
-            target_vals = qs_vals.filter(**{f"{lookup}__in": id_tuple})
+            target_vals = _filter_bulk_keys(qs_vals, lookup, id_tuple)
         else:
             target_vals = qs_vals._chain()
         return {get_key(obj): get_obj(obj) for obj in target_vals}

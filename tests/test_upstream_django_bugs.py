@@ -2502,6 +2502,88 @@ def test_ranked_membership_keeps_joins_before_ranking(db_alias, shape):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("extra", [False, True])
+def test_in_bulk_preserves_window_membership_across_batches(db_alias, extra, monkeypatch):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        if extra:
+            books = books.extra(where=["1 = 1"])
+        position = models.Window(models.functions.RowNumber(), order_by="id")
+        rows = books.annotate(position=position)
+        first = rows.filter(position=1)
+        expected = first.in_bulk()
+        assert list(expected) == [1]
+        assert first.in_bulk([1, 2, 3]) == expected
+        monkeypatch.setattr(connections[db_alias].ops, "bulk_batch_size", lambda *args: 1)
+        assert first.in_bulk(iter([1, 2, 3])) == expected
+        assert first.in_bulk([2]) == {}
+        assert rows.in_bulk([3])[3].position == 3
+        assert rows.filter(position=2).in_bulk([2])[2].position == 2
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_in_bulk_retains_window_predicates_with_pk_aliases(db_alias):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        position = models.Window(models.functions.RowNumber(), order_by="id")
+        second = books.alias(pk=position).filter(pk=2)
+        assert list(second.in_bulk([2])) == [2]
+        assert second.in_bulk([3]) == {}
+        mixed = books.annotate(n=position).filter(Q(n=1) | Q(title="B3"))
+        assert list(mixed.in_bulk([2, 3])) == [3]
+
+
+@pytest.mark.skipif(django.VERSION < (6, 1), reason="Projected in_bulk() requires Django 6.1")
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_in_bulk_keeps_ranked_projection_keys(db_alias):
+    with stochelo.patch_django():
+        position = models.Window(models.functions.RowNumber(), order_by="id")
+        rows = UpstreamBugBook.objects.using(db_alias).annotate(n=position).filter(n__gt=1)
+        assert rows.values("title", "n").in_bulk([3]) == {3: {"title": "B3", "n": 3}}
+        assert rows.values_list("n", flat=True).in_bulk([2]) == {2: 2}
+        assert rows.values_list("n", "title").in_bulk([2]) == {2: (2, "B2")}
+        flat = rows.values_list("n", flat=True)
+        with rows._avoid_cloning(), flat._avoid_cloning():
+            assert list(rows.in_bulk([3])) == [3]
+            assert flat.in_bulk([2]) == {2: 2}
+        assert sorted(rows.in_bulk()) == [2, 3]
+        assert sorted(flat) == [2, 3]
+
+
+def test_in_bulk_keeps_distinct_on_representatives(monkeypatch):
+    with transaction.atomic(using=POSTGRES_ALIAS), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+        books.create(pk=4, author_id=1, title="extra")
+        rows = books.order_by("author_id", "-id").distinct("author_id")
+        assert sorted(rows.in_bulk()) == [2, 3, 4]
+        assert rows.in_bulk([1]) == {}
+        monkeypatch.setattr(connections[POSTGRES_ALIAS].ops, "bulk_batch_size", lambda *args: 1)
+        assert sorted(rows.in_bulk([1, 4, 2])) == [2, 4]
+        assert list(rows.reverse().in_bulk([1, 4])) == [1]
+        transaction.set_rollback(True, using=POSTGRES_ALIAS)
+
+
+def test_async_in_bulk_keeps_window_membership():
+    async def lookup():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            position = models.Window(models.functions.RowNumber(), order_by="id")
+            rows = books.annotate(n=position)
+            assert (await rows.ain_bulk([3]))[3].n == 3
+            assert list(await rows.filter(n=2).ain_bulk([2])) == [2]
+            if django.VERSION >= (6, 1):
+                assert await rows.values_list("n", flat=True).ain_bulk([2]) == {2: 2}
+            await books.acreate(pk=4, author_id=1, title="extra")
+            distinct = books.order_by("author_id", "-id").distinct("author_id")
+            assert not await distinct.ain_bulk([1])
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(lookup())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["first", "second", "mixed", "alias", "selected", "extra"])
 def test_contains_uses_the_returned_model_keys(db_alias, shape):
     from django.test.utils import CaptureQueriesContext

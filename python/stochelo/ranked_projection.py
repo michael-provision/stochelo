@@ -1,6 +1,7 @@
 from itertools import count
 
-from django.db.models.expressions import Ref
+from django.db.models.expressions import ColPairs, Ref
+from django.db.models.fields.tuple_lookups import Tuple
 from django.db.models.lookups import Lookup
 
 
@@ -11,7 +12,11 @@ def ranked_projection(compiler, original):
     needs_aliases = compiler.query.subquery and compiler.has_extra_select and any(
         name is None for _, _, name in selected
     )
-    if not needs_aliases and len({expr for expr, _, _ in selected}) == len(selected) and not any(
+    composite = any(
+        isinstance(getattr(predicate, "lhs", None), ColPairs) for predicate in compiler.qualify.leaves()
+    )
+    repeated = len({expr for expr, _, _ in selected}) != len(selected)
+    if not (composite or repeated or needs_aliases) and not any(
         name.startswith(prefix) and name[len(prefix):].isdecimal()
         for name in aliases for prefix in ("qual", "col")
     ):
@@ -35,6 +40,10 @@ def ranked_projection(compiler, original):
         if isinstance(expr, Lookup):
             for child in expr.get_source_expressions():
                 expose(child)
+        elif isinstance(expr, ColPairs):
+            for col in expr:
+                expose(col)
+            refs[expr] = Tuple(*(refs[col] for col in expr))
         elif isinstance(expr, Ref):
             if expr.refs not in columns:
                 expose(expr.source)
