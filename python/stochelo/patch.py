@@ -9205,6 +9205,20 @@ def _patched_explain_impl(
     return exp_res
 
 
+def _in_bulk_source(qs: QuerySet, field_name: str) -> QuerySet:
+    if not issubclass(qs._iterable_class, ModelIterable):
+        return qs
+    source = get_bulk_identity_queryset(qs)
+    if source._query is None or not source._query.extra_select:
+        return source
+    projection = _identity_projection(source._query, field_name)
+    if projection is source._query:
+        return source
+    clone = source._clone()
+    clone.query = projection
+    return clone
+
+
 def _patched_in_bulk(
     self: QuerySet, id_list: Any = None, *, field_name: str = "pk"
 ) -> dict[Any, Any]:
@@ -9226,8 +9240,7 @@ def _patched_in_bulk(
             )
             return _ORIG_METHODS["in_bulk"](target, id_list=id_list, field_name=field_name)
 
-    if field_name == "pk" and issubclass(self._iterable_class, ModelIterable):
-        self = get_bulk_identity_queryset(self)
+    self = _in_bulk_source(self, field_name)
     fallback_id_list = [id_list]
     try:
         return _patched_in_bulk_impl(self, id_list, field_name, fallback_id_list)
@@ -10992,17 +11005,24 @@ def _prepare_joined_update(
     return source, resolved
 
 
-def _delete_projection(query: sql.Query) -> sql.Query:
-    """Keep projected aliases from overwriting the model key used by the deletion collector."""
+def _identity_projection(query: sql.Query, field_name: str = "pk") -> sql.Query:
+    """Prevent selected aliases from overwriting keys on model instances."""
     if "pk" not in query.annotation_select and not query.extra_select:
         return query
     identity = {"pk"}
-    for field in query.get_meta().pk_fields:
+    opts = query.get_meta()
+    for field in opts.pk_fields:
         identity.update((field.name, field.attname))
+    if field_name not in identity:
+        for field in opts.concrete_fields:
+            if field_name in (field.name, field.attname):
+                identity.update((field.name, field.attname))
+                break
     if identity.isdisjoint(query.annotation_select) and identity.isdisjoint(query.extra_select):
         return query
     source = query.clone()
     source.set_annotation_mask(query.annotation_select.keys() - identity)
+    source.extra = {name: value for name, value in query.extra.items() if name not in identity}
     source.set_extra_mask(query.extra_select.keys() - identity)
     return source
 
@@ -11020,7 +11040,7 @@ def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
     if name == "update":
         adjusted, kwargs = _prepare_joined_update(adjusted, kwargs)
     elif name == "delete":
-        adjusted = _delete_projection(adjusted)
+        adjusted = _identity_projection(adjusted)
     if adjusted is query:
         return method(qs, *args, **kwargs)
     qs._query = adjusted
@@ -12555,8 +12575,7 @@ async def _patched_ain_bulk(
         target = _get_async_read_fallback(self)
         if target is not None:
             return await _ASYNC_QS_FALLBACKS["ain_bulk"](target, id_list=id_list, field_name=field_name)
-    if field_name == "pk" and issubclass(self._iterable_class, ModelIterable):
-        self = get_bulk_identity_queryset(self)
+    self = _in_bulk_source(self, field_name)
     return await patched_ain_bulk_impl(
         self, _ASYNC_QS_FALLBACKS["ain_bulk"], id_list=id_list, field_name=field_name
     )

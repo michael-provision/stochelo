@@ -1821,6 +1821,17 @@ def test_grouped_composite_update_selects_the_complete_key(request, fixture, fie
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_in_bulk_masks_extra_composite_identity_columns(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+    expected = {u.pk: u.email for u in CpiUser.objects.using(stock)}
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows = CpiUser.objects.using(native).extra(select={"tenant_id": "999", "marker": "33"})
+        result = rows.in_bulk(list(expected))
+        assert {key: obj.email for key, obj in result.items()} == expected
+        assert all(obj.pk == key and obj.marker == 33 for key, obj in result.items())
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
 def test_grouped_update_cannot_split_a_partial_composite_key(request, fixture):
     stock, native, _ = request.getfixturevalue(fixture)
     users = CpiUser.objects.using(native)

@@ -931,6 +931,39 @@ def test_bulk_operations_use_model_identity_when_pk_is_an_alias(db_alias, method
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("alias", ["pk", "id"])
+@pytest.mark.parametrize("field_name", ["pk", "id"])
+def test_in_bulk_masks_extra_identity_columns(db_alias, alias, field_name):
+    books = UpstreamBugBook.objects.using(db_alias)
+    with stochelo.patch_django(), transaction.atomic(using=db_alias):
+        rows = books.extra(select={alias: "2", "marker": "77"})
+        original = rows.query
+        selected = rows.in_bulk([1], field_name=field_name)
+        assert [(key, obj.pk, obj.title, obj.marker) for key, obj in selected.items()] == [
+            (1, 1, "B1", 77)
+        ]
+        selected[1].title = "changed"
+        assert books.bulk_update(selected.values(), ["title"]) == 1
+        assert dict(books.values_list("id", "title")) == {1: "changed", 2: "B2", 3: "B3"}
+        assert rows.query is original
+        assert set(original.extra_select) == {alias, "marker"}
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_in_bulk_masks_extra_identity_columns():
+    async def read():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+        rows = books.extra(select={"id": "2", "marker": "77"})
+        selected = await rows.ain_bulk([1, 3])
+        assert sorted((key, obj.pk, obj.marker) for key, obj in selected.items()) == [
+            (1, 1, 77), (3, 3, 77)
+        ]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 def test_bulk_update_preserves_existing_filter_on_pk_alias(db_alias):
     books = UpstreamBugBook.objects.using(db_alias)
     with stochelo.patch_django(), transaction.atomic(using=db_alias):
