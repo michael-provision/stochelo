@@ -12,7 +12,7 @@ from typing import Any, Iterator, NamedTuple
 
 import django
 from django.conf import settings
-from django.core.exceptions import ValidationError
+from django.core.exceptions import EmptyResultSet, FullResultSet, ValidationError
 from django.db import DEFAULT_DB_ALIAS, DataError, IntegrityError, connections, models, router, transaction
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
@@ -2009,8 +2009,8 @@ def prepare_bulk_identity(
 def get_window_bulk_queries(
     qs: QuerySet, objs: tuple[Any, ...], field_count: int, batch_size: int | None,
     *, async_wire: bool = False,
-) -> tuple[QuerySet, int, list[QuerySet]] | None:
-    """Apply batch limits outside the window and read all ranks before any updates."""
+) -> tuple[QuerySet, int, list[list[QuerySet]]] | None:
+    """Split key reads independently of update batches so duplicate keys keep their order."""
     plan = qs._native_plan
     if plan is not None and not plan.has_qualify():
         return None
@@ -2031,21 +2031,36 @@ def get_window_bulk_queries(
     target.query = scoped
 
     opts = qs.model._meta
-    width = _bulk_update_row_width(len(opts.pk_fields), field_count) + len(opts.pk_fields)
+    conn = connections[target.db]
+    key_width = len(opts.pk_fields)
+    width = _bulk_update_row_width(key_width, field_count)
+    try:
+        _, params = scoped.get_compiler(connection=conn).compile(scoped.where)
+    except (EmptyResultSet, FullResultSet):
+        params = ()
+    direct = _get_bulk_update_batch_size(
+        conn, len(objs), width, len(params), async_wire=async_wire,
+    )
+    if direct >= len(objs) and (batch_size is None or batch_size >= len(objs)):
+        return target, direct, []
+    key_limit = _get_bulk_update_batch_size(
+        conn, len(objs), key_width, len(params), async_wire=async_wire,
+    )
+    key_limit = max(1, key_limit)
     limit = _get_bulk_update_batch_size(
-        connections[target.db], len(objs), width, 0, async_wire=async_wire,
+        conn, len(objs), width + key_width, 0, async_wire=async_wire,
     )
     limit = max(1, limit)
     step = min(batch_size or limit, limit)
-    if step >= len(objs):
-        return target, step, []
     span = limit // step * step
     column = opts.pk.get_col(scoped.get_initial_alias())
     selections = []
     for start in range(0, len(objs), span):
         keys = [obj.pk for obj in objs[start : start + span]]
-        rows = target.filter(pk__in=keys).order_by().values_list(column, flat=True)
-        selections.append(rows)
+        selections.append([
+            target.filter(pk__in=keys[i : i + key_limit]).order_by().values_list(column, flat=True)
+            for i in range(0, len(keys), key_limit)
+        ])
     target.query.clear_where()
     return target, span, selections
 
@@ -2092,7 +2107,7 @@ def native_bulk_update(
             if not selections:
                 return orig_bulk_update(target, objs_tuple, names, batch_size=batch_size)
             with transaction.atomic(using=target.db, savepoint=False):
-                eligible = [list(rows) for rows in selections]
+                eligible = [[key for rows in group for key in rows] for group in selections]
                 affected = 0
                 for index, keys in enumerate(eligible):
                     start = index * span

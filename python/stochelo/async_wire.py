@@ -10956,11 +10956,14 @@ async def patched_abulk_update_impl(
                     if window is not None:
                         self, span, selections = window
                         size = min(size, span)
-                        for keys in selections:
-                            ok, selected = await _execute_compiled_projection(keys, target, keys.query)
-                            if not ok or selected is None:
-                                return await _fb("unsupported_filter_or_value")
-                            eligible.append(self.filter(pk__in=selected))
+                        for group in selections:
+                            keys = []
+                            for rows in group:
+                                ok, selected = await _execute_compiled_projection(rows, target, rows.query)
+                                if not ok or selected is None:
+                                    return await _fb("unsupported_filter_or_value")
+                                keys.extend(selected)
+                            eligible.append(self.filter(pk__in=keys))
                     for start in range(0, len(objs_list), size):
                         batch = objs_list[start : start + size]
                         source_qs = eligible[start // span] if eligible else self
