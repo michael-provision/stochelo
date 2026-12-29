@@ -194,7 +194,7 @@ from stochelo.prefetch import (
     _set_m2m_cache_filter,
 )
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query, is_tracked_query
-from stochelo.query_recovery import with_native_join_guards
+from stochelo.query_recovery import has_native_join_filter, with_native_join_guards
 from stochelo.related_defer import resolve_deferred_projection, validate_deferred_fields
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
@@ -8656,7 +8656,13 @@ async def patched_aiterator_impl(
                 for item in batch:
                     yield item
             return
-    async with aclosing(orig_aiterator(self, chunk_size=chunk_size)) as stream:
+    target_qs = self
+    if not _shadow.use_stock_for_single_read() and has_native_join_filter(self):
+        from stochelo.patch import _build_stock_queryset_for_read
+
+        target_qs = _build_stock_queryset_for_read(self, "has_joins_or_relations")
+        target_qs._query = with_native_join_guards(target_qs._query)
+    async with aclosing(orig_aiterator(target_qs, chunk_size=chunk_size)) as stream:
         async for item in stream:
             yield item
 

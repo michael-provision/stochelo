@@ -1,10 +1,12 @@
 import asyncio
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 
+from asgiref.sync import async_to_sync
 from postgres_test_database import POSTGRES_TEST_DATABASE
 import django
 from django.conf import settings
@@ -542,6 +544,40 @@ def test_single_shadow_read_preserves_chosen_filter(db_alias, return_native):
         books = UpstreamBugBook.objects.using(db_alias)
         target = books.filter(_nullable_author_filter()).order_by("?")
         assert sorted(book.pk for book in target) == ([1, 2, 3] if return_native else [1, 2])
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("mode", ["native", "shadow_native", "shadow_django"])
+@pytest.mark.parametrize("exclude", [False, True])
+def test_async_stream_matches_filtered_write(db_alias, mode, exclude):
+    shadow = nullcontext()
+    if mode != "native":
+        shadow = stochelo.shadow_check(sample_rate=0.0, return_native=mode == "shadow_native")
+    with transaction.atomic(using=db_alias), stochelo.patch_django(), shadow:
+        books = UpstreamBugBook.objects.using(db_alias)
+        matching = books.filter(_nullable_author_filter())
+        target = books.exclude(pk__in=matching.values("pk")) if exclude else matching
+        original = target.query
+        expected = [1, 2] if mode == "shadow_django" else [1, 2, 3]
+        if exclude:
+            expected = sorted({1, 2, 3}.difference(expected))
+
+        async def read():
+            stream = target.aiterator(chunk_size=1)
+            try:
+                first = await anext(stream, None)
+                assert (first.pk if first else None) == next(iter(expected), None)
+            finally:
+                await stream.aclose()
+            return [book.pk async for book in target.aiterator(chunk_size=2)]
+
+        assert async_to_sync(read)() == expected
+        assert target._result_cache is None
+        assert target.query is original
+        assert target.count() == len(expected)
+        assert target.update(title="changed") == len(expected)
+        assert list(books.filter(title="changed").values_list("pk", flat=True)) == expected
+        transaction.set_rollback(True, using=db_alias)
 
 
 def test_async_compiled_writes_preserve_native_filters():

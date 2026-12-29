@@ -263,6 +263,7 @@ from stochelo.query_recovery import (
     can_recover_clean_queryset,
     can_recover_queryset,
     collect_unrestricted_select_related,
+    has_native_join_filter,
     try_build_recovered_clone,
     try_recover_native_plan_on_clone,
     with_native_join_guards,
@@ -10711,13 +10712,7 @@ def _execute_queryset_update(
 
 def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
     method = _ORIG_METHODS[name]
-    plan = qs._native_plan
-    if (
-        plan is None
-        or not plan.has_filters()
-        or not (plan.has_joins() or plan.subquery_depth())
-        or has_non_shadow_query(qs)
-    ):
+    if not has_native_join_filter(qs):
         return method(qs, *args, **kwargs)
     query = qs.query
     adjusted = with_native_join_guards(query)
