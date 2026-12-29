@@ -2478,17 +2478,25 @@ def test_union_exists_keeps_ordering_of_limited_branches(nested):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
-def test_ranked_membership_keeps_joins_before_ranking(db_alias):
+@pytest.mark.parametrize("shape", ["keys", "models", "limited"])
+def test_ranked_membership_keeps_joins_before_ranking(db_alias, shape):
     with transaction.atomic(using=db_alias), stochelo.patch_django():
         UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
         authors = UpstreamBugAuthor.objects.using(db_alias)
-        keys = (
+        rows = (
             authors.order_by("upstreambugbook__id")
             .annotate(pos=models.Window(models.functions.RowNumber(), order_by="id"))
-            .filter(pos__lte=2).values_list("id", flat=True)
+            .filter(pos__lte=2)
         )
-        assert list(keys.all()) == [1, 1]
-        assert authors.filter(id__in=keys).update(name="changed") == 1
+        if shape == "keys":
+            inner = rows.values_list("id", flat=True)
+            assert list(inner.all()) == [1, 1]
+        else:
+            inner = rows.distinct()
+            if shape == "limited":
+                inner = inner[:2]
+            assert [obj.id for obj in inner.all()] == [1, 1]
+        assert authors.filter(id__in=inner).update(name="changed") == 1
         assert list(authors.values_list("name", flat=True)) == ["changed", "Bob"]
         transaction.set_rollback(True, using=db_alias)
 

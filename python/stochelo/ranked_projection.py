@@ -8,7 +8,10 @@ def ranked_projection(compiler, original):
     """Keep every visible position when several columns have the same expression or name."""
     selected = compiler.select
     aliases = compiler.annotation_col_map or {}
-    if len({expr for expr, _, _ in selected}) == len(selected) and not any(
+    needs_aliases = compiler.query.subquery and compiler.has_extra_select and any(
+        name is None for _, _, name in selected
+    )
+    if not needs_aliases and len({expr for expr, _, _ in selected}) == len(selected) and not any(
         name.startswith(prefix) and name[len(prefix):].isdecimal()
         for name in aliases for prefix in ("qual", "col")
     ):
