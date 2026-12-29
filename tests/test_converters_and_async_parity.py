@@ -1241,6 +1241,20 @@ def test_async_pg_distinct_on_full_parity(pg_setup):
 # =====================================================================
 
 
+def test_in_bulk_masks_extra_relation_identity_columns(pg_setup):
+    unified, _, _, seeded = pg_setup
+    first, second = seeded["folders"][:2]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        profiles = W23Profile.objects.using(unified)
+        rows = profiles.extra(select={"folder_id": "%s", "marker": "77"}, select_params=[second.pk])
+        selected = rows.in_bulk([first.pk], field_name="folder")
+        assert list(selected) == [first]
+        assert selected[first].folder_id == first.pk
+        assert selected[first].marker == 77
+        rows = profiles.extra(select={"handle": "'overwritten'"})
+        assert list(rows.in_bulk(["h-alpha"], field_name="handle")) == ["h-alpha"]
+
+
 @pytest.mark.parametrize("shape", ["plain", "deferred", "joined"])
 def test_async_in_bulk_relation_key_preserves_locks(pg_setup, shape):
     unified, stock, other, seeded = pg_setup
