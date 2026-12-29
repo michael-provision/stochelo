@@ -6,7 +6,7 @@ import datetime
 from dataclasses import replace
 from decimal import Decimal
 from functools import wraps
-from itertools import chain
+from itertools import chain, count
 import keyword
 import logging
 import math
@@ -39,6 +39,7 @@ from django.core.exceptions import (
 from django.db import Error as DjangoDbError, NotSupportedError, connections, models, router, transaction
 from django.db.utils import ConnectionHandler
 from django.db.backends.base.base import BaseDatabaseWrapper
+from django.db.backends.postgresql.compiler import SQLCompiler as PostgreSQLCompiler
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value, lookups as django_lookups, query as django_query, sql
 from django.db.models.aggregates import AggregateFilter
 from django.db.models.base import ModelState
@@ -3861,7 +3862,7 @@ def _needs_projected_totals(query: sql.Query) -> bool:
         return bool(query.order_by or query.extra_order_by or (not query.select and not query.default_cols))
     return bool(
         not query.distinct_fields
-        and not query.is_sliced
+        and (not query.is_sliced or query.distinct)
         and (query.order_by or query.extra_order_by)
     )
 
@@ -4466,6 +4467,24 @@ def _bind_combined_columns(query: sql.Query, using: str) -> None:
         query.annotations[name] = expr.replace_expressions(projected)
 
 
+class _DistinctRowsCompiler(PostgreSQLCompiler):
+    def get_extra_select(self, order_by, select):
+        extra = super().get_extra_select(order_by, select)
+        if not extra:
+            return extra
+        used = {alias for _, _, alias in select}
+        names = (f"__order{i}" for i in count() if f"__order{i}" not in used)
+        return [(expr, compiled, next(names)) for expr, compiled, _ in extra]
+
+
+class _DistinctRowsQuery(sql.Query):
+    def get_compiler(self, using=None, connection=None, elide_empty=True):
+        compiler = super().get_compiler(using, connection, elide_empty)
+        if type(compiler) is PostgreSQLCompiler and compiler.connection.vendor == "postgresql":
+            return _DistinctRowsCompiler(self, compiler.connection, using, elide_empty)
+        return compiler
+
+
 def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) -> sql.Query:
     from django.db.models.expressions import Ref
     from django.db.models.sql.subqueries import AggregateQuery
@@ -4524,6 +4543,8 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) 
         inner.clear_ordering(force=True)
         return inner
 
+    if inner.distinct and type(inner) is sql.Query:
+        inner = inner.chain(_DistinctRowsQuery)
     inner.subquery = True
     inner.set_annotation_mask(inner.annotation_select)
     group_columns = ()
