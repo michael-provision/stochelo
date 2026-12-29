@@ -1759,6 +1759,32 @@ def test_grouped_totals_without_selected_keys(db_alias, shape):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("ordering", ["book", "lower", "title"])
+def test_distinct_aggregate_names_hidden_ordering_columns(ordering):
+    order = {
+        "book": "upstreambugbook__id",
+        "lower": models.functions.Lower("upstreambugbook__title"),
+        "title": "upstreambugbook__title",
+    }[ordering]
+    totals = {"authors": models.Sum("id"), "points": models.Sum(ordering), "n": models.Count("*")}
+
+    async def verify(page, expected):
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            assert await page.aaggregate(**totals) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+        rows = authors.annotate(**{ordering: models.Value(7), "__order0": models.Value(9)})
+        rows = rows.values("id", ordering, "__order0").order_by(order).distinct()
+        assert [row["id"] for row in rows.all()] == [1, 2]
+        for page, expected in (
+            (rows, {"authors": 3, "points": 14, "n": 2}),
+            (rows[1:], {"authors": 2, "points": 7, "n": 1}),
+        ):
+            assert page.aggregate(**totals) == expected
+            asyncio.run(verify(page, expected))
+
+
 @pytest.mark.parametrize("expression", [False, True])
 def test_async_distinct_aggregate_uses_visible_id_with_related_ordering(expression):
     async def read():

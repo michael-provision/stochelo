@@ -2936,12 +2936,17 @@ fn compile_select_internal(
 
     let mut reserved_aliases: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut emitted_aliases: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let name_joins =
-        !alias_subquery_cols && dialect == Dialect::Postgres && distinct && !joins.is_empty();
-    if alias_subquery_cols || name_joins {
+    let name_ordering = !alias_subquery_cols
+        && dialect == Dialect::Postgres
+        && distinct
+        && (!joins.is_empty()
+            || effective_select_items
+                .iter()
+                .any(|item| matches!(item, SelectItem::Expr { alias, .. } if alias.is_empty())));
+    if alias_subquery_cols || name_ordering {
         for item in effective_select_items {
             match item {
-                SelectItem::Col(col) if name_joins && col.join_key.is_none() => {
+                SelectItem::Col(col) if name_ordering && col.join_key.is_none() => {
                     reserved_aliases.insert(col.col.clone());
                 }
                 SelectItem::Expr { alias, .. } if !alias.is_empty() => {
@@ -2961,7 +2966,7 @@ fn compile_select_internal(
             sql.push_str(", ");
         }
         let duplicate = |col: &ColRef| {
-            name_joins && col.join_key.is_some() && reserved_aliases.contains(&col.col)
+            name_ordering && col.join_key.is_some() && reserved_aliases.contains(&col.col)
         };
         match item {
             SelectItem::Col(col_ref) => {
@@ -2986,8 +2991,7 @@ fn compile_select_internal(
                     expr,
                 );
                 if alias.is_empty() {
-                    if alias_subquery_cols || matches!(expr, ScalarExpr::Col(col) if duplicate(col))
-                    {
+                    if alias_subquery_cols || name_ordering {
                         let chosen =
                             next_unique_subquery_alias("__co", index, &mut reserved_aliases);
                         emitted_aliases.insert(chosen.clone());
@@ -8693,7 +8697,7 @@ mod tests {
         );
         assert_eq!(
             dist_sel.sql,
-            "SELECT DISTINCT \"items\".\"tag\", CASE WHEN \"items\".\"tag\" = %s THEN %s ELSE %s END, \"items\".\"score\" FROM \"items\" ORDER BY 2 ASC NULLS LAST, \"items\".\"score\" DESC NULLS FIRST LIMIT 5"
+            "SELECT DISTINCT \"items\".\"tag\", CASE WHEN \"items\".\"tag\" = %s THEN %s ELSE %s END AS \"__co1\", \"items\".\"score\" FROM \"items\" ORDER BY 2 ASC NULLS LAST, \"items\".\"score\" DESC NULLS FIRST LIMIT 5"
         );
         assert_eq!(dist_sel.params.len(), 3);
 
