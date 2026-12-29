@@ -3227,6 +3227,57 @@ def test_ranked_bulk_update_reserves_parameters_for_the_filter(sqlite_env, batch
         transaction.set_rollback(True, using=stock)
 
 
+def _ranked_batch_with_duplicate_keys(books, first, second):
+    keys = [first, second, *range(-34, 0)]
+    ranked = books.filter(pk__in=keys).annotate(
+        pos=Window(RowNumber(), order_by=["pages", "id"])
+    ).filter(pos__lte=2)
+    ids = [first, second, *range(-10, 0), first, second]
+    return ranked, [AwpBook(pk=key, pages=10000 + i) for i, key in enumerate(ids)]
+
+
+@pytest.mark.parametrize(
+    "size, count, values",
+    [(None, 2, [10000, 10001]), (12, 4, [10012, 10013]), (13, 3, [10000, 10013])],
+)
+def test_ranked_bulk_update_keeps_duplicate_keys_in_their_original_batch(sqlite_env, size, count, values):
+    import sqlite3
+
+    stock, _, _ = sqlite_env
+    books = AwpBook.objects.using(stock)
+    keys = list(books.order_by("id").values_list("id", flat=True)[:2])
+    with transaction.atomic(using=stock), stochelo.patch_django():
+        connection = connections[stock].connection
+        limit = sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
+        previous = connection.setlimit(limit, 48)
+        try:
+            ranked, batch = _ranked_batch_with_duplicate_keys(books, *keys)
+            assert ranked.bulk_update(batch, ["pages"], batch_size=size) == count
+            assert list(books.filter(pk__in=keys).order_by("id").values_list("pages", flat=True)) == values
+        finally:
+            connection.setlimit(limit, previous)
+        transaction.set_rollback(True, using=stock)
+
+
+def test_ranked_async_bulk_update_keeps_duplicate_keys_in_their_original_batch(pg_env, monkeypatch):
+    stock, unified, _ = pg_env
+    keys = list(AwpBook.objects.using(stock).order_by("id").values_list("id", flat=True)[:2])
+    monkeypatch.setattr(type(connections[unified].features), "max_query_params", 48)
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                books = AwpBook.objects.using(unified)
+                ranked, batch = _ranked_batch_with_duplicate_keys(books, *keys)
+                assert await ranked.abulk_update(batch, ["pages"], batch_size=13) == 3
+                pages = books.filter(pk__in=keys).order_by("id").values_list("pages", flat=True)
+                assert await stochelo.alist(pages) == [10000, 10013]
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
 @pytest.mark.parametrize("bulk", [False, True])
 def test_ranked_update_inside_transaction(pg_env, bulk):
     stock, unified, _ = pg_env

@@ -278,6 +278,7 @@ from stochelo.upserts import (
     clear_refresh_caches,
     get_window_bulk_queries,
     iter_bulk_create_statements,
+    iter_window_bulk_batches,
     mark_write_error,
     needs_bulk_returning_plan,
     prepare_bulk_create_groups,
@@ -10951,23 +10952,26 @@ async def patched_abulk_update_impl(
                 rows_updated = 0
                 async with _write_scope(target):
                     window = get_window_bulk_queries(
-                        self, objs_tuple, len(field_objs), size, async_wire=True
+                        self, objs_tuple, field_objs, size, async_wire=True
                     )
-                    eligible = []
+                    selections = []
                     if window is not None:
-                        self, span, selections = window
-                        size = min(size, span)
+                        self, size, selections = window
+                    if selections:
+                        eligible = []
                         for group in selections:
                             keys = []
-                            for rows in group:
+                            for rows in group.queries:
                                 ok, selected = await _execute_compiled_projection(rows, target, rows.query)
                                 if not ok or selected is None:
                                     return await _fb("unsupported_filter_or_value")
                                 keys.extend(selected)
-                            eligible.append(self.filter(pk__in=keys))
-                    for start in range(0, len(objs_list), size):
-                        batch = objs_list[start : start + size]
-                        source_qs = eligible[start // span] if eligible else self
+                            eligible.append(keys)
+                        batches = iter_window_bulk_batches(self, size, selections, eligible)
+                    else:
+                        batches = ((i, i + size, self) for i in range(0, len(objs_list), size))
+                    for start, stop, source_qs in batches:
+                        batch = objs_list[start:stop]
                         compiled = _bulk_update_expression_statements(
                             source_qs, schema, batch, field_specs, size, target, use_compiler=True
                         )
