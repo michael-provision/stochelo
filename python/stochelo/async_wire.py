@@ -9256,9 +9256,16 @@ async def _async_create_on_target(
 async def _execute_compiled_aggregate(target: _AsyncExecTarget, query: sql.Query) -> dict[str, Any]:
     columns = query.annotation_select
     defaults = tuple(expr.empty_result_set_value for expr in columns.values())
-    elide_empty = all(value is not NotImplemented for value in defaults)
+    inner = getattr(query, "inner_query", None)
+    elide_empty = not (inner and inner.combinator) and all(
+        value is not NotImplemented for value in defaults
+    )
     compiler = query.get_compiler(using=target.conn.alias, elide_empty=elide_empty)
     await _ensure_async_pg_version(target, compiler_connection=compiler.connection)
+    if inner and inner.combinator:
+        from stochelo.patch import _bind_combined_columns
+
+        _bind_combined_columns(query, target.conn.alias)
     try:
         statement, params = compiler.as_sql()
     except EmptyResultSet:
@@ -9299,11 +9306,11 @@ async def patched_aaggregate_impl(
         )
         target = await _compiled_aggregate_target(self, collection_aggregate=collection_aggregate)
         if target is not None:
-            from stochelo.patch import _async_aggregate_expressions, _compiled_async_aggregate
+            from stochelo.patch import _aggregate_expressions, _compiled_async_aggregate
 
             if self._query.distinct_fields:
                 raise NotImplementedError("aggregate() + distinct(fields) not implemented.")
-            expressions = _async_aggregate_expressions(self, args, kwargs)
+            expressions = _aggregate_expressions(self, args, kwargs)
             if not expressions:
                 return {}
             query = _compiled_async_aggregate(self, expressions)
