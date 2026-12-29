@@ -128,6 +128,8 @@ The standard Django backends work for the [quick start](../README.md#get-started
 
 ### PostgreSQL
 
+On Django 6.0 with PostgreSQL 18 or newer, Stochelo follows Django 6.1 when inspecting constraints. `get_constraints()` omits [column `NOT NULL` entries](https://www.postgresql.org/docs/18/catalog-pg-constraint.html). Use `get_table_description()` and each field’s `null_ok` to check which columns accept nulls. This applies to both PostgreSQL backends while Stochelo is enabled.
+
 With Stochelo in `INSTALLED_APPS`, keep the existing connection details and change the engine. The direct driver lets supported queries use the Rust connection, including inside `transaction.atomic()` and requests wrapped by `ATOMIC_REQUESTS`.
 
 ```python
