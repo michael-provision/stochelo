@@ -595,7 +595,7 @@ def test_aatomic_reads_projected_aggregates(pg_aliases, monkeypatch, backend, se
     assert get_async_wire_telemetry().async_wire_fallbacks == 0
 
 
-@pytest.mark.parametrize("operation", ["slice", "union", "count", "exists"])
+@pytest.mark.parametrize("operation", ["slice", "union", "count", "exists", "sum"])
 @pytest.mark.parametrize("outer", ["async", "sync"])
 def test_compiled_json_reads_with_cold_postgres_features(pg_aliases, operation, outer):
     from django.db.models.functions import JSONArray, JSONObject
@@ -614,6 +614,8 @@ def test_compiled_json_reads_with_cold_postgres_features(pg_aliases, operation, 
         projected = combined.values_list("pk", "data")
         if operation == "count":
             return await projected.acount()
+        if operation == "sum":
+            return await combined.values("balance", "data").aaggregate(total=Sum("balance"))
         return sorted([data async for _, data in projected])
 
     async def pending():
@@ -622,7 +624,13 @@ def test_compiled_json_reads_with_cold_postgres_features(pg_aliases, operation, 
             await accounts.acreate(code="two", balance=13, created_at=_base_dt())
             return await read()
 
-    expected = {"slice": {"data": {"total": 7}}, "union": [[7], [13]], "count": 2, "exists": True}
+    expected = {
+        "slice": {"data": {"total": 7}},
+        "union": [[7], [13]],
+        "count": 2,
+        "exists": True,
+        "sum": {"total": 20},
+    }
     if outer == "async":
         assert asyncio.run(pending()) == expected[operation]
     else:
