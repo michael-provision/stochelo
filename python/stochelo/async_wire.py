@@ -194,6 +194,7 @@ from stochelo.prefetch import (
     _set_m2m_cache_filter,
 )
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query, is_tracked_query
+from stochelo.query_recovery import with_native_join_guards
 from stochelo.related_defer import resolve_deferred_projection, validate_deferred_fields
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
@@ -9487,7 +9488,9 @@ def _compile_update_statement(
     ):
         return None
     source = _materialized_write_query(qs)
-    query = (source if source is not None else _build_django_query_from_native(qs)).chain(UpdateQuery)
+    if source is None:
+        source = with_native_join_guards(_build_django_query_from_native(qs))
+    query = source.chain(UpdateQuery)
     if django.VERSION >= (6, 1) and query.distinct_fields:
         raise TypeError("Cannot call update() after .distinct(*fields).")
     query.add_update_values(values)
@@ -9976,7 +9979,9 @@ async def patched_adelete_impl(
     if annotated:
         from stochelo.patch import _build_django_query_from_native
 
-        query = retained_query if retained_query is not None else _build_django_query_from_native(del_qs)
+        query = retained_query
+        if query is None:
+            query = with_native_join_guards(_build_django_query_from_native(del_qs))
         query = query.chain(sql.DeleteQuery)
         query.select_for_update = False
         query.select_related = False
@@ -11214,7 +11219,8 @@ def _needs_compiled_upsert(qs: QuerySet, plan: Any) -> bool:
 def _upsert_lookup_query(qs: QuerySet, kwargs: dict[str, Any]) -> sql.Query:
     from stochelo.patch import _build_django_query_from_native
 
-    if getattr(qs, "_native_plan", None) is None and getattr(qs, "_native_combinator_plan", None) is None:
+    native = getattr(qs, "_native_plan", None) is not None
+    if not native and getattr(qs, "_native_combinator_plan", None) is None:
         query = qs._query.chain()
     else:
         query = _build_django_query_from_native(qs).chain()
@@ -11229,7 +11235,7 @@ def _upsert_lookup_query(qs: QuerySet, kwargs: dict[str, Any]) -> sql.Query:
     if query.can_filter() and not query.distinct_fields:
         query.clear_ordering(force=True)
     query.set_limits(high=MAX_GET_RESULTS)
-    return query
+    return with_native_join_guards(query) if native else query
 
 
 async def _fetch_compiled_upsert_rows(
