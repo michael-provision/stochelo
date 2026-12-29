@@ -4047,12 +4047,11 @@ pub(crate) mod py_bindings {
             }
             if !matches!(*self.qualify, FilterNode::AlwaysTrue) {
                 if self.distinct {
-                    let ordering = if self.slice.is_sliced() { self.effective_ordering() } else { &[] };
                     let mut inner = self.compile_filtered_window(
                         dialect,
                         &items,
                         &groups,
-                        ordering,
+                        self.effective_ordering(),
                         self.reversed,
                         self.slice,
                     );
@@ -4121,12 +4120,13 @@ pub(crate) mod py_bindings {
             }
             if !matches!(*self.qualify, FilterNode::AlwaysTrue) {
                 if self.distinct && self.slice.is_sliced() {
+                    let (items, groups) = self.select_grouping(dialect, true);
                     return self.compile_filtered_window(
                         dialect,
-                        &self.select_items,
-                        &self.group_by,
-                        &[],
-                        false,
+                        &items,
+                        &groups,
+                        self.effective_ordering(),
+                        self.reversed,
                         self.slice.compose(SliceSpec { start: 0, stop: Some(1) }),
                     );
                 }

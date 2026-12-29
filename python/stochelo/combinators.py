@@ -1911,9 +1911,14 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
 
 
 class _DistinctExistsQuery(CombinedProjectionQuery):
-    """Keep SQLite from discarding DISTINCT below EXISTS with an offset."""
+    """Read the complete distinct result before checking whether the page has a row."""
 
     def as_sql(self, compiler, connection):
+        if self.subquery and self.where.contains_over_clause:
+            ranked = self.clone()
+            ranked.subquery = False
+            sql_text, params = ranked.get_compiler(connection=connection).as_sql()
+            return f"(SELECT 1 FROM ({sql_text}) ranked_rows)", params
         sql_text, params = super().as_sql(compiler, connection)
         if connection.vendor == "sqlite" and self.subquery:
             sql_text = f"(SELECT 1 FROM {sql_text} distinct_rows)"
@@ -1929,7 +1934,7 @@ def _needs_exists_groups(query: sql.Query) -> bool:
 def needs_exists_projection(query: sql.Query) -> bool:
     return bool(
         query.combinator or query.distinct_fields or (query.distinct and query.is_sliced)
-        or (query.low_mark and (query.order_by or query.extra_order_by))
+        or ((query.order_by or query.extra_order_by) and (query.low_mark or query.where.contains_over_clause))
         or _needs_exists_groups(query)
     )
 
@@ -1939,7 +1944,8 @@ def get_exists_query(query: sql.Query) -> sql.Query:
     if not needs_exists_projection(query):
         return query.exists()
     if (
-        query.low_mark and query.subquery and (query.distinct or query.combinator_all)
+        query.subquery and (query.distinct or query.combinator_all)
+        and (query.low_mark or query.where.contains_over_clause)
         and type(query) in (sql.Query, CombinedProjectionQuery)
     ):
         limited = query.chain(_DistinctExistsQuery)
@@ -1951,6 +1957,7 @@ def get_exists_query(query: sql.Query) -> sql.Query:
         (not limited.low_mark or limited.distinct_fields)
         and not needs_combined_ordering(limited)
         and not _needs_exists_groups(limited)
+        and not limited.where.contains_over_clause
     ):
         limited.clear_ordering(force=True)
     limited.set_limits(high=1)

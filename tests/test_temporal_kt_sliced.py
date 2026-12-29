@@ -1594,7 +1594,6 @@ def test_distinct_window_selection(pg_aliases, distinct_first):
     ordered_values = list(ordered)
     assert expected_values == [3]
     assert ordered_values == [3, 3]
-    has_second = rows(standard).order_by("id")[1:].exists()
     total = rows(standard).order_by().aggregate(total=models.Sum("size"))
 
     async def read(alias):
@@ -1604,7 +1603,7 @@ def test_distinct_window_selection(pg_aliases, distinct_first):
             stochelo.reset_async_wire_telemetry()
             assert await values.acount() == len(expected_values)
             assert await sliced.acount() == len(ordered_values)
-            assert await sliced.aexists() == has_second
+            assert await sliced.aexists() == bool(ordered_values)
             assert await values.aaggregate(total=models.Sum("size")) == total
             assert [v async for v in values] == expected_values
             assert [v async for v in sliced] == ordered_values

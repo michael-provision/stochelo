@@ -1393,6 +1393,73 @@ def test_async_grouped_key_alias_preserves_batch_membership():
     assert UpstreamBugBook.objects.using(POSTGRES_ALIAS).count() == 3
 
 
+def _ranked_authors(db_alias, function):
+    authors = UpstreamBugAuthor.objects.using(db_alias)
+    return authors.annotate(
+        pos=models.Window(function, order_by="id")
+    ).order_by("upstreambugbook__id")
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("operation", ["update", "bulk", "delete"])
+def test_related_ordering_before_ranked_writes(db_alias, operation):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        books.create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        ranked = _ranked_authors(db_alias, models.functions.RowNumber())
+        assert ranked.filter(pos=3).exists()
+        assert not ranked.order_by().filter(pos=3).exists()
+        target = ranked.filter(pos__lte=2)
+        assert [obj.id for obj in target.all()] == [1, 1]
+        if operation == "delete":
+            assert target.delete()[0] == 3
+            assert list(authors.values_list("id", flat=True)) == [2]
+            assert list(books.values_list("id", flat=True)) == [2, 3]
+        else:
+            if operation == "bulk":
+                items = [UpstreamBugAuthor(pk=i, name="changed") for i in (1, 2)]
+                changed = target.bulk_update(items, ["name"], batch_size=1)
+            else:
+                changed = target.update(name="changed")
+            assert changed == 1
+            assert list(authors.values_list("name", flat=True)) == ["changed", "Bob"]
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_related_ordering_before_ranked_distinct_pages(db_alias):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        ranked = _ranked_authors(db_alias, models.functions.Rank()).filter(pos=1).distinct()
+        assert [obj.id for obj in ranked.all()] == [1, 1]
+        assert ranked.count() == 2
+        assert ranked[1:].exists()
+        assert not ranked[2:].exists()
+        for offset, expected in [(0, 2), (1, 2), (2, 0)]:
+            assert authors.filter(models.Exists(ranked[offset:])).count() == expected
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_related_ordering_before_ranked_cascade():
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            ranked = _ranked_authors(POSTGRES_ALIAS, models.functions.RowNumber())
+            assert await ranked.filter(pos=3).aexists()
+            assert (await ranked.filter(pos__lte=2).adelete())[0] == 3
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            assert [obj.id async for obj in authors] == [2]
+            assert [obj.id async for obj in books] == [2, 3]
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+
+
 def _ordered_authors(db_alias, shape, minimum):
     authors = UpstreamBugAuthor.objects.using(db_alias)
     if shape == "extra":

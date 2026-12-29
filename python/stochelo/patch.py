@@ -7860,7 +7860,7 @@ def _patched_exists_impl(self: QuerySet) -> bool:
     exec_plan = plan
     if (
         self._native_distinct_fields or self._native_group_by or plan.is_distinct()
-        or (self._native_order_joins and plan.is_sliced())
+        or (self._native_order_joins and (plan.is_sliced() or plan.has_qualify()))
     ):
         exec_plan = prepare_exists_plan(self, plan)
     if exec_plan is None:
