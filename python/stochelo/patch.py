@@ -9258,13 +9258,57 @@ def _patched_in_bulk(
             _release_read_probe_if_held()
 
 
+def _has_bulk_key_alias(query: sql.Query, field_name: str) -> bool:
+    return (
+        field_name in query.annotations
+        or field_name in query.extra
+        or (field_name == "pk" and query.get_meta().pk.attname in query.extra)
+    )
+
+
+def _aliased_bulk_projection(
+    qs: QuerySet, field_name: str, selected: tuple[str, ...], query: sql.Query,
+) -> tuple[QuerySet, Callable, Callable, str]:
+    """Keep an unambiguous lookup column beside the requested projection."""
+    opts = qs.model._meta
+    field = opts.pk if field_name == "pk" else opts.get_field(field_name)
+    used = set(selected) | query.annotations.keys() | query.extra.keys()
+    candidates = (f"stochelo_bulk_key{i}" for i in count())
+    name = next(k for k in candidates if k not in used and not hasattr(qs.model, k))
+    column = field.get_col(query.clone().get_initial_alias())
+    if not qs._cloning_enabled:
+        qs = qs._clone()
+    rows = qs.annotate(**{name: column}).values_list(name, *selected)
+    if isinstance(column, ColPairs) and qs._native_plan is not None and rows._native_plan is None:
+        rows.query._stochelo_fallback_reason = "composite_bulk_projection"
+    iterator = qs._iterable_class
+    if issubclass(iterator, ValuesIterable):
+        def value(row):
+            return dict(zip(selected, row[1:], strict=True))
+    elif issubclass(iterator, NamedValuesListIterable):
+        visible = field_name in selected
+        row_type = create_namedtuple_class(*(selected if visible else (field_name, *selected)))
+
+        def value(row):
+            return row_type._make(row[1:] if visible else row)
+    elif issubclass(iterator, FlatValuesListIterable):
+        value = operator.itemgetter(1)
+    else:
+        value = operator.itemgetter(slice(1, None))
+    return rows, operator.itemgetter(0), value, name
+
+
 def _prepare_in_bulk_projection(
     qs: QuerySet, field_name: str, query: sql.Query | None = None,
-) -> tuple[QuerySet, Callable, Callable]:
+) -> tuple[QuerySet, Callable, Callable, str]:
     iter_cls = qs._iterable_class
     selected_fields = qs._native_select_keys if query is None else tuple(
         query.selected or (*query.extra_select, *query.values_select, *query.annotation_select)
     )
+    if field_name in qs._native_annotations or (
+        query is not None and _has_bulk_key_alias(query, field_name)
+    ):
+        return _aliased_bulk_projection(qs, field_name, selected_fields, query or qs.query)
     qs_vals: QuerySet = qs
 
     def _identity_obj(obj: Any) -> Any:
@@ -9304,7 +9348,7 @@ def _prepare_in_bulk_projection(
             get_key = operator.itemgetter(0)
             get_obj = operator.itemgetter(1)
 
-    return qs_vals, get_key, get_obj
+    return qs_vals, get_key, get_obj, field_name
 
 
 def _patched_in_bulk_impl(
@@ -9315,13 +9359,20 @@ def _patched_in_bulk_impl(
 ) -> dict[Any, Any]:
     plan = _ensure_native_plan(self)
     schema: ModelNativeSchema | None = self._native_schema
+    retained = None
     if plan is None or schema is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
             return _patched_in_bulk_impl(recovered, id_list, field_name, fallback_id_list)
-        return _ORIG_METHODS["in_bulk"](self, id_list=id_list, field_name=field_name)
+        if not (
+            HAS_FETCH_MODES and self._fields is not None and self._query is not None
+            and _has_bulk_key_alias(self._query, field_name)
+        ):
+            return _ORIG_METHODS["in_bulk"](self, id_list=id_list, field_name=field_name)
+        retained = self.query
 
-    if plan.is_sliced():
+    is_sliced = retained.is_sliced if retained is not None else plan.is_sliced()
+    if is_sliced:
         _raise_django_api_error(
             TypeError("Cannot use 'limit' or 'offset' with in_bulk().")
         )
@@ -9349,7 +9400,9 @@ def _patched_in_bulk_impl(
             for constraint in opts.total_unique_constraints
             if len(constraint.fields) == 1
         ]
-        distinct_fields = self._native_distinct_fields
+        distinct_fields = (
+            retained.distinct_fields if retained is not None else self._native_distinct_fields
+        )
         if (
             not opts.get_field(field_name).unique
             and field_name not in unique_fields
@@ -9384,16 +9437,16 @@ def _patched_in_bulk_impl(
     conn_in_bulk = connections[db_alias]
 
     if not is_model_iter:
-        qs_vals, get_key, get_obj = _prepare_in_bulk_projection(self, field_name)
+        qs_vals, get_key, get_obj, lookup = _prepare_in_bulk_projection(self, field_name, retained)
         if id_tuple is not None:
             batch_size = conn_in_bulk.ops.bulk_batch_size(list(opts.pk_fields), id_tuple)
             if batch_size and batch_size < len(id_tuple):
                 rows_acc: list[Any] = []
                 for offset in range(0, len(id_tuple), batch_size):
                     batch = id_tuple[offset : offset + batch_size]
-                    rows_acc.extend(qs_vals.filter(**{f"{field_name}__in": batch}))
+                    rows_acc.extend(qs_vals.filter(**{f"{lookup}__in": batch}))
                 return {get_key(obj): get_obj(obj) for obj in rows_acc}
-            target_vals = qs_vals.filter(**{f"{field_name}__in": id_tuple})
+            target_vals = qs_vals.filter(**{f"{lookup}__in": id_tuple})
         else:
             target_vals = qs_vals._chain()
         return {get_key(obj): get_obj(obj) for obj in target_vals}

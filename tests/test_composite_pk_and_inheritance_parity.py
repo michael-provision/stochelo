@@ -1510,6 +1510,20 @@ def test_combined_composite_projections(request, fixture):
 
 
 @pytest.mark.skipif(django.VERSION < (6, 1), reason="Django 6.1+ only")
+def test_async_projected_bulk_key_with_composite_alias(pg_read_env):
+    stock, native, _ = pg_read_env
+    expected = {u.pk: {"email": u.email, "pk": 9} for u in CpiUser.objects.using(stock)}
+
+    async def verify():
+        async with stochelo.aatomic(using=native):
+            rows = CpiUser.objects.using(native).values("email").annotate(pk=models.Value(9))
+            assert await rows.ain_bulk(iter(expected)) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+
+
+@pytest.mark.skipif(django.VERSION < (6, 1), reason="Django 6.1+ only")
 def test_async_projected_in_bulk_composite_key(pg_read_env):
     stock, native, _ = pg_read_env
     expected = CpiUser.objects.using(stock).values("email").in_bulk()

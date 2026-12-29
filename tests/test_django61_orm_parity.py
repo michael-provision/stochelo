@@ -478,6 +478,71 @@ def test_django60_and_61_compat_baseline(sqlite_aliases):
                 vl_qs.in_bulk([b.pk for b in books])
 
 
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1+ only")
+@pytest.mark.parametrize("fixture", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("shape", ["dict", "named", "tuple", "flat", "extra"])
+def test_projected_bulk_key_is_independent_of_selected_alias(request, fixture, shape, monkeypatch):
+    stock, unified = request.getfixturevalue(fixture)
+    _seed_library(stock)
+    titles = dict(W23Book.objects.using(stock).order_by("id").values_list("id", "title"))
+    monkeypatch.setattr(type(connections[unified].ops), "bulk_batch_size", lambda *args: 2)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        books = W23Book.objects.using(unified).order_by("id")
+        aliased = books.annotate(pk=models.Value(9), stochelo_bulk_key0=models.Value(7))
+        field = "pk"
+        if shape == "dict":
+            rows = aliased.values("title", "pk", "stochelo_bulk_key0")
+            expected = {
+                k: {"title": v, "pk": 9, "stochelo_bulk_key0": 7} for k, v in titles.items()
+            }
+        elif shape == "tuple":
+            rows = aliased.values_list("title", "title", "pk")
+            expected = {k: (v, v, 9) for k, v in titles.items()}
+        elif shape == "named":
+            rows = aliased.values_list("title", named=True)
+            expected = {k: (k, v) for k, v in titles.items()}
+        elif shape == "extra":
+            rows = books.extra(select={"id": "9"}).values("id", "title")
+            field = "id"
+            expected = {k: {"id": 9, "title": v} for k, v in titles.items()}
+        else:
+            rows = books.alias(pk=models.Value(9)).values_list("title", flat=True)
+            expected = titles
+
+        before = list(rows.all())
+        with rows._avoid_cloning():
+            result = rows.in_bulk(iter(titles), field_name=field)
+        assert result == expected
+        if shape == "named":
+            assert all(row._fields == ("pk", "title") for row in result.values())
+        assert rows.in_bulk(field_name=field) == expected
+        assert list(rows.all()) == before
+
+
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1+ only")
+def test_async_projected_bulk_key_preserves_filters_and_transaction(pg_aliases, monkeypatch):
+    stock, unified = pg_aliases
+    _seed_library(stock)
+    ids = list(W23Book.objects.using(stock).order_by("id").values_list("id", flat=True))
+    monkeypatch.setattr(type(connections[unified].ops), "bulk_batch_size", lambda *args: 2)
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            books = W23Book.objects.using(unified)
+            rows = books.annotate(pk=F("id") + 1).filter(pk__gt=ids[0] + 1)
+            projected = rows.values_list("pk", "pages", named=True)
+            await books.aupdate(pages=42)
+            result = await projected.ain_bulk(iter(ids))
+            assert result == {k: (k + 1, 42) for k in ids[1:]}
+            assert all(row._fields == ("pk", "pages") for row in result.values())
+            raise RuntimeError("undo")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(RuntimeError, match="undo"):
+            asyncio.run(verify())
+    assert not W23Book.objects.using(stock).filter(pages=42).exists()
+
+
 @pytest.mark.parametrize("shape", ["dict", "tuple", "named", "flat", "selected", "expression"])
 def test_async_projected_in_bulk(pg_aliases, shape, monkeypatch):
     stock, unified = pg_aliases
