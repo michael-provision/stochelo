@@ -3072,20 +3072,22 @@ fn compile_select_internal(
         );
     }
 
-    push_order_by_ctx(
-        &mut sql,
-        &mut params,
-        dialect,
-        schema,
-        &schema.table,
-        &resolved_joins,
-        None,
-        &mut subq_counter,
-        order_by,
-        Some(effective_select_items),
-        reversed,
-        distinct && distinct_on.is_empty(),
-    );
+    if !alias_subquery_cols || slice.is_sliced() || !distinct_on.is_empty() {
+        push_order_by_ctx(
+            &mut sql,
+            &mut params,
+            dialect,
+            schema,
+            &schema.table,
+            &resolved_joins,
+            None,
+            &mut subq_counter,
+            order_by,
+            Some(effective_select_items),
+            reversed,
+            distinct && distinct_on.is_empty(),
+        );
+    }
     push_limit_offset(&mut sql, dialect, slice);
     push_for_update(&mut sql, dialect, &schema.table, &resolved_joins, for_update);
 
@@ -4330,10 +4332,10 @@ pub fn compile_count_with_distinct_targets(
         } else {
             select_items
         };
-        let eff_order: &[OrderTerm] = if !slice.is_sliced() && distinct_on.is_empty() {
-            &[]
-        } else {
+        let eff_order: &[OrderTerm] = if distinct || slice.is_sliced() || !distinct_on.is_empty() {
             order_by
+        } else {
+            &[]
         };
         let inner = compile_select_internal(
             schema,
@@ -8675,27 +8677,36 @@ mod tests {
         assert!(dist_rev.sql.ends_with("ORDER BY \"items\".\"score\" ASC NULLS LAST"));
 
         // 3. Sliced DISTINCT count gives unique subquery aliases and sliced DISTINCT exists keeps SELECT DISTINCT.
-        let dist_cnt = compile_count(
-            &schema,
-            &[],
-            Dialect::Postgres,
-            &[SelectItem::Col(ColRef::base("tag"))],
-            &FilterNode::AlwaysTrue,
-            &[],
-            &FilterNode::AlwaysTrue,
-            &[OrderTerm {
-                target: OrderTarget::Expr(case_ord),
-                descending: false,
-                nulls_first: None,
-            }],
-            false,
-            true,
-            SliceSpec {
-                start: 0,
-                stop: Some(3),
-            },
-            false,
+        let count_page = |slice| {
+            compile_count(
+                &schema,
+                &[],
+                Dialect::Postgres,
+                &[SelectItem::Col(ColRef::base("tag"))],
+                &FilterNode::AlwaysTrue,
+                &[],
+                &FilterNode::AlwaysTrue,
+                &[OrderTerm {
+                    target: OrderTarget::Expr(case_ord.clone()),
+                    descending: false,
+                    nulls_first: None,
+                }],
+                false,
+                true,
+                slice,
+                false,
+            )
+        };
+        let dist_cnt = count_page(SliceSpec {
+            start: 0,
+            stop: Some(3),
+        });
+        let total = count_page(SliceSpec::default());
+        assert_eq!(
+            total.sql,
+            dist_cnt.sql.replace(" ORDER BY 2 ASC LIMIT 3", "")
         );
+        assert_eq!(total.params, dist_cnt.params);
         assert_eq!(
             dist_cnt.sql,
             "SELECT COUNT(*) FROM (SELECT DISTINCT \"items\".\"tag\" AS \"__c0\", CASE WHEN \"items\".\"tag\" = %s THEN %s ELSE %s END AS \"__co1\" FROM \"items\" ORDER BY 2 ASC LIMIT 3) subquery"

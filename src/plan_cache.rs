@@ -1641,7 +1641,7 @@ pub fn compile_count_cached(
     } else {
         select_items
     };
-    let eff_order: &[OrderTerm] = if is_subquery_count && (slice.is_sliced() || !distinct_on.is_empty()) {
+    let eff_order: &[OrderTerm] = if distinct || slice.is_sliced() || !distinct_on.is_empty() {
         order_by
     } else {
         &[]

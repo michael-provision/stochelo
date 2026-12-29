@@ -2837,7 +2837,7 @@ def prepare_count_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan:
             )
         plan = plan.with_ordering_columns_in_group_by(has_order_by_wrapper)
     if (
-        (preserve_groups or plan.is_sliced() or plan.has_distinct_on())
+        (preserve_groups or plan.is_distinct() or plan.is_sliced() or plan.has_distinct_on())
         and (
             (qs._native_schema.default_ordering_edges and not qs._native_order_explicit)
             or qs._native_order_joins

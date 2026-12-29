@@ -1165,6 +1165,44 @@ def test_count_combined_models_with_multiple_related_rows(db_alias):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["default", "field", "related", "expr", "extra", "group"])
+def test_distinct_totals_match_ordered_rows(db_alias, shape):
+    def pages():
+        books = UpstreamBugBook.objects.using(db_alias)
+        if shape == "group":
+            return books.values("title").annotate(n=models.Count("pk")).values("n").distinct()
+        if shape == "field":
+            books = books.order_by("id")
+        if shape == "related":
+            books = books.order_by("author__country")
+        if shape == "expr":
+            books = books.order_by(models.F("id") + 3)
+        if shape == "extra":
+            books = books.extra(where=["1 = 1"])
+        return books.annotate(n=models.Value(7)).values("n").distinct()
+
+    selected = list(pages())
+    assert len(selected) == (2 if shape == "related" else 3)
+    expected = {"num": len(selected), "total": sum(row["n"] for row in selected)}
+    totals = {"num": models.Count("*"), "total": models.Sum("n")}
+
+    async def verify():
+        async with stochelo.aatomic(using=db_alias):
+            assert await pages().acount() == len(selected)
+            assert await pages().aaggregate(**totals) == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert pages().order_by().count() == 1
+        rows = pages()
+        assert rows.count() == rows[:10].count() == len(selected)
+        assert rows.aggregate(**totals) == expected
+        assert rows._result_cache is None
+        assert list(rows) == selected
+        if db_alias == POSTGRES_ALIAS and shape != "extra":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("op", ["union", "intersection", "difference"])
 def test_count_combined_model_pages(db_alias, op):
     def rows():

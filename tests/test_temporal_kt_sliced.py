@@ -1513,7 +1513,8 @@ def test_async_aggregate_over_subquery(pg_aliases, shape):
         return rows.values("factor_int").distinct(), {"rows": Count("*"), "total": models.Sum("factor_int")}
 
     stock, metrics = query(standard)
-    expected = stock.aggregate(**metrics)
+    before = stock.aggregate(**metrics)
+    expected = {"rows": len(stock)} if shape == "distinct_group" else before
 
     async def read(alias):
         async with stochelo.aatomic(using=alias):
@@ -1531,7 +1532,7 @@ def test_async_aggregate_over_subquery(pg_aliases, shape):
             with pytest.raises(RuntimeError) as exc:
                 asyncio.run(read(alias))
             assert str(exc.value) == "rollback"
-    _assert_equal(stock.aggregate(**metrics), expected)
+    _assert_equal(stock.aggregate(**metrics), before)
 
 
 @pytest.mark.parametrize(

@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 from copy import deepcopy
 from decimal import Decimal
 import os
@@ -814,10 +815,11 @@ def _run_joined_ordering_suite(alias: str, *, use_direct_wire: bool = False) -> 
             Permission.objects.using(alias).values_list("codename", flat=True).distinct()
         )
         d_sliced_cnt = Permission.objects.using(alias).distinct()[:2].count()
-        d_unsliced_cnt = Permission.objects.using(alias).values_list("codename").distinct().count()
-        return d_model, d_vals, d_sliced_cnt, d_unsliced_cnt
+        return d_model, d_vals, d_sliced_cnt
 
-    _assert_parity_allow_fallback(run_distinct_fallback_cases, use_direct_wire=use_direct_wire)
+    _, codes, _ = _assert_parity_allow_fallback(run_distinct_fallback_cases, use_direct_wire=use_direct_wire)
+    with stochelo.patch_django(), stochelo.direct_driver() if use_direct_wire else nullcontext():
+        assert Permission.objects.using(alias).values_list("codename").distinct().count() == len(codes)
 
     # Combinator with default ordering active: SQLite raises DatabaseError, PG runs cleanly
     if is_pg:
@@ -1272,6 +1274,8 @@ def test_grouped_counts_preserve_explicit_ordering(request, fixture):
         )
 
     expected = counts()
+    distinct_size = len(_invoice_groups(alias).order_by("id").distinct())
+    expected = (*expected[:7], distinct_size, *expected[8:])
     if django.VERSION >= (6, 1):
         assert expected[0] == len(_invoice_groups(alias).order_by("id")) == 6
     with stochelo.patch_django():
@@ -1284,7 +1288,7 @@ def test_grouped_counts_preserve_explicit_ordering(request, fixture):
 def test_distinct_counts_with_hidden_ordering(request, fixture):
     alias = request.getfixturevalue(fixture)
 
-    def counts():
+    def queries():
         totals = _invoice_groups(alias).values_list("total", flat=True).distinct()
         orgs = (
             JogInvoice.objects.using(alias)
@@ -1294,15 +1298,18 @@ def test_distinct_counts_with_hidden_ordering(request, fixture):
             .distinct()
         )
         return (
-            totals.order_by("status", "-archived").count(),
-            totals.order_by("status").count(),
-            totals.order_by(F("status").asc()).count(),
-            orgs.order_by("-n").count(),
-            totals.order_by("status", "-archived")[1:6].count(),
+            totals.order_by("status", "-archived"),
+            totals.order_by("status"),
+            totals.order_by(F("status").asc()),
+            orgs.order_by("-n"),
+            totals.order_by("status", "-archived")[1:6],
         )
 
-    expected = counts()
-    assert expected == ((5, 1, 2, 3, 4) if django.VERSION >= (6, 1) else (1, 1, 1, 2, 4))
+    def counts():
+        return tuple(rows.count() for rows in queries())
+
+    expected = tuple(len(rows) for rows in queries())
+    assert expected == (5, 2, 2, 3, 4)
     with stochelo.patch_django():
         assert counts() == expected
         with stochelo.direct_driver():
@@ -1320,7 +1327,7 @@ def test_distinct_count_hidden_ordering_async_pg_wire(pg_db):
             .distinct()
         )
 
-    expected = totals().count()
+    expected = len(totals())
 
     async def count():
         with stochelo.patch_django(), stochelo.direct_driver():
@@ -1470,8 +1477,8 @@ def test_grouped_distinct_default_ordering_projection(request, fixture):
     expected = scenario()
     page = list(_invoice_groups(alias).distinct()[4:])
     assert len(page) == 2
-    expected = (*expected[:2], bool(page), *expected[3:])
-    assert expected[:4] == (2, 3, True, False)
+    expected = (len(expected[4]), expected[1], bool(page), *expected[3:])
+    assert expected[:4] == (6, 3, True, False)
     assert expected[5:] == ([1] * 6, [3], [1] * 6, [1] * 6, 3)
     with stochelo.patch_django():
         assert scenario() == expected

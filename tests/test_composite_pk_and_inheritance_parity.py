@@ -2818,13 +2818,15 @@ def test_joined_composite_bulk_update(pg_read_env, expression):
         asyncio.run(write())
 
 
-@pytest.mark.parametrize("shape", ["model", "pk", "tenant", "member"])
+@pytest.mark.parametrize("shape", ["model", "pk", "tenant", "tenant_unordered", "member"])
 def test_composite_aggregate_transaction(pg_read_env, shape):
     stock, native, _ = pg_read_env
 
     def selection(alias):
         rows = CpiComment.objects.using(alias)
-        if shape == "tenant":
+        if shape in ("tenant", "tenant_unordered"):
+            if shape == "tenant_unordered":
+                rows = rows.order_by()
             return rows.values("tenant_id").distinct()
         if shape == "pk":
             return rows.order_by("-id").values("pk")[1:3]
@@ -2834,14 +2836,15 @@ def test_composite_aggregate_transaction(pg_read_env, shape):
         return rows.order_by("id")[1:4]
 
     def totals():
-        if shape in ("tenant", "pk"):
+        if shape in ("tenant", "tenant_unordered", "pk"):
             return {"total": Count("*")}
         return {"total": Count("id"), "score": Sum("score")}
 
-    expected = selection(stock).aggregate(**totals())
-    if shape in ("tenant", "pk"):
-        assert expected == {"total": 2}
+    if shape in ("tenant", "tenant_unordered", "pk"):
+        expected = {"total": len(selection(stock))}
+        assert expected == {"total": 5 if shape == "tenant" else 2}
     else:
+        expected = selection(stock).aggregate(**totals())
         assert expected == {"total": 3, "score": 90}
 
     async def read(alias):

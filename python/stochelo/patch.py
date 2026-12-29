@@ -3854,20 +3854,27 @@ def _aggregate_needs_join_guards(qs: QuerySet) -> bool:
     )
 
 
+def _needs_distinct_ordering(query: sql.Query) -> bool:
+    return bool(
+        query.distinct
+        and not query.distinct_fields
+        and not query.is_sliced
+        and (query.order_by or query.extra_order_by or (query.default_ordering and query.get_meta().ordering))
+    )
+
+
 def _django_aggregate(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
     if _aggregate_needs_join_guards(qs):
         qs = _build_stock_queryset_for_read(qs, "has_joins_or_relations")
         qs._query = with_native_join_guards(qs._query)
-    if (
-        qs._query is not None
-        and qs._query.combinator
-        and not _shadow.use_stock_for_single_read()
+    if not _shadow.use_stock_for_single_read() and (
+        (qs._query is not None and qs._query.combinator) or _needs_distinct_ordering(qs.query)
     ):
-        return _combined_aggregate(qs, args, kwargs)
+        return _aggregate_projected_rows(qs, args, kwargs)
     return _ORIG_METHODS["aggregate"](qs, *args, **kwargs)
 
 
-def _combined_aggregate(
+def _aggregate_projected_rows(
     qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> dict[str, Any]:
     from django.db.models.sql.constants import SINGLE
@@ -3879,7 +3886,8 @@ def _combined_aggregate(
         return {}
     using = qs.db
     query = _aggregate_query(qs.query.chain(), expressions)
-    _bind_combined_columns(query, using)
+    if qs.query.combinator:
+        _bind_combined_columns(query, using)
     columns = query.annotation_select
     compiler = query.get_compiler(using, elide_empty=False)
     result = compiler.execute_sql(SINGLE)
@@ -4372,7 +4380,7 @@ def _aggregate_subquery_plan(
 
     plan = plan.with_select_items(_to_rust_select_items(tuple(items)))
     plan = prepare_count_plan(qs, plan)
-    return plan if plan.is_sliced() else plan.with_order_by([])
+    return plan if plan.is_sliced() or plan.is_distinct() else plan.with_order_by([])
 
 
 def _aggregate_expressions(
@@ -4508,7 +4516,7 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query
 
     inner.subquery = True
     inner.set_annotation_mask(inner.annotation_select)
-    if django.VERSION < (6, 1) or inner.orderby_issubset_groupby:
+    if not inner.distinct and (django.VERSION < (6, 1) or inner.orderby_issubset_groupby):
         inner.clear_ordering(force=False)
     if not inner.distinct:
         if inner.default_cols and grouped:
@@ -7583,8 +7591,10 @@ def _patched_count_impl(self: QuerySet) -> int:
         if recovered is not None:
             return _patched_count_impl(recovered)
         record_fallback_execution(reason or "direct_query_access")
-        if self._query is not None and needs_combined_ordering(self._query):
-            return _combined_aggregate(self, (), {"__count": models.Count("*")})["__count"]
+        if self._query is not None and (
+            needs_combined_ordering(self._query) or _needs_distinct_ordering(self._query)
+        ):
+            return _aggregate_projected_rows(self, (), {"__count": models.Count("*")})["__count"]
         return _ORIG_METHODS["count"](self)
 
     plan: NativeQueryPlan = self._native_plan
