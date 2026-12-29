@@ -2756,25 +2756,40 @@ def validate_distinct_projection(qs: QuerySet) -> None:
         break
 
 
-def _distinct_exists_ordering(
+def _needs_exists_ordering(plan: NativeQueryPlan) -> bool:
+    return plan.has_group_by() or (plan.is_distinct() and plan.is_sliced())
+
+
+def _exists_ordering(
     plan: NativeQueryPlan,
     schema: ModelNativeSchema,
     joins: dict[str, JoinEdge],
     order_explicit: bool,
     order_joins: dict[str, JoinEdge],
 ) -> NativeQueryPlan | None:
+    if not order_explicit and not plan.is_distinct():
+        return plan
     if not order_explicit and schema.has_unsupported_default_ordering:
         return None
     plan, _ = attach_default_ordering_joins(plan, schema, joins, order_explicit, order_joins)
     if not order_explicit and plan.has_group_by() and schema.default_ordering:
         plan = plan.with_order_by(schema.default_ordering)
+    if plan.has_group_by():
+        plan = plan.with_ordering_columns_in_group_by(False)
     return plan
 
 
 def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan | None:
-    """Keep the expressions and joins that determine distinct rows."""
-    if plan.is_distinct() and plan.is_sliced() and not plan.has_distinct_on():
-        plan = _distinct_exists_ordering(
+    """Keep expressions and joins that determine groups or distinct rows."""
+    if (
+        qs._fields is not None
+        and qs._native_group_by
+        and not (plan.is_distinct() and plan.is_sliced())
+        and plan.has_subquery()
+    ):
+        plan = plan.with_group_by_items(_group_by_items_to_rust(qs._native_group_by))
+    if _needs_exists_ordering(plan) and not plan.has_distinct_on():
+        plan = _exists_ordering(
             plan, qs._native_schema, qs._native_joins, qs._native_order_explicit, qs._native_order_joins
         )
         if plan is None:
@@ -2783,13 +2798,6 @@ def prepare_exists_plan(qs: QuerySet, plan: NativeQueryPlan) -> NativeQueryPlan 
         plan.is_sliced() or (plan.has_distinct_on() and qs._native_annotations)
     ):
         return prepare_distinct_model_projection(qs, plan, exists=plan.is_sliced())
-    if (
-        qs._fields is not None
-        and qs._native_group_by
-        and not (plan.is_distinct() and plan.is_sliced())
-        and plan.has_subquery()
-    ):
-        return plan.with_group_by_items(_group_by_items_to_rust(qs._native_group_by))
     return plan
 
 
@@ -3136,9 +3144,7 @@ def _replay_inner_ops_with_outer(
     order_fields: tuple[Any, ...] = ()
     has_expr_order = False
 
-    skip_order = for_exists and not (
-        inner_qs._native_plan.is_distinct() and inner_qs._native_plan.is_sliced()
-    )
+    skip_order = for_exists and not _needs_exists_ordering(inner_qs._native_plan)
     for op_kind, payload in _iter_ops(getattr(inner_qs, "_native_ops", _OPS_EMPTY)):
         if skip_order and op_kind in ("order_by", "reverse"):
             continue
@@ -3726,7 +3732,7 @@ def build_native_subquery_plan(
         )
         if reason is not None or inner_plan is None or inner_select_items is None:
             return None, None, reason or "has_annotations_or_expressions"
-        if (not for_exists or (inner_plan.is_distinct() and inner_plan.is_sliced())) and (
+        if (not for_exists or _needs_exists_ordering(inner_plan)) and (
             not for_in or inner_plan.is_sliced()
         ):
             ordering = inner_order_joins.values() if order_explicit else inner_schema.default_ordering_edges
@@ -3764,13 +3770,17 @@ def build_native_subquery_plan(
         _SUBQUERY_WIN_TLS.seq = getattr(_SUBQUERY_WIN_TLS, "seq", 0) + 1
 
     if for_exists:
-        if inner_plan.is_distinct() and inner_plan.is_sliced():
-            inner_plan = _distinct_exists_ordering(
+        if _needs_exists_ordering(inner_plan):
+            inner_plan = _exists_ordering(
                 inner_plan, inner_schema, inner_joins, order_explicit, inner_order_joins
             )
             if inner_plan is None:
                 return None, None, "has_annotations_or_expressions"
-            if not getattr(inner_qs, "_native_has_outer_ref", False):
+            if (
+                inner_plan.is_distinct()
+                and inner_plan.is_sliced()
+                and not getattr(inner_qs, "_native_has_outer_ref", False)
+            ):
                 inner_plan = _distinct_exists_subquery(inner_qs, inner_plan, inner_qs._native_annotations)
         if local_sub_dbs and subquery_dbs is not None:
             subquery_dbs.update(local_sub_dbs)

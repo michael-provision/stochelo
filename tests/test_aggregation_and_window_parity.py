@@ -4715,7 +4715,7 @@ def test_sliced_window_exists_ignores_related_ordering(request, env):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
-def test_sliced_exists_discards_ordering(request, env):
+def test_sliced_exists_preserves_grouping(request, env):
     stock, unified, _ = request.getfixturevalue(env)
 
     def queries(alias):
@@ -4738,7 +4738,16 @@ def test_sliced_exists_discards_ordering(request, env):
         )
 
     expected = [list(qs) for qs in queries(stock)]
-    assert expected[0] == [(False, False, False)] * 5
+    books = AwpBook.objects.using(stock)
+    for index, book in enumerate(books.order_by("pk")):
+        peers = books.filter(publisher_id=book.publisher_id)
+        groups = peers.values("publisher_id").annotate(n=Count("reviews"))
+        expected[0][index] = (
+            expected[0][index][0],
+            bool(groups.order_by("pk")[1:]),
+            bool(groups.order_by(F("reviews__score") + 1)[1:]),
+        )
+    assert expected[0] == [(False, True, True)] * 5
     assert expected[1] == []
     assert expected[2] == expected[3]
 
@@ -5137,7 +5146,7 @@ def test_uncorrelated_subquery_grouping(request, env):
             for qs in queries(alias)
         ]
 
-    expected = [(len(qs), qs.all().exists(), list(qs)) for qs in queries(stock)]
+    expected = [(len(rows), bool(rows), rows) for rows in map(list, queries(stock))]
     assert expected[3][2] == [0]
 
     async def verify():
@@ -5170,7 +5179,7 @@ def test_ungrouped_aggregate_projection(pg_env):
         )
 
     def results():
-        return [(len(qs), qs.all().exists(), list(qs)) for qs in queries(stock)]
+        return [(len(rows), bool(rows), rows) for rows in map(list, queries(stock))]
 
     expected = results()
     with transaction.atomic(using=stock):

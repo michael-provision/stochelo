@@ -1165,6 +1165,94 @@ def test_count_combined_models_with_multiple_related_rows(db_alias):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["offset", "having", "extra", "constant", "empty", "distinct", "first"])
+def test_grouped_exists_keeps_the_selected_groups(db_alias, shape):
+    def page():
+        books = UpstreamBugBook.objects.using(db_alias)
+        if shape in ("constant", "empty"):
+            if shape == "empty":
+                books = books.filter(pk__lt=0)
+            keys = books.order_by().annotate(key=models.Value(1)).values("key")
+            rows = keys.annotate(n=models.Count("id")).values("n")
+            return rows[1:] if shape == "constant" else rows
+        groups = books.values("author__country").annotate(n=models.Count("id"))
+        if shape == "distinct":
+            return groups.filter(n__gte=2).distinct()
+        groups = groups.order_by("id")
+        if shape == "first":
+            return groups.filter(n__gte=2).distinct()[:1]
+        if shape == "extra":
+            groups = groups.extra(where=["1 = 1"])
+        if shape == "having":
+            return groups.filter(n__gte=2)
+        return groups.values("n")[2:]
+
+    expected = bool(list(page()))
+    assert expected is (shape in ("offset", "extra", "empty"))
+
+    async def verify():
+        async with stochelo.aatomic(using=db_alias):
+            assert await page().aexists() is expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        books = UpstreamBugBook.objects.using(db_alias)
+        assert page().exists() is expected
+        assert books.filter(models.Exists(page())).exists() is expected
+        assert books.annotate(present=models.Exists(page())).get(pk=1).present is expected
+        if db_alias == POSTGRES_ALIAS and shape != "extra":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("operation", ["update", "bulk", "delete"])
+def test_grouped_exists_restricts_write_targets(db_alias, operation):
+    books = UpstreamBugBook.objects.using(db_alias)
+    before = list(books.values_list("pk", "title"))
+    with transaction.atomic(using=db_alias), stochelo.patch_django(), stochelo.direct_driver():
+        inner = (
+            UpstreamBugBook.objects.using(db_alias)
+            .order_by("pk").values("author__country").annotate(n=models.Count("pk"))
+            .filter(n__gt=1)
+        )
+        assert list(inner) == []
+        target = UpstreamBugBook.objects.using(db_alias).filter(models.Exists(inner))
+        if operation == "update":
+            changed = target.update(title="changed")
+        elif operation == "bulk":
+            rows = [UpstreamBugBook(pk=pk, title="changed") for pk, _ in before]
+            changed = target.bulk_update(rows, ["title"], batch_size=1)
+        else:
+            changed = target.delete()[0]
+        assert list(books.values_list("pk", "title")) == before
+        assert changed == 0
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_correlated_group_offset_selects_the_write_targets():
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            peers = (
+                books.filter(author_id=models.OuterRef("author_id"))
+                .values("author_id").annotate(n=models.Count("pk")).order_by("pk")
+            )
+            target = books.filter(models.Exists(peers[1:]))
+            assert await target.aupdate(title="changed") == 2
+            assert {book.pk: book.title async for book in books} == {
+                1: "changed", 2: "B2", 3: "B3", 4: "changed",
+            }
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+    assert list(UpstreamBugBook.objects.using(POSTGRES_ALIAS).values_list("title", flat=True)) == [
+        "B1", "B2", "B3",
+    ]
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["default", "explicit", "expr", "extra", "sliced", "constant"])
 def test_grouped_totals_without_selected_keys(db_alias, shape):
     def groups():
