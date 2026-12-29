@@ -1152,6 +1152,44 @@ def test_async_window_filtered_writes_keep_the_same_rank_across_batches():
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_count_combined_models_with_multiple_related_rows(db_alias):
+    with transaction.atomic(using=db_alias):
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, title="extra", author_id=1)
+        with stochelo.patch_django():
+            authors = UpstreamBugAuthor.objects.using(db_alias).order_by()
+            rows = authors.union(authors).order_by("upstreambugbook__id")
+            assert sorted(obj.pk for obj in rows.all()) == [1, 1, 2]
+            assert rows.count() == rows[:10].count() == 3
+            assert rows.aggregate(total=models.Count("*")) == {"total": 3}
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("op", ["union", "intersection", "difference"])
+def test_count_combined_model_pages(db_alias, op):
+    def rows():
+        books = UpstreamBugBook.objects.using(db_alias).order_by()
+        return getattr(books.filter(pk__lte=2), op)(books.filter(pk__gte=2))
+
+    ids = {"union": {1, 2, 3}, "intersection": {2}, "difference": {1}}[op]
+
+    async def verify():
+        async with stochelo.aatomic(using=db_alias):
+            for ordering in ("title", "author__name"):
+                result = rows().order_by(ordering)
+                assert await result[:2].acount() == min(2, len(ids))
+                assert {row.pk async for row in result} == ids
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for ordering in ("title", "author__name"):
+            result = rows().order_by(ordering)
+            assert result[:2].count() == min(2, len(ids))
+            assert {row.pk for row in result} == ids
+        if db_alias == POSTGRES_ALIAS:
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("op", ["union", "intersection", "difference"])
 def test_ordered_combination_totals_include_hidden_columns(db_alias, op):
     def pages():

@@ -7195,10 +7195,6 @@ def _compile_async_combined_read(
 ) -> tuple[bool, str, tuple[Any, ...] | None]:
     if use_compiler:
         query = build_combinator_django_query(qs)
-        if count and django.VERSION < (6, 1) and qs._fields is None and not query.distinct:
-            query.default_cols = False
-            if not query.annotation_select:
-                query.select = (query.model._meta.pk.get_col(query.get_initial_alias()),)
         compiler = query.get_compiler(connection=conn)
         try:
             statement, params = compiler.as_sql()
