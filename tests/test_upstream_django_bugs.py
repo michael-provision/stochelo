@@ -1228,6 +1228,70 @@ def test_grouped_exists_restricts_write_targets(db_alias, operation):
         transaction.set_rollback(True, using=db_alias)
 
 
+def _ordered_authors(db_alias, shape, minimum):
+    authors = UpstreamBugAuthor.objects.using(db_alias)
+    if shape == "extra":
+        authors = authors.extra(where=["1 = 1"])
+    rows = authors.annotate(n=models.Count("upstreambugbook")).filter(n__gte=minimum)
+    if shape == "selected":
+        return rows.annotate(book_title=models.F("upstreambugbook__title")).order_by()
+    rows = rows.order_by("upstreambugbook__id")
+    return rows.distinct() if shape == "distinct" else rows
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["ordering", "selected", "extra", "distinct"])
+@pytest.mark.parametrize("operation", ["update", "bulk", "delete"])
+def test_author_writes_preserve_related_groups(db_alias, shape, operation):
+    with transaction.atomic(using=db_alias):
+        books = UpstreamBugBook.objects.using(db_alias)
+        books.create(pk=4, author_id=1, title="extra")
+        rows = _ordered_authors(db_alias, shape, 2)
+        assert list(rows) == []
+        with stochelo.patch_django():
+            authors = UpstreamBugAuthor.objects.using(db_alias)
+            target = _ordered_authors(db_alias, shape, 2)
+            if operation == "update":
+                changed = target.update(name="changed")
+            elif operation == "bulk":
+                items = [UpstreamBugAuthor(pk=pk, name="changed") for pk in (1, 2)]
+                changed = target.bulk_update(items, ["name"], batch_size=1)
+            else:
+                changed = target.delete()[0]
+            assert list(authors.values_list("pk", "name")) == [(1, "Ada"), (2, "Bob")]
+            assert list(books.values_list("pk", flat=True)) == [1, 2, 3, 4]
+            assert changed == 0
+            assert _ordered_authors(db_alias, shape, 1).update(name="matched") == 2
+            assert list(authors.values_list("name", flat=True)) == ["matched", "matched"]
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("operation", ["aupdate", "abulk_update", "adelete"])
+def test_async_author_writes_preserve_related_groups(operation):
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            target = _ordered_authors(POSTGRES_ALIAS, "ordering", 2)
+            if operation == "adelete":
+                changed = (await target.adelete())[0]
+            elif operation == "abulk_update":
+                items = [UpstreamBugAuthor(pk=pk, name="changed") for pk in (1, 2)]
+                changed = await target.abulk_update(items, ["name"], batch_size=1)
+            else:
+                changed = await target.aupdate(name="changed")
+            assert {row.pk: row.name async for row in authors} == {1: "Ada", 2: "Bob"}
+            assert [row.pk async for row in books] == [1, 2, 3, 4]
+            assert changed == 0
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+    assert UpstreamBugBook.objects.using(POSTGRES_ALIAS).count() == 3
+
+
 def test_async_correlated_group_offset_selects_the_write_targets():
     async def write():
         async with stochelo.aatomic(using=POSTGRES_ALIAS):

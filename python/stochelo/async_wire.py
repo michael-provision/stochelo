@@ -9924,7 +9924,10 @@ async def patched_adelete_impl(
         if self._native_deferred[0]:
             del_qs.query.get_select_mask()
         if annotated or self._prefetch_related_lookups:
-            lookup = del_qs.order_by().select_related(None).prefetch_related(None)
+            lookup = del_qs.select_related(None).prefetch_related(None)
+            grouped = retained_query.group_by is not None if retained_query is not None else plan.has_group_by()
+            if not grouped:
+                lookup = lookup.order_by()
             lookup._native_for_update = None
             if retained_query is not None:
                 lookup._query.select_for_update = False
