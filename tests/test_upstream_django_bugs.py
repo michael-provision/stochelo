@@ -1442,6 +1442,55 @@ def test_related_ordering_before_ranked_distinct_pages(db_alias):
         transaction.set_rollback(True, using=db_alias)
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_ranked_projection_retains_repeated_fields(db_alias):
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows = UpstreamBugAuthor.objects.using(db_alias).order_by()
+        position = models.Window(models.functions.RowNumber(), order_by="id")
+        rows = rows.annotate(books=models.Count("upstreambugbook"), rn=position)
+        rows = rows.filter(rn__lte=2).annotate(identity=models.F("id"), other=models.F("id"))
+        pairs = rows.order_by("identity").values_list("id", "identity", "other")
+        expected = [(1, 1, 1), (2, 2, 2)]
+        assert list(pairs.iterator(chunk_size=1)) == expected
+        assert list(pairs) == expected
+
+        async def read():
+            async with stochelo.aatomic(using=db_alias):
+                return [pair async for pair in pairs.all()]
+
+        if db_alias == POSTGRES_ALIAS:
+            assert asyncio.run(read()) == expected
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_ranked_projection_preserves_named_columns(db_alias):
+    from django.db.models.sql.compiler import SQLCompiler
+
+    def rows():
+        authors = UpstreamBugAuthor.objects.using(db_alias).order_by()
+        position = models.Window(models.functions.RowNumber(), order_by="id")
+        ranked = authors.annotate(books=models.Count("upstreambugbook"), rn=position)
+        return ranked.filter(rn__lte=2).annotate(qual0=models.Value(77), col1=models.Value(-1))
+
+    def values():
+        return list(rows().values_list("id", "qual0"))
+
+    stock = values()
+    original = SQLCompiler.get_qualify_sql
+    with stochelo.patch_django():
+        stochelo.set_enabled(False)
+        try:
+            assert values() == stock
+        finally:
+            stochelo.set_enabled(True)
+        assert sorted(values()) == [(1, 77), (2, 77)]
+        ordered = rows().order_by(models.functions.Lower("name"))
+        assert [(a.id, a.qual0, a.col1) for a in ordered] == [(1, 77, -1), (2, 77, -1)]
+        assert ordered.distinct().aggregate(points=models.Sum("qual0")) == {"points": 154}
+    assert SQLCompiler.get_qualify_sql is original
+    assert values() == stock
+
+
 @pytest.mark.parametrize("grouped", [False, True])
 @pytest.mark.parametrize("prefetch", [False, True])
 def test_async_ranked_cascade_uses_model_key_with_joined_pk_alias(grouped, prefetch):
