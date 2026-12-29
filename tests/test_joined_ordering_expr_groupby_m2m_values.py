@@ -1249,7 +1249,7 @@ def _invoice_groups(alias):
 def test_grouped_counts_preserve_explicit_ordering(request, fixture):
     alias = request.getfixturevalue(fixture)
 
-    def counts():
+    def queries():
         groups = _invoice_groups(alias)
         tickets = JogTicket.objects.using(alias).values("priority").annotate(n=Count("id"))
         by_expr = (
@@ -1259,23 +1259,22 @@ def test_grouped_counts_preserve_explicit_ordering(request, fixture):
             .annotate(total=Count("id"))
         )
         return (
-            groups.order_by("id").count(),
-            groups.order_by("-id").count(),
-            groups.order_by("status").count(),
-            groups.order_by("-total").count(),
-            groups.order_by("id")[1:4].count(),
-            groups.count(),
-            tickets.order_by("department__division__code").count(),
-            groups.order_by("id").distinct().count(),
-            by_expr.count(),
-            len(by_expr),
+            groups.order_by("id"),
+            groups.order_by("-id"),
+            groups.order_by("status"),
+            groups.order_by("-total"),
+            groups.order_by("id")[1:4],
+            groups,
+            tickets.order_by("department__division__code"),
+            groups.order_by("id").distinct(),
+            by_expr,
         )
 
-    expected = counts()
-    distinct_size = len(_invoice_groups(alias).order_by("id").distinct())
-    expected = (*expected[:7], distinct_size, *expected[8:])
-    if django.VERSION >= (6, 1):
-        assert expected[0] == len(_invoice_groups(alias).order_by("id")) == 6
+    def counts():
+        return tuple(rows.count() for rows in queries())
+
+    expected = tuple(len(rows) for rows in queries())
+    assert expected[0] == expected[1] == expected[-1] == 6
     with stochelo.patch_django():
         assert counts() == expected
         with stochelo.direct_driver():
@@ -1587,8 +1586,9 @@ def test_aggregate_ordering_validation_and_grouping(request, fixture):
         mixed = groups.order_by(F("amount") + Sum("amount"))
         return mixed.count(), sorted((row["status"], row["total"]) for row in mixed)
 
-    expected = scenario()
-    assert len(expected[1]) == 5
+    _, selected = scenario()
+    expected = len(selected), selected
+    assert len(selected) == 5
     with stochelo.patch_django():
         assert scenario() == expected
         with stochelo.direct_driver():
@@ -2231,7 +2231,7 @@ def test_combined_query_restores_nested_ordering(request, fixture):
 
 
 def test_grouped_counts_async_pg_wire(pg_db):
-    expected = _invoice_groups(pg_db).order_by("-id").count()
+    expected = len(_invoice_groups(pg_db).order_by("-id"))
 
     async def count():
         with stochelo.patch_django(), stochelo.direct_driver():

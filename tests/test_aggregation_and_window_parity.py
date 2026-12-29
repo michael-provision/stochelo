@@ -2346,7 +2346,7 @@ def test_hidden_ordering_across_review_groups(request, env):
         )
         return ranked, ranked[2:6], ranked.values_list("id", named=True)
 
-    expected = [(qs.count(), list(qs)) for qs in queries(stock)]
+    expected = [(len(rows), rows) for rows in map(list, queries(stock))]
     assert all(len(row) == 2 for row in expected[0][1])
 
     async def verify():
@@ -2508,7 +2508,7 @@ def test_hidden_subquery_ordering_in_async_transaction(pg_env):
 
     def results():
         return [
-            (qs.count(), qs.exists(), qs.aggregate(total=Sum("n")), list(qs))
+            (len(qs), qs.exists(), qs.aggregate(total=Sum("n")), list(qs))
             for qs in queries(stock)
         ]
 
@@ -2562,9 +2562,7 @@ def test_group_by_hidden_order_expression(request, env):
     def results(alias):
         return [(qs.count(), qs.exists(), list(qs)) for qs in queries(alias)]
 
-    expected = results(stock)
-    distinct_rows = expected[-1][2]
-    expected[-1] = len(distinct_rows), bool(distinct_rows), distinct_rows
+    expected = [(len(rows), bool(rows), rows) for rows in map(list, queries(stock))]
     assert len(expected[1][2]) > 2
 
     async def verify():
@@ -3927,7 +3925,7 @@ def test_grouped_subquery_ordering_inside_transaction(pg_env):
             .values("active").annotate(n=Count("reviews")).values_list("n", flat=True),
         )
 
-    expected = [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+    expected = [(len(rows), bool(rows), rows) for rows in map(list, queries(stock))]
     assert all(rows for _, _, rows in expected)
 
     async def verify():
@@ -5135,11 +5133,11 @@ def test_uncorrelated_subquery_grouping(request, env):
 
     def results(alias):
         return [
-            (qs.count() if env == "pg_env" else None, qs.exists(), list(qs))
+            (qs.count(), qs.exists(), list(qs))
             for qs in queries(alias)
         ]
 
-    expected = results(stock)
+    expected = [(len(qs), qs.all().exists(), list(qs)) for qs in queries(stock)]
     assert expected[3][2] == [0]
 
     async def verify():
@@ -5172,7 +5170,7 @@ def test_ungrouped_aggregate_projection(pg_env):
         )
 
     def results():
-        return [(qs.count(), qs.exists(), list(qs)) for qs in queries(stock)]
+        return [(len(qs), qs.all().exists(), list(qs)) for qs in queries(stock)]
 
     expected = results()
     with transaction.atomic(using=stock):

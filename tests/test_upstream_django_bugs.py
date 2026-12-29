@@ -1165,6 +1165,47 @@ def test_count_combined_models_with_multiple_related_rows(db_alias):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["default", "explicit", "expr", "extra", "sliced", "constant"])
+def test_grouped_totals_without_selected_keys(db_alias, shape):
+    def groups():
+        books = UpstreamBugBook.objects.using(db_alias)
+        if shape == "constant":
+            keys = books.order_by().annotate(key=models.Value(1)).values("key")
+            return keys.annotate(n=models.Count("id")).values_list("n", flat=True)
+        rows = books.values("author__country").annotate(n=models.Count("id")).values_list("n", flat=True)
+        if shape == "default":
+            return rows
+        if shape == "extra":
+            rows = rows.extra(where=["1 = 1"])
+        if shape == "expr":
+            return rows.order_by(models.F("id") + 1)
+        rows = rows.order_by("id")
+        return rows[1:] if shape == "sliced" else rows
+
+    selected = sorted(groups())
+    assert selected == {"default": [1, 2], "sliced": [1, 1], "constant": [3]}.get(shape, [1, 1, 1])
+    expected = {"num": len(selected)}
+    totals = {"num": models.Count("*"), "largest": models.Max("n")}
+    expected_totals = {**expected, "largest": max(selected)}
+
+    async def verify():
+        async with stochelo.aatomic(using=db_alias):
+            assert await groups().acount() == len(selected)
+            assert await groups().aaggregate(num=models.Count("*")) == expected
+            assert await groups().aaggregate(**totals) == expected_totals
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        rows = groups()
+        assert rows.count() == len(selected)
+        assert rows.aggregate(num=models.Count("*")) == expected
+        assert rows.aggregate(**totals) == expected_totals
+        assert rows._result_cache is None
+        assert sorted(rows) == selected
+        if db_alias == POSTGRES_ALIAS and shape != "extra":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["default", "field", "related", "expr", "extra", "group"])
 def test_distinct_totals_match_ordered_rows(db_alias, shape):
     def pages():
