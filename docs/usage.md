@@ -44,6 +44,12 @@ class Article(models.Model):
 
 Compare `Article.objects.filter(published=True)` and `Article.accelerated.filter(published=True)`. Use an explicit ordering when comparing lists.
 
+## Count rows when ordering by related fields
+
+[Ordering by a field with multiple related values](https://docs.djangoproject.com/en/6.0/ref/models/querysets/#order-by) can return the same object several times. Suppose you add a many-to-many field called `tags` to `Article` and each tag has a name. An article with two tags appears twice in `Article.accelerated.order_by("tags__name")`.
+
+Stochelo uses those rows for counts, aggregates and page existence checks. This can differ from Django when it drops the ordering join. Clear the ordering with `.order_by()` to remove that join when only the sort needs it. If a filter also joins the tags, use `.order_by().values("pk").distinct().count()` to count unique articles.
+
 ## Count distinct values
 
 [Django includes ordering columns when it decides which rows are distinct](https://docs.djangoproject.com/en/6.0/ref/models/querysets/#distinct). A model's default ordering also applies. If two articles share a title and the query orders by primary key, `values("title").distinct()` can return that title twice.

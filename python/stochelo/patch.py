@@ -129,6 +129,7 @@ from stochelo.bridge import (
     prepare_count_plan,
     prepare_distinct_model_projection,
     prepare_exists_plan,
+    with_multi_valued_ordering_joins,
     validate_distinct_projection,
     projected_model_groups,
     build_native_agg,
@@ -3859,8 +3860,7 @@ def _needs_projected_totals(query: sql.Query) -> bool:
     if query.group_by is not None and not query.distinct:
         return bool(query.order_by or query.extra_order_by or (not query.select and not query.default_cols))
     return bool(
-        query.distinct
-        and not query.distinct_fields
+        not query.distinct_fields
         and not query.is_sliced
         and (query.order_by or query.extra_order_by)
     )
@@ -3946,6 +3946,8 @@ def _patched_aggregate_impl(
         return {}
 
     validate_deferred_fields(self)
+    if self._native_order_joins:
+        plan = with_multi_valued_ordering_joins(self, plan)
     filtered_relations = self._native_filtered_relations
     if (
         not _shadow._SHADOW_ENABLED
@@ -4471,6 +4473,11 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) 
     combined = inner if inner.combinator else None
     if combined is not None:
         inner = inner.clone()
+    elif (
+        not inner.distinct and inner.group_by is None and not inner.is_sliced
+        and (inner.order_by or inner.extra_order_by)
+    ):
+        inner.get_compiler(using=using).get_order_by()
     mask = inner.annotation_select_mask
     replacements = {}
     referenced_subquery = False
@@ -4609,6 +4616,8 @@ def prepare_aggregate_for_async(
         return ("empty", plan, [], (), (), (), True, 0, None)
 
     validate_deferred_fields(qs)
+    if not over_select and qs._native_order_joins:
+        plan = with_multi_valued_ordering_joins(qs, plan)
     filtered_relations = qs._native_filtered_relations
     if not over_select and not all_annotations and not filtered_relations:
         rust_meta = schema.__dict__.get("_rust_schema_meta")
@@ -7610,7 +7619,7 @@ def _patched_count_impl(self: QuerySet) -> int:
     plan: NativeQueryPlan = self._native_plan
     validate_deferred_fields(self)
     exec_plan = plan
-    flags = plan.simple_count_flags()
+    flags = None if self._native_order_joins else plan.simple_count_flags()
     if flags is None:
         has_distinct_on = plan.has_distinct_on()
         if has_distinct_on:

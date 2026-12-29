@@ -1528,6 +1528,57 @@ def test_async_correlated_group_offset_selects_the_write_targets():
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["model", "flat", "extra"])
+def test_ordering_join_totals_match_model_rows(db_alias, shape):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        rows = authors.order_by("id", "upstreambugbook__id")
+        if shape == "flat":
+            rows = rows.values_list("id", flat=True)
+        elif shape == "extra":
+            rows = rows.extra(where=["1 = 1"])
+        assert rows.count() == 3
+        assert rows.aggregate(num=models.Count("*"), total=models.Sum("id")) == {"num": 3, "total": 4}
+        assert rows.order_by("id").count() == 2
+        assert rows.order_by().aggregate(total=models.Sum("id")) == {"total": 3}
+        assert rows._result_cache is None
+        assert len(rows) == rows.count() == 3
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_ordering_join_totals_include_rows_before_ranking(db_alias):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        authors = UpstreamBugAuthor.objects.using(db_alias)
+        rows = authors.order_by("upstreambugbook__id").annotate(
+            rank=models.Window(models.functions.RowNumber(), order_by="id"),
+        ).filter(rank__gt=1)
+        assert rows.aggregate(num=models.Count("*"), total=models.Sum("id")) == {"num": 2, "total": 3}
+        assert rows.count() == len(rows) == 2
+        assert rows.order_by().count() == 1
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_ordering_join_totals_match_model_rows():
+    async def read():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            rows = authors.order_by(models.F("upstreambugbook__id").desc())
+            assert await rows.acount() == 3
+            assert await rows.aaggregate(total=models.Sum("id")) == {"total": 4}
+            assert await rows.order_by().acount() == 2
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(read())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["ordering", "extra", "expr"])
 def test_grouped_model_totals_preserve_ordering_keys(db_alias, shape):
     with transaction.atomic(using=db_alias), stochelo.patch_django():

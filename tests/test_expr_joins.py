@@ -661,10 +661,14 @@ def test_multi_valued_order_by_reverse_fk_and_m2m(db_env):
             .distinct()
         )
     )
-    # Unsliced count() clears ordering and drops order-only joins; sliced/selected retains them.
     assert _run_parity(
-        lambda: W10Parent.objects.using(alias).order_by("id", "children__id").count()
-    ) == 3
+        lambda: W10Parent.objects.using(alias).order_by("id", "children__id").count(),
+        stock_fn=lambda: len(W10Parent.objects.using(alias).order_by("id", "children__id")),
+    ) == 4
+    assert _run_parity(
+        lambda: W10Article.objects.using(alias).order_by("-tags__name").count(),
+        stock_fn=lambda: len(W10Article.objects.using(alias).order_by("-tags__name")),
+    ) == 5
     assert _run_parity(
         lambda: W10Parent.objects.using(alias).order_by("id", "children__id").distinct().count(),
         stock_fn=lambda: len(W10Parent.objects.using(alias).order_by("id", "children__id").distinct()),
