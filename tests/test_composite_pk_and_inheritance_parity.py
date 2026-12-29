@@ -27,7 +27,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldDoesNotExist, FieldError, ObjectDoesNotExist
-from django.db import IntegrityError, ProgrammingError, connections, models, transaction
+from django.db import IntegrityError, connections, models, transaction
 from django.db.models.expressions import OutputFieldIsNoneError
 from django.db.models import Count, F, OuterRef, Q, Subquery, Sum, Value
 import pytest
@@ -1709,17 +1709,83 @@ def test_sliced_composite_annotations(pg_read_env, shape):
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
 def test_sliced_composite_annotation_count_by_pk(request, fixture):
     stock, native, _ = request.getfixturevalue(fixture)
-
-    def count(alias):
-        page = CpiUser.objects.using(alias).order_by("pk")[1:]
-        try:
-            return page.values("pk").annotate(n=Count("id")).count()
-        except ProgrammingError as exc:
-            return type(exc), exc.__cause__.sqlstate
-
-    expected = count(stock)
+    keys = list(CpiUser.objects.using(stock).order_by("tenant_id", "id").values_list("tenant_id", "id"))
     with stochelo.patch_django(), stochelo.direct_driver():
-        assert count(native) == expected
+        page = CpiUser.objects.using(native).order_by("pk")[1:]
+        grouped = page.values("pk").annotate(n=Count("id"))
+        assert grouped.count() == len(keys) - 1 == 3
+        assert list(grouped.iterator()) == [{"pk": key, "n": 1} for key in keys[1:]]
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_composite_order_uses_physical_column_positions(request, fixture):
+    from django.db.models.sql.compiler import SQLCompiler
+
+    stock, native, _ = request.getfixturevalue(fixture)
+    users = CpiUser.objects.using(stock)
+    expected = [(u.pk, u.email) for u in users.order_by("-email")][1:3]
+
+    def ordered():
+        return users.values_list("pk", "email").order_by("-email")
+
+    original = SQLCompiler.as_sql
+    baseline = list(ordered()[1:3].iterator())
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.set_enabled(False)
+        try:
+            assert list(ordered()[1:3].iterator()) == baseline
+        finally:
+            stochelo.set_enabled(True)
+        assert list(ordered()[1:3].iterator()) == expected
+        assert list(ordered().distinct()[1:3].iterator()) == expected
+        repeated = CpiUser.objects.using(native).values_list("pk", "pk", "email").order_by("-email")
+        assert list(repeated[1:3]) == [(key, key, email) for key, email in expected]
+    assert SQLCompiler.as_sql is original
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_composite_window_orders_by_both_key_parts(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+    keys = list(CpiUser.objects.using(stock).order_by("-tenant_id", "-id").values_list("tenant_id", "id"))
+    with stochelo.patch_django(), stochelo.direct_driver():
+        users = CpiUser.objects.using(native)
+        rank = models.Window(models.functions.RowNumber(), order_by="email")
+        ranked = users.annotate(pos=rank).filter(pos__lte=4)
+        by_key = ranked.alias(key=F("pk")).order_by("-key")[1:3]
+        assert [user.pk for user in by_key.iterator()] == keys[1:3]
+        page = ranked.order_by("-pk").values("pk").annotate(n=Count("id")).values("pk")[1:3]
+        with transaction.atomic(using=native):
+            assert users.filter(pk__in=page).update(email="changed") == 2
+            changed = users.filter(email="changed").values_list("tenant_id", "id")
+            assert sorted(changed) == sorted(keys[1:3])
+            transaction.set_rollback(True, using=native)
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_composite_annotation_keeps_following_columns(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+    expected = [(u.pk, u.email) for u in CpiUser.objects.using(stock).order_by("-email")]
+    with stochelo.patch_django(), stochelo.direct_driver():
+        users = CpiUser.objects.using(native).annotate(key=F("pk"), label=F("email"))
+        assert [(u.key, u.label) for u in users.order_by("-label")] == expected
+        ranked = users.annotate(pos=models.Window(models.functions.RowNumber(), order_by="email"))
+        page = ranked.filter(pos__lte=4).order_by("-label").distinct()[1:3]
+        assert [(u.key, u.label) for u in page.iterator()] == expected[1:3]
+
+
+def test_async_composite_window_preserves_repeated_keys(pg_read_env):
+    stock, native, _ = pg_read_env
+    expected = [(u.pk, u.pk, u.email) for u in CpiUser.objects.using(stock).order_by("-tenant_id", "-id")]
+
+    async def read():
+        async with stochelo.aatomic(using=native):
+            rank = models.Window(models.functions.RowNumber(), order_by="email")
+            users = CpiUser.objects.using(native).annotate(pos=rank).filter(pos__lte=4)
+            rows = users.values_list("pk", "pk", "email").order_by(F("pk").desc())[1:3]
+            assert await stochelo.alist(rows) == expected[1:3]
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
 
 
 @pytest.mark.parametrize("named", [False, True])
@@ -2908,21 +2974,17 @@ def test_composite_in_membership_update(request, fixture):
         keys = rows.order_by("id")
         if distinct:
             keys = keys.distinct()
-        try:
-            with transaction.atomic(using=alias):
-                changed = rows.filter(pk__in=keys[1:3]).update(score=0)
-                scores = list(rows.order_by("id").values_list("score", flat=True))
-                transaction.set_rollback(True, using=alias)
-                return changed, scores
-        except ProgrammingError:
-            return ProgrammingError
+        with transaction.atomic(using=alias):
+            changed = rows.filter(pk__in=keys[1:3]).update(score=0)
+            scores = list(rows.order_by("id").values_list("score", flat=True))
+            transaction.set_rollback(True, using=alias)
+            return changed, scores
 
     expected = update(stock, False)
     assert expected == (2, [10, 0, 0, 40, 50])
-    expected_distinct = update(stock, True)
     with stochelo.patch_django(), stochelo.direct_driver():
         assert update(native, False) == expected
-        assert update(native, True) == expected_distinct
+        assert update(native, True) == expected
 
 
 @pytest.mark.parametrize(
