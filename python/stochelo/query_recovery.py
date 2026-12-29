@@ -597,11 +597,7 @@ def has_native_join_filter(qs: QuerySet) -> bool:
     )
 
 
-class _GroupedWriteKeys(models.Subquery):
-    """Keep Django's IN lookup from clearing ordering that defines the groups."""
-
-
-def with_write_subquery(query: sql.Query) -> sql.Query:
+def with_write_subquery(query: sql.Query, using: str) -> sql.Query:
     """Apply HAVING and window predicates while selecting the keys for a write."""
     if query.is_sliced or query.combinator:
         return query
@@ -617,24 +613,23 @@ def with_write_subquery(query: sql.Query) -> sql.Query:
             return query
     matching = query.clone()
     matching.select_for_update = False
+    groups = []
+    if query.group_by is not None:
+        for expr in query.annotation_select.values():
+            groups.extend(expr.get_group_by_cols())
+        if query.order_by or query.extra_order_by:
+            for expr, _ in matching.get_compiler(using=using).get_order_by():
+                groups.extend(expr.get_group_by_cols())
     matching.set_extra_mask(())
     matching.annotations.pop(pk.name, None)
     matching.set_values([pk.name])
-    if query.group_by is True:
-        matching.group_by += tuple(
-            col for expr in query.annotation_select.values() for col in expr.get_group_by_cols()
-        )
-    if having and (query.order_by or query.extra_order_by):
-        if not matching.distinct_fields:
-            matching.distinct = False
-        keys = _GroupedWriteKeys(matching)
-    else:
-        matching.clear_ordering(force=True)
-        keys = matching
+    if groups:
+        matching.group_by += tuple(groups)
+    matching.clear_ordering(force=True)
     outer = query.clone()
     outer.clear_where()
     column = pk.get_col(outer.get_initial_alias())
-    outer.add_q(Q(column.get_lookup("in")(column, keys)))
+    outer.add_q(Q(column.get_lookup("in")(column, matching)))
     return outer
 
 

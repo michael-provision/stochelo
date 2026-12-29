@@ -10875,7 +10875,7 @@ def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
         return method(qs, *args, **kwargs)
     query = qs.query
     adjusted = with_native_join_guards(query) if guard_joins else query
-    adjusted = with_write_subquery(adjusted)
+    adjusted = with_write_subquery(adjusted, _resolve_qs_db(qs, for_write=True))
     if name == "update":
         adjusted, kwargs = _prepare_joined_update(adjusted, kwargs)
     elif name == "delete":
