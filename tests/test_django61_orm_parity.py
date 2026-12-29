@@ -2,6 +2,8 @@ import asyncio
 from contextlib import nullcontext
 import datetime
 import os
+import subprocess
+import sys
 import tempfile
 import uuid
 import warnings
@@ -436,6 +438,32 @@ def _seed_library(alias: str) -> None:
 # ---------------------------------------------------------------------------
 # 0. Dual-version (Django 6.0 & 6.1) compatibility test
 # ---------------------------------------------------------------------------
+
+
+def test_sqlite_app_starts_without_postgres_drivers():
+    code = """
+import sys
+sys.modules["psycopg"] = sys.modules["psycopg2"] = None
+
+import django
+from django.conf import settings
+
+settings.configure(
+    INSTALLED_APPS=["stochelo"],
+    DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
+)
+django.setup()
+
+import stochelo
+from django.db import connection
+
+assert stochelo.is_installed()
+with connection.cursor() as cursor:
+    cursor.execute("SELECT 1")
+    assert cursor.fetchone() == (1,)
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
 
 
 def test_django60_and_61_compat_baseline(sqlite_aliases):

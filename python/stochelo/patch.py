@@ -40,7 +40,6 @@ from django.db import Error as DjangoDbError, NotSupportedError, connections, mo
 from django.db.utils import ConnectionHandler
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.postgresql.compiler import SQLCompiler as PostgreSQLCompiler
-from django.db.backends.postgresql.introspection import DatabaseIntrospection as PostgreSQLIntrospection
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value, lookups as django_lookups, query as django_query, sql
 from django.db.models.aggregates import AggregateFilter
 from django.db.models.base import ModelState
@@ -13335,6 +13334,10 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
     _install_lookup_hooks()
     _install_manager_methods()
     if django.VERSION < (6, 1):
+        from django.db.backends.postgresql.introspection import (
+            DatabaseIntrospection as PostgreSQLIntrospection,
+        )
+
         original = PostgreSQLIntrospection.get_constraints
         _ORIG_LOOKUP_METHODS[PostgreSQLIntrospection, "get_constraints"] = original
         PostgreSQLIntrospection.get_constraints = _pg_column_nullability(original)
