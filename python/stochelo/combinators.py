@@ -1879,12 +1879,29 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
     return int(row[0]) if row else 0
 
 
+class _DistinctExistsQuery(sql.Query):
+    """Keep SQLite from discarding DISTINCT below EXISTS with an offset."""
+
+    def as_sql(self, compiler, connection):
+        sql_text, params = super().as_sql(compiler, connection)
+        if connection.vendor == "sqlite" and self.subquery:
+            sql_text = f"(SELECT 1 FROM {sql_text} distinct_rows)"
+        return sql_text, params
+
+
+def needs_exists_projection(query: sql.Query) -> bool:
+    return bool(query.combinator or query.distinct_fields or (query.distinct and query.is_sliced))
+
+
 def get_exists_query(query: sql.Query) -> sql.Query:
     """Keep the input columns that determine set membership and pagination."""
-    if not query.combinator:
+    if not needs_exists_projection(query):
         return query.exists()
-    limited = query.clone()
-    if not limited.low_mark:
+    if query.distinct and query.low_mark and query.subquery and type(query) is sql.Query:
+        limited = query.chain(_DistinctExistsQuery)
+    else:
+        limited = query.clone()
+    if not limited.low_mark or limited.distinct_fields:
         limited.clear_ordering(force=True)
     limited.set_limits(high=1)
     return limited

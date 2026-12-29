@@ -686,8 +686,13 @@ fn render_subquery_body(
         }
     };
 
-    let items = subquery_projection(subq, exists_mode);
-    let wrapped = items.len() > subq.select_items.len();
+    let distinct_offset = exists_mode && subq.distinct && subq.slice.start > 0;
+    let preserve_distinct = distinct_offset && dialect == Dialect::Sqlite;
+    if preserve_distinct {
+        out.push_str("SELECT 1 FROM (");
+    }
+    let items = subquery_projection(subq, exists_mode && !distinct_offset);
+    let wrapped = !exists_mode && items.len() > subq.select_items.len();
     if wrapped {
         push_visible_columns(out, subq.select_items.len(), false);
     }
@@ -716,7 +721,7 @@ fn render_subquery_body(
                         subq_counter,
                         expr,
                     );
-                    if !wrapped {
+                    if !wrapped && !alias.is_empty() {
                         out.push_str(" AS ");
                         quote_identifier(out, alias);
                     }
@@ -789,7 +794,11 @@ fn render_subquery_body(
         subq_counter,
         if constant_only { None } else { Some(&items) },
         &subq.group_by,
-        if exists_mode { &[] } else { &subq.order_by },
+        if exists_mode && !distinct_offset {
+            &[]
+        } else {
+            &subq.order_by
+        },
     );
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
@@ -815,6 +824,9 @@ fn render_subquery_body(
             stop: Some(1),
         });
         push_limit_offset(out, dialect, exists_slice);
+        if preserve_distinct {
+            out.push_str(") distinct_rows");
+        }
     } else {
         let remapped;
         let ordering = if wrapped {
@@ -4464,7 +4476,7 @@ pub fn compile_exists_with_distinct_targets(
     filter: &FilterNode,
     group_by: &[GroupByTerm],
     having: &FilterNode,
-    _order_by: &[OrderTerm],
+    order_by: &[OrderTerm],
     _reversed: bool,
     distinct: bool,
     distinct_on: &[DistinctOnTarget],
@@ -4504,6 +4516,13 @@ pub fn compile_exists_with_distinct_targets(
     let mut subq_counter = 0usize;
     let use_distinct_on = !distinct_on.is_empty() && dialect == Dialect::Postgres;
     let sliced_distinct = slice.is_sliced() && (distinct || use_distinct_on);
+    let projection_order = if distinct && slice.start > 0 && !use_distinct_on {
+        order_by
+    } else {
+        &[]
+    };
+    let projection = ordered_projection(select_items, group_by, projection_order, distinct);
+    let select_items = projection.as_ref();
     if use_distinct_on {
         sql.push_str("SELECT DISTINCT ON (");
         for (idx, target) in distinct_on.iter().enumerate() {
@@ -4528,7 +4547,7 @@ pub fn compile_exists_with_distinct_targets(
             if !sliced_distinct
                 && !matches!(
                     item,
-                    SelectItem::Expr { alias, .. } if alias != "a" && distinct_on.iter().any(
+                    SelectItem::Expr { alias, .. } if distinct_on.iter().any(
                         |target| matches!(target, DistinctOnTarget::Alias(name) if name == alias)
                     )
                 )
@@ -4573,7 +4592,14 @@ pub fn compile_exists_with_distinct_targets(
             sql.push_str(", ");
         }
     }
-    sql.push_str("1 AS \"a\"");
+    if distinct_on
+        .iter()
+        .any(|t| matches!(t, DistinctOnTarget::Alias(name) if name == "a"))
+    {
+        sql.push('1');
+    } else {
+        sql.push_str("1 AS \"a\"");
+    }
     push_from_and_joins(
         &mut sql,
         &mut params,
@@ -4614,7 +4640,7 @@ pub fn compile_exists_with_distinct_targets(
             None
         },
         group_by,
-        &[],
+        projection_order,
     );
 
     if !matches!(simplified_having, FilterNode::AlwaysTrue) {
@@ -6638,7 +6664,7 @@ mod tests {
     }
 
     #[test]
-    fn sliced_exists_keeps_offset_without_ordering_or_extra_groups() {
+    fn sliced_exists_keeps_columns_that_determine_distinct_rows() {
         let schema = sample_schema();
         let subq = SubqueryPlan {
             schema: schema.clone(),
@@ -6685,13 +6711,13 @@ mod tests {
             SliceSpec::default(),
             false,
         );
-        assert!(result.sql.contains(r#"EXISTS(SELECT DISTINCT "u0"."author_id", 1 AS "a" FROM "items" AS "u0" GROUP BY "u0"."author_id" LIMIT 1 OFFSET 1)"#));
+        assert!(result.sql.contains(r#"EXISTS(SELECT DISTINCT "u0"."author_id", ("u0"."score" + %s), 1 AS "a" FROM "items" AS "u0" GROUP BY "u0"."author_id", 2 LIMIT 1 OFFSET 1)"#));
         assert!(
             result
                 .sql
                 .ends_with(r#"GROUP BY "u1"."author_id" LIMIT 1 OFFSET 1)"#)
         );
-        assert!(result.params.is_empty());
+        assert_eq!(result.params, vec![SqlParam::Int(7)]);
     }
 
     #[test]
@@ -8700,7 +8726,7 @@ mod tests {
         );
         assert_eq!(
             dist_ex.sql,
-            "SELECT DISTINCT \"items\".\"tag\", 1 AS \"a\" FROM \"items\" LIMIT 1 OFFSET 2"
+            "SELECT DISTINCT \"items\".\"tag\", \"items\".\"score\", 1 AS \"a\" FROM \"items\" LIMIT 1 OFFSET 2"
         );
     }
 

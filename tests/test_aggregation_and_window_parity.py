@@ -4775,11 +4775,20 @@ def test_sliced_distinct_exists_subquery(request, env):
             outer.filter(~Exists(peers.values("pk").distinct()[2:])).values("pk"),
         )
 
-    expected = [list(qs) for qs in queries(stock)]
-    if env == "pg_env":
-        assert expected[0] == [(False, True, False)] * 5
-        assert expected[1] == []
-        assert len(expected[2]) == 2
+    books = AwpBook.objects.using(stock)
+    sixth = bool(books.annotate(score=F("reviews__score")).distinct()[5:])
+    displaced = bool(books.annotate(a=F("reviews__score")).values("a").distinct()[1:])
+    expected = [[], [], []]
+    for book in books.order_by("pk"):
+        peers = books.filter(publisher_id=book.publisher_id).order_by("-pages")
+        second = bool(peers.values("publisher_id").distinct()[1:])
+        expected[0].append((second, sixth, displaced))
+        if second:
+            expected[1].append(book.pk)
+        if not peers.values("pk").distinct()[2:]:
+            expected[2].append({"pk": book.pk})
+    assert expected[0] == [(True, True, True)] * 5
+    assert len(expected[2]) == 2
 
     async def verify():
         async with stochelo.aatomic(using=unified):
@@ -5194,7 +5203,7 @@ def test_ungrouped_aggregate_projection(pg_env):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
-def test_sliced_distinct_exists_replaces_annotation_a(request, env):
+def test_sliced_distinct_exists_preserves_annotation_a(request, env):
     stock, unified, _ = request.getfixturevalue(env)
 
     def queries(alias):
@@ -5208,8 +5217,8 @@ def test_sliced_distinct_exists_replaces_annotation_a(request, env):
             books.annotate(score=F("reviews__score")).values("score").distinct()[1:],
         )
 
-    expected = [qs.exists() for qs in queries(stock)]
-    assert expected == [False, False, False, False, True]
+    expected = [bool(qs) for qs in queries(stock)]
+    assert expected == [True] * 5
 
     async def verify():
         async with stochelo.aatomic(using=unified):
@@ -5331,8 +5340,9 @@ def test_order_before_hiding_group_key(request, env):
 def test_distinct_on_exists_projection(pg_env, shape):
     stock, unified, _ = pg_env
 
-    def rows(alias):
-        books = AwpBook.objects.using(alias).order_by("title")
+    def rows(alias, *, ordered=True):
+        books = AwpBook.objects.using(alias)
+        books = books.order_by("title") if ordered else books.order_by()
         if shape == "order":
             return books.distinct("publisher_id")[1:]
         if shape == "constant":
@@ -5340,39 +5350,42 @@ def test_distinct_on_exists_projection(pg_env, shape):
         annotated = books.annotate(score=F("pages") + 1).distinct("score")
         return annotated if shape == "hidden" else annotated.values("title")
 
+    if shape == "projected":
+        with pytest.raises(FieldError, match="score"):
+            list(rows(stock))
+    else:
+        assert list(rows(stock, ordered=False))
+
     def verify(alias):
         query = rows(alias)
-        if shape in ("order", "constant"):
-            assert query.exists() is (shape == "order")
-        else:
-            with pytest.raises(FieldError, match="score"):
-                query.exists()
-            if shape == "projected":
-                with pytest.raises(FieldError, match="score"):
-                    query.count()
-                with pytest.raises(FieldError, match="score"):
-                    list(query)
-                with pytest.raises(FieldError, match="score"):
-                    list(query.iterator(chunk_size=2))
+        if shape != "projected":
+            assert query.exists()
+            return
+        with pytest.raises(FieldError, match="score"):
+            query.exists()
+        with pytest.raises(FieldError, match="score"):
+            query.count()
+        with pytest.raises(FieldError, match="score"):
+            list(query)
+        with pytest.raises(FieldError, match="score"):
+            list(query.iterator(chunk_size=2))
 
     async def verify_async():
         async with stochelo.aatomic(using=unified):
             query = rows(unified)
-            if shape in ("order", "constant"):
-                assert await query.aexists() is (shape == "order")
+            if shape != "projected":
+                assert await query.aexists()
             else:
                 with pytest.raises(FieldError, match="score"):
                     await query.aexists()
-                if shape == "projected":
-                    with pytest.raises(FieldError, match="score"):
-                        await query.acount()
-                    with pytest.raises(FieldError, match="score"):
-                        await stochelo.alist(query)
-                    with pytest.raises(FieldError, match="score"):
-                        await query.none().alast()
+                with pytest.raises(FieldError, match="score"):
+                    await query.acount()
+                with pytest.raises(FieldError, match="score"):
+                    await stochelo.alist(query)
+                with pytest.raises(FieldError, match="score"):
+                    await query.none().alast()
             assert await AwpBook.objects.using(unified).aexists()
 
-    verify(stock)
     with stochelo.patch_django(), stochelo.direct_driver():
         verify(unified)
         asyncio.run(verify_async())

@@ -1204,6 +1204,48 @@ def test_union_exists_keeps_ordering_of_limited_branches(nested):
             assert bool(list(page)) is expected
 
 
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["alias", "constant", "ordered", "group", "extra"])
+def test_distinct_page_exists_matches_selected_rows(db_alias, shape):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias).order_by()
+        if shape == "alias":
+            rows = books.annotate(a=models.F("id") + 1).values("a")
+        elif shape == "group":
+            rows = (
+                UpstreamBugBook.objects.using(db_alias).values("title")
+                .annotate(a=models.Count("id")).values("a")
+            )
+        else:
+            rows = books.annotate(code=models.Value(1)).values("code")
+            if shape == "extra":
+                rows = rows.extra(where=["1 = 1"])
+            if shape == "ordered":
+                rows = rows.order_by("id")
+        pages = rows.distinct()
+        count = len(list(pages.all()))
+        assert count == (1 if shape in ("constant", "extra") else 3)
+        for index in (1, count - 1, count):
+            page = pages[index:index + 1]
+            assert page.exists() is (index < count)
+            assert books.filter(models.Exists(page)).exists() is (index < count)
+            assert page._result_cache is None
+
+
+@pytest.mark.parametrize("alias", ["a", "score"])
+def test_distinct_on_annotation_exists_inside_transaction(alias):
+    async def read():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            rows = books.annotate(**{alias: models.F("id") + 1}).order_by(alias).distinct(alias)
+            assert await rows.aexists()
+            assert await rows[1:].aexists()
+            assert not await rows[3:].aexists()
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(read())
+
+
 def test_async_combined_exists_preserves_rows_before_offset():
     async def read():
         async with stochelo.aatomic(using=POSTGRES_ALIAS):

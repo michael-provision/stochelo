@@ -1772,6 +1772,7 @@ pub fn compile_exists_cached(
     for_update: Option<&SelectForUpdateSpec>,
 ) -> Option<CompiledQuery> {
     if force_empty
+        || (distinct && slice.start > 0 && distinct_on.is_empty() && !order_by.is_empty())
         || slice.is_empty()
         || filter.needs_simplify()
         || having.needs_simplify()
