@@ -755,13 +755,13 @@ def resolve_db_params(params: tuple[Any, ...], conn: Any) -> tuple[Any, ...]:
                 out.append(json.loads(p.value))
                 continue
             if p.lookup_name == "json_exact_none":
-                from django.utils.deprecation import RemovedInDjango2028Warning, django_file_prefixes
+                from django.utils.deprecation import RemovedInDjango70Warning, django_file_prefixes
 
                 warnings.warn(
                     "Using None as the right-hand side of an exact lookup on JSONField to "
                     "mean JSON scalar 'null' is deprecated. Use JSONNull() instead (or use "
                     "the __isnull lookup if you meant SQL NULL).",
-                    RemovedInDjango2028Warning,
+                    RemovedInDjango70Warning,
                     skip_file_prefixes=(*django_file_prefixes(), os.path.dirname(__file__) + os.sep),
                 )
             if p.lookup_name == "array_default":
