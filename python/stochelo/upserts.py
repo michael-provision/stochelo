@@ -2006,11 +2006,17 @@ def prepare_bulk_identity(
     return target, tuple(prepared)
 
 
+class _WindowBulkGroup(NamedTuple):
+    start: int
+    stop: int
+    queries: list[QuerySet]
+
+
 def get_window_bulk_queries(
-    qs: QuerySet, objs: tuple[Any, ...], field_count: int, batch_size: int | None,
+    qs: QuerySet, objs: tuple[Any, ...], fields: list[models.Field], batch_size: int | None,
     *, async_wire: bool = False,
-) -> tuple[QuerySet, int, list[list[QuerySet]]] | None:
-    """Split key reads independently of update batches so duplicate keys keep their order."""
+) -> tuple[QuerySet, int, list[_WindowBulkGroup]] | None:
+    """Read all ranks before writing, keeping each parameter-limited split inside its Django batch."""
     plan = qs._native_plan
     if plan is not None and not plan.has_qualify():
         return None
@@ -2033,7 +2039,9 @@ def get_window_bulk_queries(
     opts = qs.model._meta
     conn = connections[target.db]
     key_width = len(opts.pk_fields)
-    width = _bulk_update_row_width(key_width, field_count)
+    width = _bulk_update_row_width(key_width, len(fields))
+    maximum = conn.ops.bulk_batch_size([opts.pk, opts.pk, *fields], objs)
+    step = max(1, min(batch_size or maximum, maximum))
     try:
         _, params = scoped.get_compiler(connection=conn).compile(scoped.where)
     except (EmptyResultSet, FullResultSet):
@@ -2041,8 +2049,8 @@ def get_window_bulk_queries(
     direct = _get_bulk_update_batch_size(
         conn, len(objs), width, len(params), async_wire=async_wire,
     )
-    if direct >= len(objs) and (batch_size is None or batch_size >= len(objs)):
-        return target, direct, []
+    if direct >= len(objs) and step >= len(objs):
+        return target, step, []
     key_limit = _get_bulk_update_batch_size(
         conn, len(objs), key_width, len(params), async_wire=async_wire,
     )
@@ -2051,18 +2059,38 @@ def get_window_bulk_queries(
         conn, len(objs), width + key_width, 0, async_wire=async_wire,
     )
     limit = max(1, limit)
-    step = min(batch_size or limit, limit)
-    span = limit // step * step
+    span = max(1, limit // step) * step
     column = opts.pk.get_col(scoped.get_initial_alias())
     selections = []
-    for start in range(0, len(objs), span):
-        keys = [obj.pk for obj in objs[start : start + span]]
-        selections.append([
-            target.filter(pk__in=keys[i : i + key_limit]).order_by().values_list(column, flat=True)
-            for i in range(0, len(keys), key_limit)
-        ])
+    for offset in range(0, len(objs), span):
+        end = min(offset + span, len(objs))
+        for start in range(offset, end, limit):
+            stop = min(start + limit, end)
+            keys = [obj.pk for obj in objs[start:stop]]
+            queries = [
+                target.filter(pk__in=keys[i : i + key_limit]).order_by().values_list(column, flat=True)
+                for i in range(0, len(keys), key_limit)
+            ]
+            selections.append(_WindowBulkGroup(start, stop, queries))
     target.query.clear_where()
-    return target, span, selections
+    return target, step, selections
+
+
+def iter_window_bulk_batches(
+    target: QuerySet, step: int, groups: list[_WindowBulkGroup], eligible: list[list[Any]],
+) -> Iterator[tuple[int, int, QuerySet]]:
+    """Keep the first match per database key, resetting at the next Django batch."""
+    seen = set()
+    for group, keys in zip(groups, eligible, strict=True):
+        if group.start % step:
+            keys = [key for key in keys if key not in seen]
+        else:
+            seen.clear()
+        if group.stop % step and group is not groups[-1]:
+            seen.update(keys)
+        selected = target.filter(pk__in=keys)
+        for start in range(group.start, group.stop, step):
+            yield start, min(start + step, group.stop), selected
 
 
 def native_bulk_update(
@@ -2100,21 +2128,17 @@ def native_bulk_update(
         record_fallback_execution(reason)
         with suppress_nested_fallback_telemetry():
             names = [f.name for f in field_objs]
-            window = get_window_bulk_queries(qs, objs_tuple, len(names), batch_size)
+            window = get_window_bulk_queries(qs, objs_tuple, field_objs, batch_size)
             if window is None:
                 return orig_bulk_update(qs, objs_tuple, names, batch_size=batch_size)
-            target, span, selections = window
+            target, step, selections = window
             if not selections:
                 return orig_bulk_update(target, objs_tuple, names, batch_size=batch_size)
             with transaction.atomic(using=target.db, savepoint=False):
-                eligible = [[key for rows in group for key in rows] for group in selections]
+                eligible = [[key for rows in group.queries for key in rows] for group in selections]
                 affected = 0
-                for index, keys in enumerate(eligible):
-                    start = index * span
-                    batch = objs_tuple[start : start + span]
-                    affected += orig_bulk_update(
-                        target.filter(pk__in=keys), batch, names, batch_size=batch_size,
-                    )
+                for start, stop, selected in iter_window_bulk_batches(target, step, selections, eligible):
+                    affected += orig_bulk_update(selected, objs_tuple[start:stop], names, batch_size=batch_size)
                 return affected
 
     if (
