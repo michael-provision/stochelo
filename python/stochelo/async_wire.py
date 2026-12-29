@@ -7477,6 +7477,7 @@ async def _execute_compiled_projection(
     iterator_cursor: "_AsyncLockingCursor | None" = None,
     *,
     record_execution: bool = True,
+    preserve_model_key: bool = False,
 ) -> tuple[bool, list[Any] | None]:
     await _ensure_async_pg_version(target, compiler_connection=target.conn)
     compiler = query.get_compiler(connection=_async_compiler_connection(query, target))
@@ -7513,13 +7514,16 @@ async def _execute_compiled_projection(
         attnames = tuple(compiler.select[i][0].target.attname for i in fields)
         converted = list(rows)
         model_rows = converted
-        if query.extra_select:
-            positions = (*fields, *compiler.annotation_col_map.values())
+        annotations = compiler.annotation_col_map or {}
+        if query.extra_select or (preserve_model_key and "pk" in annotations):
+            if preserve_model_key:
+                annotations = {name: pos for name, pos in annotations.items() if name != "pk"}
+            positions = (*fields, *annotations.values())
             model_rows = [tuple(row[i] for i in positions) for row in converted]
         mode = getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE)
         objects = hydrate_models_from_db(
             qs.model, qs.db, attnames, [False] * compiler.col_count, model_rows,
-            ann_aliases=tuple(compiler.annotation_col_map or ()),
+            ann_aliases=tuple(annotations),
             fetch_mode=mode,
         )
         if query.select_related:
@@ -9939,7 +9943,9 @@ async def patched_adelete_impl(
             lookup._native_for_update = None
             if retained_query is not None:
                 lookup._query.select_for_update = False
-                ok, selected = await _execute_compiled_projection(lookup, target, lookup._query)
+                ok, selected = await _execute_compiled_projection(
+                    lookup, target, lookup._query, preserve_model_key=True,
+                )
             else:
                 ok, selected = await try_async_wire_select(lookup)
             if not ok or selected is None:
