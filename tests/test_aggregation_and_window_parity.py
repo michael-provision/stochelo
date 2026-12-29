@@ -3197,6 +3197,36 @@ def _bulk_update_selected_books(rows, books):
     return targets.bulk_update(books, ["bonus"], batch_size=3)
 
 
+@pytest.mark.parametrize("batch_size", [None, 2])
+def test_ranked_bulk_update_reserves_parameters_for_the_filter(sqlite_env, batch_size):
+    import sqlite3
+
+    stock, _, _ = sqlite_env
+    books = AwpBook.objects.using(stock)
+    batch = list(books.order_by("pages", "id"))
+    expected = {book.pk for book in batch[:2]}
+    keys = [book.pk for book in batch]
+    keys.extend(range(len(keys) - 45, 0))
+    for book in batch:
+        book.pages = 10000
+    batch.append(AwpBook(pk=batch[0].pk, pages=20000))
+    with transaction.atomic(using=stock), stochelo.patch_django():
+        connection = connections[stock].connection
+        limit = sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
+        previous = connection.setlimit(limit, 48)
+        try:
+            ranked = books.filter(id__in=keys).annotate(
+                pos=Window(RowNumber(), order_by=["pages", "id"])
+            ).filter(pos__lte=2)
+            count = ranked.bulk_update(batch, ["pages"], batch_size=batch_size)
+            assert count == (2 if batch_size is None else 3)
+            assert set(books.filter(pages__gte=10000).values_list("id", flat=True)) == expected
+            assert books.get(id=batch[0].pk).pages == (10000 if batch_size is None else 20000)
+        finally:
+            connection.setlimit(limit, previous)
+        transaction.set_rollback(True, using=stock)
+
+
 @pytest.mark.parametrize("bulk", [False, True])
 def test_ranked_update_inside_transaction(pg_env, bulk):
     stock, unified, _ = pg_env
