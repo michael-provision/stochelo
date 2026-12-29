@@ -33,7 +33,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldError, FullResultSet
-from django.db import NotSupportedError, ProgrammingError, connections, models, transaction
+from django.db import NotSupportedError, connections, models, transaction
 from django.db.models import (
     CharField,
     Count,
@@ -1964,7 +1964,7 @@ def test_replaced_annotation_used_for_ordering(pg_aliases):
     assert str(patched.value) == str(stock.value)
 
 
-def test_async_aggregate_preserves_masked_projection_error(pg_aliases):
+def test_aggregate_over_hidden_grouping_key(pg_aliases):
     standard, native = pg_aliases
     _seed_schedule_data(standard)
 
@@ -1972,12 +1972,14 @@ def test_async_aggregate_preserves_masked_projection_error(pg_aliases):
         rows = W14Schedule.objects.using(alias).order_by()
         return rows.values("factor_int").annotate(item=Count("id")).values("item")
 
-    with pytest.raises(ProgrammingError) as stock:
-        masked(standard).aggregate(total=models.Sum("factor_int"))
+    rows = W14Schedule.objects.using(standard).order_by()
+    rows.filter(factor_int__isnull=True).update(factor_int=3)
+    keys = rows.values_list("factor_int", flat=True).distinct()
+    expected = {"total": sum(keys)}
+    assert expected == {"total": 5}
     with stochelo.patch_django(), stochelo.direct_driver():
-        with pytest.raises(ProgrammingError) as patched:
-            asyncio.run(masked(native).aaggregate(total=models.Sum("factor_int")))
-    assert str(patched.value).splitlines()[0] == str(stock.value).splitlines()[0]
+        assert masked(native).aggregate(total=models.Sum("factor_int")) == expected
+        assert asyncio.run(masked(native).aaggregate(total=models.Sum("factor_int"))) == expected
 
 
 def test_sliced_async_aggregate_preserves_field_errors(pg_aliases):

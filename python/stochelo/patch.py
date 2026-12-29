@@ -3854,7 +3854,9 @@ def _aggregate_needs_join_guards(qs: QuerySet) -> bool:
     )
 
 
-def _needs_distinct_ordering(query: sql.Query) -> bool:
+def _needs_projected_totals(query: sql.Query) -> bool:
+    if isinstance(query.group_by, tuple) and not query.distinct:
+        return bool(query.order_by or query.extra_order_by or (not query.select and not query.default_cols))
     return bool(
         query.distinct
         and not query.distinct_fields
@@ -3868,7 +3870,7 @@ def _django_aggregate(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any
         qs = _build_stock_queryset_for_read(qs, "has_joins_or_relations")
         qs._query = with_native_join_guards(qs._query)
     if not _shadow.use_stock_for_single_read() and (
-        (qs._query is not None and qs._query.combinator) or _needs_distinct_ordering(qs.query)
+        (qs._query is not None and qs._query.combinator) or _needs_projected_totals(qs.query)
     ):
         return _aggregate_projected_rows(qs, args, kwargs)
     return _ORIG_METHODS["aggregate"](qs, *args, **kwargs)
@@ -4516,13 +4518,13 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query
 
     inner.subquery = True
     inner.set_annotation_mask(inner.annotation_select)
-    if not inner.distinct and (django.VERSION < (6, 1) or inner.orderby_issubset_groupby):
+    if not inner.distinct and not isinstance(inner.group_by, tuple):
         inner.clear_ordering(force=False)
     if not inner.distinct:
         if inner.default_cols and grouped:
             inner.group_by = (inner.model._meta.pk.get_col(inner.get_initial_alias()),)
         inner.default_cols = False
-        if not qualify:
+        if not qualify and inner.group_by != ():
             selected = {
                 name for name, expr in inner.annotation_select.items()
                 if expr.get_group_by_cols() or getattr(expr, "set_returning", False)
@@ -4532,7 +4534,8 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query
             if isinstance(inner.group_by, tuple):
                 for expr in inner.group_by:
                     selected.update(expr.get_refs())
-            inner.set_annotation_mask(selected)
+            if selected or inner.select or not inner.selected:
+                inner.set_annotation_mask(selected)
 
     outer = AggregateQuery(inner.model, inner)
     refs = {}
@@ -7592,7 +7595,7 @@ def _patched_count_impl(self: QuerySet) -> int:
             return _patched_count_impl(recovered)
         record_fallback_execution(reason or "direct_query_access")
         if self._query is not None and (
-            needs_combined_ordering(self._query) or _needs_distinct_ordering(self._query)
+            needs_combined_ordering(self._query) or _needs_projected_totals(self._query)
         ):
             return _aggregate_projected_rows(self, (), {"__count": models.Count("*")})["__count"]
         return _ORIG_METHODS["count"](self)
