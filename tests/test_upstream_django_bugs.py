@@ -1565,6 +1565,27 @@ def test_grouped_totals_without_selected_keys(db_alias, shape):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("expression", [False, True])
+def test_async_distinct_aggregate_uses_visible_id_with_related_ordering(expression):
+    async def read():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            authors = UpstreamBugAuthor.objects.using(POSTGRES_ALIAS)
+            ordering = "upstreambugbook__id"
+            if expression:
+                ordering = models.F(ordering).desc(nulls_last=True)
+            rows = authors.annotate(n=models.Count("upstreambugbook")).order_by(ordering).distinct()
+            totals = {"num": models.Count("*"), "total": models.Sum("id"), "books": models.Sum("n")}
+            assert await rows.aaggregate(**totals) == {"num": 3, "total": 4, "books": 3}
+            assert await rows[1:].aaggregate(**totals) == {"num": 2, "total": 3, "books": 2}
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(read())
+
+
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["default", "field", "related", "expr", "extra", "group"])
 def test_distinct_totals_match_ordered_rows(db_alias, shape):

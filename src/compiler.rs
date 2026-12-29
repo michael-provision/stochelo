@@ -2936,9 +2936,14 @@ fn compile_select_internal(
 
     let mut reserved_aliases: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut emitted_aliases: std::collections::HashSet<String> = std::collections::HashSet::new();
-    if alias_subquery_cols {
+    let name_joins =
+        !alias_subquery_cols && dialect == Dialect::Postgres && distinct && !joins.is_empty();
+    if alias_subquery_cols || name_joins {
         for item in effective_select_items {
             match item {
+                SelectItem::Col(col) if name_joins && col.join_key.is_none() => {
+                    reserved_aliases.insert(col.col.clone());
+                }
                 SelectItem::Expr { alias, .. } if !alias.is_empty() => {
                     reserved_aliases.insert(alias.clone());
                 }
@@ -2955,10 +2960,13 @@ fn compile_select_internal(
         if index > 0 {
             sql.push_str(", ");
         }
+        let duplicate = |col: &ColRef| {
+            name_joins && col.join_key.is_some() && reserved_aliases.contains(&col.col)
+        };
         match item {
             SelectItem::Col(col_ref) => {
                 push_col_ref(&mut sql, &schema.table, &resolved_joins, col_ref);
-                if need_col_aliases {
+                if need_col_aliases || duplicate(col_ref) {
                     let chosen = next_unique_subquery_alias("__c", index, &mut reserved_aliases);
                     emitted_aliases.insert(chosen.clone());
                     sql.push_str(" AS ");
@@ -2978,7 +2986,8 @@ fn compile_select_internal(
                     expr,
                 );
                 if alias.is_empty() {
-                    if alias_subquery_cols {
+                    if alias_subquery_cols || matches!(expr, ScalarExpr::Col(col) if duplicate(col))
+                    {
                         let chosen =
                             next_unique_subquery_alias("__co", index, &mut reserved_aliases);
                         emitted_aliases.insert(chosen.clone());
@@ -4965,6 +4974,39 @@ mod tests {
             target_nullable_by_col: target_nullable,
             extra_on: None,
         }
+    }
+
+    #[test]
+    fn hidden_join_key_avoids_visible_column_and_annotation_names() {
+        let query = compile_select(
+            &sample_schema(),
+            &[author_join(false)],
+            Dialect::Postgres,
+            &[
+                SelectItem::Col(ColRef::base("id")),
+                SelectItem::Expr {
+                    alias: "__c2".into(),
+                    expr: ScalarExpr::Col(ColRef::base("tag")),
+                },
+            ],
+            &FilterNode::AlwaysTrue,
+            &[],
+            &FilterNode::AlwaysTrue,
+            &[OrderTerm {
+                target: OrderTarget::Col(ColRef::joined("author", "id")),
+                descending: false,
+                nulls_first: None,
+            }],
+            false,
+            true,
+            SliceSpec::default(),
+            false,
+        );
+        assert!(
+            query.sql.contains(r#""j1"."id" AS "__c2_0""#),
+            "{}",
+            query.sql
+        );
     }
 
     #[test]
