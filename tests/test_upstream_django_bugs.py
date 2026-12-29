@@ -2263,6 +2263,20 @@ def test_union_existence_skips_unused_expressions(db_alias, keep_duplicates):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_combined_alias_can_be_selected_by_field(db_alias):
+    with stochelo.patch_django():
+        authors = UpstreamBugAuthor.objects.using(db_alias).order_by()
+        writers = UpstreamBugWriter.objects.using(db_alias).order_by()
+        left = authors.values(label=models.F("name"))
+        right = writers.values(writer_label=models.F("name"))
+        combined = left.union(right).order_by()
+        names = ["Ada", "Bob", "W1", "W2"]
+        assert sorted(row["name"] for row in combined.values("name")) == names
+        assert sorted(combined.values_list("name", flat=True)) == names
+        assert sorted(row["label"] for row in combined) == names
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["union", "all", "nested", "projection", "empty"])
 def test_combined_exists_respects_offset_and_duplicates(db_alias, shape):
     with stochelo.patch_django():

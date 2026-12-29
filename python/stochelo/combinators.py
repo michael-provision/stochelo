@@ -1258,7 +1258,7 @@ def _combined_columns(query):
     by_field = {}
     components = (f"_part{i}" for i in count() if f"_part{i}" not in query.selected)
     for name, index in query.selected.items():
-        field = query.select[index] if isinstance(index, int) else None
+        field = query.select[index] if isinstance(index, int) else query.annotation_select.get(name)
         if isinstance(field, ColPairs):
             labels = tuple(next(components) for _ in field)
             columns[name] = labels
