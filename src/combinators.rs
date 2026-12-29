@@ -316,8 +316,7 @@ fn compile_combinator_internal(
         let part = parts.into_iter().next().unwrap();
         let needs_subquery_wrap =
             (part.has_order_or_slice || part.is_compound) && plan.has_order_or_slice();
-        let deduplicate = plan.op == CombinatorOp::Union
-            && plan.slice.is_sliced()
+        let deduplicate = matches!(plan.op, CombinatorOp::Union | CombinatorOp::Difference)
             && plan.branches.len() > 1;
         if needs_subquery_wrap || deduplicate {
             if deduplicate {

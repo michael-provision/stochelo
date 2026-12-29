@@ -4258,6 +4258,28 @@ def test_combined_model_aggregates(request, env, operation):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+def test_combined_projection_retains_distinctness_with_empty_branch(request, env):
+    stock, unified, _ = request.getfixturevalue(env)
+    rows = list(AwpBook.objects.using(stock).values_list("publisher_id", flat=True))
+    unique = sorted(set(rows))
+    assert len(rows) > len(unique)
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        publishers = AwpBook.objects.using(unified).order_by().values_list("publisher_id", flat=True)
+        empty = publishers.filter(pk__in=[])
+        for combined in (
+            publishers.union(empty),
+            empty.union(publishers),
+            publishers.difference(empty),
+        ):
+            ordered = combined.order_by("publisher_id")
+            assert ordered.count() == len(unique)
+            assert list(ordered[1:]) == unique[1:]
+            assert list(ordered) == unique
+        assert sorted(publishers.union(empty, all=True).order_by()) == sorted(rows)
+
+
 def test_async_combined_aggregate_expressions(pg_env):
     from django.db.models.functions import Abs, JSONArray, JSONObject
 
