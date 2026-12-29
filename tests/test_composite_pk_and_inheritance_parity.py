@@ -27,7 +27,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldDoesNotExist, FieldError, ObjectDoesNotExist
-from django.db import IntegrityError, connections, models, transaction
+from django.db import DatabaseError, IntegrityError, connections, models, transaction
 from django.db.models.expressions import OutputFieldIsNoneError
 from django.db.models import Count, F, OuterRef, Q, Subquery, Sum, Value
 import pytest
@@ -1786,6 +1786,74 @@ def test_async_composite_window_preserves_repeated_keys(pg_read_env):
 
     with stochelo.patch_django(), stochelo.direct_driver():
         asyncio.run(read())
+
+
+def _grouped_users(alias, fields):
+    users = CpiUser.objects.using(alias)
+    if fields == "key":
+        groups = users.values("pk")
+    elif fields == "parts":
+        groups = users.values("id", "tenant_id")
+    else:
+        groups = users.values(key=F("pk"))
+    matches = Count("id", filter=Q(email="carol@t2.example"))
+    return groups.annotate(matches=matches).filter(matches=1).order_by("-pk")
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+@pytest.mark.parametrize("fields", ["key", "parts", "alias"])
+@pytest.mark.parametrize("bulk", [False, True])
+def test_grouped_composite_update_selects_the_complete_key(request, fixture, fields, bulk):
+    stock, native, _ = request.getfixturevalue(fixture)
+    before = {u.pk: u.email for u in CpiUser.objects.using(stock)}
+    key = next(pk for pk, email in before.items() if email == "carol@t2.example")
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=native):
+        target = _grouped_users(native, fields)
+        if bulk:
+            items = [CpiUser(pk=pk, email="changed") for pk in before]
+            assert target.bulk_update(items, ["email"], batch_size=1) == 1
+        else:
+            assert target.update(email="changed") == 1
+        after = {u.pk: u.email for u in CpiUser.objects.using(native)}
+        assert after == {**before, key: "changed"}
+        transaction.set_rollback(True, using=native)
+    assert {u.pk: u.email for u in CpiUser.objects.using(stock)} == before
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_grouped_update_cannot_split_a_partial_composite_key(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+    users = CpiUser.objects.using(native)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        grouped = users.order_by().values("id").annotate(n=Count("tenant_id")).filter(n=1)
+        assert list(grouped) == []
+        with pytest.raises(DatabaseError), transaction.atomic(using=native):
+            grouped.update(email="changed")
+    assert not CpiUser.objects.using(stock).filter(email="changed").exists()
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_async_grouped_composite_update_rolls_back(pg_read_env, bulk):
+    stock, native, _ = pg_read_env
+    users = CpiUser.objects.using(stock)
+    before = {u.pk: u.email for u in users}
+    key = next(pk for pk, email in before.items() if email == "carol@t2.example")
+
+    async def update():
+        async with stochelo.aatomic(using=native):
+            target = _grouped_users(native, "key")
+            if bulk:
+                items = [CpiUser(pk=pk, email="changed") for pk in before]
+                assert await target.abulk_update(items, ["email"], batch_size=1) == 1
+            else:
+                assert await target.aupdate(email="changed") == 1
+            after = {u.pk: u.email async for u in CpiUser.objects.using(native)}
+            assert after == {**before, key: "changed"}
+            raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver(), pytest.raises(RuntimeError, match="roll back"):
+        asyncio.run(update())
+    assert {u.pk: u.email for u in users.all()} == before
 
 
 @pytest.mark.parametrize("named", [False, True])

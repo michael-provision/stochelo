@@ -11,7 +11,7 @@ import uuid
 import django
 from django.db import models
 from django.db.models import Q, lookups as django_lookups, sql
-from django.db.models.expressions import BaseExpression, Col
+from django.db.models.expressions import BaseExpression, Col, ColPairs, Ref
 from django.db.models.fields import related_lookups
 from django.db.models.query import ModelIterable, QuerySet
 from django.db.models.sql.constants import LOUTER
@@ -605,6 +605,19 @@ def ordering_group_columns(query: sql.Query, using: str) -> tuple[BaseExpression
     return tuple(col for expr, _ in ordering for col in expr.get_group_by_cols())
 
 
+def groups_by_model_key(query: sql.Query) -> bool:
+    if query.group_by is True:
+        return True
+    missing = set(query.get_meta().pk_fields)
+    for expr in query.group_by or ():
+        field = expr.source if isinstance(expr, Ref) else expr
+        columns = field if isinstance(field, ColPairs) else (field,)
+        for col in columns:
+            if isinstance(col, Col) and col.alias == query.base_table:
+                missing.discard(col.target)
+    return not missing
+
+
 def with_write_subquery(query: sql.Query, using: str) -> sql.Query:
     """Apply HAVING and window predicates while selecting the keys for a write."""
     if query.is_sliced or query.combinator:
@@ -614,11 +627,8 @@ def with_write_subquery(query: sql.Query, using: str) -> sql.Query:
     if not windowed and not having:
         return query
     pk = query.get_meta().pk
-    if not windowed or query.group_by is not None:
-        if query.group_by is not True and not any(
-            isinstance(expr, Col) and expr.target is pk for expr in query.group_by or ()
-        ):
-            return query
+    if (not windowed or query.group_by is not None) and not groups_by_model_key(query):
+        return query
     matching = query.clone()
     matching.select_for_update = False
     groups = []
