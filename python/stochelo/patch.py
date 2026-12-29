@@ -266,6 +266,7 @@ from stochelo.query_recovery import (
     has_native_join_filter,
     try_build_recovered_clone,
     try_recover_native_plan_on_clone,
+    with_aggregate_write_filter,
     with_native_join_guards,
 )
 from stochelo.telemetry import (
@@ -10728,10 +10729,13 @@ def _execute_queryset_update(
 
 def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
     method = _ORIG_METHODS[name]
-    if not has_native_join_filter(qs):
+    guard_joins = has_native_join_filter(qs)
+    if not guard_joins and (name == "delete" or not (qs._query or qs._native_annotations)):
         return method(qs, *args, **kwargs)
     query = qs.query
-    adjusted = with_native_join_guards(query)
+    adjusted = with_native_join_guards(query) if guard_joins else query
+    if name != "delete":
+        adjusted = with_aggregate_write_filter(adjusted)
     if adjusted is query:
         return method(qs, *args, **kwargs)
     qs._query = adjusted
@@ -10761,7 +10765,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
             record_fallback_execution(
                 self._native_fallback_reason or "direct_query_access"
             )
-        return _ORIG_METHODS["update"](self, **kwargs)
+        return _django_write(self, "update", **kwargs)
 
     if plan.is_sliced():
         raise TypeError("Cannot update a query once a slice has been taken.")

@@ -194,7 +194,11 @@ from stochelo.prefetch import (
     _set_m2m_cache_filter,
 )
 from stochelo.query_proxy import drop_valid_tracked_query, has_non_shadow_query, is_tracked_query
-from stochelo.query_recovery import has_native_join_filter, with_native_join_guards
+from stochelo.query_recovery import (
+    has_native_join_filter,
+    with_aggregate_write_filter,
+    with_native_join_guards,
+)
 from stochelo.related_defer import resolve_deferred_projection, validate_deferred_fields
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
@@ -9496,7 +9500,7 @@ def _compile_update_statement(
     source = _materialized_write_query(qs)
     if source is None:
         source = with_native_join_guards(_build_django_query_from_native(qs))
-    query = source.chain(UpdateQuery)
+    query = with_aggregate_write_filter(source).chain(UpdateQuery)
     if django.VERSION >= (6, 1) and query.distinct_fields:
         raise TypeError("Cannot call update() after .distinct(*fields).")
     query.add_update_values(values)
@@ -9988,7 +9992,7 @@ async def patched_adelete_impl(
         query = retained_query
         if query is None:
             query = with_native_join_guards(_build_django_query_from_native(del_qs))
-        query = query.chain(sql.DeleteQuery)
+        query = with_aggregate_write_filter(query).chain(sql.DeleteQuery)
         query.select_for_update = False
         query.select_related = False
         query.clear_ordering(force=True)
