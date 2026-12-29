@@ -1241,6 +1241,21 @@ def test_async_pg_distinct_on_full_parity(pg_setup):
 # =====================================================================
 
 
+@pytest.mark.skipif(django.VERSION < (6, 1), reason="Django 6.1+ only")
+@pytest.mark.parametrize("field", ["handle", "folder_id"])
+def test_projected_bulk_key_with_unique_alias(pg_setup, field):
+    unified, stock, _, _ = pg_setup
+    expected = {
+        getattr(obj, field): {"id": obj.id, field: "label"}
+        for obj in W23Profile.objects.using(stock)
+    }
+    assert len(expected) > 1
+    with stochelo.patch_django(), stochelo.direct_driver():
+        profiles = W23Profile.objects.using(unified)
+        rows = profiles.values("id").annotate(**{field: models.Value("label")})
+        assert rows.in_bulk(iter(expected), field_name=field) == expected
+
+
 def test_in_bulk_masks_extra_relation_identity_columns(pg_setup):
     unified, _, _, seeded = pg_setup
     first, second = seeded["folders"][:2]

@@ -7433,6 +7433,8 @@ def _is_compiled_aggregate_projection(qs: QuerySet, *, collection_aggregate: boo
         return reason == "combined_projection" or combined
     if grouped or joined or locked or compiled_filter or projected_aggregate:
         return True
+    if reason == "composite_bulk_projection":
+        return qs._iterable_class is ValuesListIterable
     if (
         reason == "has_annotations_or_expressions"
         and qs._iterable_class in (ValuesListIterable, NamedValuesListIterable)
@@ -8882,10 +8884,12 @@ async def patched_ain_bulk_impl(
                 _ASYNC_WIRE_TELEMETRY.record_fallback("deferred_in_bulk_key")
                 return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
 
-    if not is_model:
+    if is_model:
+        lookup = field_name
+    else:
         from stochelo.patch import _prepare_in_bulk_projection
 
-        base_qs, get_key, get_obj = _prepare_in_bulk_projection(self, field_name, retained)
+        base_qs, get_key, get_obj, lookup = _prepare_in_bulk_projection(self, field_name, retained)
 
     if id_tuple is not None:
         batch_size = connections[self.db].ops.bulk_batch_size([opts.pk], id_tuple)
@@ -8893,7 +8897,7 @@ async def patched_ain_bulk_impl(
             objs_acc: list[Any] = []
             for offset in range(0, len(id_tuple), batch_size):
                 batch = id_tuple[offset : offset + batch_size]
-                batch_qs = base_qs.filter(**{f"{field_name}__in": batch})
+                batch_qs = base_qs.filter(**{f"{lookup}__in": batch})
                 ok, rows = await try_async_wire_select(batch_qs)
                 if not ok or rows is None:
                     return await orig_ain_bulk(self, id_list=id_tuple, field_name=field_name)
@@ -8903,7 +8907,7 @@ async def patched_ain_bulk_impl(
             if relation is not None:
                 await _load_in_bulk_relations(objs_acc, relation, relation_target)
             return {getattr(obj, field_name): obj for obj in objs_acc}
-        target_qs = base_qs.filter(**{f"{field_name}__in": id_tuple})
+        target_qs = base_qs.filter(**{f"{lookup}__in": id_tuple})
     else:
         target_qs = base_qs._chain()
 
