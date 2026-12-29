@@ -4823,8 +4823,9 @@ def test_async_aggregate_replaces_grouping_alias(pg_env, hidden):
             return rows.alias(n=Count("books"))
         return rows.annotate(n=Count("books"))
 
-    expected = publishers(stock).aggregate(n=Count("*"), total=Sum("base_offset"))
-    assert expected == {"n": 6, "total": 100}
+    selected = list(publishers(stock))
+    expected = {"n": len(selected), "total": sum(row.base_offset for row in selected)}
+    assert expected == {"n": 3, "total": 60}
 
     async def verify():
         async with stochelo.aatomic(using=unified):
@@ -4842,16 +4843,14 @@ def test_async_joined_aggregate_validation(pg_env):
     def books(alias):
         return AwpBook.objects.using(alias).annotate(n=Count("reviews")).order_by("n", "pk")[:2]
 
-    with pytest.raises(FieldError) as expected:
-        books(stock).aggregate(n=Max("reviews__score"))
+    selected = [row.pk for row in books(stock)]
+    expected = AwpReview.objects.using(stock).filter(book_id__in=selected).aggregate(n=Max("score"))
     with pytest.raises(NotImplementedError) as distinct:
         AwpBook.objects.using(stock).distinct("pk").aggregate(n=Count("reviews"))
 
     async def verify():
         async with stochelo.aatomic(using=unified):
-            with pytest.raises(FieldError) as actual:
-                await books(unified).aaggregate(n=Max("reviews__score"))
-            assert str(actual.value) == str(expected.value)
+            assert await books(unified).aaggregate(n=Max("reviews__score")) == expected
             with pytest.raises(NotImplementedError) as unsupported:
                 await AwpBook.objects.using(unified).distinct("pk").aaggregate(n=Count("reviews"))
             assert str(unsupported.value) == str(distinct.value)

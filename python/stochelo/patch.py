@@ -3868,14 +3868,91 @@ def _needs_projected_totals(query: sql.Query) -> bool:
     )
 
 
+def _needs_model_membership(query: sql.Query) -> bool:
+    return (
+        query.default_cols and not query.combinator and not query.distinct_fields
+        and (query.is_sliced or query.distinct or query.group_by is True or query.where.contains_over_clause)
+    )
+
+
+def _has_multi_valued_columns(query: sql.Query, expressions) -> bool:
+    for column in query._gen_cols(expressions, resolve_refs=False):
+        join = query.alias_map.get(column.alias)
+        while field := getattr(join, "join_field", None):
+            if field.one_to_many or field.many_to_many:
+                return True
+            join = query.alias_map.get(join.parent_alias)
+    return False
+
+
+def _needs_parent_keys(
+    query: sql.Query, rows: sql.Query, aggregates: dict[str, Any], using: str,
+) -> bool:
+    if any(expr.get_refs() for expr in aggregates.values()):
+        return False
+    if not _has_multi_valued_columns(query, aggregates.values()):
+        return False
+    if not rows.distinct and rows.group_by is None and _has_multi_valued_columns(rows, [rows.where]):
+        return False
+    keys = list(ordering_group_columns(rows, using))
+    for expr in rows.annotation_select.values():
+        keys.extend(expr.get_group_by_cols())
+    return not _has_multi_valued_columns(rows, keys)
+
+
+def _aggregate_members(
+    query: sql.Query, rows: sql.Query, where: Any, aggregates: dict[str, Any],
+) -> sql.Query:
+    """Resolve the parent page before joining the rows used for a related aggregate."""
+    key = rows.get_meta().pk
+    rows.select_for_update = False
+    rows.set_extra_mask(())
+    rows.set_values([key.name])
+    query.clear_limits()
+    query.clear_ordering(force=True)
+    query.group_by = None
+    query.distinct = False
+    query.where = where or query.where.__class__()
+    column = key.get_col(query.get_initial_alias())
+    query.add_q(Q(column.get_lookup("in")(column, rows)))
+    query.default_cols = False
+    query.select = ()
+    query.selected = None
+    query.annotations = aggregates
+    query.set_extra_mask(())
+    query.set_annotation_mask(aggregates)
+    return query
+
+
+def _aggregate_overlaps_selection(
+    query: sql.Query, args: tuple[Any, ...], kwargs: dict[str, Any],
+) -> bool:
+    if not query.annotations and not query.selected:
+        return False
+    inputs = query.annotations.keys() | (query.selected or {}).keys()
+    return (
+        bool(args)
+        or not inputs.isdisjoint(kwargs)
+        or any(
+            name.startswith(prefix) and name[len(prefix):].isdecimal()
+            for name in inputs for prefix in ("__col", "col")
+        )
+    )
+
+
 def _django_aggregate(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
     if _aggregate_needs_join_guards(qs):
         qs = _build_stock_queryset_for_read(qs, "has_joins_or_relations")
         qs._query = with_native_join_guards(qs._query)
-    if not _shadow.use_stock_for_single_read() and (
-        (qs._query is not None and qs._query.combinator) or _needs_projected_totals(qs.query)
-    ):
-        return _aggregate_projected_rows(qs, args, kwargs)
+    if not _shadow.use_stock_for_single_read():
+        query = qs.query
+        if (
+            query.combinator
+            or _needs_projected_totals(query)
+            or _aggregate_overlaps_selection(query, args, kwargs)
+            or _needs_model_membership(query)
+        ):
+            return _aggregate_projected_rows(qs, args, kwargs)
     return _ORIG_METHODS["aggregate"](qs, *args, **kwargs)
 
 
@@ -4332,10 +4409,7 @@ def _aggregate_subquery_plan(
     else:
         if len(qs._native_select_keys) != len(qs._native_select_items):
             return None
-        items = [
-            item for key, item in zip(qs._native_select_keys, qs._native_select_items)
-            if key not in aliases
-        ]
+        items = list(qs._native_select_items)
 
     names = set()
     for kind, payload in items:
@@ -4468,7 +4542,22 @@ def _bind_combined_columns(query: sql.Query, using: str) -> None:
         query.annotations[name] = expr.replace_expressions(projected)
 
 
-class _DistinctRowsCompiler(PostgreSQLCompiler):
+class _DistinctSelection:
+    def get_select(self, with_col_aliases=False):
+        selected, model, annotations = super().get_select(with_col_aliases=with_col_aliases)
+        if with_col_aliases and annotations:
+            names = (f"__field{i}" for i in count() if f"__field{i}" not in annotations)
+            for i, (expr, compiled, alias) in enumerate(selected):
+                if alias in annotations and annotations[alias] != i:
+                    selected[i] = (expr, compiled, next(names))
+        return selected, model, annotations
+
+
+class _SQLiteDistinctRowsCompiler(_DistinctSelection, SQLCompiler):
+    pass
+
+
+class _DistinctRowsCompiler(_DistinctSelection, PostgreSQLCompiler):
     def get_extra_select(self, order_by, select):
         extra = super().get_extra_select(order_by, select)
         if not extra:
@@ -4483,6 +4572,8 @@ class _DistinctRowsQuery(sql.Query):
         compiler = super().get_compiler(using, connection, elide_empty)
         if type(compiler) is PostgreSQLCompiler and compiler.connection.vendor == "postgresql":
             return _DistinctRowsCompiler(self, compiler.connection, using, elide_empty)
+        if type(compiler) is SQLCompiler and compiler.connection.vendor == "sqlite":
+            return _SQLiteDistinctRowsCompiler(self, compiler.connection, using, elide_empty)
         return compiler
 
 
@@ -4498,7 +4589,11 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) 
         and (inner.order_by or inner.extra_order_by)
     ):
         inner.get_compiler(using=using).get_order_by()
+    members = inner.clone() if _needs_model_membership(inner) else None
     mask = inner.annotation_select_mask
+    selected_columns = inner.selected
+    inputs = inner.annotations
+    inner.annotations = inputs.copy()
     replacements = {}
     referenced_subquery = False
     for name, expr in expressions.items():
@@ -4514,7 +4609,7 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) 
         resolved = resolved.replace_expressions(replacements)
         inner.annotations[name] = resolved
         replacements[Ref(name, resolved)] = resolved
-    aggregates = {name: inner.annotations.pop(name) for name in expressions}
+    aggregates = {name: inner.annotations[name] for name in expressions}
     if combined is not None:
         combined.subquery = True
         if not needs_combined_ordering(combined):
@@ -4523,11 +4618,15 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) 
         outer.annotations = aggregates
         return outer
 
+    inner.annotations = inputs
+    inner.selected = selected_columns
     inner.set_annotation_mask(mask)
-    _, having, qualify = inner.where.split_having_qualify()
+    where, having, qualify = inner.where.split_having_qualify()
     grouped = having or any(e.contains_aggregate for e in inner.annotations.values())
     inner.select_for_update = False
     inner.select_related = False
+    if members is not None and _needs_parent_keys(inner, members, aggregates, using):
+        return _aggregate_members(inner, members, where, aggregates)
 
     if not (
         inner.is_sliced or inner.distinct or isinstance(inner.group_by, tuple)
@@ -4575,10 +4674,12 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) 
 
     outer = AggregateQuery(inner.model, inner)
     refs = {}
+    used = inner.annotations.keys() | (inner.selected or {}).keys() | inner.extra.keys()
+    columns = (f"__col{i}" for i in count(1) if f"__col{i}" not in used)
     for name, expr in aggregates.items():
         for column in inner._gen_cols([expr], resolve_refs=False):
             if column not in refs:
-                alias = f"__col{len(refs) + 1}"
+                alias = next(columns)
                 inner.add_annotation(column, alias)
                 refs[column] = Ref(alias, column)
         outer.annotations[name] = expr.replace_expressions(refs)
@@ -12183,7 +12284,9 @@ def _patched_qualify_sql(self):
     if (
         (not _FAST_NATIVE_OK and _should_bypass_unprobed_read())
         or _shadow.is_in_shadow_stock_eval()
-        or type(self) not in (SQLCompiler, PostgreSQLCompiler, _DistinctRowsCompiler)
+        or type(self) not in (
+            SQLCompiler, PostgreSQLCompiler, _DistinctRowsCompiler, _SQLiteDistinctRowsCompiler
+        )
         or not is_supported_native_vendor(self.connection)
     ):
         return original(self)
