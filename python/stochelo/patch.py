@@ -10876,7 +10876,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     if "pk" in kwargs:
         validate_update_fields(schema, kwargs)
     update_annotations = self._native_annotations
-    has_blocking_annotations = bool(
+    has_blocking_annotations = plan.has_qualify() or bool(
         update_annotations
         and any(
             ann.is_agg
