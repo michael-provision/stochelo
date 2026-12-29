@@ -21,7 +21,7 @@ from django.db.models.sql.where import AND, OR, NothingNode, WhereNode
 from stochelo._native import NativeQueryPlan
 from stochelo.coverage_ext import make_initial_plan
 from stochelo.oplog import _OPS_EMPTY, _push_op
-from stochelo.query_proxy import track_queryset
+from stochelo.query_proxy import has_non_shadow_query, track_queryset
 from stochelo.schema import (
     DEFAULT_FETCH_MODE,
     HAS_FETCH_MODES,
@@ -584,6 +584,16 @@ def extract_recoverable_django_query(
         filter_q=filter_q,
         select_related_paths=sr_paths,
         order_by_terms=order_by_terms,
+    )
+
+
+def has_native_join_filter(qs: QuerySet) -> bool:
+    plan = qs._native_plan
+    return (
+        plan is not None
+        and plan.has_filters()
+        and (plan.has_joins() or bool(plan.subquery_depth()))
+        and not has_non_shadow_query(qs)
     )
 
 
