@@ -11005,14 +11005,19 @@ def _prepare_joined_update(
     return source, resolved
 
 
+def _model_key_names(opts) -> set[str]:
+    names = {"pk"}
+    for field in opts.pk_fields:
+        names.update((field.name, field.attname))
+    return names
+
+
 def _identity_projection(query: sql.Query, field_name: str = "pk") -> sql.Query:
     """Prevent selected aliases from overwriting keys on model instances."""
     if "pk" not in query.annotation_select and not query.extra_select:
         return query
-    identity = {"pk"}
     opts = query.get_meta()
-    for field in opts.pk_fields:
-        identity.update((field.name, field.attname))
+    identity = _model_key_names(opts)
     if field_name not in identity:
         for field in opts.concrete_fields:
             if field_name in (field.name, field.attname):
@@ -12315,16 +12320,25 @@ def _patched_select_sql(self, with_limits=True, with_col_aliases=False):
     original = _ORIG_SUBQUERY_METHODS["SQLCompiler.as_sql"]
     query = self.query
     if (
-        not query.model
-        or not query.model._meta.is_composite_pk
-        or query.combinator
-        or not any(isinstance(field, ColPairs) for field in (*query.select, *query.annotations.values()))
-        or not _uses_projection_compiler(self)
+        query.model
+        and query.model._meta.is_composite_pk
+        and not query.combinator
+        and any(isinstance(field, ColPairs) for field in (*query.select, *query.annotations.values()))
+        and _uses_projection_compiler(self)
     ):
-        return original(self, with_limits, with_col_aliases)
-    from stochelo.composite_projection import compile_composite_projection
+        from stochelo.composite_projection import compile_composite_projection
 
-    return compile_composite_projection(self, original, with_limits, with_col_aliases)
+        result = compile_composite_projection(self, original, with_limits, with_col_aliases)
+    else:
+        result = original(self, with_limits, with_col_aliases)
+    if (
+        self.klass_info and self.annotation_col_map
+        and (query.extra or "pk" in self.annotation_col_map)
+        and _uses_projection_compiler(self)
+    ):
+        for name in _model_key_names(query.get_meta()):
+            self.annotation_col_map.pop(name, None)
+    return result
 
 
 def _patched_qualify_sql(self):

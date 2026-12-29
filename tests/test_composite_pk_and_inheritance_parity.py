@@ -1821,6 +1821,23 @@ def test_grouped_composite_update_selects_the_complete_key(request, fixture, fie
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
+def test_model_key_survives_extra_composite_column(request, fixture):
+    stock, native, _ = request.getfixturevalue(fixture)
+    before = {u.pk: u.email for u in CpiUser.objects.using(stock)}
+    key = next(pk for pk, email in before.items() if email == "carol@t2.example")
+    other = next(pk for pk in before if pk[0] != key[0] and pk[1] == key[1])
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=native):
+        users = CpiUser.objects.using(native)
+        rows = users.extra(select={"tenant_id": "%s", "marker": "33"}, select_params=[other[0]])
+        user, created = rows.update_or_create(pk=key, defaults={"email": "changed"})
+        assert not created
+        assert {u.pk: u.email for u in users} == {**before, key: "changed"}
+        assert (user.pk, user.marker) == (key, 33)
+        transaction.set_rollback(True, using=native)
+    assert {u.pk: u.email for u in CpiUser.objects.using(stock)} == before
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_read_env", "pg_read_env"])
 def test_in_bulk_masks_extra_composite_identity_columns(request, fixture):
     stock, native, _ = request.getfixturevalue(fixture)
     expected = {u.pk: u.email for u in CpiUser.objects.using(stock)}
