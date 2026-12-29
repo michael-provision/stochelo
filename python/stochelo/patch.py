@@ -209,6 +209,8 @@ from stochelo.combinators import (
     execute_combinator_last,
     format_explain_rows,
     get_exists_query,
+    has_set_returning_default,
+    has_set_returning_rows,
     materialize_combinator_query,
     needs_combined_ordering,
     needs_exists_projection,
@@ -3865,7 +3867,7 @@ def _needs_projected_totals(query: sql.Query) -> bool:
     return bool(
         not query.distinct_fields
         and (not query.is_sliced or query.distinct)
-        and (query.order_by or query.extra_order_by)
+        and (query.order_by or query.extra_order_by or has_set_returning_rows(query))
     )
 
 
@@ -4629,9 +4631,10 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) 
     if members is not None and _needs_parent_keys(inner, members, aggregates, using):
         return _aggregate_members(inner, members, where, aggregates)
 
+    set_returning = has_set_returning_rows(inner)
     if not (
         inner.is_sliced or inner.distinct or isinstance(inner.group_by, tuple)
-        or grouped or qualify or referenced_subquery
+        or grouped or qualify or referenced_subquery or set_returning
     ):
         inner.select = ()
         inner.selected = None
@@ -4651,8 +4654,9 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) 
     group_columns = ()
     if inner.group_by is True and not inner.distinct and not inner.is_sliced:
         group_columns = ordering_group_columns(inner, using)
-    if not (inner.order_by or inner.extra_order_by) or (
-        not inner.distinct and not isinstance(inner.group_by, tuple)
+    if not set_returning and (
+        not (inner.order_by or inner.extra_order_by)
+        or (not inner.distinct and not isinstance(inner.group_by, tuple))
     ):
         inner.clear_ordering(force=False)
     if not inner.distinct:
@@ -7734,9 +7738,8 @@ def _patched_count_impl(self: QuerySet) -> int:
         if recovered is not None:
             return _patched_count_impl(recovered)
         record_fallback_execution(reason or "direct_query_access")
-        if self._query is not None and (
-            needs_combined_ordering(self._query) or _needs_projected_totals(self._query)
-        ):
+        query = self.query
+        if needs_combined_ordering(query) or _needs_projected_totals(query):
             return _aggregate_projected_rows(self, (), {"__count": models.Count("*")})["__count"]
         return _ORIG_METHODS["count"](self)
 
@@ -7956,7 +7959,7 @@ def _patched_exists_impl(self: QuerySet) -> bool:
         if recovered is not None:
             return _patched_exists_impl(recovered)
         record_fallback_execution(reason or "direct_query_access")
-        if self._query is not None and needs_exists_projection(self._query):
+        if needs_exists_projection(self.query):
             return get_exists_query(self.query).get_compiler(db_alias).has_results()
         return _ORIG_METHODS["exists"](self)
 
@@ -12414,8 +12417,9 @@ def _patched_exists_init(self: Exists, queryset, **kwargs) -> None:
         _ORIG_SUBQUERY_METHODS["Exists.__init__"](self, queryset, **kwargs)
         return
     if type(self) is Exists and isinstance(queryset, QuerySet):
-        if queryset._native_combinator_plan is not None or (
-            queryset._query is not None and needs_exists_projection(queryset._query)
+        if (
+            queryset._native_combinator_plan is not None or has_set_returning_default(queryset)
+            or (queryset._query is not None and needs_exists_projection(queryset._query))
         ):
             _patched_subquery_init(self, queryset, **kwargs)
             self.query = get_exists_query(self.query)

@@ -2357,6 +2357,104 @@ def test_distinct_page_exists_matches_selected_rows(db_alias, shape):
             assert page._result_cache is None
 
 
+class _Series(models.Func):
+    function = "generate_series"
+    output_field = models.IntegerField()
+    set_returning = True
+
+
+@pytest.mark.parametrize("book_id, expected", [(1, []), (3, [1, 2])])
+def test_exists_preserves_set_returning_annotations(book_id, expected):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS).order_by()
+        rows = books.filter(pk=book_id).annotate(n=_Series(1, models.F("id") - 1))
+        values = rows.values_list("n", flat=True)
+        assert list(values.all()) == expected
+        assert rows.values("id").exists()
+        assert async_to_sync(values[1:].aexists)() is bool(expected[1:])
+        for offset in range(3):
+            page = values[offset:]
+            assert page.exists() is bool(expected[offset:])
+            assert books.filter(models.Exists(page)).exists() is bool(expected[offset:])
+            assert page._result_cache is None
+
+
+@pytest.mark.parametrize("offset, expected", [(0, [1]), (1, [1, 2])])
+def test_correlated_set_returning_exists_limits_writes(offset, expected):
+    db = POSTGRES_ALIAS
+    with stochelo.patch_django(), transaction.atomic(using=db):
+        books = UpstreamBugBook.objects.using(db).order_by()
+        related = books.filter(pk=models.OuterRef("pk")).annotate(n=_Series(1, models.F("id") - 1))
+        target = books.filter(~models.Exists(related[offset:]))
+        assert target.update(title="changed") == len(expected)
+        assert sorted(books.filter(title="changed").values_list("pk", flat=True)) == expected
+        transaction.set_rollback(True, using=db)
+
+
+@pytest.mark.parametrize("shape", ["selected", "masked", "alias", "expression"])
+def test_totals_keep_set_returning_columns(shape):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS).order_by()
+        series = _Series(1, models.F("id") - 1)
+        if shape == "expression":
+            rows = books.order_by(series.desc())
+        elif shape == "alias":
+            rows = books.alias(n=series).order_by(models.F("n").desc())
+        elif shape == "masked":
+            rows = books.annotate(n=series).order_by("n").values("id")
+        else:
+            rows = books.annotate(n=series)
+        for key, expected in ((1, 0), (3, 2)):
+            group = rows.filter(id=key)
+            assert len(list(group.all())) == expected
+            assert group.exists() is bool(expected)
+            assert group.count() == expected
+            assert group.aggregate(n=models.Count("*")) == {"n": expected}
+            assert group.aggregate(total=models.Sum("id")) == {"total": 6 if expected else None}
+
+
+def test_distinct_on_keeps_set_returning_order_for_offset():
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS).filter(pk=3)
+        rows = books.annotate(n=_Series(1, 2)).order_by("id").distinct("id")
+        page = rows[1:]
+        expected = bool(list(page.all()))
+        assert page.exists() is expected
+        assert books.filter(models.Exists(page)).exists() is expected
+
+
+def test_set_returning_default_ordering(monkeypatch):
+    monkeypatch.setattr(UpstreamBugBook._meta, "ordering", [_Series(1, models.F("id") - 1)])
+    with stochelo.patch_django(), stochelo.direct_driver():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+        for key, expected in ((1, 0), (3, 2)):
+            rows = books.filter(id=key)
+            assert len(list(rows.all())) == expected
+            assert rows.exists() is bool(expected)
+            assert books.order_by().filter(models.Exists(rows)).exists() is bool(expected)
+            assert rows.count() == expected
+            assert rows.aggregate(n=models.Count("*")) == {"n": expected}
+            assert async_to_sync(rows.aexists)() is bool(expected)
+            assert async_to_sync(rows.acount)() == expected
+            assert rows.order_by().count() == 1
+
+
+def test_set_returning_exists_skips_other_result_columns():
+    class Unavailable(models.Func):
+        output_field = models.IntegerField()
+
+        def as_sql(self, compiler, connection):
+            raise NotImplementedError("unused result")
+
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(POSTGRES_ALIAS).order_by()
+        rows = books.filter(pk=1).annotate(a=_Series(1, 2), other=Unavailable())
+        assert rows[1:].exists()
+        assert not books.filter(models.Exists(rows[2:])).exists()
+        with pytest.raises(NotImplementedError, match="unused result"):
+            list(rows)
+
+
 @pytest.mark.parametrize("alias", ["a", "score"])
 def test_distinct_on_annotation_exists_inside_transaction(alias):
     async def read():
