@@ -46,6 +46,7 @@ from django.db.models.base import ModelState
 from django.db.models.expressions import (
     BaseExpression,
     Col,
+    ColPairs,
     Combinable,
     DatabaseDefault,
     Exists,
@@ -12279,16 +12280,36 @@ def _patched_subquery_init(self: Subquery, queryset, output_field=None, **extra)
     _ORIG_SUBQUERY_METHODS["Subquery.__init__"](self, queryset, output_field=output_field, **extra)
 
 
-def _patched_qualify_sql(self):
-    original = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"]
-    if (
-        (not _FAST_NATIVE_OK and _should_bypass_unprobed_read())
-        or _shadow.is_in_shadow_stock_eval()
-        or type(self) not in (
+def _uses_projection_compiler(compiler):
+    return (
+        (_FAST_NATIVE_OK or not _should_bypass_unprobed_read())
+        and not _shadow.is_in_shadow_stock_eval()
+        and type(compiler) in (
             SQLCompiler, PostgreSQLCompiler, _DistinctRowsCompiler, _SQLiteDistinctRowsCompiler
         )
-        or not is_supported_native_vendor(self.connection)
+        and is_supported_native_vendor(compiler.connection)
+    )
+
+
+def _patched_select_sql(self, with_limits=True, with_col_aliases=False):
+    original = _ORIG_SUBQUERY_METHODS["SQLCompiler.as_sql"]
+    query = self.query
+    if (
+        not query.model
+        or not query.model._meta.is_composite_pk
+        or query.combinator
+        or not any(isinstance(field, ColPairs) for field in (*query.select, *query.annotations.values()))
+        or not _uses_projection_compiler(self)
     ):
+        return original(self, with_limits, with_col_aliases)
+    from stochelo.composite_projection import compile_composite_projection
+
+    return compile_composite_projection(self, original, with_limits, with_col_aliases)
+
+
+def _patched_qualify_sql(self):
+    original = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"]
+    if not _uses_projection_compiler(self):
         return original(self)
     from stochelo.ranked_projection import ranked_projection
 
@@ -13063,6 +13084,8 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
     Subquery.__deepcopy__ = _patched_subquery_deepcopy
     Subquery.query = property(_patched_subquery_query_get, _patched_subquery_query_set)
     Exists.__init__ = _patched_exists_init
+    _ORIG_SUBQUERY_METHODS["SQLCompiler.as_sql"] = SQLCompiler.as_sql
+    SQLCompiler.as_sql = _patched_select_sql
     _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"] = SQLCompiler.get_qualify_sql
     SQLCompiler.get_qualify_sql = _patched_qualify_sql
 
@@ -13174,6 +13197,7 @@ def _uninstall() -> None:
     else:
         Subquery.query = _ORIG_SUBQUERY_METHODS["Subquery.query"]
     Exists.__init__ = _ORIG_SUBQUERY_METHODS["Exists.__init__"]
+    SQLCompiler.as_sql = _ORIG_SUBQUERY_METHODS["SQLCompiler.as_sql"]
     SQLCompiler.get_qualify_sql = _ORIG_SUBQUERY_METHODS["SQLCompiler.get_qualify_sql"]
     _ORIG_SUBQUERY_METHODS.clear()
 
