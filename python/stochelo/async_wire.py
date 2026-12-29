@@ -8155,7 +8155,9 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         if target is not None:
             from stochelo.patch import _aggregate_query
 
-            query = _aggregate_query(qs._query.clone(), {"__count": models.Count("*")})
+            query = _aggregate_query(
+                qs._query.clone(), {"__count": models.Count("*")}, target.conn.alias
+            )
             result = await _execute_compiled_aggregate(target, query)
             return True, result["__count"]
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
@@ -9251,7 +9253,10 @@ async def _async_create_on_target(
 async def _execute_compiled_aggregate(target: _AsyncExecTarget, query: sql.Query) -> dict[str, Any]:
     columns = query.annotation_select
     defaults = tuple(expr.empty_result_set_value for expr in columns.values())
-    elide_empty = all(value is not NotImplemented for value in defaults)
+    inner = getattr(query, "inner_query", None)
+    elide_empty = not (inner and inner.combinator) and all(
+        value is not NotImplemented for value in defaults
+    )
     compiler = query.get_compiler(using=target.conn.alias, elide_empty=elide_empty)
     await _ensure_async_pg_version(target, compiler_connection=compiler.connection)
     try:
@@ -9294,11 +9299,11 @@ async def patched_aaggregate_impl(
         )
         target = await _compiled_aggregate_target(self, collection_aggregate=collection_aggregate)
         if target is not None:
-            from stochelo.patch import _async_aggregate_expressions, _compiled_async_aggregate
+            from stochelo.patch import _aggregate_expressions, _compiled_async_aggregate
 
             if self._query.distinct_fields:
                 raise NotImplementedError("aggregate() + distinct(fields) not implemented.")
-            expressions = _async_aggregate_expressions(self, args, kwargs)
+            expressions = _aggregate_expressions(self, args, kwargs)
             if not expressions:
                 return {}
             query = _compiled_async_aggregate(self, expressions)
