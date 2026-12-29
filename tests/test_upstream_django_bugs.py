@@ -410,13 +410,16 @@ def test_joined_expression_exclusion_writes_only_selected_books(db_alias, operat
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("annotated_lhs", [False, True])
-@pytest.mark.parametrize("lookup", ["exact", "iexact", "range", "case", "concat"])
+@pytest.mark.parametrize("lookup", ["exact", "iexact", "range", "case", "concat", "nested"])
 def test_joined_expression_matches_django(db_alias, annotated_lhs, lookup):
     fallback = models.functions.Coalesce("author__country", models.Value("B3"))
     if lookup == "case":
         value = models.Case(
             models.When(author__country=None, then=models.Value("B3")), default="title"
         )
+        lookup = "exact"
+    elif lookup == "nested":
+        value = models.functions.Upper(fallback)
         lookup = "exact"
     elif lookup == "concat":
         value = models.functions.Concat("author__country", models.Value("B3"))

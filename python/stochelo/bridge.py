@@ -7926,6 +7926,14 @@ def _field_name_exists_on_related(spec: FieldSpec, candidate: str) -> bool:
         return False
 
 
+def _lookup_propagates_null(value: Any) -> bool:
+    if type(value) in (F, Value):
+        return True
+    if type(value) in (CombinedExpression, Lower, Upper, Length, Cast, ExpressionWrapper):
+        return all(_lookup_propagates_null(child) for child in value.get_source_expressions())
+    return False
+
+
 def _build_lookup_rhs(
     schema: ModelNativeSchema,
     value: Any,
@@ -7938,7 +7946,7 @@ def _build_lookup_rhs(
     allow_aggregates: bool | Literal["annotation", "terminal"] = False,
 ) -> tuple[ScalarExprMeta | None, str | None]:
     """Let Django choose joins when an expression can match a missing related row."""
-    rhs_joins = required_joins if type(value) in (F, Value) else {}
+    rhs_joins = required_joins if _lookup_propagates_null(value) else {}
     meta, reason = build_native_scalar_expr(
         schema,
         value,
