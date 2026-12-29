@@ -597,6 +597,31 @@ def has_native_join_filter(qs: QuerySet) -> bool:
     )
 
 
+def with_aggregate_write_filter(query: sql.Query) -> sql.Query:
+    """Keep per-row aggregate predicates in HAVING when a single-table write skips it."""
+    if (
+        not query.where.contains_aggregate
+        or query.where.contains_over_clause
+        or query.is_sliced
+        or query.combinator
+        or query.count_active_tables() > 1
+    ):
+        return query
+    pk = query.get_meta().pk
+    if query.group_by is not True and not any(
+        isinstance(expr, Col) and expr.target is pk for expr in query.group_by or ()
+    ):
+        return query
+    matching = query.clone()
+    matching.clear_ordering(force=True)
+    matching.select_for_update = False
+    matching.set_values([pk.name])
+    outer = query.clone()
+    outer.clear_where()
+    outer.add_filter(f"{pk.name}__in", matching)
+    return outer
+
+
 def with_native_join_guards(query: sql.Query) -> sql.Query:
     """Retain native null handling when a join becomes outer after Django builds a negated lookup."""
 

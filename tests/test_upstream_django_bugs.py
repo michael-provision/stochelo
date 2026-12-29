@@ -697,6 +697,81 @@ def test_async_compiled_aggregate_preserves_selected_rows():
         asyncio.run(read())
 
 
+def _count_filtered_books(db_alias):
+    return UpstreamBugBook.objects.using(db_alias).annotate(
+        n=models.Count("pk", filter=Q(pk=2))
+    ).filter(n=1)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("operation", ["update", "bulk_update", "delete"])
+def test_count_filtered_writes_target_selected_books(db_alias, operation):
+    books = UpstreamBugBook.objects.using(db_alias)
+    original = dict(books.values_list("pk", "title"))
+    with stochelo.patch_django(), transaction.atomic(using=db_alias):
+        matches = _count_filtered_books(db_alias)
+        assert [book.pk for book in matches] == [2]
+        if operation == "delete":
+            assert matches.delete() == (1, {UpstreamBugBook._meta.label: 1})
+        elif operation == "bulk_update":
+            items = [UpstreamBugBook(pk=pk, title="changed") for pk in original]
+            assert matches.bulk_update(items, ["title"], batch_size=1) == 1
+        else:
+            assert matches.update(title="changed") == 1
+        expected = {1: "B1", 3: "B3"}
+        if operation != "delete":
+            expected[2] = "changed"
+        assert dict(books.values_list("pk", "title")) == expected
+        transaction.set_rollback(True, using=db_alias)
+    assert dict(books.values_list("pk", "title")) == original
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_count_filtered_update_preserves_query_and_assignments(db_alias):
+    from django.test.utils import CaptureQueriesContext
+
+    with stochelo.patch_django(), transaction.atomic(using=db_alias):
+        books = UpstreamBugBook.objects.using(db_alias)
+        matches = books.alias(
+            n=models.Count("id", filter=Q(pk=2)),
+            label=models.functions.Lower("title"),
+        ).filter(Q(n=1) | Q(pk=3))
+        original = matches.query
+        with CaptureQueriesContext(connections[db_alias]) as statements:
+            assert matches.update(title=models.F("label")) == 2
+        assert len(statements) == 1
+        assert matches.query is original
+        assert list(books.order_by("pk").values_list("title", flat=True)) == ["B1", "b2", "b3"]
+        assert sorted(book.pk for book in matches) == [2, 3]
+        assert matches.filter(pk=1).update(title="unexpected") == 0
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("operation", ["aupdate", "abulk_update", "adelete"])
+def test_async_count_filtered_writes_target_selected_books(operation):
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            matches = _count_filtered_books(POSTGRES_ALIAS)
+            if operation == "adelete":
+                assert (await matches.adelete())[0] == 1
+            elif operation == "abulk_update":
+                items = [UpstreamBugBook(pk=i, title="changed") for i in (1, 2, 3)]
+                assert await matches.abulk_update(items, ["title"], batch_size=1) == 1
+            else:
+                assert await matches.aupdate(title="changed") == 1
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            expected = {1: "B1", 3: "B3"}
+            if operation != "adelete":
+                expected[2] = "changed"
+            assert {book.pk: book.title async for book in books} == expected
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+    assert UpstreamBugBook.objects.using(POSTGRES_ALIAS).get(pk=2).title == "B2"
+
+
 def test_async_compiled_writes_preserve_native_filters():
     async def write():
         async with stochelo.aatomic(using=POSTGRES_ALIAS):
