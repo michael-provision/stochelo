@@ -14,7 +14,6 @@ from typing import Any
 import uuid
 import zoneinfo
 
-import django
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
@@ -79,6 +78,7 @@ from stochelo._native import (
 from stochelo.apps import get_pg_max_prepared_statements
 from stochelo.backends._signals import send_parent_connection_created
 from stochelo.backends.postgresql.integers import ServerQuery, validate_and_reorder_params
+from stochelo.patch import _exclude_pg_not_null
 from stochelo.schema import has_pg_factory_options, pg_template_overrides
 from stochelo.sync_pool import (
     SyncPgPool,
@@ -873,7 +873,7 @@ class RustPgIntrospection(DjangoPgDatabaseIntrospection):
                     table_name,
                     self.index_default_access_method,
                     DjangoIndex.suffix,
-                    django.VERSION >= (6, 1),
+                    _exclude_pg_not_null(),
                 )
         return super().get_constraints(cursor, table_name)
 

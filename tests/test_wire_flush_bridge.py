@@ -506,6 +506,66 @@ def test_pg_smart_flush_and_fallbacks():
 
 
 @pytest.mark.skipif(not _pg_available(), reason="PostgreSQL not available")
+@pytest.mark.parametrize("engine", ["django.db.backends.postgresql", "stochelo.backends.postgresql"])
+def test_pg18_column_nullability_stays_out_of_constraints(engine):
+    alias = f"pg18_constraints_{engine.split('.')[0]}"
+    _configure_unified_pg(alias)
+    connections.databases[alias]["ENGINE"] = engine
+    conn = connections[alias]
+    table = "stochelo_pg18_constraints"
+    original = DjangoPgDatabaseIntrospection.get_constraints
+
+    def constraints():
+        with conn.cursor() as cursor:
+            return conn.introspection.get_constraints(cursor, table)
+
+    try:
+        if conn.pg_version < 180000:
+            pytest.skip("PostgreSQL 18 stores NOT NULL in pg_constraint")
+        with conn.cursor() as cursor:
+            cursor.execute(
+                f"""
+                CREATE TEMP TABLE "{table}" (
+                    id integer PRIMARY KEY,
+                    code text CONSTRAINT required_code NOT NULL UNIQUE,
+                    score integer,
+                    span int4range,
+                    CONSTRAINT score_not_null CHECK (score >= 0),
+                    CONSTRAINT no_overlap EXCLUDE USING gist (span WITH &&)
+                )
+                """
+            )
+
+        baseline = constraints()
+        with stochelo.patch_django():
+            result = constraints()
+            assert set(result) == {
+                f"{table}_pkey",
+                f"{table}_code_key",
+                "score_not_null",
+                "no_overlap",
+            }
+            assert result["score_not_null"]["check"]
+            assert result["no_overlap"]["columns"] == ["span"]
+            with CaptureQueriesContext(conn) as queries:
+                assert constraints() == result
+            assert len(queries) == 2
+            with conn.cursor() as cursor:
+                fields = conn.introspection.get_table_description(cursor, table)
+            assert not next(field for field in fields if field.name == "code").null_ok
+            stochelo.set_enabled(False)
+            try:
+                assert constraints() == baseline
+            finally:
+                stochelo.set_enabled(True)
+
+        assert DjangoPgDatabaseIntrospection.get_constraints is original
+        assert constraints() == baseline
+    finally:
+        conn.close()
+
+
+@pytest.mark.skipif(not _pg_available(), reason="PostgreSQL not available")
 @pytest.mark.parametrize("prepare_threshold", [0, None])
 def test_pg_introspect_constraints_and_table_names_parity(prepare_threshold):
     alias = f"w19_pg_introspect_{prepare_threshold}"

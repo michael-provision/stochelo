@@ -13147,6 +13147,43 @@ def _preserve_query_lookups(method):
     return change
 
 
+def _exclude_pg_not_null() -> bool:
+    return django.VERSION >= (6, 1) or (
+        _INSTALLED
+        and is_enabled()
+        and not _should_bypass_unprobed_read()
+        and not _shadow.is_in_shadow_stock_eval()
+    )
+
+
+class _PgConstraintCursor:
+    """Keep PostgreSQL 18 column nullability out of Django 6.0's constraint map."""
+
+    def __init__(self, cursor):
+        self.cursor = cursor
+
+    def __getattr__(self, name):
+        return getattr(self.cursor, name)
+
+    def fetchall(self):
+        columns = self.cursor.description or ()
+        rows = self.cursor.fetchall()
+        for index, column in enumerate(columns):
+            if column[0] == "contype":
+                return [row for row in rows if row[index] != "n"]
+        return rows
+
+
+def _pg_column_nullability(method):
+    @wraps(method)
+    def get_constraints(self, cursor, table_name):
+        if _exclude_pg_not_null() and self.connection.pg_version >= 180000:
+            cursor = _PgConstraintCursor(cursor)
+        return method(self, cursor, table_name)
+
+    return get_constraints
+
+
 def _install_lookup_hooks() -> None:
     for attr in ("set_available_apps", "unset_available_apps", "set_installed_apps", "unset_installed_apps"):
         method = Apps.__dict__[attr]
@@ -13296,6 +13333,14 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
 
     _install_lookup_hooks()
     _install_manager_methods()
+    if django.VERSION < (6, 1):
+        from django.db.backends.postgresql.introspection import (
+            DatabaseIntrospection as PostgreSQLIntrospection,
+        )
+
+        original = PostgreSQLIntrospection.get_constraints
+        _ORIG_LOOKUP_METHODS[PostgreSQLIntrospection, "get_constraints"] = original
+        PostgreSQLIntrospection.get_constraints = _pg_column_nullability(original)
 
     model_targets = {
         "save": _patched_model_save,
