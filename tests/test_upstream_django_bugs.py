@@ -580,6 +580,53 @@ def test_native_filter_survives_django_write_fallback(db_alias, shape, operation
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("method", ["alias", "annotate"])
+@pytest.mark.parametrize("expression", ["constant", "column", "count"])
+def test_joined_update_uses_model_key_with_pk_alias(db_alias, method, expression):
+    books = UpstreamBugBook.objects.using(db_alias)
+    alias = {
+        "constant": models.Value(1),
+        "column": models.F("id") + 1,
+        "count": models.Count("id"),
+    }[expression]
+    with stochelo.patch_django(), transaction.atomic(using=db_alias):
+        target = getattr(books, method)(pk=alias).filter(author__name="Ada").distinct()
+        original = target.query
+        assert list(target.values_list("id", flat=True)) == [1]
+        assert target.update(title="changed") == 1
+        assert dict(books.values_list("id", "title")) == {1: "changed", 2: "B2", 3: "B3"}
+        assert target.query is original
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_joined_update_preserves_assignment_from_pk_alias(db_alias):
+    books = UpstreamBugBook.objects.using(db_alias)
+    with stochelo.patch_django(), transaction.atomic(using=db_alias):
+        target = books.alias(pk=models.Value("label")).filter(
+            author__name="Bob", pk="label"
+        ).distinct()
+        assert target.update(title=models.F("pk")) == 1
+        assert dict(books.values_list("id", "title")) == {1: "B1", 2: "label", 3: "B3"}
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_joined_update_uses_model_key_with_pk_alias():
+    async def write():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            target = books.alias(pk=models.Value(1)).filter(author__name="Ada").distinct()
+            assert await target.aupdate(title="changed") == 1
+            assert {book.id: book.title async for book in books} == {1: "changed", 2: "B2", 3: "B3"}
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(write())
+    assert UpstreamBugBook.objects.using(POSTGRES_ALIAS).get(pk=1).title == "B1"
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 def test_delete_signal_fallback_restores_filter_on_error(db_alias):
     with transaction.atomic(using=db_alias), stochelo.patch_django():
         books = UpstreamBugBook.objects.using(db_alias)

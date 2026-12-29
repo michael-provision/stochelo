@@ -10791,6 +10791,27 @@ def _execute_queryset_update(
     return int(rows_affected)
 
 
+def _prepare_joined_update(
+    query: sql.Query, values: dict[str, Any]
+) -> tuple[sql.Query, dict[str, Any]]:
+    """Resolve assignments before Django adds its internal pk__in for joined updates."""
+    alias = query.annotations.get("pk")
+    if alias is None or query.is_sliced or query.combinator:
+        return query, values
+    if query.count_active_tables() <= 1 and not query.get_meta().parents:
+        return query, values
+    if alias.contains_aggregate and any(term in ("pk", "-pk") for term in query.order_by):
+        return query, values
+    source = query.clone()
+    resolved = {
+        name: value.resolve_expression(source, allow_joins=False, for_save=True)
+        if hasattr(value, "resolve_expression") else value
+        for name, value in values.items()
+    }
+    source.annotations.pop("pk")
+    return source, resolved
+
+
 def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
     method = _ORIG_METHODS[name]
     guard_joins = has_native_join_filter(qs)
@@ -10798,6 +10819,8 @@ def _django_write(qs: QuerySet, name: str, /, *args, **kwargs):
         return method(qs, *args, **kwargs)
     query = qs.query
     adjusted = with_native_join_guards(query) if guard_joins else query
+    if name == "update":
+        adjusted, kwargs = _prepare_joined_update(adjusted, kwargs)
     if name != "delete":
         adjusted = with_aggregate_write_filter(adjusted)
     if adjusted is query:

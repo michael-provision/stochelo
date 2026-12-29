@@ -9519,6 +9519,7 @@ def _compile_update_statement(
         if getattr(annotation, "contains_aggregate", False):
             raise FieldError(f"Cannot update when ordering by an aggregate: {annotation}")
     query.clear_select_clause()
+    query.annotations.pop("pk", None)
     conn = _async_compiler_connection(query, target)
     try:
         sql_str, params = query.get_compiler(connection=conn).as_sql()
