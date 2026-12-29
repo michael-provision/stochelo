@@ -386,6 +386,75 @@ def test_bug1_stock_django_or_non_commutative(db_alias):
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("operation", ["update", "delete"])
+def test_joined_expression_exclusion_writes_only_selected_books(db_alias, operation):
+    with transaction.atomic(using=db_alias):
+        with stochelo.patch_django():
+            books = UpstreamBugBook.objects.using(db_alias)
+            fallback = models.functions.Coalesce("author__country", models.Value("B3"))
+            match = books.filter(title=fallback)
+            target = books.exclude(pk__in=match.values("pk")).annotate(marker=models.Value(1))
+            selected = {book.pk for book in target}
+            if operation == "update":
+                affected = target.update(title="changed")
+            else:
+                affected, _ = target.delete()
+
+        unchanged = UpstreamBugBook.objects.using(db_alias).exclude(title="changed")
+        actual = {1, 2, 3} - set(unchanged.values_list("pk", flat=True))
+        assert actual == selected
+        assert affected == len(selected)
+        assert selected == {1, 2, 3}
+        transaction.set_rollback(True, using=db_alias)
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("annotated_lhs", [False, True])
+@pytest.mark.parametrize("lookup", ["exact", "iexact", "range", "case", "concat", "nested"])
+def test_joined_expression_matches_django(db_alias, annotated_lhs, lookup):
+    fallback = models.functions.Coalesce("author__country", models.Value("B3"))
+    if lookup == "case":
+        value = models.Case(
+            models.When(author__country=None, then=models.Value("B3")), default="title"
+        )
+        lookup = "exact"
+    elif lookup == "nested":
+        value = models.functions.Upper(fallback)
+        lookup = "exact"
+    elif lookup == "concat":
+        value = models.functions.Concat("author__country", models.Value("B3"))
+        lookup = "exact"
+    elif lookup == "range":
+        value = (fallback, models.Value("Z"))
+    else:
+        value = fallback
+
+    def ids():
+        books = UpstreamBugBook.objects.using(db_alias)
+        field = "title"
+        if annotated_lhs:
+            books = books.alias(label=models.functions.Upper("title"))
+            field = "label"
+        return {book.pk for book in books.filter(**{f"{field}__{lookup}": value})}
+
+    expected = ids()
+    assert (3 in expected) == annotated_lhs
+    with stochelo.patch_django():
+        assert ids() == expected
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+def test_joined_expression_keeps_optional_joins(db_alias):
+    with stochelo.patch_django():
+        books = UpstreamBugBook.objects.using(db_alias)
+        fallback = models.functions.Coalesce("author__country", models.Value("B3"))
+        alias = books.alias(label=fallback).filter(title=models.F("label"))
+        assert {book.pk for book in alias} == {3}
+        assert {book.pk for book in books.filter(Q(title=fallback) | Q(pk=1))} == {1, 3}
+        assert books.filter(title=models.F("author__name"))._native_plan is not None
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("operation", ["update", "bulk_update", "delete", "_raw_delete"])
 @pytest.mark.parametrize("subquery", [False, True])
 @pytest.mark.parametrize("return_native", [False, True])
