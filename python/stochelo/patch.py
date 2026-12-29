@@ -12455,20 +12455,23 @@ def _uses_projection_compiler(compiler):
     )
 
 
+def _needs_composite_projection(query):
+    if query.combinator:
+        return query.default_cols and bool(query.order_by)
+    if any(isinstance(field, ColPairs) for field in (*query.select, *query.annotations.values())):
+        return True
+    return query.where.contains_over_clause and bool(
+        query.order_by or (query.default_ordering and query.get_meta().ordering)
+    )
+
+
 def _patched_select_sql(self, with_limits=True, with_col_aliases=False):
     original = _ORIG_SUBQUERY_METHODS["SQLCompiler.as_sql"]
     query = self.query
     if (
         query.model
         and query.model._meta.is_composite_pk
-        and not query.combinator
-        and (
-            any(isinstance(field, ColPairs) for field in (*query.select, *query.annotations.values()))
-            or (
-                query.where.contains_over_clause
-                and (query.order_by or (query.default_ordering and query.get_meta().ordering))
-            )
-        )
+        and _needs_composite_projection(query)
         and _uses_projection_compiler(self)
     ):
         from stochelo.composite_projection import compile_composite_projection
