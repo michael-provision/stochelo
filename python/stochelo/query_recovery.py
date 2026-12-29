@@ -597,6 +597,14 @@ def has_native_join_filter(qs: QuerySet) -> bool:
     )
 
 
+def ordering_group_columns(query: sql.Query, using: str) -> tuple[BaseExpression, ...]:
+    """Resolve the group keys contributed by explicit ordering before dropping the sort."""
+    if not (query.order_by or query.extra_order_by):
+        return ()
+    ordering = query.get_compiler(using=using).get_order_by()
+    return tuple(col for expr, _ in ordering for col in expr.get_group_by_cols())
+
+
 def with_write_subquery(query: sql.Query, using: str) -> sql.Query:
     """Apply HAVING and window predicates while selecting the keys for a write."""
     if query.is_sliced or query.combinator:
@@ -617,9 +625,7 @@ def with_write_subquery(query: sql.Query, using: str) -> sql.Query:
     if query.group_by is not None:
         for expr in query.annotation_select.values():
             groups.extend(expr.get_group_by_cols())
-        if query.order_by or query.extra_order_by:
-            for expr, _ in matching.get_compiler(using=using).get_order_by():
-                groups.extend(expr.get_group_by_cols())
+        groups.extend(ordering_group_columns(matching, using))
     matching.set_extra_mask(())
     matching.annotations.pop(pk.name, None)
     matching.set_values([pk.name])

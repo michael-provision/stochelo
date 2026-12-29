@@ -268,6 +268,7 @@ from stochelo.query_recovery import (
     can_recover_queryset,
     collect_unrestricted_select_related,
     has_native_join_filter,
+    ordering_group_columns,
     try_build_recovered_clone,
     try_recover_native_plan_on_clone,
     with_native_join_guards,
@@ -3855,7 +3856,7 @@ def _aggregate_needs_join_guards(qs: QuerySet) -> bool:
 
 
 def _needs_projected_totals(query: sql.Query) -> bool:
-    if isinstance(query.group_by, tuple) and not query.distinct:
+    if query.group_by is not None and not query.distinct:
         return bool(query.order_by or query.extra_order_by or (not query.select and not query.default_cols))
     return bool(
         query.distinct
@@ -3887,7 +3888,7 @@ def _aggregate_projected_rows(
     if not expressions:
         return {}
     using = qs.db
-    query = _aggregate_query(qs.query.chain(), expressions)
+    query = _aggregate_query(qs.query.chain(), expressions, using)
     if qs.query.combinator:
         _bind_combined_columns(query, using)
     columns = query.annotation_select
@@ -4429,7 +4430,7 @@ def _compiled_async_aggregate(qs: QuerySet, expressions: dict[str, Any]) -> sql.
     if not all(can_compile(expr) for expr in expressions.values()):
         return None
     if qs._native_plan is None and qs._native_combinator_plan is None:
-        return _aggregate_query(qs._query.clone(), expressions)
+        return _aggregate_query(qs._query.clone(), expressions, qs.db)
     return _django_aggregate_query(qs, expressions)
 
 
@@ -4437,7 +4438,7 @@ def _django_aggregate_query(qs: QuerySet, expressions: dict[str, Any]) -> sql.Qu
     query = _build_django_query_from_native(qs)
     if _aggregate_needs_join_guards(qs):
         query = with_native_join_guards(query)
-    return _aggregate_query(query, expressions)
+    return _aggregate_query(query, expressions, qs.db)
 
 
 def _bind_combined_columns(query: sql.Query, using: str) -> None:
@@ -4463,7 +4464,7 @@ def _bind_combined_columns(query: sql.Query, using: str) -> None:
         query.annotations[name] = expr.replace_expressions(projected)
 
 
-def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query:
+def _aggregate_query(inner: sql.Query, expressions: dict[str, Any], using: str) -> sql.Query:
     from django.db.models.expressions import Ref
     from django.db.models.sql.subqueries import AggregateQuery
 
@@ -4518,13 +4519,17 @@ def _aggregate_query(inner: sql.Query, expressions: dict[str, Any]) -> sql.Query
 
     inner.subquery = True
     inner.set_annotation_mask(inner.annotation_select)
+    group_columns = ()
+    if inner.group_by is True and not inner.distinct and not inner.is_sliced:
+        group_columns = ordering_group_columns(inner, using)
     if not (inner.order_by or inner.extra_order_by) or (
         not inner.distinct and not isinstance(inner.group_by, tuple)
     ):
         inner.clear_ordering(force=False)
     if not inner.distinct:
         if inner.default_cols and grouped:
-            inner.group_by = (inner.model._meta.pk.get_col(inner.get_initial_alias()),)
+            key = inner.model._meta.pk.get_col(inner.get_initial_alias())
+            inner.group_by = (key, *group_columns)
         inner.default_cols = False
         if not qualify and inner.group_by != ():
             selected = {

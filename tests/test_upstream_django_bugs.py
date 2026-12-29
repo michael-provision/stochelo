@@ -1482,6 +1482,49 @@ def test_async_correlated_group_offset_selects_the_write_targets():
 
 
 @pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
+@pytest.mark.parametrize("shape", ["ordering", "extra", "expr"])
+def test_grouped_model_totals_preserve_ordering_keys(db_alias, shape):
+    with transaction.atomic(using=db_alias), stochelo.patch_django():
+        UpstreamBugBook.objects.using(db_alias).create(pk=4, author_id=1, title="extra")
+        rows = _ordered_authors(db_alias, shape, 1)
+        if shape == "expr":
+            rows = rows.order_by(models.F("upstreambugbook__id") + 1)
+        assert [obj.n for obj in rows.all()] == [1, 1, 1]
+        assert rows.count() == 3
+        assert rows.aggregate(total=models.Sum("id"), maximum=models.Max("n")) == {
+            "total": 4, "maximum": 1,
+        }
+        empty = rows.filter(n__gt=1)
+        assert list(empty.all()) == []
+        assert empty.count() == 0
+        assert empty[1:].aggregate(num=models.Count("*")) == {"num": 0}
+        assert rows.order_by().count() == 2
+        transaction.set_rollback(True, using=db_alias)
+
+
+def test_async_grouped_model_totals_preserve_ordering_keys():
+    async def read():
+        async with stochelo.aatomic(using=POSTGRES_ALIAS):
+            books = UpstreamBugBook.objects.using(POSTGRES_ALIAS)
+            await books.acreate(pk=4, author_id=1, title="extra")
+            rows = _ordered_authors(POSTGRES_ALIAS, "ordering", 1)
+            assert await rows.acount() == 3
+            assert await rows.aaggregate(total=models.Sum("id"), maximum=models.Max("n")) == {
+                "total": 4, "maximum": 1,
+            }
+            assert await rows.filter(n__gt=1).acount() == 0
+            selected = _ordered_authors(POSTGRES_ALIAS, "selected", 1)
+            ordered = selected.order_by((models.F("n") + models.F("id")).desc())
+            assert await ordered.acount() == 3
+            assert await ordered.aaggregate(num=models.Count("*")) == {"num": 3}
+            raise ValueError("roll back fixture")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with pytest.raises(ValueError, match="roll back fixture"):
+            asyncio.run(read())
+
+
+@pytest.mark.parametrize("db_alias", ENGINE_ALIASES)
 @pytest.mark.parametrize("shape", ["default", "explicit", "expr", "extra", "sliced", "constant"])
 def test_grouped_totals_without_selected_keys(db_alias, shape):
     def groups():

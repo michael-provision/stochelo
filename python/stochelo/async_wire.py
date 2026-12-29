@@ -7390,6 +7390,11 @@ def _is_compiled_aggregate_projection(qs: QuerySet, *, collection_aggregate: boo
         and not query.combinator
         and (
             (collection_aggregate and bool(query.annotations))
+            or (
+                query.group_by is True
+                and bool(query.order_by)
+                and any(type(expr) in SUPPORTED_AGG_TYPES for expr in query.annotation_select.values())
+            )
             or any(
                 type(node) in (PgArrayAgg, PgJSONBAgg, JSONArray)
                 or (type(node) in SUPPORTED_AGG_TYPES and node.filter is not None)
@@ -8159,7 +8164,7 @@ async def try_async_wire_count(qs: QuerySet) -> tuple[bool, int]:
         if target is not None:
             from stochelo.patch import _aggregate_query
 
-            query = _aggregate_query(qs._query.clone(), {"__count": models.Count("*")})
+            query = _aggregate_query(qs._query.clone(), {"__count": models.Count("*")}, target.conn.alias)
             result = await _execute_compiled_aggregate(target, query)
             return True, result["__count"]
         _ASYNC_WIRE_TELEMETRY.record_fallback("no_native_plan")
