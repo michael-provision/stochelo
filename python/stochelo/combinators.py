@@ -1920,8 +1920,17 @@ class _DistinctExistsQuery(CombinedProjectionQuery):
         return sql_text, params
 
 
+def _needs_exists_groups(query: sql.Query) -> bool:
+    return query.group_by is not None and bool(
+        query.low_mark or query.group_by == () or query.where.contains_aggregate
+    )
+
+
 def needs_exists_projection(query: sql.Query) -> bool:
-    return bool(query.combinator or query.distinct_fields or (query.distinct and query.is_sliced))
+    return bool(
+        query.combinator or query.distinct_fields or (query.distinct and query.is_sliced)
+        or _needs_exists_groups(query)
+    )
 
 
 def get_exists_query(query: sql.Query) -> sql.Query:
@@ -1937,7 +1946,11 @@ def get_exists_query(query: sql.Query) -> sql.Query:
         limited = query.chain(CombinedProjectionQuery)
     else:
         limited = query.clone()
-    if (not limited.low_mark or limited.distinct_fields) and not needs_combined_ordering(limited):
+    if (
+        (not limited.low_mark or limited.distinct_fields)
+        and not needs_combined_ordering(limited)
+        and not _needs_exists_groups(limited)
+    ):
         limited.clear_ordering(force=True)
     limited.set_limits(high=1)
     return limited
