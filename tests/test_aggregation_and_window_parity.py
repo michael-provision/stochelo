@@ -3280,23 +3280,28 @@ def test_ranked_async_bulk_update_keeps_duplicate_keys_in_their_original_batch(p
 
 
 @pytest.mark.parametrize("parameters, count", [(36, 3), (14, 10)])
-def test_ranked_bulk_update_counts_parameters_in_assigned_expressions(sqlite_env, parameters, count):
+@pytest.mark.parametrize(
+    "field, expression", [("bonus", Coalesce("bonus", 0) + 7), ("active", Q(pages__range=(300, 500)))]
+)
+def test_ranked_bulk_update_counts_parameters_in_assigned_expressions(
+    sqlite_env, parameters, count, field, expression,
+):
     import sqlite3
 
     stock, _, _ = sqlite_env
     books = AwpBook.objects.using(stock)
-    original = list(books.order_by("id").values_list("id", "bonus")[:3])
-    keys = [pk for pk, _ in original] + list(range(len(original) - parameters, 0))
-    items = [AwpBook(pk=pk, bonus=Coalesce("bonus", 0) + 7) for pk in keys[:count]]
+    original = list(books.order_by("id").values_list("id", field, expression)[:3])
+    keys = [pk for pk, _, _ in original] + list(range(len(original) - parameters, 0))
+    items = [AwpBook(pk=pk, **{field: expression}) for pk in keys[:count]]
     with transaction.atomic(using=stock), stochelo.patch_django():
         connection = connections[stock].connection
         limit = sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
         previous = connection.setlimit(limit, 48)
         try:
             ranked = books.filter(pk__in=keys).alias(pos=Window(RowNumber(), order_by="id")).filter(pos__lte=2)
-            assert ranked.bulk_update(items, ["bonus"]) == 2
-            expected = [(value or 0) + 7 for _, value in original[:2]] + [original[2][1]]
-            assert list(books.order_by("id").values_list("bonus", flat=True)[:3]) == expected
+            assert ranked.bulk_update(items, [field]) == 2
+            expected = [value for _, _, value in original[:2]] + [original[2][1]]
+            assert list(books.order_by("id").values_list(field, flat=True)[:3]) == expected
         finally:
             connection.setlimit(limit, previous)
         transaction.set_rollback(True, using=stock)
