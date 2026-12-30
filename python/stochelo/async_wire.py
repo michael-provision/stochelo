@@ -10710,7 +10710,7 @@ def _bulk_update_expression_statements(
     if size < 1:
         return None
     if not use_compiler and not any(
-        isinstance(obj.__dict__.get(spec.attname), (BaseExpression, Combinable))
+        hasattr(obj.__dict__.get(spec.attname), "resolve_expression")
         for spec in specs for obj in objs
     ):
         return None
@@ -10747,7 +10747,7 @@ def _bulk_update_expression_statements(
                 if spec.attname not in obj.__dict__:
                     return None
                 value = obj.__dict__[spec.attname]
-                if not isinstance(value, (BaseExpression, Combinable)):
+                if not hasattr(value, "resolve_expression"):
                     if not use_compiler and _defer_bulk_update_value(spec, value):
                         return None
                     value = Value(prepare_scalar(spec, value), output_field=field)
