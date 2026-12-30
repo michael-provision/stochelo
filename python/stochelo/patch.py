@@ -13205,6 +13205,23 @@ def _pg_column_nullability(method):
     return get_constraints
 
 
+def _install_sqlite_parameter_limit() -> None:
+    try:
+        from django.db.backends.sqlite3.base import DatabaseFeatures as SQLiteFeatures
+    except ImportError:
+        return
+
+    original = SQLiteFeatures.max_query_params
+
+    def max_query_params(self):
+        if self.connection.connection is None:
+            self.connection.ensure_connection()
+        return original.fget(self)
+
+    _ORIG_LOOKUP_METHODS[SQLiteFeatures, "max_query_params"] = original
+    SQLiteFeatures.max_query_params = original.getter(max_query_params)
+
+
 def _install_lookup_hooks() -> None:
     for attr in ("set_available_apps", "unset_available_apps", "set_installed_apps", "unset_installed_apps"):
         method = Apps.__dict__[attr]
@@ -13354,6 +13371,8 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
 
     _install_lookup_hooks()
     _install_manager_methods()
+    if django.VERSION[:3] == (6, 0, 0):
+        _install_sqlite_parameter_limit()
     if django.VERSION < (6, 1):
         from django.db.backends.postgresql.introspection import (
             DatabaseIntrospection as PostgreSQLIntrospection,
