@@ -830,7 +830,7 @@ pub(crate) mod py_bindings {
 
         #[staticmethod]
         fn exists(py: Python<'_>, plan: &NativeQueryPlan) -> Self {
-            let (subq, opaque_values) = plan.to_subquery_plan(py);
+            let (subq, opaque_values) = plan.to_exists_subquery_plan(py);
             Self {
                 expr: ScalarExpr::Exists(Box::new(subq)),
                 opaque_values,
@@ -2451,7 +2451,7 @@ pub(crate) mod py_bindings {
 
         #[staticmethod]
         fn exists(py: Python<'_>, plan: &NativeQueryPlan) -> Self {
-            let (subq, opaque_values) = plan.to_subquery_plan(py);
+            let (subq, opaque_values) = plan.to_exists_subquery_plan(py);
             Self {
                 node: FilterNode::Exists(Box::new(subq)),
                 opaque_values,
@@ -3574,8 +3574,41 @@ pub(crate) mod py_bindings {
             Ok(next)
         }
 
+        fn exists_groups(&self) -> Cow<'_, [GroupByTerm]> {
+            let mut groups = Cow::Borrowed(self.group_by.as_slice());
+            if !groups.is_empty()
+                && !(self.distinct && self.slice.is_sliced())
+                && (self.slice.start > 0
+                    || !matches!(*self.having, FilterNode::AlwaysTrue)
+                    || !matches!(*self.qualify, FilterNode::AlwaysTrue))
+            {
+                for item in crate::compiler::extra_group_items(&self.select_items, &groups) {
+                    groups.to_mut().push(match item {
+                        SelectItem::Col(col) => self.column_group(col),
+                        SelectItem::Expr { expr, .. } => GroupByTerm::Expr(expr),
+                        SelectItem::Agg(_) => continue,
+                    });
+                }
+            }
+            groups
+        }
+
+        pub(crate) fn to_exists_subquery_plan(
+            &self,
+            py: Python<'_>,
+        ) -> (SubqueryPlan, Vec<Py<PyAny>>) {
+            self.subquery_with_groups(py, self.exists_groups().into_owned())
+        }
+
         pub(crate) fn to_subquery_plan(&self, py: Python<'_>) -> (SubqueryPlan, Vec<Py<PyAny>>) {
-            let mut group_by = self.group_by.clone();
+            self.subquery_with_groups(py, self.group_by.clone())
+        }
+
+        fn subquery_with_groups(
+            &self,
+            py: Python<'_>,
+            mut group_by: Vec<GroupByTerm>,
+        ) -> (SubqueryPlan, Vec<Py<PyAny>>) {
             if !group_by.is_empty() {
                 self.having.add_outer_having_groups(&mut group_by);
             }
@@ -4095,6 +4128,7 @@ pub(crate) mod py_bindings {
         }
 
         pub(crate) fn compile_exists_compiled(&self, dialect: Dialect) -> CompiledQuery {
+            let groups = self.exists_groups();
             if matches!(*self.qualify, FilterNode::AlwaysTrue)
                 && let Some(cached) = crate::plan_cache::compile_exists_cached(
                     &self.schema,
@@ -4102,7 +4136,7 @@ pub(crate) mod py_bindings {
                     dialect,
                     &self.select_items,
                     &self.filter,
-                    &self.group_by,
+                    &groups,
                     &self.having,
                     self.effective_ordering(),
                     self.reversed,
@@ -4135,7 +4169,7 @@ pub(crate) mod py_bindings {
                     &self.joins,
                     dialect,
                     &self.filter,
-                    &self.group_by,
+                    &groups,
                     &self.having,
                     &self.qualify,
                     &self.qualify_exprs,
@@ -4151,7 +4185,7 @@ pub(crate) mod py_bindings {
                     dialect,
                     &self.select_items,
                     &self.filter,
-                    &self.group_by,
+                    &groups,
                     &self.having,
                     self.effective_ordering(),
                     self.reversed,

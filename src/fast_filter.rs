@@ -3227,13 +3227,13 @@ pub mod py_fast_filter {
                 let Some(mapping) = self.exists_outer_columns(&inner_plan)? else {
                     return Ok(None);
                 };
-                let (mut s, opq) = inner_plan.to_subquery_plan(self.py);
+                let (mut s, opq) = inner_plan.to_exists_subquery_plan(self.py);
                 if !bind_outer_cols_in_filter(&mut s.filter, &mapping) {
                     return Ok(None);
                 }
                 (s, opq)
             } else {
-                inner_plan.to_subquery_plan(self.py)
+                inner_plan.to_exists_subquery_plan(self.py)
             };
             drop(inner_plan);
 

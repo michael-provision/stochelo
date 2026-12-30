@@ -1696,7 +1696,7 @@ def test_grouped_values_projection_in_transaction(pg_aliases):
     stock = query(standard)
     expected = list(stock.order_by("id"))
     assert stock.count() == 3
-    assert not stock[2:].exists()
+    assert len(list(stock[2:])) == 1
     assert stock.distinct()[2:].exists()
     assert stock.values("factor_int", "n").count() == 2
 
@@ -1705,7 +1705,8 @@ def test_grouped_values_projection_in_transaction(pg_aliases):
             projected = query(alias)
             assert [item async for item in projected.order_by("id")] == expected
             assert await projected.acount() == 3
-            assert not await projected[2:].aexists()
+            assert await projected[2:].aexists()
+            assert not await projected[3:].aexists()
             assert await projected.distinct()[2:].aexists()
             assert await projected.values("factor_int", "n").acount() == 2
             assert await projected.aaggregate(total=models.Sum("n")) == {"total": 3}
