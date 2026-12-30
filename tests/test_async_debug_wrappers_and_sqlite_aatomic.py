@@ -2528,6 +2528,198 @@ def test_sqlite_tuple_iterator_uses_transaction_worker(sqlite_file_alias, instal
     assert not groups.filter(code__startswith="pending").exists()
 
 
+def test_sqlite_async_get_or_create_reuses_atomic_connection(sqlite_file_alias):
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    owner = connections[alias]
+    calls = []
+
+    def remember_owner():
+        calls.append(connections[alias])
+        transaction.on_commit(lambda: calls.append("committed"), using=alias)
+        return "new"
+
+    async def write():
+        existing, created = await rows.aget_or_create(code="staged")
+        assert not created and existing.name == "pending"
+        obj, created = await rows.aget_or_create(code="added", defaults={"name": remember_owner})
+        assert created and obj.name == "new"
+        assert await sync_to_async(rows.get)(pk=obj.pk) == obj
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with transaction.atomic(using=alias):
+            rows.create(code="staged", name="pending")
+            asyncio.run(write())
+            assert calls == [owner]
+            assert rows.get(code="added").name == "new"
+            assert not owner.allow_thread_sharing
+            transaction.set_rollback(True, using=alias)
+        assert not rows.filter(code__in=["added", "staged"]).exists()
+        assert calls == [owner]
+
+
+def test_sqlite_async_iteration_inside_sync_savepoint(sqlite_file_alias):
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+
+    async def read():
+        values = rows.filter(code__startswith="probe").order_by("code").values_list("id", "name")
+        result = [pair async for pair in values]
+        assert values._result_cache == result
+        assert [pair async for pair in rows.filter(id__in=[]).values_list("id", "name")] == []
+        return result
+
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=alias):
+        with transaction.atomic(using=alias):
+            staged = rows.create(code="probe", name="pending")
+            assert asyncio.run(read()) == [(staged.pk, staged.name)]
+            transaction.set_rollback(True, using=alias)
+        assert asyncio.run(read()) == []
+        assert not connections[alias].allow_thread_sharing
+
+
+def test_sqlite_async_worker_restores_connection_after_error_and_commit(sqlite_file_alias):
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    owner = connections[alias]
+    callbacks = []
+
+    def get_connection():
+        return connections[alias]
+
+    def fail():
+        assert get_connection() is owner
+        transaction.on_commit(lambda: callbacks.append("failed"), using=alias)
+        raise ValueError("stop")
+
+    def read_and_register():
+        assert get_connection() is owner
+        transaction.on_commit(lambda: callbacks.append("saved"), using=alias)
+        return rows.get(code="retry").name
+
+    async def write():
+        with pytest.raises(ValueError, match="stop"):
+            await rows.aget_or_create(code="retry", defaults={"name": fail})
+        assert not owner.allow_thread_sharing
+        obj, created = await rows.aget_or_create(code="retry", defaults={"name": "committed"})
+        assert created and await sync_to_async(read_and_register)() == obj.name
+        assert await sync_to_async(get_connection, thread_sensitive=False)() is not owner
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        worker = asyncio.run(sync_to_async(get_connection)())
+        with transaction.atomic(using=alias):
+            asyncio.run(write())
+            assert callbacks == []
+        assert asyncio.run(sync_to_async(get_connection)()) is worker
+        assert callbacks == ["saved"]
+        assert not owner.allow_thread_sharing
+        assert rows.get(code="retry").name == "committed"
+
+
+def test_sqlite_cancelled_fallback_finishes_before_rollback(sqlite_file_alias):
+    import threading
+
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    resume = threading.Event()
+
+    async def write():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def pause():
+            loop.call_soon_threadsafe(started.set)
+            resume.wait()
+            return "cancelled"
+
+        task = asyncio.create_task(rows.aget_or_create(code="cancelled", defaults={"name": pause}))
+        ready = asyncio.create_task(started.wait())
+        try:
+            await asyncio.wait((task, ready), return_when=asyncio.FIRST_COMPLETED)
+            if task.done():
+                await task
+                pytest.fail("The write did not evaluate its default.")
+            task.cancel()
+            await asyncio.sleep(0)
+        finally:
+            resume.set()
+            ready.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        with transaction.atomic(using=alias):
+            asyncio.run(write())
+            assert transaction.get_rollback(using=alias)
+            assert not connections[alias].allow_thread_sharing
+        assert not rows.filter(code="cancelled").exists()
+
+
+def test_sqlite_worker_keeps_its_own_atomic_block(sqlite_file_alias):
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+
+    async def write():
+        worker_block = transaction.atomic(using=alias)
+        await sync_to_async(worker_block.__enter__)()
+        try:
+            with pytest.raises(TransactionManagementError, match="already owns"):
+                await rows.aget_or_create(code="conflict", defaults={"name": "blocked"})
+        finally:
+            await sync_to_async(worker_block.__exit__)(None, None, None)
+
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=alias):
+        asyncio.run(write())
+        assert not rows.filter(code="conflict").exists()
+
+
+def test_sqlite_atomic_workers_serialize_concurrent_get_or_create(sqlite_file_alias):
+    from asgiref.sync import SyncToAsync, ThreadSensitiveContext
+
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+    original = SyncToAsync.__call__
+    enter = transaction.Atomic.__enter__
+
+    async def insert():
+        async with ThreadSensitiveContext():
+            row, created = await rows.aget_or_create(code="once", defaults={"name": "first"})
+            return row.pk, created
+
+    async def both():
+        return await asyncio.gather(insert(), insert())
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert SyncToAsync.__call__ is original
+        with transaction.atomic(using=alias):
+            first, second = asyncio.run(both())
+            assert first[0] == second[0]
+            assert first[1] != second[1]
+            assert not connections[alias].allow_thread_sharing
+            transaction.set_rollback(True, using=alias)
+        assert not rows.filter(code="once").exists()
+    assert SyncToAsync.__call__ is original
+    assert transaction.Atomic.__enter__ is enter
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_sqlite_expired_atomic_cannot_lend_a_new_transaction(sqlite_file_alias, reuse):
+    alias, _, _ = sqlite_file_alias
+    rows = AsyncObsGroup.objects.using(alias)
+
+    async def read():
+        return [row async for row in rows.all()]
+
+    with stochelo.patch_django(), stochelo.direct_driver(), asyncio.Runner() as runner:
+        block = transaction.atomic(using=alias)
+        with block:
+            assert runner.run(read())
+        with block if reuse else transaction.atomic(using=alias):
+            with pytest.raises(TransactionManagementError, match="no longer active"):
+                runner.run(sync_to_async(rows.count)())
+        assert not connections[alias].allow_thread_sharing
+
+
 def test_sqlite_sync_atomic_blocks_asyncio_run_fallbacks(sqlite_file_alias):
     alias, _, _ = sqlite_file_alias
     rows = AsyncObsGroup.objects.using(alias)
@@ -2537,6 +2729,9 @@ def test_sqlite_sync_atomic_blocks_asyncio_run_fallbacks(sqlite_file_alias):
 
     with stochelo.patch_django(), stochelo.direct_driver():
         with transaction.atomic(using=alias):
+            with transaction.atomic(using="default"):
+                with pytest.raises(NotSupportedError, match="separate connection"):
+                    asyncio.run(rows.aget_or_create(code="multi"))
             with pytest.raises(NotSupportedError, match="separate connection"):
                 asyncio.run(write())
             obj = async_to_sync(write)()

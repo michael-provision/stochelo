@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Awaitable, Iterable, Mapping, Sequenc
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, aclosing, asynccontextmanager, nullcontext
 import contextvars
+from copy import copy
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as datetime_time, timedelta
 from decimal import Decimal
@@ -1177,6 +1178,31 @@ def _has_sync_transaction(conn: Any) -> bool:
     )
 
 
+_SQLITE_SYNC_OWNER: contextvars.ContextVar[tuple[str, object] | None] = contextvars.ContextVar(
+    "stochelo_sqlite_sync_owner", default=None
+)
+
+
+def _bind_sqlite_worker(conn: Any, name: str) -> bool:
+    if (
+        conn.vendor != "sqlite" or name not in ("__aiter__", "aget_or_create")
+        or not conn.atomic_blocks or conn.connection is None or conn.closed_in_transaction
+        or router.routers or _ACTIVE_ASYNC_TX.get() or _SYNC_WORKER_TRANSACTIONS
+        or not is_direct_driver_enabled()
+        or any(
+            alias != conn.alias and _has_sync_transaction(_get_same_thread_sync_conn(alias))
+            for alias in connections
+        )
+    ):
+        return False
+    from stochelo.patch import _install_sqlite_worker_guard
+
+    _install_sqlite_worker_guard()
+    marker = conn.__dict__.setdefault("_stochelo_sqlite_atomic", object())
+    _SQLITE_SYNC_OWNER.set((conn.alias, marker))
+    return True
+
+
 def _guard_fallback_alias(alias: str, name: str) -> _AsyncTxState | None:
     active_state = _get_active_async_tx(alias)
     if active_state is not None and active_state.tx is not None:
@@ -1186,7 +1212,7 @@ def _guard_fallback_alias(alias: str, name: str) -> _AsyncTxState | None:
         )
     if active_state is None:
         conn = _get_same_thread_sync_conn(alias)
-        if _has_sync_transaction(conn):
+        if _has_sync_transaction(conn) and not _bind_sqlite_worker(conn, name):
             raise NotSupportedError(
                 f"{name}() cannot fall back to a separate connection "
                 f"inside a synchronous transaction on {alias!r}. Use async_to_sync() "
@@ -1638,6 +1664,79 @@ def _guard_prefetch_fallback(qs: QuerySet | RawQuerySet) -> frozenset[str]:
                 _guard_fallback_alias(source._db, "prefetch_related")
             pending.extend(source._prefetch_related_lookups)
     return aliases if router.routers else frozenset()
+
+
+def guard_sqlite_atomic_enter(enter: Any) -> Any:
+    """A reusable Atomic instance can open several independent transactions."""
+    @functools.wraps(enter)
+    def start(block: Any) -> Any:
+        result = enter(block)
+        conn = _get_same_thread_sync_conn(block.using or DEFAULT_DB_ALIAS)
+        if conn is not None and len(conn.atomic_blocks) == 1:
+            conn.__dict__.pop("_stochelo_sqlite_atomic", None)
+        return result
+
+    return start
+
+
+def guard_sqlite_worker(call: Any) -> Any:
+    """Keep thread-sensitive work in the SQLite transaction that supplied an ORM fallback."""
+    @functools.wraps(call)
+    async def dispatch(bridge: Any, /, *args: Any, **kwargs: Any) -> Any:
+        binding = _SQLITE_SYNC_OWNER.get()
+        if binding is None or not bridge._thread_sensitive or not is_direct_driver_enabled():
+            return await call(bridge, *args, **kwargs)
+        alias, marker = binding
+        owner = _get_same_thread_sync_conn(alias)
+        if (
+            owner is None or not owner.atomic_blocks or owner.closed_in_transaction
+            or getattr(owner, "_stochelo_sqlite_atomic", None) is not marker
+        ):
+            raise TransactionManagementError("The original SQLite transaction is no longer active.")
+        if getattr(AsyncToSync.executors, "current", None) is not None:
+            return await call(bridge, *args, **kwargs)
+        started = cancelled = attached = False
+
+        def execute(*values: Any, **options: Any) -> Any:
+            nonlocal started, attached
+            started = True
+            if cancelled:
+                return
+            previous = _get_same_thread_sync_conn(alias)
+            if _has_sync_transaction(previous):
+                raise TransactionManagementError("The SQLite worker already owns a transaction.")
+            owner.inc_thread_sharing()
+            try:
+                connections[alias] = owner
+                attached = True
+                return bridge.func(*values, **options)
+            finally:
+                if previous is None:
+                    del connections[alias]
+                else:
+                    connections[alias] = previous
+                owner.dec_thread_sharing()
+
+        child = copy(bridge)
+        child.func = execute
+        async with _get_sync_aatomic_lock(asyncio.get_running_loop(), alias, owner):
+            try:
+                return await call(child, *args, **kwargs)
+            except asyncio.CancelledError:
+                cancelled = True
+                if started:
+                    token = _SQLITE_SYNC_OWNER.set(None)
+                    try:
+                        await _await_worker_cleanup(lambda _: owner.set_rollback(True))
+                    finally:
+                        _SQLITE_SYNC_OWNER.reset(token)
+                raise
+            except BaseException:
+                if not attached:
+                    _SQLITE_SYNC_OWNER.set(None)
+                raise
+
+    return dispatch
 
 
 def guard_async_fallback(method: Any) -> Any:

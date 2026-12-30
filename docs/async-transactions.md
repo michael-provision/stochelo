@@ -50,7 +50,9 @@ Reads can run concurrently within a block. Independent outer transactions on sep
 
 ## Mix synchronous and async code
 
-When calling async code inside a synchronous transaction, use `asgiref.sync.async_to_sync()`. It lets a nested `aatomic()` on the same alias share the caller's connection and savepoints. Entering that block with `asyncio.run()` raises `NotSupportedError`. Even when an individual query can reuse a direct Rust session, a synchronous Django fallback through `asyncio.run()` cannot reach the original connection.
+When calling async code inside a synchronous transaction, use `asgiref.sync.async_to_sync()`. It lets a nested `aatomic()` on the same alias share the caller's connection and savepoints. Entering that block with `asyncio.run()` raises `NotSupportedError`.
+
+With the direct driver, SQLite also supports `aget_or_create()` and ordinary `async for` queryset iteration through `asyncio.run()` inside a single Django `atomic()` transaction without database routers. These operations and subsequent thread-sensitive calls in the same task use the caller's connection. A cancelled operation that has started on the worker marks the transaction for rollback. Other fallbacks can still raise `NotSupportedError` if they would leave the transaction.
 
 A new PostgreSQL `aatomic()` uses a Django worker when shadow mode is active, acceleration is disabled or the circuit breaker is open. Turning on shadow mode during a native transaction leaves the current connection in place. Comparisons start with the next outer block.
 
