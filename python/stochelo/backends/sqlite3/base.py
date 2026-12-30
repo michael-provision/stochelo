@@ -227,16 +227,22 @@ class _RustSqliteDbapiCursor:
         self._rowcount = -1
 
     def convert_query(self, query: str, *, param_names: list[str] | None = None) -> str:
-        if param_names is None:
+        if param_names is not None:
+            return query % {name: f":{name}" for name in param_names}
+        cacheable = type(query) is str
+        if cacheable:
             cached = _SQLITE_CONVERT_QUERY_CACHE.get(query)
             if cached is not None:
                 return cached
+        if cacheable and "%%" not in query:
+            converted = query.replace("%s", "?")
+        else:
             converted = FORMAT_QMARK_REGEX.sub("?", query).replace("%%", "%")
+        if cacheable:
             if len(_SQLITE_CONVERT_QUERY_CACHE) >= _SQLITE_CONVERT_QUERY_CACHE_MAX:
                 _SQLITE_CONVERT_QUERY_CACHE.clear()
             _SQLITE_CONVERT_QUERY_CACHE[query] = converted
-            return converted
-        return query % {name: f":{name}" for name in param_names}
+        return converted
 
     def execute(self, query: str, params: Any = None) -> "_RustSqliteDbapiCursor":
         self._check_open()
