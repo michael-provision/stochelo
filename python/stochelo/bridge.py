@@ -269,7 +269,8 @@ def is_supported_in_iterable(value: Any) -> bool:
 
 
 def _materialize_in_value(value: Any) -> tuple[Any, bool]:
-    if isinstance(value, _REUSABLE_IN_ITERABLE_TYPES) or isinstance(value, _NON_IN_ITERABLE_TYPES):
+    """Django resolves expressions element by element only in lists and tuples."""
+    if isinstance(value, (list, tuple, range)) or isinstance(value, _NON_IN_ITERABLE_TYPES):
         return value, False
     if isinstance(value, Iterable):
         return list(value), True

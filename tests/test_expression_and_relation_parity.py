@@ -25,7 +25,7 @@ if not settings.configured:
     django.setup()
 
 from django.core.exceptions import FieldError
-from django.db import IntegrityError, NotSupportedError, connections, models
+from django.db import IntegrityError, NotSupportedError, connections, models, transaction
 from django.db.models import (
     BooleanField,
     Case,
@@ -1223,6 +1223,34 @@ def test_integer_bitwise_expressions(request, env):
         stochelo.reset_telemetry()
         assert [list(rows) for rows in queries(unified)] == expected
         assert stochelo.get_telemetry().fallback_executions == 0
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("extra", [False, True])
+def test_update_resolves_case_in_id_set(env, extra, request):
+    stock, unified, seed = request.getfixturevalue(env)
+    first, second, third = seed["items"]
+
+    def write(alias):
+        items = ErpItem.objects.using(alias)
+        keys = {first.pk, Case(When(pk=second.pk, then=Value(second.pk)))}
+        with transaction.atomic(using=alias):
+            if extra:
+                matches = items.extra(where=["1=1"]).filter(Q(id__in=keys))
+            else:
+                matches = items.filter(id__in=keys)
+            count = matches.filter(score__gt=0).update(score=0)
+            rows = items.filter(pk__in=[first.pk, second.pk, third.pk])
+            scores = list(rows.order_by("pk").values_list("score", flat=True))
+            transaction.set_rollback(True, using=alias)
+            return count, scores
+
+    expected = write(stock)
+    assert expected == (2, [0, 0, third.score])
+    with stochelo.patch_django():
+        assert write(stock) == expected
+        with stochelo.direct_driver():
+            assert write(unified) == expected
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])

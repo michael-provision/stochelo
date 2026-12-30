@@ -2727,6 +2727,7 @@ def _patched_filter_or_exclude_inplace(
         return _filter_native_inplace(self, negate, args, kwargs)
     if self._query is None or is_tracked_query(self._query):
         _materialize_django_query(self, "direct_query_access")
+    args, kwargs = materialize_filter_args_kwargs(args, kwargs)
     _ORIG_METHODS["_filter_or_exclude_inplace"](self, negate, args, kwargs)
 
 
