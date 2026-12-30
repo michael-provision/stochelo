@@ -2,7 +2,7 @@ import copy
 from dataclasses import dataclass, field
 import datetime
 from decimal import Decimal
-from functools import lru_cache
+from functools import lru_cache, partial
 import keyword
 import math
 import sys
@@ -1864,10 +1864,12 @@ def is_standard_base_manager(model: type[models.Model]) -> bool:
 
 
 def resolve_model_from_db(model_cls: type[models.Model], fetch_mode: Any = None) -> Any:
-    if HAS_FETCH_MODES and _django_get_from_db is not None:
-        eff_mode = DEFAULT_FETCH_MODE if fetch_mode is None else fetch_mode
+    if not HAS_FETCH_MODES:
+        return model_cls.from_db
+    eff_mode = DEFAULT_FETCH_MODE if fetch_mode is None else fetch_mode
+    if _django_get_from_db is not None:
         return _django_get_from_db(model_cls, eff_mode)
-    return model_cls.from_db
+    return partial(model_cls.from_db, fetch_mode=eff_mode)
 
 
 def apply_fetch_mode_to_models(

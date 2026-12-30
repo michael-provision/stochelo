@@ -753,6 +753,32 @@ def test_in_place_queryset_combined(sqlite_aliases, patched):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1+ only")
+@pytest.mark.parametrize("aliases", ["sqlite_aliases", "pg_aliases"])
+@pytest.mark.parametrize("mode", [FETCH_RAISE, FETCH_PEERS], ids=["raise", "peers"])
+def test_custom_from_db_without_fetch_mode_helper(request, aliases, mode, monkeypatch):
+    stock, unified = request.getfixturevalue(aliases)
+    _seed_library(stock)
+
+    def read(alias):
+        books = W23CustomFromDbBook.objects.using(alias).fetch_mode(mode).defer("notes").order_by("pk")
+        rows = list(books)
+        assert len(rows) == 3 and all(row._custom_marker for row in rows)
+        if mode is FETCH_RAISE:
+            with pytest.raises(FieldFetchBlocked):
+                rows[0].notes
+            return None
+        return [row.notes for row in rows]
+
+    expected = _count_queries(stock, lambda: read(stock))
+    assert expected == ((1, None) if mode is FETCH_RAISE else (2, ["N1", "N2", "N3"]))
+    monkeypatch.setattr("stochelo.schema._django_get_from_db", None)
+    with stochelo.patch_django():
+        assert _count_queries(stock, lambda: read(stock)) == expected
+        with stochelo.direct_driver():
+            assert _count_queries(unified, lambda: read(unified)) == expected
+
+
 def _run_fetch_mode_scenario(alias: str, *, check_query_counts: bool = True) -> dict:
     out: dict = {}
 
