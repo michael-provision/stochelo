@@ -237,6 +237,24 @@ pub fn scalar_contains_outer_ref(expr: &ScalarExpr) -> bool {
     }
 }
 
+fn lhs_needs_outer_binding(expr: &ScalarExpr, scope: usize) -> bool {
+    if scope != 1 || !matches!(expr, ScalarExpr::Case { .. } | ScalarExpr::Subquery(_)) {
+        return scalar_contains_outer_ref(expr);
+    }
+
+    struct OuterRefCheck(bool);
+
+    impl crate::ir::GroupingColumns for OuterRefCheck {
+        fn add_outer(&mut self, _: &ScalarExpr) {
+            self.0 = true;
+        }
+    }
+
+    let mut refs = OuterRefCheck(false);
+    expr.collect_ungrouped_col_refs(&mut refs);
+    refs.0
+}
+
 pub fn bind_outer_cols_in_filter(
     node: &mut FilterNode,
     mapping: &HashMap<String, ColRef>,
@@ -252,7 +270,7 @@ fn bind_outer_cols_at(
     match node {
         FilterNode::Atom { .. } | FilterNode::AlwaysTrue | FilterNode::AlwaysFalse => true,
         FilterNode::ExprCmp { lhs, rhs, .. } => {
-            if scalar_contains_outer_ref(lhs) {
+            if lhs_needs_outer_binding(lhs, scope) {
                 return false;
             }
             match rhs {
@@ -4481,6 +4499,38 @@ mod tests {
         assert!(mv_sig_overlaps(&rev_memberships, &[m2m_roles_through]));
         assert!(!is_join_key_prefix("item", "items__tags"));
         assert!(is_join_key_prefix("items", "items__tags"));
+    }
+
+    #[test]
+    fn case_checks_each_part_for_references_to_the_enclosing_query() {
+        let local = ScalarExpr::Col(ColRef::base("name"));
+        let outer = ScalarExpr::OuterCol {
+            col_ref: ColRef::base("name"),
+            depth: 1,
+        };
+        let test = |lhs, result, default| ScalarExpr::Case {
+            branches: vec![(
+                FilterNode::ExprCmp {
+                    lhs,
+                    op: ExprCmpOp::IsNull(false),
+                    rhs: None,
+                    guard_lhs_null: false,
+                    guard_rhs_null: false,
+                },
+                result,
+            )],
+            default: Box::new(default),
+        };
+        let prepared = test(local.clone(), local.clone(), local.clone());
+        assert!(!lhs_needs_outer_binding(&prepared, 1));
+        assert!(lhs_needs_outer_binding(&prepared, 2));
+        for expr in [
+            test(outer.clone(), local.clone(), local.clone()),
+            test(local.clone(), outer.clone(), local.clone()),
+            test(local.clone(), local, outer),
+        ] {
+            assert!(lhs_needs_outer_binding(&expr, 1));
+        }
     }
 
     #[test]

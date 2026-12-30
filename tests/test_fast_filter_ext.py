@@ -748,6 +748,47 @@ def test_correlated_exists_reuses_prepared_annotations(negated, monkeypatch):
     assert list(retained) == expected
 
 
+@pytest.mark.parametrize("as_filter", [False, True])
+@pytest.mark.parametrize("conditional", [False, True])
+def test_exists_keeps_prepared_scalar_subquery(monkeypatch, as_filter, conditional):
+    _seed_dataset()
+
+    def members():
+        names = W12Team.objects.filter(pk=OuterRef("team_id")).values("name")[:1]
+        label = models.Subquery(names)
+        if conditional:
+            label = models.Case(models.When(active=True, then=label), default=F("name"))
+        return (
+            W12Member.objects.filter(team_id=OuterRef("pk"))
+            .annotate(label=label)
+            .filter(label="Core")
+        )
+
+    def query(inner):
+        teams = W12Team.objects.order_by("pk")
+        if as_filter:
+            return teams.filter(Exists(inner)).values_list("name", flat=True)
+        return teams.annotate(match=Exists(inner)).values_list("name", "match")
+
+    expected = list(query(members()))
+    build = sb.build_native_scalar_expr
+
+    def guard(schema, expr, *args, **kwargs):
+        if type(expr) in (models.Case, models.Subquery):
+            pytest.fail("repeated a prepared CASE or its scalar subquery")
+        return build(schema, expr, *args, **kwargs)
+
+    with stochelo.patch_django():
+        inner = members()
+        with monkeypatch.context() as patch:
+            patch.setattr(sb, "build_native_scalar_expr", guard)
+            result = query(inner)
+        assert result._native_plan is not None
+        assert list(result) == expected
+        retained = result.all()
+    assert list(retained) == expected
+
+
 def test_correlated_exists_binds_followup_outer_filter():
     _seed_dataset()
 
