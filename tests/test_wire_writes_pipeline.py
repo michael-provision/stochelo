@@ -1060,6 +1060,98 @@ def test_sqlite_invalid_datetime_aggregate_preserves_converter_error(sqlite_unif
         rows.filter(pk=obj.pk).aggregate(models.Min("stamp"))
 
 
+@pytest.mark.parametrize("patched", [False, True])
+def test_sqlite_unhashable_query_bypasses_cache(sqlite_unified_alias, patched):
+    class SQL(str):
+        __hash__ = None
+
+    query = SQL("SELECT %s, '%%s'")
+    with stochelo.patch_django() if patched else nullcontext():
+        for alias in ("default", sqlite_unified_alias):
+            with connections[alias].cursor() as cursor:
+                cursor.execute(query, [42])
+                assert cursor.fetchone() == (42, "%s")
+                cursor.execute(query, [17])
+                assert cursor.fetchone() == (17, "%s")
+
+
+def test_sqlite_custom_query_equality_cannot_alias_different_literals(sqlite_unified_alias):
+    class CaseInsensitiveSQL(str):
+        def __hash__(self):
+            return hash(self.casefold())
+
+        def __eq__(self, other):
+            return self.casefold() == other.casefold()
+
+    for alias in ("default", sqlite_unified_alias):
+        with connections[alias].cursor() as cursor:
+            for value in ("A", "a"):
+                query = CaseInsensitiveSQL(f"SELECT '{value}', %s")
+                cursor.execute(query, [12])
+                assert cursor.fetchone() == (value, 12)
+
+
+def test_sqlite_positional_parameters_match_django():
+    from django.db.backends.sqlite3.base import SQLiteCursorWrapper
+
+    class CustomSQL(str):
+        def replace(self, *args):
+            raise AssertionError("Use Django's converter for SQL subclasses.")
+
+    original = SQLiteCursorWrapper.convert_query
+    cases = (
+        ("SELECT %s, %s, %s", None),
+        ("SELECT '🔆', %s, 5 % 2", None),
+        ("SELECT '%%s', '%%%s', '%%%%', %s", None),
+        ("SELECT '%s', 's%', '%', ?", None),
+        ("SELECT %(key)s, %(key)s, '%%s'", ["key"]),
+        ("SELECT '%%'", []),
+        (CustomSQL("SELECT %s"), None),
+    )
+    with stochelo.patch_django():
+        assert SQLiteCursorWrapper.convert_query is not original
+        for query, names in cases:
+            expected = original(None, query, param_names=names)
+            assert SQLiteCursorWrapper.convert_query(None, query, param_names=names) == expected
+        with pytest.raises(KeyError):
+            SQLiteCursorWrapper.convert_query(None, "SELECT %(missing)s", param_names=[])
+    assert SQLiteCursorWrapper.convert_query is original
+
+
+@pytest.mark.parametrize("unified", [False, True])
+def test_sqlite_execute_and_executemany_bind_parameters(sqlite_unified_alias, unified):
+    alias = sqlite_unified_alias if unified else "default"
+    with stochelo.patch_django(), connections[alias].cursor() as cursor:
+        cursor.execute("CREATE TEMP TABLE parameters (id INTEGER, label TEXT)")
+        try:
+            cursor.executemany("INSERT INTO parameters VALUES (%s, %s)", ((i, "%s") for i in (1, 2)))
+            cursor.executemany(
+                "INSERT INTO parameters VALUES (%(id)s, %(label)s)",
+                ({"id": i, "label": "✨"} for i in (3, 4)),
+            )
+            cursor.execute("SELECT id, label, '%%s' FROM parameters WHERE id > %s ORDER BY id", [1])
+            assert cursor.fetchall() == [(2, "%s", "%s"), (3, "✨", "%s"), (4, "✨", "%s")]
+            cursor.execute("SELECT label FROM parameters WHERE id = %(key)s", {"key": 1})
+            assert cursor.fetchone() == ("%s",)
+        finally:
+            cursor.execute("DROP TABLE parameters")
+
+
+def test_sqlite_custom_parameter_converter_is_preserved(monkeypatch):
+    from functools import wraps
+    from django.db.backends.sqlite3.base import SQLiteCursorWrapper
+
+    @wraps(SQLiteCursorWrapper.convert_query)
+    def custom(self, query, *, param_names=None):
+        return "custom"
+
+    monkeypatch.setattr(SQLiteCursorWrapper, "convert_query", custom)
+    with stochelo.patch_django():
+        assert SQLiteCursorWrapper.convert_query is custom
+        assert SQLiteCursorWrapper.convert_query(None, "SELECT %s") == "custom"
+    assert SQLiteCursorWrapper.convert_query is custom
+
+
 def test_sqlite_direct_savepoints_and_convert_query_cache(sqlite_unified_alias, monkeypatch):
     alias = sqlite_unified_alias
     conn = connections[alias]

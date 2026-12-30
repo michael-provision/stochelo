@@ -13218,6 +13218,31 @@ def _pg_column_nullability(method):
     return get_constraints
 
 
+def _install_sqlite_placeholders() -> None:
+    try:
+        from django.db.backends.sqlite3.base import SQLiteCursorWrapper
+    except ImportError:
+        return
+
+    original = vars(SQLiteCursorWrapper).get("convert_query")
+    if (
+        not isinstance(original, FunctionType)
+        or original.__module__ != SQLiteCursorWrapper.__module__
+        or original.__qualname__ != "SQLiteCursorWrapper.convert_query"
+        or hasattr(original, "__wrapped__")
+    ):
+        return
+
+    @wraps(original)
+    def convert_query(self, query, *, param_names=None):
+        if param_names is None and type(query) is str and "%%" not in query:
+            return query.replace("%s", "?")
+        return original(self, query, param_names=param_names)
+
+    _ORIG_LOOKUP_METHODS[SQLiteCursorWrapper, "convert_query"] = original
+    SQLiteCursorWrapper.convert_query = convert_query
+
+
 def _install_sqlite_parameter_limit() -> None:
     try:
         from django.db.backends.sqlite3.base import DatabaseFeatures as SQLiteFeatures
@@ -13383,6 +13408,7 @@ def _install(accelerate_migrations: bool, accelerate_post_migrate: bool) -> None
         setattr(QuerySet, name, _copy_method_metadata(orig, replacement))
 
     _install_lookup_hooks()
+    _install_sqlite_placeholders()
     _install_manager_methods()
     if django.VERSION[:3] == (6, 0, 0):
         _install_sqlite_parameter_limit()
