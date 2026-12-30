@@ -1576,6 +1576,17 @@ def _bulk_update_row_width(pk_count: int, field_count: int) -> int:
     return (pk_count + 1) * field_count + pk_count
 
 
+def _bulk_update_parameter_limit(conn: Any, async_wire: bool) -> int | None:
+    limit = conn.features.max_query_params
+    if conn.vendor == "postgresql" and (
+        async_wire
+        or _is_unified_conn(conn)
+        or (conn.settings_dict.get("OPTIONS") or {}).get("server_side_binding") is True
+    ):
+        return _PG_MAX_BIND_PARAMS if limit is None else min(limit, _PG_MAX_BIND_PARAMS)
+    return limit
+
+
 def _get_bulk_update_batch_size(
     conn: Any,
     size: int,
@@ -1585,13 +1596,7 @@ def _get_bulk_update_batch_size(
     async_wire: bool = False,
 ) -> int:
     """Budget one key/value pair per CASE and one key per row in the IN list."""
-    limit = conn.features.max_query_params
-    if conn.vendor == "postgresql" and (
-        async_wire
-        or _is_unified_conn(conn)
-        or (conn.settings_dict.get("OPTIONS") or {}).get("server_side_binding") is True
-    ):
-        limit = _PG_MAX_BIND_PARAMS if limit is None else min(limit, _PG_MAX_BIND_PARAMS)
+    limit = _bulk_update_parameter_limit(conn, async_wire)
     if limit is None:
         return size
     return min(size, (limit - where_param_count) // row_width)
@@ -2006,6 +2011,27 @@ def prepare_bulk_identity(
     return target, tuple(prepared)
 
 
+def _extra_bulk_update_params(
+    compiler: Any, objs: tuple[Any, ...], fields: list[models.Field],
+) -> int:
+    """Count extra parameters in the row with the largest set of assigned expressions."""
+    extra = 0
+    for obj in objs:
+        row_extra = 0
+        for field in fields:
+            value = obj.__dict__.get(field.attname)
+            if not isinstance(value, (BaseExpression, Combinable)):
+                continue
+            resolved = value.resolve_expression(compiler.query, allow_joins=False, for_save=True)
+            try:
+                _, params = compiler.compile(resolved)
+            except (EmptyResultSet, FullResultSet):
+                continue
+            row_extra += max(0, len(params) - 1)
+        extra = max(extra, row_extra)
+    return extra
+
+
 class _WindowBulkGroup(NamedTuple):
     start: int
     stop: int
@@ -2039,11 +2065,14 @@ def get_window_bulk_queries(
     opts = qs.model._meta
     conn = connections[target.db]
     key_width = len(opts.pk_fields)
+    compiler = scoped.get_compiler(connection=conn)
     width = _bulk_update_row_width(key_width, len(fields))
+    if _bulk_update_parameter_limit(conn, async_wire) is not None:
+        width += _extra_bulk_update_params(compiler, objs, fields)
     maximum = conn.ops.bulk_batch_size([opts.pk, opts.pk, *fields], objs)
     step = max(1, min(batch_size or maximum, maximum))
     try:
-        _, params = scoped.get_compiler(connection=conn).compile(scoped.where)
+        _, params = compiler.compile(scoped.where)
     except (EmptyResultSet, FullResultSet):
         params = ()
     direct = _get_bulk_update_batch_size(

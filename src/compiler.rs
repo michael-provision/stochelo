@@ -1897,6 +1897,10 @@ pub(crate) fn render_expr_ctx(
                 out.push_str(if overflow.matches_all { "1 = 1" } else { "1 = 0" });
             }
         }
+        SqlExpr::Eq(col_ref, SqlParam::Bool(value)) if dialect == Dialect::Sqlite => {
+            push_col_ref(out, base_qualifier, joins, col_ref);
+            out.push_str(if *value { " = 1" } else { " = 0" });
+        }
         SqlExpr::Eq(col_ref, v) => {
             push_col_ref(out, base_qualifier, joins, col_ref);
             out.push_str(" = %s");
@@ -8139,16 +8143,11 @@ mod tests {
         );
         assert_eq!(
             agg_sq.sql,
-            "SELECT COALESCE(SUM(((LENGTH(\"items\".\"text\") + LENGTH(\"items\".\"subtitle\")) + COALESCE(LENGTH(CAST(\"items\".\"meta\" AS text)), %s))) FILTER (WHERE \"items\".\"active\" = %s), %s) AS \"total\" FROM \"items\" WHERE \"items\".\"qty\" > %s"
+            "SELECT COALESCE(SUM(((LENGTH(\"items\".\"text\") + LENGTH(\"items\".\"subtitle\")) + COALESCE(LENGTH(CAST(\"items\".\"meta\" AS text)), %s))) FILTER (WHERE \"items\".\"active\" = 1), %s) AS \"total\" FROM \"items\" WHERE \"items\".\"qty\" > %s"
         );
         assert_eq!(
             agg_sq.params,
-            vec![
-                SqlParam::Int(0),
-                SqlParam::Bool(true),
-                SqlParam::Int(0),
-                SqlParam::Int(1),
-            ]
+            vec![SqlParam::Int(0), SqlParam::Int(0), SqlParam::Int(1)]
         );
 
         let agg_pg = compile_aggregate(
