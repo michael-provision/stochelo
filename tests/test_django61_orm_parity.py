@@ -440,6 +440,28 @@ def _seed_library(alias: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("backend", [0, 1])
+def test_sqlite_first_bulk_operation_opens_connection(sqlite_aliases, backend):
+    alias = sqlite_aliases[backend]
+    connection = connections[alias]
+    publishers = W23Publisher.objects.using(alias)
+    original = type(connection.features).max_query_params
+    connection.close()
+    with stochelo.patch_django():
+        assert connection.connection is None
+        publisher = W23Publisher(name="First call")
+        publishers.bulk_create([publisher])
+        try:
+            connection.close()
+            publisher.country = "CA"
+            assert publishers.bulk_update([publisher], ["country"]) == 1
+            connection.close()
+            assert publishers.in_bulk([publisher.pk])[publisher.pk].country == "CA"
+        finally:
+            publishers.filter(pk=publisher.pk).delete()
+    assert type(connection.features).max_query_params is original
+
+
 def test_sqlite_app_starts_without_postgres_drivers():
     code = """
 import sys
