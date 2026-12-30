@@ -74,6 +74,7 @@ from django.db.models.functions import (
     RowNumber,
     TruncDate,
 )
+from django.db.models.lookups import Exact
 import pytest
 
 try:
@@ -3261,8 +3262,8 @@ def test_ranked_bulk_update_keeps_duplicate_keys_in_their_original_batch(sqlite_
 
 
 @pytest.mark.parametrize("ranked", [False, True])
-@pytest.mark.parametrize("subquery", [False, True])
-def test_async_bulk_update_resolves_boolean_assignments(pg_env, ranked, subquery):
+@pytest.mark.parametrize("expression", ["predicate", "subquery", "iterator"])
+def test_async_bulk_update_resolves_boolean_assignments(pg_env, ranked, expression):
     stock, unified, _ = pg_env
     original = list(AwpBook.objects.using(stock).order_by("id").values_list("id", "active")[:3])
     keys = [pk for pk, _ in original]
@@ -3273,8 +3274,10 @@ def test_async_bulk_update_resolves_boolean_assignments(pg_env, ranked, subquery
             async with stochelo.aatomic(using=unified):
                 books = AwpBook.objects.using(unified)
                 value = predicate
-                if subquery:
+                if expression == "subquery":
                     value = books.filter(pk=OuterRef("pk")).annotate(matches=predicate).values("matches")[:1]
+                elif expression == "iterator":
+                    value = Q(pk__range=iter(keys[1:]))
                 items = [AwpBook(id=pk, active=value) for pk in keys]
                 rows = books.alias(pos=Window(RowNumber(), order_by="id")).filter(pos__lte=2) if ranked else books
                 assert await rows.abulk_update(items, ["active"]) == (2 if ranked else 3)
@@ -3304,6 +3307,41 @@ def test_ranked_async_bulk_update_keeps_duplicate_keys_in_their_original_batch(p
 
     with stochelo.patch_django(), stochelo.direct_driver():
         asyncio.run(verify())
+
+
+@pytest.mark.parametrize(
+    "branch", ["predicate", "condition", "result", "default", "cast", "func", "lookup", "child", "rhs"],
+)
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_ranked_bulk_update_preserves_one_shot_predicates(sqlite_env, branch, batch_size):
+    stock, _, _ = sqlite_env
+    books = AwpBook.objects.using(stock)
+    keys = list(books.order_by("id").values_list("id", flat=True)[:3])
+    value = Q(pk__in=iter(keys[:2])) | Q(pk=keys[2])
+    if branch == "condition":
+        value = Case(When(value, then=Value(True)), default=Value(False))
+    elif branch == "result":
+        value = Case(When(pk__gt=0, then=value), default=Value(False))
+    elif branch == "default":
+        value = Case(When(pk=keys[2], then=Value(False)), default=value)
+    elif branch == "cast":
+        value = Cast(value, models.BooleanField())
+    elif branch == "func":
+        value = Func(value, Value(False), function="COALESCE", output_field=models.BooleanField())
+    elif branch == "lookup":
+        value = Exact(Cast(value, models.BooleanField()), Value(True))
+    elif branch == "child":
+        value = Q(Cast(value, models.BooleanField()))
+    elif branch == "rhs":
+        value = Q(active=~value)
+    items = [AwpBook(pk=pk, active=value) for pk in keys]
+    with transaction.atomic(using=stock), stochelo.patch_django():
+        books.filter(pk__in=keys).update(active=False)
+        ranked = books.alias(pos=Window(RowNumber(), order_by="id")).filter(pos__lte=2)
+        assert ranked.bulk_update(items, ["active"], batch_size=batch_size) == 2
+        assert list(books.order_by("id").values_list("active", flat=True)[:3]) == [True, True, False]
+        assert all(item.active is value for item in items)
+        transaction.set_rollback(True, using=stock)
 
 
 @pytest.mark.parametrize("parameters, count", [(36, 3), (14, 10)])
