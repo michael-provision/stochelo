@@ -1746,10 +1746,11 @@ def test_order_by_promoted_related_expression(request, env):
         assert rows(native).annotate(latest=Coalesce("books__pages", 0)).first().name == "South House"
 
 
-def test_duplicate_related_expressions_follow_projection_order(pg_env):
+@pytest.mark.parametrize("distinct_first", [False, True])
+def test_duplicate_related_expressions_follow_projection_order(pg_env, distinct_first):
     stock, native, _ = pg_env
 
-    def pairs(alias, keys, distinct_first):
+    def pairs(alias, keys):
         publishers = AwpPublisher.objects.using(alias)
         rows = publishers.annotate(original=F("books__pages") + 1).filter(books__active=True)
         rows = rows.annotate(current=F("books__pages") + 1).values("pk", *keys)
@@ -1761,12 +1762,12 @@ def test_duplicate_related_expressions_follow_projection_order(pg_env):
         return [(row["original"], row["current"]) for row in rows]
 
     keys = ("original", "current")
-    expected = pairs(stock, keys, True)
-    swapped = pairs(stock, keys[::-1], False)
+    expected = pairs(stock, keys)
+    swapped = pairs(stock, keys[::-1])
     assert expected != swapped
     with stochelo.patch_django(), stochelo.direct_driver():
-        assert pairs(native, keys, True) == expected
-        assert pairs(native, keys[::-1], False) == swapped
+        assert pairs(native, keys) == expected
+        assert pairs(native, keys[::-1]) == swapped
 
 
 def test_aggregation_and_window_parity_sqlite(sqlite_env):
@@ -3276,6 +3277,29 @@ def test_ranked_async_bulk_update_keeps_duplicate_keys_in_their_original_batch(p
 
     with stochelo.patch_django(), stochelo.direct_driver():
         asyncio.run(verify())
+
+
+@pytest.mark.parametrize("parameters, count", [(36, 3), (14, 10)])
+def test_ranked_bulk_update_counts_parameters_in_assigned_expressions(sqlite_env, parameters, count):
+    import sqlite3
+
+    stock, _, _ = sqlite_env
+    books = AwpBook.objects.using(stock)
+    original = list(books.order_by("id").values_list("id", "bonus")[:3])
+    keys = [pk for pk, _ in original] + list(range(len(original) - parameters, 0))
+    items = [AwpBook(pk=pk, bonus=Coalesce("bonus", 0) + 7) for pk in keys[:count]]
+    with transaction.atomic(using=stock), stochelo.patch_django():
+        connection = connections[stock].connection
+        limit = sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
+        previous = connection.setlimit(limit, 48)
+        try:
+            ranked = books.filter(pk__in=keys).alias(pos=Window(RowNumber(), order_by="id")).filter(pos__lte=2)
+            assert ranked.bulk_update(items, ["bonus"]) == 2
+            expected = [(value or 0) + 7 for _, value in original[:2]] + [original[2][1]]
+            assert list(books.order_by("id").values_list("bonus", flat=True)[:3]) == expected
+        finally:
+            connection.setlimit(limit, previous)
+        transaction.set_rollback(True, using=stock)
 
 
 @pytest.mark.parametrize("bulk", [False, True])

@@ -1408,8 +1408,8 @@ def test_json_membership_distinguishes_whole_documents_and_keys(request, aliases
 
 @pytest.mark.skipif(not IS_DJANGO_61, reason="Django 6.1+ only")
 @pytest.mark.parametrize("database", ["sqlite_aliases", "pg_aliases"])
-def test_django61_query_deprecations(request, database):
-    from django.utils.deprecation import RemovedInDjango2028Warning
+def test_django61_query_deprecations(request, database, monkeypatch):
+    from django.utils import deprecation
 
     stock, unified = request.getfixturevalue(database)
 
@@ -1417,10 +1417,10 @@ def test_django61_query_deprecations(request, database):
         books = W23Book.objects.using(alias)
         rows = W23JsonRow.objects.using(alias)
         with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", RemovedInDjango2028Warning)
+            warnings.simplefilter("always", deprecation.RemovedInDjango70Warning)
 
             def emitted():
-                result = [str(w.message) for w in caught if w.category is RemovedInDjango2028Warning]
+                result = [str(w.message) for w in caught if w.category is deprecation.RemovedInDjango70Warning]
                 caught.clear()
                 return result
 
@@ -1444,6 +1444,7 @@ def test_django61_query_deprecations(request, database):
 
     expected = scenario(stock)
     assert [len(group) for group in expected] == [1, 1, 1]
+    monkeypatch.delattr(deprecation, "RemovedInDjango2028Warning", raising=False)
     with stochelo.patch_django():
         assert scenario(stock) == expected
         with stochelo.direct_driver():
