@@ -3109,7 +3109,8 @@ def _replay_inner_ops_with_outer(
     if (
         for_exists
         and not (inner_qs._native_state_mask & (64 | 128))
-        and not inner_qs._native_annotations
+        and not inner_qs._native_has_agg_annotations
+        and not (inner_qs._native_annotations and inner_qs._native_multi_valued_joins)
         and not inner_qs._native_filtered_relations
         and not inner_qs._native_order_explicit
         and not outer_ctx.filtered_relations

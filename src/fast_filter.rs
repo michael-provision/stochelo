@@ -2485,7 +2485,7 @@ pub mod py_fast_filter {
                     return Ok(AtomCompileResult::Fallback);
                 }
                 let ref_name = name.cast::<PyString>()?.to_str()?;
-                if ref_name.is_empty() || (depth == 1 && ref_name.contains("__")) {
+                if ref_name.is_empty() {
                     return Ok(AtomCompileResult::Fallback);
                 }
                 self.unbound_outer_refs.push(UnboundOuterRef {

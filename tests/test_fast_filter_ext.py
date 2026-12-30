@@ -476,6 +476,12 @@ def _build_fast_path_cases(data: dict):
         lambda a: list(W12Org.objects.using(a).filter(~Exists(W12Item.objects.using(a).none())).values_list("name", flat=True)),
         lambda a: list(W12Org.objects.using(a).exclude(Exists(W12Item.objects.using(a).none())).values_list("name", flat=True)),
         lambda a: list(W12Item.objects.using(a).filter(Exists(W12Tag.objects.using(a).filter(items=OuterRef("pk"), name="beta"))).values_list("name", flat=True)),
+        lambda a: list(
+            W12Member.objects.using(a)
+            .annotate(found=Exists(W12Org.objects.using(a).filter(code=OuterRef("team__org__code"), score__gte=20)))
+            .order_by("pk")
+            .values_list("name", "found")
+        ),
         # 6. Simple F("col") and F("fk__col") (positive + negated 3VL null-guard checks)
         lambda a: list(W12Item.objects.using(a).filter(score=F("limit")).values_list("name", flat=True)),
         lambda a: list(W12Item.objects.using(a).filter(score__gt=F("limit")).values_list("name", flat=True)),
@@ -662,6 +668,44 @@ def test_nested_in_resolves_at_grandparent(name, monkeypatch):
         assert list(result) == expected
         retained = result.all()
     assert list(retained) == expected
+
+
+@pytest.mark.parametrize("field, ref", [("pk", "team__org__pk"), ("code", "team__org__code")])
+@pytest.mark.parametrize("as_filter", [False, True])
+def test_exists_binds_joined_outer_reference_once(field, ref, as_filter, monkeypatch):
+    _seed_dataset()
+
+    def query():
+        inner = W12Org.objects.filter(**{field: OuterRef(ref)}, score__gte=20)
+        members = W12Member.objects.order_by("pk")
+        if as_filter:
+            return members.filter(Exists(inner)).values_list("name", flat=True)
+        return members.annotate(found=Exists(inner)).values_list("name", "found")
+
+    expected = list(query())
+    assert expected == (
+        ["Carol"] if as_filter else [("Alice", False), ("Bob", False), ("Carol", True), ("Dave", False)]
+    )
+    with stochelo.patch_django():
+        with monkeypatch.context() as guard:
+            guard.setattr(sp, "_validated_outer_ops", lambda *args: pytest.fail("unexpected Django replay"))
+            result = query()
+        assert result._native_plan is not None
+        assert list(result) == expected
+        retained = result.all()
+    assert list(retained) == expected
+
+
+def test_exists_honors_alias_shadowing_joined_outer_reference():
+    _seed_dataset()
+
+    def query(alias):
+        teams = W12Team.objects.using(alias).filter(name=OuterRef("team__name"), budget=50)
+        members = W12Member.objects.using(alias).alias(team__name=Value("Data"))
+        return list(members.filter(Exists(teams)).order_by("pk").values_list("name", flat=True))
+
+    assert query("default") == ["Alice", "Bob", "Carol", "Dave"]
+    _assert_parity(query, require_native=False)
 
 
 @pytest.mark.parametrize("negated", [False, True])
