@@ -4091,6 +4091,73 @@ def test_async_prefetch_field_destinations(pg_env):
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("group_first", [False, True])
+def test_grouped_page_exists_keeps_projected_columns(request, env, group_first):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def groups(alias):
+        books = AwpBook.objects.using(alias).order_by("pk")
+        if group_first:
+            books = books.values("publisher_id")
+        return books.annotate(n=Count("reviews"))
+
+    def pages(alias):
+        rows = groups(alias)
+        scores = rows.values_list("pk", "reviews__score")
+        keys = rows.values_list("pk")
+        return (
+            scores[5:], keys[5:], scores[6:], scores[5:6],
+            scores.filter(n__gt=1), keys.filter(n__gt=1),
+        )
+
+    expected = [bool(list(qs)) for qs in pages(stock)]
+    assert expected == [True, False, False, True, False, True]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert [await qs.aexists() for qs in pages(unified)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [qs.exists() for qs in pages(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("having", [False, True])
+@pytest.mark.parametrize("operation", ["update", "bulk", "delete"])
+def test_grouped_exists_writes_keep_projected_columns(request, env, having, operation):
+    stock, unified, _ = request.getfixturevalue(env)
+    original = list(AwpBook.objects.using(stock).order_by("pk").values_list("pk", "title"))
+    expected = [] if having else [original[0][0]]
+
+    def matches(books):
+        scores = (
+            books.filter(pk=OuterRef("pk")).order_by("pk")
+            .annotate(n=Count("reviews")).values_list("pk", "reviews__score")
+        )
+        return Exists(scores.filter(n__gt=1) if having else scores[1:])
+
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=unified):
+        books = AwpBook.objects.using(unified).order_by("pk")
+        targets = books.filter(matches(books))
+        if operation == "update":
+            changed = targets.update(title="revised")
+        elif operation == "bulk":
+            items = [AwpBook(pk=pk, title="revised") for pk, _ in original]
+            changed = targets.bulk_update(items, ["title"], batch_size=2)
+        else:
+            changed = targets.delete()[1].get(AwpBook._meta.label, 0)
+        assert changed == len(expected)
+        assert list(books.values_list("pk", "title")) == [
+            (pk, "revised" if pk in expected else title)
+            for pk, title in original if operation != "delete" or pk not in expected
+        ]
+        transaction.set_rollback(True, using=unified)
+    assert list(AwpBook.objects.using(stock).order_by("pk").values_list("pk", "title")) == original
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
 @pytest.mark.parametrize("project", [False, True])
 def test_grouped_exists_keeps_selected_scalar_expressions(request, env, project):
     stock, unified, _ = request.getfixturevalue(env)

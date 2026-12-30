@@ -56,6 +56,18 @@ Filters and explicit projections still use the expression. Use `.values("pk")` t
 
 Stochelo uses those rows for counts, aggregates and page existence checks, including when the order comes from `Meta.ordering`. This can differ from Django when it drops the ordering join. Clear the ordering with `.order_by()` to remove that join when only the sort needs it. If a filter also joins the tags, use `.order_by().values("pk").distinct().count()` to count unique articles.
 
+## Check whether a group exists
+
+If you select more columns after an aggregate, each combination of values can form a separate group. For example, this query counts reviews by book and score.
+
+```python
+from django.db.models import Count
+
+scores = Book.objects.annotate(n=Count("reviews")).values("pk", "reviews__score", "n")
+```
+
+A book with two different scores contributes two rows. If each score occurs once, neither row matches `scores.filter(n__gt=1)`. Stochelo keeps the score in the grouping for `exists()`, `aexists()` and `Exists()`. Some Django versions drop it, which can change the result of a page check or the rows matched by a write. To count all reviews for each book, leave the score out of `values()`.
+
 ## Count distinct values
 
 [Django includes ordering columns when it decides which rows are distinct](https://docs.djangoproject.com/en/6.0/ref/models/querysets/#distinct). A model's default ordering also applies. If two articles share a title and the query orders by primary key, `values("title").distinct()` can return that title twice.
