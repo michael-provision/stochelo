@@ -2412,6 +2412,44 @@ def test_order_by_projected_out_aggregate(request, env):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("backend", [0, 1])
+@pytest.mark.parametrize("operation", ["update", "bulk", "delete"])
+def test_async_writes_see_pending_groups_in_exists(pg_env, backend, operation):
+    alias = pg_env[backend]
+    reviews = AwpReview.objects.using(alias).order_by("pk")
+    original = list(reviews.values_list("pk", "score", "verified"))
+    keys = [pk for pk, _, _ in original[:2]]
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back grouped write"):
+            async with stochelo.aatomic(using=alias):
+                scores = (
+                    AwpBook.objects.using(alias).filter(pk=OuterRef("book_id")).order_by()
+                    .annotate(n=Count("reviews")).values("pk", adjusted=F("reviews__score") + 1)
+                )
+                repeated = reviews.filter(Exists(scores.filter(n__gt=1)))
+                assert not await repeated.aexists()
+                assert await reviews.filter(pk=keys[1]).aupdate(score=original[0][1]) == 1
+                assert await stochelo.alist(repeated.values_list("pk", flat=True)) == keys
+                if operation == "update":
+                    changed = await repeated.aupdate(verified=False)
+                elif operation == "bulk":
+                    items = [AwpReview(pk=pk, verified=False) for pk, _, _ in original]
+                    changed = await repeated.abulk_update(items, ["verified"], batch_size=2)
+                else:
+                    changed = (await repeated.adelete())[0]
+                assert changed == 2
+                assert await stochelo.alist(reviews.values_list("pk", "verified")) == [
+                    (pk, False if pk in keys else verified)
+                    for pk, _, verified in original if operation != "delete" or pk not in keys
+                ]
+                raise RuntimeError("roll back grouped write")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert list(reviews.values_list("pk", "score", "verified")) == original
+
+
 def test_conditional_having_subquery_in_async_transaction(pg_env):
     stock, unified, _ = pg_env
 
