@@ -11969,7 +11969,7 @@ async def _fetch_deferred_fields(
 
 
 def _is_save_expression(value: Any) -> bool:
-    return isinstance(value, (BaseExpression, Combinable)) and not isinstance(value, DatabaseDefault)
+    return hasattr(value, "resolve_expression") and not isinstance(value, DatabaseDefault)
 
 
 def _requires_save_compiler(value: Any) -> bool:
