@@ -7308,9 +7308,9 @@ def _is_compilable_field_lookup(lookup: Any) -> bool:
         lhs = lookup.lhs.expression if type(lookup.lhs) is NegatedExpression else lookup.lhs
         if type(lhs) is models.Exists:
             query = lhs.query
-            return getattr(query, "_stochelo_fallback_reason", None) == "has_joins_or_relations" or any(
-                _is_compilable_field_lookup(child) for child in query.where.leaves()
-            )
+            return getattr(query, "_stochelo_fallback_reason", None) in (
+                "has_joins_or_relations", "grouped_projection",
+            ) or any(_is_compilable_field_lookup(child) for child in query.where.leaves())
     if isinstance(lookup.lhs, (Extract, TruncDate, TruncTime)):
         return (
             type(lookup.lhs).__module__ == "django.db.models.functions.datetime"
