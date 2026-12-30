@@ -331,6 +331,7 @@ from stochelo.async_wire import (
     guard_on_commit,
     guard_query_fallback,
     guard_related_manager_fallback,
+    guard_sqlite_atomic_enter,
     guard_sqlite_worker,
     patched_aaggregate_impl,
     patched_abulk_create_impl,
@@ -13069,6 +13070,8 @@ def _install_sqlite_worker_guard() -> None:
         key = (SyncToAsync, "__call__")
         if key not in _ORIG_LOOKUP_METHODS:
             _ORIG_LOOKUP_METHODS[key] = SyncToAsync.__call__
+            _ORIG_LOOKUP_METHODS[transaction.Atomic, "__enter__"] = transaction.Atomic.__enter__
+            transaction.Atomic.__enter__ = guard_sqlite_atomic_enter(transaction.Atomic.__enter__)
             SyncToAsync.__call__ = guard_sqlite_worker(SyncToAsync.__call__)
 
 

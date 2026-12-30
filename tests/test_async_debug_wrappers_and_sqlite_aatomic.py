@@ -2679,6 +2679,7 @@ def test_sqlite_atomic_workers_serialize_concurrent_get_or_create(sqlite_file_al
     alias, _, _ = sqlite_file_alias
     rows = AsyncObsGroup.objects.using(alias)
     original = SyncToAsync.__call__
+    enter = transaction.Atomic.__enter__
 
     async def insert():
         async with ThreadSensitiveContext():
@@ -2698,9 +2699,11 @@ def test_sqlite_atomic_workers_serialize_concurrent_get_or_create(sqlite_file_al
             transaction.set_rollback(True, using=alias)
         assert not rows.filter(code="once").exists()
     assert SyncToAsync.__call__ is original
+    assert transaction.Atomic.__enter__ is enter
 
 
-def test_sqlite_expired_atomic_cannot_lend_a_new_transaction(sqlite_file_alias):
+@pytest.mark.parametrize("reuse", [False, True])
+def test_sqlite_expired_atomic_cannot_lend_a_new_transaction(sqlite_file_alias, reuse):
     alias, _, _ = sqlite_file_alias
     rows = AsyncObsGroup.objects.using(alias)
 
@@ -2708,9 +2711,10 @@ def test_sqlite_expired_atomic_cannot_lend_a_new_transaction(sqlite_file_alias):
         return [row async for row in rows.all()]
 
     with stochelo.patch_django(), stochelo.direct_driver(), asyncio.Runner() as runner:
-        with transaction.atomic(using=alias):
+        block = transaction.atomic(using=alias)
+        with block:
             assert runner.run(read())
-        with transaction.atomic(using=alias):
+        with block if reuse else transaction.atomic(using=alias):
             with pytest.raises(TransactionManagementError, match="no longer active"):
                 runner.run(sync_to_async(rows.count)())
         assert not connections[alias].allow_thread_sharing

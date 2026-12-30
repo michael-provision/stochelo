@@ -1178,7 +1178,7 @@ def _has_sync_transaction(conn: Any) -> bool:
     )
 
 
-_SQLITE_SYNC_OWNER: contextvars.ContextVar[tuple[str, weakref.ReferenceType] | None] = contextvars.ContextVar(
+_SQLITE_SYNC_OWNER: contextvars.ContextVar[tuple[str, object] | None] = contextvars.ContextVar(
     "stochelo_sqlite_sync_owner", default=None
 )
 
@@ -1198,7 +1198,8 @@ def _bind_sqlite_worker(conn: Any, name: str) -> bool:
     from stochelo.patch import _install_sqlite_worker_guard
 
     _install_sqlite_worker_guard()
-    _SQLITE_SYNC_OWNER.set((conn.alias, weakref.ref(conn.atomic_blocks[0])))
+    marker = conn.__dict__.setdefault("_stochelo_sqlite_atomic", object())
+    _SQLITE_SYNC_OWNER.set((conn.alias, marker))
     return True
 
 
@@ -1665,6 +1666,19 @@ def _guard_prefetch_fallback(qs: QuerySet | RawQuerySet) -> frozenset[str]:
     return aliases if router.routers else frozenset()
 
 
+def guard_sqlite_atomic_enter(enter: Any) -> Any:
+    """A reusable Atomic instance can open several independent transactions."""
+    @functools.wraps(enter)
+    def start(block: Any) -> Any:
+        result = enter(block)
+        conn = _get_same_thread_sync_conn(block.using or DEFAULT_DB_ALIAS)
+        if conn is not None and len(conn.atomic_blocks) == 1:
+            conn.__dict__.pop("_stochelo_sqlite_atomic", None)
+        return result
+
+    return start
+
+
 def guard_sqlite_worker(call: Any) -> Any:
     """Keep thread-sensitive work in the SQLite transaction that supplied an ORM fallback."""
     @functools.wraps(call)
@@ -1672,9 +1686,12 @@ def guard_sqlite_worker(call: Any) -> Any:
         binding = _SQLITE_SYNC_OWNER.get()
         if binding is None or not bridge._thread_sensitive or not is_direct_driver_enabled():
             return await call(bridge, *args, **kwargs)
-        alias, block = binding
+        alias, marker = binding
         owner = _get_same_thread_sync_conn(alias)
-        if owner is None or not owner.atomic_blocks or owner.atomic_blocks[0] is not block():
+        if (
+            owner is None or not owner.atomic_blocks or owner.closed_in_transaction
+            or getattr(owner, "_stochelo_sqlite_atomic", None) is not marker
+        ):
             raise TransactionManagementError("The original SQLite transaction is no longer active.")
         if getattr(AsyncToSync.executors, "current", None) is not None:
             return await call(bridge, *args, **kwargs)
