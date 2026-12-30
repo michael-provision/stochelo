@@ -21,7 +21,7 @@ import uuid
 import warnings
 from weakref import WeakSet, ref as _weakref_ref
 
-from asgiref.sync import AsyncToSync, sync_to_async
+from asgiref.sync import AsyncToSync, SyncToAsync, sync_to_async
 import django
 from django.apps.registry import Apps
 from django.conf import settings as _django_settings
@@ -331,6 +331,7 @@ from stochelo.async_wire import (
     guard_on_commit,
     guard_query_fallback,
     guard_related_manager_fallback,
+    guard_sqlite_worker,
     patched_aaggregate_impl,
     patched_abulk_create_impl,
     patched_abulk_update_impl,
@@ -13061,6 +13062,14 @@ def _invalidate_queryset_getitem_cache() -> None:
         method = QuerySet.__dict__["__getitem__"]
         if isinstance(method, FunctionType):
             method.__defaults__ = method.__defaults__
+
+
+def _install_sqlite_worker_guard() -> None:
+    with _PATCH_LOCK:
+        key = (SyncToAsync, "__call__")
+        if key not in _ORIG_LOOKUP_METHODS:
+            _ORIG_LOOKUP_METHODS[key] = SyncToAsync.__call__
+            SyncToAsync.__call__ = guard_sqlite_worker(SyncToAsync.__call__)
 
 
 def _refresh_async_guards() -> None:
