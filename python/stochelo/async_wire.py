@@ -34,7 +34,7 @@ from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
 from django.db.models.expressions import (
-    BaseExpression, Col, ColPairs, Combinable, DatabaseDefault, NegatedExpression,
+    BaseExpression, Col, ColPairs, DatabaseDefault, NegatedExpression,
 )
 from django.db.models.fields.json import KeyTextTransform, KeyTransform
 from django.db.models.fields.related_descriptors import (
@@ -11969,7 +11969,7 @@ async def _fetch_deferred_fields(
 
 
 def _is_save_expression(value: Any) -> bool:
-    return isinstance(value, (BaseExpression, Combinable)) and not isinstance(value, DatabaseDefault)
+    return hasattr(value, "resolve_expression") and not isinstance(value, DatabaseDefault)
 
 
 def _requires_save_compiler(value: Any) -> bool:

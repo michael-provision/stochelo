@@ -3871,6 +3871,37 @@ def test_bulk_write_preserves_assigned_relations(request, monkeypatch, mode):
         saved.delete()
 
 
+@pytest.mark.parametrize("method", ["save", "partial", "update_or_create"])
+@pytest.mark.parametrize("subquery", [False, True])
+def test_async_save_resolves_boolean_assignments(pg_env, method, subquery):
+    stock, unified, _ = pg_env
+    original = AwpBook.objects.using(stock).order_by("id").values_list("id", "pages", "active").first()
+    pk, pages, _ = original
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                books = AwpBook.objects.using(unified)
+                assert await books.filter(pk=pk).aupdate(pages=pages + 1, active=False) == 1
+                value = Q(pages=pages + 1)
+                if subquery:
+                    value = books.filter(pk=OuterRef("pk")).annotate(matches=value).values("matches")[:1]
+                if method == "update_or_create":
+                    book, created = await books.aupdate_or_create(pk=pk, defaults={"active": value})
+                    assert not created
+                else:
+                    book = await books.aget(pk=pk)
+                    book.active = value
+                    await book.asave(update_fields=["active"] if method == "partial" else None)
+                assert book.active is True
+                assert await books.filter(pk=pk, active=True).aexists()
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert AwpBook.objects.using(stock).values_list("id", "pages", "active").get(pk=pk) == original
+
+
 def test_projected_update_or_create_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
