@@ -835,6 +835,26 @@ def test_fast_filter_zero_python_build_native_filter_bypass():
         sb.build_native_filter = orig_bridge_bnf
 
 
+def test_boolean_filters_leave_room_for_sqlite_parameters():
+    import sqlite3
+
+    _seed_dataset()
+    rows = list(W12Org.objects.values_list("id", "active"))
+    keys = [pk for pk, _ in rows] + list(range(-9, 0))
+    limit = sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
+    previous = connection.connection.setlimit(limit, len(keys))
+    try:
+        with stochelo.patch_django():
+            for active in (True, False, True, False):
+                expected = sorted(pk for pk, value in rows if value == active)
+                query = W12Org.objects.filter(active=active, pk__in=keys)
+                assert query.count() == len(expected)
+                assert list(query.order_by("id").values_list("id", flat=True)) == expected
+                assert query.update(score=F("score")) == len(expected)
+    finally:
+        connection.connection.setlimit(limit, previous)
+
+
 def test_fast_filter_parity_sqlite_and_fallbacks():
     data = _seed_dataset("default")
     for fn in _build_fast_path_cases(data):

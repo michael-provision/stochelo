@@ -422,7 +422,12 @@ def test_attach_joins_zero_alloc_noop_and_fused_rust_idempotence():
         )
         _, sql_twice, params_twice = fused_twice.compile_select("sqlite")
         assert sql_twice.count("JOIN") == 1
-        assert params_twice == (True, 10)
+        assert '"active" = 1' in sql_twice
+        assert params_twice == (10,)
+
+        _, pg_sql, pg_params = fused_twice.compile_select("postgresql")
+        assert pg_sql.count("JOIN") == 1
+        assert pg_params == (True, 10)
 
 
 def test_one_hop_fk_fastpath_parity_sqlite():
