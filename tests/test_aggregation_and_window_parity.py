@@ -74,6 +74,7 @@ from django.db.models.functions import (
     RowNumber,
     TruncDate,
 )
+from django.db.models.lookups import Exact
 import pytest
 
 try:
@@ -3308,7 +3309,9 @@ def test_ranked_async_bulk_update_keeps_duplicate_keys_in_their_original_batch(p
         asyncio.run(verify())
 
 
-@pytest.mark.parametrize("branch", ["predicate", "condition", "result", "default", "cast"])
+@pytest.mark.parametrize(
+    "branch", ["predicate", "condition", "result", "default", "cast", "func", "lookup", "child", "rhs"],
+)
 @pytest.mark.parametrize("batch_size", [None, 1])
 def test_ranked_bulk_update_preserves_one_shot_predicates(sqlite_env, branch, batch_size):
     stock, _, _ = sqlite_env
@@ -3323,6 +3326,14 @@ def test_ranked_bulk_update_preserves_one_shot_predicates(sqlite_env, branch, ba
         value = Case(When(pk=keys[2], then=Value(False)), default=value)
     elif branch == "cast":
         value = Cast(value, models.BooleanField())
+    elif branch == "func":
+        value = Func(value, Value(False), function="COALESCE", output_field=models.BooleanField())
+    elif branch == "lookup":
+        value = Exact(Cast(value, models.BooleanField()), Value(True))
+    elif branch == "child":
+        value = Q(Cast(value, models.BooleanField()))
+    elif branch == "rhs":
+        value = Q(active=~value)
     items = [AwpBook(pk=pk, active=value) for pk in keys]
     with transaction.atomic(using=stock), stochelo.patch_django():
         books.filter(pk__in=keys).update(active=False)

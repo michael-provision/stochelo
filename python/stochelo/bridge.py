@@ -298,10 +298,14 @@ def materialize_q_in_iterables(q_obj: Any) -> tuple[Any, bool]:
             new_child, child_changed = materialize_q_in_iterables(child)
         elif isinstance(child, tuple) and len(child) == 2:
             k, v = child
-            if isinstance(k, str) and k.endswith(("__in", "__range")):
-                mat_v, child_changed = _materialize_in_value(v)
-                if child_changed:
-                    new_child = (k, mat_v)
+            if type(v) is Q or isinstance(v, BaseExpression):
+                v, child_changed = materialize_expr_in_iterables(v)
+            elif isinstance(k, str) and k.endswith(("__in", "__range")):
+                v, child_changed = _materialize_in_value(v)
+            if child_changed:
+                new_child = (k, v)
+        elif isinstance(child, BaseExpression):
+            new_child, child_changed = materialize_expr_in_iterables(child)
         if child_changed:
             if new_children is None:
                 new_children = list(q_obj.children[:idx])
@@ -515,29 +519,7 @@ def materialize_expr_in_iterables(expr: Any) -> tuple[Any, bool]:
                 cloned.condition = mat_q
                 return cloned, True
         return expr, False
-    if et is ExpressionWrapper:
-        if type(expr.expression) is Q:
-            mat_q, changed = materialize_q_in_iterables(expr.expression)
-            if changed:
-                cloned = expr.copy()
-                cloned.expression = mat_q
-                return cloned, True
-        inner_mat, changed = materialize_expr_in_iterables(expr.expression)
-        if changed:
-            cloned = expr.copy()
-            cloned.expression = inner_mat
-            return cloned, True
-        return expr, False
-    if et is CombinedExpression:
-        l_mat, l_c = materialize_expr_in_iterables(expr.lhs)
-        r_mat, r_c = materialize_expr_in_iterables(expr.rhs)
-        if l_c or r_c:
-            cloned = expr.copy()
-            cloned.lhs = l_mat
-            cloned.rhs = r_mat
-            return cloned, True
-        return expr, False
-    if et in (Case, When) or et in _SNAPSHOT_FUNCTIONS:
+    if isinstance(expr, (Case, When, ExpressionWrapper, CombinedExpression, models.Func, Lookup)):
         children = expr.get_source_expressions()
         prepared = None
         for index, child in enumerate(children):
@@ -551,13 +533,6 @@ def materialize_expr_in_iterables(expr: Any) -> tuple[Any, bool]:
         cloned = expr.copy()
         cloned.set_source_expressions(prepared)
         return cloned, True
-    if et is NegatedExpression:
-        inner_mat, changed = materialize_expr_in_iterables(expr.expression)
-        if changed:
-            cloned = expr.copy()
-            cloned.expression = inner_mat
-            return cloned, True
-        return expr, False
     return expr, False
 
 
