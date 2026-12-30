@@ -34,7 +34,7 @@ from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
 from django.db.models.expressions import (
-    BaseExpression, Col, ColPairs, Combinable, DatabaseDefault, NegatedExpression,
+    BaseExpression, Col, ColPairs, DatabaseDefault, NegatedExpression,
 )
 from django.db.models.fields.json import KeyTextTransform, KeyTransform
 from django.db.models.fields.related_descriptors import (
@@ -10710,7 +10710,7 @@ def _bulk_update_expression_statements(
     if size < 1:
         return None
     if not use_compiler and not any(
-        isinstance(obj.__dict__.get(spec.attname), (BaseExpression, Combinable))
+        hasattr(obj.__dict__.get(spec.attname), "resolve_expression")
         for spec in specs for obj in objs
     ):
         return None
@@ -10747,7 +10747,7 @@ def _bulk_update_expression_statements(
                 if spec.attname not in obj.__dict__:
                     return None
                 value = obj.__dict__[spec.attname]
-                if not isinstance(value, (BaseExpression, Combinable)):
+                if not hasattr(value, "resolve_expression"):
                     if not use_compiler and _defer_bulk_update_value(spec, value):
                         return None
                     value = Value(prepare_scalar(spec, value), output_field=field)

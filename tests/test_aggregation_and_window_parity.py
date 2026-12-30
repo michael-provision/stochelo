@@ -3260,6 +3260,33 @@ def test_ranked_bulk_update_keeps_duplicate_keys_in_their_original_batch(sqlite_
         transaction.set_rollback(True, using=stock)
 
 
+@pytest.mark.parametrize("ranked", [False, True])
+@pytest.mark.parametrize("subquery", [False, True])
+def test_async_bulk_update_resolves_boolean_assignments(pg_env, ranked, subquery):
+    stock, unified, _ = pg_env
+    original = list(AwpBook.objects.using(stock).order_by("id").values_list("id", "active")[:3])
+    keys = [pk for pk, _ in original]
+    predicate = Q(pk__range=(keys[1], keys[2]))
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                books = AwpBook.objects.using(unified)
+                value = predicate
+                if subquery:
+                    value = books.filter(pk=OuterRef("pk")).annotate(matches=predicate).values("matches")[:1]
+                items = [AwpBook(id=pk, active=value) for pk in keys]
+                rows = books.alias(pos=Window(RowNumber(), order_by="id")).filter(pos__lte=2) if ranked else books
+                assert await rows.abulk_update(items, ["active"]) == (2 if ranked else 3)
+                flags = books.order_by("id").values_list("active", flat=True)[:3]
+                assert await stochelo.alist(flags) == [False, True, original[2][1] if ranked else True]
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert list(AwpBook.objects.using(stock).order_by("id").values_list("id", "active")[:3]) == original
+
+
 def test_ranked_async_bulk_update_keeps_duplicate_keys_in_their_original_batch(pg_env, monkeypatch):
     stock, unified, _ = pg_env
     keys = list(AwpBook.objects.using(stock).order_by("id").values_list("id", flat=True)[:2])
