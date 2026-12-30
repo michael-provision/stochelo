@@ -283,6 +283,7 @@ from stochelo.upserts import (
     needs_bulk_returning_plan,
     prepare_bulk_create_groups,
     prepare_bulk_create_returning_group,
+    prepare_bulk_expressions,
     prepare_bulk_identity,
     prepare_save_insert,
     requires_model_init,
@@ -10944,6 +10945,10 @@ async def patched_abulk_update_impl(
             target.in_transaction and any(spec.is_json for spec in field_specs)
         )
         try:
+            prepared = prepare_bulk_expressions(objs_tuple, field_objs)
+            if prepared is not objs_tuple:
+                objs_tuple = prepared
+                objs_list = list(prepared)
             expr_statements = None if use_compiler else _bulk_update_expression_statements(
                 self, schema, objs_list, field_specs, size, target, use_compiler=False
             )

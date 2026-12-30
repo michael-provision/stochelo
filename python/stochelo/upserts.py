@@ -64,6 +64,7 @@ from stochelo.bridge import (
     apply_row_converters,
     commit_uncommitted_file_fields,
     kwargs_has_uncommitted_file,
+    materialize_expr_in_iterables,
     materialize_filter_args_kwargs,
     prepare_bulk_create_rich_params,
     prepare_create_payload,
@@ -1996,19 +1997,36 @@ def prepare_bulk_identity(
     if target is qs:
         return qs, objs
     qs._for_write = True
-    source = qs.query.clone()
-    prepared = []
-    for obj in objs:
+    return target, prepare_bulk_expressions(objs, fields, qs.query.clone())
+
+
+def prepare_bulk_expressions(
+    objs: tuple[Any, ...], fields: list[models.Field], source: Any = None,
+) -> tuple[Any, ...]:
+    """Keep one-shot lookup inputs available for every batch and compilation pass."""
+    materialized: dict[int, Any] = {}
+    prepared = None
+    for index, obj in enumerate(objs):
         item = obj
         for field in fields:
             expr = obj.__dict__.get(field.attname)
-            if hasattr(expr, "resolve_expression"):
-                if item is obj:
-                    item = copy.copy(obj)
-                value = expr.resolve_expression(source, allow_joins=False, for_save=True)
-                setattr(item, field.attname, value)
-        prepared.append(item)
-    return target, tuple(prepared)
+            if not hasattr(expr, "resolve_expression"):
+                continue
+            value = materialized.get(id(expr))
+            if value is None:
+                value, changed = materialize_expr_in_iterables(expr)
+                if changed:
+                    materialized[id(expr)] = value
+                elif source is None:
+                    continue
+            if source is not None:
+                value = value.resolve_expression(source, allow_joins=False, for_save=True)
+            if item is obj:
+                if prepared is None:
+                    prepared = list(objs)
+                item = prepared[index] = copy.copy(obj)
+            setattr(item, field.attname, value)
+    return objs if prepared is None else tuple(prepared)
 
 
 def _extra_bulk_update_params(
@@ -2157,17 +2175,18 @@ def native_bulk_update(
         record_fallback_execution(reason)
         with suppress_nested_fallback_telemetry():
             names = [f.name for f in field_objs]
-            window = get_window_bulk_queries(qs, objs_tuple, field_objs, batch_size)
+            prepared = prepare_bulk_expressions(objs_tuple, field_objs)
+            window = get_window_bulk_queries(qs, prepared, field_objs, batch_size)
             if window is None:
-                return orig_bulk_update(qs, objs_tuple, names, batch_size=batch_size)
+                return orig_bulk_update(qs, prepared, names, batch_size=batch_size)
             target, step, selections = window
             if not selections:
-                return orig_bulk_update(target, objs_tuple, names, batch_size=batch_size)
+                return orig_bulk_update(target, prepared, names, batch_size=batch_size)
             with transaction.atomic(using=target.db, savepoint=False):
                 eligible = [[key for rows in group.queries for key in rows] for group in selections]
                 affected = 0
                 for start, stop, selected in iter_window_bulk_batches(target, step, selections, eligible):
-                    affected += orig_bulk_update(selected, objs_tuple[start:stop], names, batch_size=batch_size)
+                    affected += orig_bulk_update(selected, prepared[start:stop], names, batch_size=batch_size)
                 return affected
 
     if (
