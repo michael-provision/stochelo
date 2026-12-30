@@ -74,6 +74,7 @@ from django.db.models.functions import (
     RowNumber,
     TruncDate,
 )
+from django.db.models.lookups import Exact
 import pytest
 
 try:
@@ -2411,6 +2412,44 @@ def test_order_by_projected_out_aggregate(request, env):
             asyncio.run(verify())
 
 
+@pytest.mark.parametrize("backend", [0, 1])
+@pytest.mark.parametrize("operation", ["update", "bulk", "delete"])
+def test_async_writes_see_pending_groups_in_exists(pg_env, backend, operation):
+    alias = pg_env[backend]
+    reviews = AwpReview.objects.using(alias).order_by("pk")
+    original = list(reviews.values_list("pk", "score", "verified"))
+    keys = [pk for pk, _, _ in original[:2]]
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back grouped write"):
+            async with stochelo.aatomic(using=alias):
+                scores = (
+                    AwpBook.objects.using(alias).filter(pk=OuterRef("book_id")).order_by()
+                    .annotate(n=Count("reviews")).values("pk", adjusted=F("reviews__score") + 1)
+                )
+                repeated = reviews.filter(Exists(scores.filter(n__gt=1)))
+                assert not await repeated.aexists()
+                assert await reviews.filter(pk=keys[1]).aupdate(score=original[0][1]) == 1
+                assert await stochelo.alist(repeated.values_list("pk", flat=True)) == keys
+                if operation == "update":
+                    changed = await repeated.aupdate(verified=False)
+                elif operation == "bulk":
+                    items = [AwpReview(pk=pk, verified=False) for pk, _, _ in original]
+                    changed = await repeated.abulk_update(items, ["verified"], batch_size=2)
+                else:
+                    changed = (await repeated.adelete())[0]
+                assert changed == 2
+                assert await stochelo.alist(reviews.values_list("pk", "verified")) == [
+                    (pk, False if pk in keys else verified)
+                    for pk, _, verified in original if operation != "delete" or pk not in keys
+                ]
+                raise RuntimeError("roll back grouped write")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert list(reviews.values_list("pk", "score", "verified")) == original
+
+
 def test_conditional_having_subquery_in_async_transaction(pg_env):
     stock, unified, _ = pg_env
 
@@ -3260,6 +3299,35 @@ def test_ranked_bulk_update_keeps_duplicate_keys_in_their_original_batch(sqlite_
         transaction.set_rollback(True, using=stock)
 
 
+@pytest.mark.parametrize("ranked", [False, True])
+@pytest.mark.parametrize("expression", ["predicate", "subquery", "iterator"])
+def test_async_bulk_update_resolves_boolean_assignments(pg_env, ranked, expression):
+    stock, unified, _ = pg_env
+    original = list(AwpBook.objects.using(stock).order_by("id").values_list("id", "active")[:3])
+    keys = [pk for pk, _ in original]
+    predicate = Q(pk__range=(keys[1], keys[2]))
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                books = AwpBook.objects.using(unified)
+                value = predicate
+                if expression == "subquery":
+                    value = books.filter(pk=OuterRef("pk")).annotate(matches=predicate).values("matches")[:1]
+                elif expression == "iterator":
+                    value = Q(pk__range=iter(keys[1:]))
+                items = [AwpBook(id=pk, active=value) for pk in keys]
+                rows = books.alias(pos=Window(RowNumber(), order_by="id")).filter(pos__lte=2) if ranked else books
+                assert await rows.abulk_update(items, ["active"]) == (2 if ranked else 3)
+                flags = books.order_by("id").values_list("active", flat=True)[:3]
+                assert await stochelo.alist(flags) == [False, True, original[2][1] if ranked else True]
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert list(AwpBook.objects.using(stock).order_by("id").values_list("id", "active")[:3]) == original
+
+
 def test_ranked_async_bulk_update_keeps_duplicate_keys_in_their_original_batch(pg_env, monkeypatch):
     stock, unified, _ = pg_env
     keys = list(AwpBook.objects.using(stock).order_by("id").values_list("id", flat=True)[:2])
@@ -3279,24 +3347,64 @@ def test_ranked_async_bulk_update_keeps_duplicate_keys_in_their_original_batch(p
         asyncio.run(verify())
 
 
+@pytest.mark.parametrize(
+    "branch", ["predicate", "condition", "result", "default", "cast", "func", "lookup", "child", "rhs"],
+)
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_ranked_bulk_update_preserves_one_shot_predicates(sqlite_env, branch, batch_size):
+    stock, _, _ = sqlite_env
+    books = AwpBook.objects.using(stock)
+    keys = list(books.order_by("id").values_list("id", flat=True)[:3])
+    value = Q(pk__in=iter(keys[:2])) | Q(pk=keys[2])
+    if branch == "condition":
+        value = Case(When(value, then=Value(True)), default=Value(False))
+    elif branch == "result":
+        value = Case(When(pk__gt=0, then=value), default=Value(False))
+    elif branch == "default":
+        value = Case(When(pk=keys[2], then=Value(False)), default=value)
+    elif branch == "cast":
+        value = Cast(value, models.BooleanField())
+    elif branch == "func":
+        value = Func(value, Value(False), function="COALESCE", output_field=models.BooleanField())
+    elif branch == "lookup":
+        value = Exact(Cast(value, models.BooleanField()), Value(True))
+    elif branch == "child":
+        value = Q(Cast(value, models.BooleanField()))
+    elif branch == "rhs":
+        value = Q(active=~value)
+    items = [AwpBook(pk=pk, active=value) for pk in keys]
+    with transaction.atomic(using=stock), stochelo.patch_django():
+        books.filter(pk__in=keys).update(active=False)
+        ranked = books.alias(pos=Window(RowNumber(), order_by="id")).filter(pos__lte=2)
+        assert ranked.bulk_update(items, ["active"], batch_size=batch_size) == 2
+        assert list(books.order_by("id").values_list("active", flat=True)[:3]) == [True, True, False]
+        assert all(item.active is value for item in items)
+        transaction.set_rollback(True, using=stock)
+
+
 @pytest.mark.parametrize("parameters, count", [(36, 3), (14, 10)])
-def test_ranked_bulk_update_counts_parameters_in_assigned_expressions(sqlite_env, parameters, count):
+@pytest.mark.parametrize(
+    "field, expression", [("bonus", Coalesce("bonus", 0) + 7), ("active", Q(pages__range=(300, 500)))]
+)
+def test_ranked_bulk_update_counts_parameters_in_assigned_expressions(
+    sqlite_env, parameters, count, field, expression,
+):
     import sqlite3
 
     stock, _, _ = sqlite_env
     books = AwpBook.objects.using(stock)
-    original = list(books.order_by("id").values_list("id", "bonus")[:3])
-    keys = [pk for pk, _ in original] + list(range(len(original) - parameters, 0))
-    items = [AwpBook(pk=pk, bonus=Coalesce("bonus", 0) + 7) for pk in keys[:count]]
+    original = list(books.order_by("id").values_list("id", field, expression)[:3])
+    keys = [pk for pk, _, _ in original] + list(range(len(original) - parameters, 0))
+    items = [AwpBook(pk=pk, **{field: expression}) for pk in keys[:count]]
     with transaction.atomic(using=stock), stochelo.patch_django():
         connection = connections[stock].connection
         limit = sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER
         previous = connection.setlimit(limit, 48)
         try:
             ranked = books.filter(pk__in=keys).alias(pos=Window(RowNumber(), order_by="id")).filter(pos__lte=2)
-            assert ranked.bulk_update(items, ["bonus"]) == 2
-            expected = [(value or 0) + 7 for _, value in original[:2]] + [original[2][1]]
-            assert list(books.order_by("id").values_list("bonus", flat=True)[:3]) == expected
+            assert ranked.bulk_update(items, [field]) == 2
+            expected = [value for _, _, value in original[:2]] + [original[2][1]]
+            assert list(books.order_by("id").values_list(field, flat=True)[:3]) == expected
         finally:
             connection.setlimit(limit, previous)
         transaction.set_rollback(True, using=stock)
@@ -3839,6 +3947,37 @@ def test_bulk_write_preserves_assigned_relations(request, monkeypatch, mode):
         saved.delete()
 
 
+@pytest.mark.parametrize("method", ["save", "partial", "update_or_create"])
+@pytest.mark.parametrize("subquery", [False, True])
+def test_async_save_resolves_boolean_assignments(pg_env, method, subquery):
+    stock, unified, _ = pg_env
+    original = AwpBook.objects.using(stock).order_by("id").values_list("id", "pages", "active").first()
+    pk, pages, _ = original
+
+    async def verify():
+        with pytest.raises(RuntimeError, match="roll back"):
+            async with stochelo.aatomic(using=unified):
+                books = AwpBook.objects.using(unified)
+                assert await books.filter(pk=pk).aupdate(pages=pages + 1, active=False) == 1
+                value = Q(pages=pages + 1)
+                if subquery:
+                    value = books.filter(pk=OuterRef("pk")).annotate(matches=value).values("matches")[:1]
+                if method == "update_or_create":
+                    book, created = await books.aupdate_or_create(pk=pk, defaults={"active": value})
+                    assert not created
+                else:
+                    book = await books.aget(pk=pk)
+                    book.active = value
+                    await book.asave(update_fields=["active"] if method == "partial" else None)
+                assert book.active is True
+                assert await books.filter(pk=pk, active=True).aexists()
+                raise RuntimeError("roll back")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        asyncio.run(verify())
+    assert AwpBook.objects.using(stock).values_list("id", "pages", "active").get(pk=pk) == original
+
+
 def test_projected_update_or_create_inside_transaction(pg_env):
     stock, unified, _ = pg_env
 
@@ -3987,6 +4126,73 @@ def test_async_prefetch_field_destinations(pg_env):
 
     with stochelo.patch_django(), stochelo.direct_driver():
         asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("group_first", [False, True])
+def test_grouped_page_exists_keeps_projected_columns(request, env, group_first):
+    stock, unified, _ = request.getfixturevalue(env)
+
+    def groups(alias):
+        books = AwpBook.objects.using(alias).order_by("pk")
+        if group_first:
+            books = books.values("publisher_id")
+        return books.annotate(n=Count("reviews"))
+
+    def pages(alias):
+        rows = groups(alias)
+        scores = rows.values_list("pk", "reviews__score")
+        keys = rows.values_list("pk")
+        return (
+            scores[5:], keys[5:], scores[6:], scores[5:6],
+            scores.filter(n__gt=1), keys.filter(n__gt=1),
+        )
+
+    expected = [bool(list(qs)) for qs in pages(stock)]
+    assert expected == [True, False, False, True, False, True]
+
+    async def verify():
+        async with stochelo.aatomic(using=unified):
+            assert [await qs.aexists() for qs in pages(unified)] == expected
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert [qs.exists() for qs in pages(unified)] == expected
+        if env == "pg_env":
+            asyncio.run(verify())
+
+
+@pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])
+@pytest.mark.parametrize("having", [False, True])
+@pytest.mark.parametrize("operation", ["update", "bulk", "delete"])
+def test_grouped_exists_writes_keep_projected_columns(request, env, having, operation):
+    stock, unified, _ = request.getfixturevalue(env)
+    original = list(AwpBook.objects.using(stock).order_by("pk").values_list("pk", "title"))
+    expected = [] if having else [original[0][0]]
+
+    def matches(books):
+        scores = (
+            books.filter(pk=OuterRef("pk")).order_by("pk")
+            .annotate(n=Count("reviews")).values_list("pk", "reviews__score")
+        )
+        return Exists(scores.filter(n__gt=1) if having else scores[1:])
+
+    with stochelo.patch_django(), stochelo.direct_driver(), transaction.atomic(using=unified):
+        books = AwpBook.objects.using(unified).order_by("pk")
+        targets = books.filter(matches(books))
+        if operation == "update":
+            changed = targets.update(title="revised")
+        elif operation == "bulk":
+            items = [AwpBook(pk=pk, title="revised") for pk, _ in original]
+            changed = targets.bulk_update(items, ["title"], batch_size=2)
+        else:
+            changed = targets.delete()[1].get(AwpBook._meta.label, 0)
+        assert changed == len(expected)
+        assert list(books.values_list("pk", "title")) == [
+            (pk, "revised" if pk in expected else title)
+            for pk, title in original if operation != "delete" or pk not in expected
+        ]
+        transaction.set_rollback(True, using=unified)
+    assert list(AwpBook.objects.using(stock).order_by("pk").values_list("pk", "title")) == original
 
 
 @pytest.mark.parametrize("env", ["sqlite_env", "pg_env"])

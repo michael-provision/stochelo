@@ -368,6 +368,14 @@ jobs:
             .venv/bin/python -m pytest -q "$suite"
           done
 
+      - name: Check cold SQLite bulk operations on the initial Django 6.0 release
+        run: |
+          .venv/bin/pip install --no-deps --target "$RUNNER_TEMP/django600" "django==6.0"
+          export PYTHONPATH="$RUNNER_TEMP/django600"
+          .venv/bin/python -c 'import django; assert django.VERSION[:3] == (6, 0, 0), django.VERSION'
+          .venv/bin/python -m pytest -q \
+            tests/test_django61_orm_parity.py::test_sqlite_first_bulk_operation_opens_connection
+
       - name: Check query behavior on the initial Django 6.1 release
         run: |
           .venv/bin/pip install --no-deps --target "$RUNNER_TEMP/django610" "django==6.1"

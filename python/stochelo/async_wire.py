@@ -34,7 +34,7 @@ from django.db.models import Case, Model, Value, When, sql
 from django.db.models.base import ModelState
 from django.db.models.constants import OnConflict
 from django.db.models.expressions import (
-    BaseExpression, Col, ColPairs, Combinable, DatabaseDefault, NegatedExpression,
+    BaseExpression, Col, ColPairs, DatabaseDefault, NegatedExpression,
 )
 from django.db.models.fields.json import KeyTextTransform, KeyTransform
 from django.db.models.fields.related_descriptors import (
@@ -283,6 +283,7 @@ from stochelo.upserts import (
     needs_bulk_returning_plan,
     prepare_bulk_create_groups,
     prepare_bulk_create_returning_group,
+    prepare_bulk_expressions,
     prepare_bulk_identity,
     prepare_save_insert,
     requires_model_init,
@@ -7307,9 +7308,9 @@ def _is_compilable_field_lookup(lookup: Any) -> bool:
         lhs = lookup.lhs.expression if type(lookup.lhs) is NegatedExpression else lookup.lhs
         if type(lhs) is models.Exists:
             query = lhs.query
-            return getattr(query, "_stochelo_fallback_reason", None) == "has_joins_or_relations" or any(
-                _is_compilable_field_lookup(child) for child in query.where.leaves()
-            )
+            return getattr(query, "_stochelo_fallback_reason", None) in (
+                "has_joins_or_relations", "grouped_projection",
+            ) or any(_is_compilable_field_lookup(child) for child in query.where.leaves())
     if isinstance(lookup.lhs, (Extract, TruncDate, TruncTime)):
         return (
             type(lookup.lhs).__module__ == "django.db.models.functions.datetime"
@@ -10710,7 +10711,7 @@ def _bulk_update_expression_statements(
     if size < 1:
         return None
     if not use_compiler and not any(
-        isinstance(obj.__dict__.get(spec.attname), (BaseExpression, Combinable))
+        hasattr(obj.__dict__.get(spec.attname), "resolve_expression")
         for spec in specs for obj in objs
     ):
         return None
@@ -10747,7 +10748,7 @@ def _bulk_update_expression_statements(
                 if spec.attname not in obj.__dict__:
                     return None
                 value = obj.__dict__[spec.attname]
-                if not isinstance(value, (BaseExpression, Combinable)):
+                if not hasattr(value, "resolve_expression"):
                     if not use_compiler and _defer_bulk_update_value(spec, value):
                         return None
                     value = Value(prepare_scalar(spec, value), output_field=field)
@@ -10944,6 +10945,10 @@ async def patched_abulk_update_impl(
             target.in_transaction and any(spec.is_json for spec in field_specs)
         )
         try:
+            prepared = prepare_bulk_expressions(objs_tuple, field_objs)
+            if prepared is not objs_tuple:
+                objs_tuple = prepared
+                objs_list = list(prepared)
             expr_statements = None if use_compiler else _bulk_update_expression_statements(
                 self, schema, objs_list, field_specs, size, target, use_compiler=False
             )
@@ -11969,7 +11974,7 @@ async def _fetch_deferred_fields(
 
 
 def _is_save_expression(value: Any) -> bool:
-    return isinstance(value, (BaseExpression, Combinable)) and not isinstance(value, DatabaseDefault)
+    return hasattr(value, "resolve_expression") and not isinstance(value, DatabaseDefault)
 
 
 def _requires_save_compiler(value: Any) -> bool:
