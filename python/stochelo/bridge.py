@@ -507,28 +507,6 @@ def materialize_expr_in_iterables(expr: Any) -> tuple[Any, bool]:
                 cloned.source_expressions = new_src
                 changed = True
         return cloned, changed
-    if et is Case:
-        changed = False
-        new_cases: list[Any] | None = None
-        for idx, when_obj in enumerate(expr.cases):
-            new_when = when_obj
-            when_changed = False
-            if type(when_obj) is When and type(when_obj.condition) is Q:
-                mat_q, when_changed = materialize_q_in_iterables(when_obj.condition)
-                if when_changed:
-                    new_when = when_obj.copy()
-                    new_when.condition = mat_q
-            if when_changed:
-                if new_cases is None:
-                    new_cases = list(expr.cases[:idx])
-                changed = True
-            if new_cases is not None:
-                new_cases.append(new_when)
-        if changed and new_cases is not None:
-            cloned = expr.copy()
-            cloned.cases = new_cases
-            return cloned, True
-        return expr, False
     if isinstance(expr, FilteredRelation):
         if type(expr.condition) is Q:
             mat_q, changed = materialize_q_in_iterables(expr.condition)
@@ -559,24 +537,20 @@ def materialize_expr_in_iterables(expr: Any) -> tuple[Any, bool]:
             cloned.rhs = r_mat
             return cloned, True
         return expr, False
-    if et is Coalesce:
-        src = getattr(expr, "source_expressions", None)
-        if src:
-            changed = False
-            new_src: list[Any] | None = None
-            for idx, sub in enumerate(src):
-                m_sub, c_sub = materialize_expr_in_iterables(sub)
-                if c_sub:
-                    if new_src is None:
-                        new_src = list(src[:idx])
-                    changed = True
-                if new_src is not None:
-                    new_src.append(m_sub)
-            if changed and new_src is not None:
-                cloned = expr.copy()
-                cloned.set_source_expressions(new_src)
-                return cloned, True
-        return expr, False
+    if et in (Case, When) or et in _SNAPSHOT_FUNCTIONS:
+        children = expr.get_source_expressions()
+        prepared = None
+        for index, child in enumerate(children):
+            value, changed = materialize_expr_in_iterables(child)
+            if changed:
+                if prepared is None:
+                    prepared = list(children)
+                prepared[index] = value
+        if prepared is None:
+            return expr, False
+        cloned = expr.copy()
+        cloned.set_source_expressions(prepared)
+        return cloned, True
     if et is NegatedExpression:
         inner_mat, changed = materialize_expr_in_iterables(expr.expression)
         if changed:
