@@ -2020,7 +2020,7 @@ def _extra_bulk_update_params(
         row_extra = 0
         for field in fields:
             value = obj.__dict__.get(field.attname)
-            if not isinstance(value, (BaseExpression, Combinable)):
+            if not hasattr(value, "resolve_expression"):
                 continue
             resolved = value.resolve_expression(compiler.query, allow_joins=False, for_save=True)
             try:
