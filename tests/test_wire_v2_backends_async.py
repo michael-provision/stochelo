@@ -652,6 +652,22 @@ def test_sqlite_unified_custom_django_functions(sqlite_mem_unified):
     assert len(rows[0]["digest"]) == 32
 
 
+def test_async_wire_respects_ensure_connection(pg_unified, monkeypatch):
+    from django.db.backends.base.base import BaseDatabaseWrapper
+
+    alias, _ = pg_unified
+
+    def reject(*args):
+        raise RuntimeError("connection hook called")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        monkeypatch.setattr(BaseDatabaseWrapper, "ensure_connection", reject)
+        stochelo.reset_async_wire_telemetry()
+        with pytest.raises(RuntimeError, match="connection hook called"):
+            asyncio.run(S13Item.objects.using(alias).acount())
+        assert stochelo.get_async_wire_telemetry().async_wire_executions == 0
+
+
 def test_async_wire_guards_fallback_cleanly(sqlite_file_unified, pg_unified):
     sq_alias, _ = sqlite_file_unified
     pg_alias, seeded_pg = pg_unified

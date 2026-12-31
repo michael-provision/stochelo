@@ -318,6 +318,7 @@ from stochelo.wire import (
     _get_items_wire_coercions_hybrid,
     _get_model_wire_meta_hybrid,
     _get_returning_wire_coercions,
+    _has_cursor_override,
     _has_database_transaction,
     _is_cursor_wrapper_instrumented,
     _is_debug_cursor_wrapper_instrumented,
@@ -664,7 +665,7 @@ def _build_async_obs_context(
     for c in ordered:
         if pg_adapters is None and c.connection is not None:
             pg_adapters = getattr(c.connection, "adapters", None)
-        if "cursor" in getattr(c, "__dict__", {}):
+        if _has_cursor_override(c, getattr(c, "__dict__", {})):
             return None, "cursor_method_overridden"
         if is_debug_or_logged(c):
             if _is_make_debug_cursor_overridden(c):
@@ -4862,7 +4863,7 @@ def _inspect_conn_for_async_route(conn: Any) -> tuple[str | None, Any | None, An
     if getattr(conn, "closed_in_transaction", False):
         return "closed_in_transaction", None, None
 
-    if "cursor" in getattr(conn, "__dict__", {}):
+    if _has_cursor_override(conn, getattr(conn, "__dict__", {})):
         return "cursor_method_overridden", None, None
 
     if conn.vendor == "postgresql" and pg_requires_cursor(conn):

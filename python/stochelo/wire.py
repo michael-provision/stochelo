@@ -796,6 +796,47 @@ def _is_debug_cursor_wrapper_instrumented(conn: Any, many: bool = False) -> bool
     return False
 
 
+_STOCK_ENSURE_CONNECTION: Any | None = None
+_TESTCASE_ENSURE_CODE: types.CodeType | None = None
+
+
+def _has_cursor_override(conn: Any, cdict: dict[str, Any]) -> bool:
+    global _STOCK_ENSURE_CONNECTION, _TESTCASE_ENSURE_CODE
+    if "cursor" in cdict or "ensure_connection" in cdict:
+        return True
+    method = type(conn).ensure_connection
+    if method is _STOCK_ENSURE_CONNECTION and method is not None:
+        return False
+    if type(method) is not types.FunctionType:
+        return True
+    if (
+        _TESTCASE_ENSURE_CODE is None
+        and method.__module__ == "django.test.testcases"
+        and method.__code__.co_qualname
+        == "SimpleTestCase.ensure_connection_patch_method.<locals>.patched_ensure_connection"
+        and method.__code__.co_freevars == ("cls", "real_ensure_connection")
+    ):
+        _TESTCASE_ENSURE_CODE = method.__code__
+    if method.__code__ is _TESTCASE_ENSURE_CODE:
+        if cdict.get("connection") is None:
+            return True
+        method = method.__closure__[1].cell_contents
+    if _STOCK_ENSURE_CONNECTION is not None:
+        return method is not _STOCK_ENSURE_CONNECTION
+    if type(method) is not types.FunctionType:
+        return True
+    wrapped = getattr(method, "__wrapped__", None)
+    if (
+        method.__globals__.get("__name__") == "django.utils.asyncio"
+        and type(wrapped) is types.FunctionType
+        and wrapped.__module__ == BaseDatabaseWrapper.__module__
+        and wrapped.__code__.co_qualname == "BaseDatabaseWrapper.ensure_connection"
+    ):
+        _STOCK_ENSURE_CONNECTION = method
+        return False
+    return True
+
+
 def _is_make_debug_cursor_overridden(conn: Any) -> bool:
     cdict = getattr(conn, "__dict__", _EMPTY_DICT)
     if "make_debug_cursor" in cdict:
@@ -1136,8 +1177,8 @@ def _get_unified_session_fast(conn: Any) -> Any | None:
         return None
     if type(conn) is _ConnectionProxy:
         conn = conn._connections[conn._alias]
-    cdict = getattr(conn, "__dict__", _EMPTY_DICT)
-    if "cursor" in cdict or not apps.ready:
+    cdict = conn.__dict__
+    if _has_cursor_override(conn, cdict) or not apps.ready:
         return None
     session = cdict.get("_stochelo_rust_session")
     if session is None:
@@ -1713,8 +1754,8 @@ def _resolve_unified_session(conn: Any) -> tuple[Any | None, str | None]:
     queries_logged = is_debug_or_logged(conn)
     if queries_logged and _is_make_debug_cursor_overridden(conn):
         return None, "debug_cursor_overridden"
-    cdict = getattr(conn, "__dict__", _EMPTY_DICT)
-    if "cursor" in cdict:
+    cdict = conn.__dict__
+    if _has_cursor_override(conn, cdict):
         return None, "cursor_method_overridden"
     if not apps.ready:
         return None, "apps_not_ready"
@@ -1790,6 +1831,9 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
     if conn.in_atomic_block:
         return None, None, "in_atomic_block"
 
+    if _has_cursor_override(conn, conn.__dict__):
+        return None, None, "cursor_method_overridden"
+
     if conn.connection is not None:
         if not conn.autocommit:
             return None, None, "autocommit_disabled"
@@ -1801,9 +1845,6 @@ def _resolve_wire_target(conn: Any) -> tuple[str | None, str | None, str | None]
 
     if is_debug_or_logged(conn) and _is_make_debug_cursor_overridden(conn):
         return None, None, "debug_cursor_overridden"
-
-    if "cursor" in conn.__dict__:
-        return None, None, "cursor_method_overridden"
 
     if not apps.ready:
         return None, None, "apps_not_ready"

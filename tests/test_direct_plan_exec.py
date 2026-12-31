@@ -526,6 +526,74 @@ def test_direct_plan_empty_short_circuit_telemetry(dual_backend):
     assert wsnap.direct_wire_fallbacks == 0
 
 
+@pytest.mark.parametrize("scope", ["class", "instance"])
+def test_direct_driver_respects_ensure_connection_on_open_connections(dual_backend, monkeypatch, scope):
+    from django.db.backends.base.base import BaseDatabaseWrapper
+
+    _, stock, unified, data = dual_backend
+    book = data["books"][0]
+
+    def reject(*args):
+        raise RuntimeError("connection hook called")
+
+    with stochelo.patch_django(), stochelo.direct_driver():
+        for alias in (stock, unified):
+            conn = connections[alias]
+            manager = W11Book.objects.db_manager(alias)
+            conn.ensure_connection()
+            with monkeypatch.context() as hooks:
+                if scope == "class":
+                    hooks.setattr(BaseDatabaseWrapper, "ensure_connection", reject)
+                else:
+                    hooks.setitem(conn.__dict__, "ensure_connection", reject)
+                stochelo.reset_wire_telemetry()
+                assert list(manager.filter(pk__in=[])) == []
+                with pytest.raises(RuntimeError, match="connection hook called"):
+                    manager.get(pk=book.pk)
+                with pytest.raises(RuntimeError, match="connection hook called"):
+                    manager.filter(pk=book.pk).update(title=book.title)
+                with pytest.raises(RuntimeError, match="connection hook called"):
+                    manager.count()
+                assert stochelo.get_wire_telemetry().direct_wire_executions == 0
+            stochelo.reset_wire_telemetry()
+            assert manager.get(pk=book.pk) == book
+            assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+
+
+def test_direct_driver_respects_django_testcase_connection_wrapper(dual_backend, monkeypatch):
+    from django.db.backends.base.base import BaseDatabaseWrapper
+    from django.test import SimpleTestCase
+    from django.test.testcases import DatabaseOperationForbidden
+
+    _, _, alias, data = dual_backend
+    manager = W11Book.objects.db_manager(alias)
+    book = data["books"][0]
+    connections[alias].ensure_connection()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        original = BaseDatabaseWrapper.ensure_connection
+        wrapped = SimpleTestCase.ensure_connection_patch_method()
+        monkeypatch.setattr(BaseDatabaseWrapper, "ensure_connection", wrapped)
+        stochelo.reset_wire_telemetry()
+        assert manager.get(pk=book.pk) == book
+        assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+
+        connections[alias].close()
+        with pytest.raises(DatabaseOperationForbidden):
+            manager.get(pk=book.pk)
+        assert connections[alias].connection is None
+        monkeypatch.setattr(BaseDatabaseWrapper, "ensure_connection", original)
+        connections[alias].ensure_connection()
+
+        def reject(self):
+            raise RuntimeError("wrapped connection hook")
+
+        monkeypatch.setattr(BaseDatabaseWrapper, "ensure_connection", reject)
+        wrapped = SimpleTestCase.ensure_connection_patch_method()
+        monkeypatch.setattr(BaseDatabaseWrapper, "ensure_connection", wrapped)
+        with pytest.raises(RuntimeError, match="wrapped connection hook"):
+            manager.get(pk=book.pk)
+
+
 def test_manager_pk_keeps_cursor_semantics_without_creating_a_queryset(dual_backend, monkeypatch):
     from django.db import transaction
     from django.db.transaction import TransactionManagementError
