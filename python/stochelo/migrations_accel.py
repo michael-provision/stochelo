@@ -33,7 +33,7 @@ from __future__ import annotations
 from collections import OrderedDict, defaultdict
 import datetime
 from decimal import Decimal
-from functools import _CacheInfo
+from functools import _CacheInfo, partial
 import threading
 import types
 from typing import Any
@@ -116,6 +116,7 @@ __all__ = [
 ]
 
 _OBJ_NEW = object.__new__
+_DJANGO_LAZY_OPERATION = Apps.lazy_model_operation
 _SENTINEL = object()
 _EMPTY_STR = ""
 
@@ -431,6 +432,42 @@ def _patched_state_apps_clear_cache(self: StateApps) -> None:
         for app_config in self.app_configs.values():
             for model in app_config.get_models(include_auto_created=True):
                 model._meta._expire_cache()
+
+
+class _PendingModelOperation:
+    """Expose the pending function to Django's lazy reference checks without a cycle."""
+
+    __slots__ = ("apps", "func", "remaining")
+
+    def __init__(
+        self, apps: StateApps, function: Any, remaining: tuple[tuple[str, str], ...]
+    ) -> None:
+        self.apps = apps
+        self.func = function
+        self.remaining = remaining
+
+    def __call__(self, model: type) -> None:
+        self.apps.lazy_model_operation(partial(self.func, model), *self.remaining)
+
+
+def _state_apps_lazy_model_operation(
+    self: StateApps, function: Any, *model_keys: tuple[str, str]
+) -> None:
+    if (
+        type(self) is not StateApps
+        or Apps.lazy_model_operation is not _DJANGO_LAZY_OPERATION
+    ):
+        return super(StateApps, self).lazy_model_operation(function, *model_keys)
+    for index, key in enumerate(model_keys):
+        try:
+            model = self.get_registered_model(*key)
+        except LookupError:
+            self._pending_operations[key].append(
+                _PendingModelOperation(self, function, model_keys[index + 1 :])
+            )
+            return
+        function = partial(function, model)
+    function()
 
 
 def _model_is_swappable_or_swapped(model: type) -> bool:
@@ -1783,8 +1820,6 @@ def _patched_m2m_contribute_to_related_class(
         and cls is not self.model
         and getattr(self.model._meta, "apps", None) is preserve
     ):
-        from functools import partial
-
         self.m2m_column_name = partial(self._get_m2m_attr, related, "column")
         self.m2m_reverse_name = partial(self._get_m2m_reverse_attr, related, "column")
         self.m2m_field_name = partial(self._get_m2m_attr, related, "name")
@@ -2800,6 +2835,15 @@ def install_migrations_accel() -> None:
     StateApps.register_model = _patched_state_apps_register_model  # type: ignore[assignment]
     StateApps.unregister_model = _patched_state_apps_unregister_model  # type: ignore[assignment]
     StateApps.clear_cache = _patched_state_apps_clear_cache  # type: ignore[assignment]
+    if (
+        "lazy_model_operation" not in StateApps.__dict__
+        and Apps.lazy_model_operation is _DJANGO_LAZY_OPERATION
+        and getattr(_DJANGO_LAZY_OPERATION, "__module__", None) == Apps.__module__
+        and getattr(_DJANGO_LAZY_OPERATION, "__qualname__", None)
+        == "Apps.lazy_model_operation"
+        and not hasattr(_DJANGO_LAZY_OPERATION, "__wrapped__")
+    ):
+        StateApps.lazy_model_operation = _state_apps_lazy_model_operation  # type: ignore[assignment]
 
     ModelState.clone = _fast_model_state_clone  # type: ignore[assignment]
 
@@ -2873,6 +2917,8 @@ def uninstall_migrations_accel() -> None:
     StateApps.clone = _ORIG["StateApps.clone"]
     StateApps.register_model = _ORIG["StateApps.register_model"]
     StateApps.unregister_model = _ORIG["StateApps.unregister_model"]
+    if StateApps.__dict__.get("lazy_model_operation") is _state_apps_lazy_model_operation:
+        delattr(StateApps, "lazy_model_operation")
     if _ORIG["StateApps.clear_cache"] is None:
         if "clear_cache" in StateApps.__dict__:
             delattr(StateApps, "clear_cache")
