@@ -1,6 +1,6 @@
 [package]
 name = "stochelo"
-version = "1.0.9"
+version = "1.0.10"
 edition = "2024"
 description = "Speed up Django ORM queries on PostgreSQL and SQLite with Rust."
 license = "MIT"
