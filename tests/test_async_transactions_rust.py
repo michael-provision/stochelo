@@ -640,6 +640,33 @@ def test_compiled_json_reads_with_cold_postgres_features(pg_aliases, operation, 
             assert async_to_sync(read)() == expected[operation]
 
 
+def test_async_aggregate_empty_union(pg_aliases):
+    alias = pg_aliases["uni"]
+    accounts = AsyncTxAccount.objects.using(alias).order_by()
+    missing = accounts.filter(pk__in=[])
+    empty = missing.union(accounts.filter(code__in=[]))
+
+    async def read():
+        assert await empty.aaggregate(total=Count("pk"), amount=Sum("balance", default=9)) == {
+            "total": 0,
+            "amount": 9,
+        }
+
+    async def pending():
+        async with stochelo.aatomic(using=alias):
+            await accounts.acreate(code="one", balance=7, created_at=_base_dt())
+            stochelo.reset_telemetry()
+            await read()
+            assert stochelo.get_telemetry().native_empty_short_circuits == 1
+            mixed = missing.values("pk").union(accounts.values("balance"))
+            assert await mixed.aaggregate(total=Sum("pk")) == {"total": 7}
+
+    asyncio.run(pending())
+    with transaction.atomic(using=alias):
+        transaction.set_rollback(True, using=alias)
+        async_to_sync(read)()
+
+
 @pytest.mark.parametrize(
     "operation, expected", [("union", 3), ("all", 4), ("intersection", 1), ("difference", 1)]
 )

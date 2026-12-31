@@ -6185,6 +6185,10 @@ pub(crate) mod py_bindings {
             self.plan.force_empty || self.plan.slice.is_empty()
         }
 
+        fn is_known_empty(&self) -> bool {
+            self.plan.is_statically_empty()
+        }
+
         fn is_ordered(&self) -> bool {
             self.plan.force_empty || !self.plan.order_by.is_empty()
         }

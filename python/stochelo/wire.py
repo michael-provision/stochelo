@@ -5820,7 +5820,7 @@ def try_execute_wire_plan_select(
     limit_one_spec: tuple[tuple[str | None, str, bool] | None, bool] | None = None,
     fetch_mode: Any = None,
 ) -> _PlanRead:
-    if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
+    if not _DIRECT_DRIVER_ENABLED or schema.is_mti or exec_plan.is_known_empty():
         return False, None
     if HAS_FETCH_MODES and fetch_mode is None:
         fetch_mode = getattr(qs, "_fetch_mode", None)
@@ -5958,8 +5958,7 @@ def try_execute_wire_plan_select(
                 apply_fetch_mode_to_models(result, fetch_mode)
         if result is None:
             return False, None
-        if result or not exec_plan.is_known_empty():
-            _WIRE_EXEC_INC()
+        _WIRE_EXEC_INC()
         return True, result
 
     if (
@@ -6075,8 +6074,7 @@ def try_execute_wire_plan_select(
                         fetch_mode,
                         tuple((e[1].cache_name, e[3]) for e in rel_offsets),
                     )
-                if result or not exec_plan.is_known_empty():
-                    _WIRE_EXEC_INC()
+                _WIRE_EXEC_INC()
                 return True, result
             try:
                 if is_sqlite:
@@ -6157,8 +6155,7 @@ def try_execute_wire_plan_select(
                 result = _hydrate_wire_rows_from_db(
                     qs.model, db_alias, schema.attnames, (), rel_meta, rows, fetch_mode=fetch_mode
                 )
-            if result or not exec_plan.is_known_empty():
-                _WIRE_EXEC_INC()
+            _WIRE_EXEC_INC()
             return True, result
 
     if not exec_items:
@@ -6289,8 +6286,7 @@ def try_execute_wire_plan_select(
                     rows,
                     fetch_mode=fetch_mode,
                 )
-            if result or not exec_plan.is_known_empty():
-                _WIRE_EXEC_INC()
+            _WIRE_EXEC_INC()
             return True, result
 
         base_use_inline = not any(
@@ -6439,8 +6435,7 @@ def try_execute_wire_plan_select(
             if rel_offsets
             else None,
         )
-    if result or not exec_plan.is_known_empty():
-        _WIRE_EXEC_INC()
+    _WIRE_EXEC_INC()
     return True, result
 
 
@@ -6448,7 +6443,7 @@ def try_execute_wire_plan_count(
     conn: Any,
     exec_plan: Any,
 ) -> tuple[bool, int]:
-    if not _DIRECT_DRIVER_ENABLED:
+    if not _DIRECT_DRIVER_ENABLED or exec_plan.is_known_empty():
         return False, 0
     unified_session = _get_unified_session_fast(conn)
     if unified_session is None:
@@ -6464,17 +6459,15 @@ def try_execute_wire_plan_count(
             raise
     if result is None:
         return False, 0
-    count_val = int(result)
-    if count_val or not exec_plan.is_known_empty():
-        _WIRE_EXEC_INC()
-    return True, count_val
+    _WIRE_EXEC_INC()
+    return True, result
 
 
 def try_execute_wire_plan_exists(
     conn: Any,
     exec_plan: Any,
 ) -> tuple[bool, bool]:
-    if not _DIRECT_DRIVER_ENABLED:
+    if not _DIRECT_DRIVER_ENABLED or exec_plan.is_known_empty():
         return False, False
     unified_session = _get_unified_session_fast(conn)
     if unified_session is None:
@@ -6490,10 +6483,8 @@ def try_execute_wire_plan_exists(
             raise
     if result is None:
         return False, False
-    exists_val = bool(result)
-    if exists_val or not exec_plan.is_known_empty():
-        _WIRE_EXEC_INC()
-    return True, exists_val
+    _WIRE_EXEC_INC()
+    return True, result
 
 
 def try_execute_wire_plan_aggregate(
@@ -6578,7 +6569,7 @@ def try_execute_wire_plan_models(
     *,
     fetch_mode: Any = None,
 ) -> tuple[bool, list[Any] | None]:
-    if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
+    if not _DIRECT_DRIVER_ENABLED or schema.is_mti or exec_plan.is_known_empty():
         return False, None
     unified_session = _get_unified_session_fast(conn)
     if unified_session is None:
@@ -6664,8 +6655,7 @@ def try_execute_wire_plan_models(
         if custom_converters and result:
             _apply_model_attr_converters_fast(result, attnames, custom_converters, conn)
         apply_fetch_mode_to_models(result, fetch_mode)
-        if result or not exec_plan.is_known_empty():
-            _WIRE_EXEC_INC()
+        _WIRE_EXEC_INC()
         return True, result
 
     try:
@@ -6685,8 +6675,7 @@ def try_execute_wire_plan_models(
     result = _hydrate_wire_rows_from_db(
         schema.model, db_alias, attnames, (), [], rows, fetch_mode=fetch_mode
     )
-    if result or not exec_plan.is_known_empty():
-        _WIRE_EXEC_INC()
+    _WIRE_EXEC_INC()
     return True, result
 
 
@@ -6699,7 +6688,7 @@ def try_execute_wire_plan_values_list(
     flat: bool,
     limit_one_spec: tuple[tuple[str | None, str, bool] | None, bool] | None = None,
 ) -> _PlanRead:
-    if not _DIRECT_DRIVER_ENABLED or schema.is_mti:
+    if not _DIRECT_DRIVER_ENABLED or schema.is_mti or exec_plan.is_known_empty():
         return False, None
     unified_session = _get_unified_session_fast(conn)
     if unified_session is None:
@@ -6736,8 +6725,7 @@ def try_execute_wire_plan_values_list(
             out = _apply_flat_converters_fast(out, custom_converters[0], conn)
         else:
             out = _apply_row_converters_fast(out, custom_converters, conn)
-    if out or not exec_plan.is_known_empty():
-        _WIRE_EXEC_INC()
+    _WIRE_EXEC_INC()
     return True, out
 
 
