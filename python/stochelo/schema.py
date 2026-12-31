@@ -723,6 +723,7 @@ class ModelNativeSchema:
     has_sqlite_column_tags: bool = False
     custom_converter_columns: frozenset[str] = frozenset()
     has_dynamic_converters: bool = False
+    json_fields: tuple[models.JSONField, ...] = ()
     all_fields_with_pk_fast: bool = False
     all_fields_without_pk_fast: bool = False
     all_fields_with_pk_rich_ok: bool = False
@@ -1648,7 +1649,9 @@ def resolve_const_db_default(spec: FieldSpec) -> Any:
     return spec.const_db_default
 
 
-def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -> FieldSpec:
+def _build_field_spec(
+    field: models.Field, *, json_fields: list[models.JSONField], parent_join_key: str | None = None
+) -> FieldSpec:
     is_fk = isinstance(field, models.ForeignKey)
     target = field
     fk_chain_std = True
@@ -1672,6 +1675,8 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
     is_time = isinstance(target, models.TimeField) and std
     is_uuid = isinstance(target, models.UUIDField) and std
     is_json = isinstance(target, models.JSONField) and std
+    if type(target) is models.JSONField:
+        json_fields.append(target)
     is_binary = isinstance(target, models.BinaryField) and std
     is_ip = isinstance(target, models.GenericIPAddressField) and std
     is_duration = isinstance(target, models.DurationField) and std
@@ -1679,7 +1684,7 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         not is_fk or _is_standard_field_class(field)
     )
     is_pg_array = (not is_fk) and _is_standard_pg_array_field(target)
-    array_base_spec = _build_field_spec(target.base_field) if is_pg_array else None
+    array_base_spec = _build_field_spec(target.base_field, json_fields=json_fields) if is_pg_array else None
     array_ndim = (1 + array_base_spec.array_ndim) if (is_pg_array and array_base_spec is not None) else (1 if is_pg_array else 0)
     is_pg_range = (not is_fk) and _is_standard_pg_range_field(target)
     is_pg_hstore = (not is_fk) and _is_standard_pg_hstore_field(target)
@@ -1742,7 +1747,8 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         else None
     )
     has_dynamic_converter = (
-        type(target).get_db_converters not in (
+        (hasattr(target, "from_db_value") and not is_pg_array and type(target) is not models.JSONField)
+        or type(target).get_db_converters not in (
             models.Field.get_db_converters,
             models.DurationField.get_db_converters,
         )
@@ -1782,11 +1788,7 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         has_dynamic_converter=has_dynamic_converter,
         has_custom_converter=(
             has_dynamic_converter
-            or (
-                hasattr(target, "from_db_value")
-                and not is_pg_array
-                and not (type(target) is models.JSONField and target.decoder is None)
-            )
+            or (type(target) is models.JSONField and target.decoder is not None)
         ),
         int_min=int_min,
         int_max=int_max,
@@ -2257,6 +2259,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         return None
 
     specs: list[FieldSpec] = []
+    json_fields: list[models.JSONField] = []
     local_specs: list[FieldSpec] = []
     by_lookup: dict[str, FieldSpec] = {}
     by_column: dict[str, FieldSpec] = {}
@@ -2274,7 +2277,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
             p_jk = parent_join_key_by_model[field.model]
         else:
             p_jk = None
-        spec = _build_field_spec(field, parent_join_key=p_jk)
+        spec = _build_field_spec(field, json_fields=json_fields, parent_join_key=p_jk)
         specs.append(spec)
         by_lookup[field.name] = spec
         by_lookup[field.attname] = spec
@@ -2529,6 +2532,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         has_sqlite_column_tags=any("[" in col and "]" in col for col in by_column),
         custom_converter_columns=frozenset(spec.column for spec in specs if spec.has_custom_converter),
         has_dynamic_converters=any(spec.has_dynamic_converter for spec in specs),
+        json_fields=tuple(json_fields),
         all_fields_with_pk_fast=all_fields_with_pk_fast,
         all_fields_without_pk_fast=all_fields_without_pk_fast,
         all_fields_with_pk_rich_ok=all_fields_with_pk_rich_ok,
@@ -3292,9 +3296,19 @@ def can_native_delete(schema: ModelNativeSchema) -> tuple[bool, str | None]:
     return True, None
 
 
+_STANDARD_JSON_DECODER = models.JSONField.from_db_value
 _STANDARD_CONVERTERS = (BaseDatabaseOperations.get_db_converters,)
 if SQLiteOperations is not None:
     _STANDARD_CONVERTERS += (SQLiteOperations.get_db_converters,)
+
+
+def has_custom_json_decoder(schema: ModelNativeSchema) -> bool:
+    if models.JSONField.from_db_value is not _STANDARD_JSON_DECODER:
+        return True
+    for field in schema.json_fields:
+        if "from_db_value" in field.__dict__:
+            return True
+    return False
 
 
 def uses_standard_db_converters(ops: Any) -> bool:
@@ -3303,7 +3317,7 @@ def uses_standard_db_converters(ops: Any) -> bool:
 
 def get_converter_cache(schema: ModelNativeSchema, connection: Any) -> _ConverterCache | None:
     ops = connection.ops
-    if not uses_standard_db_converters(ops):
+    if not uses_standard_db_converters(ops) or (schema.json_fields and has_custom_json_decoder(schema)):
         return None
     use_tz = bool(settings.USE_TZ)
     cache = schema._converter_cache

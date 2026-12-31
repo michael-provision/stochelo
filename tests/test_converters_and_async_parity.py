@@ -664,8 +664,9 @@ def _run_sync_converter_matrix(alias: str) -> dict:
 
 @pytest.mark.parametrize("fixture", ["sqlite_setup", "pg_setup"])
 @pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("method", ["get_db_converters", "from_db_value"])
 @isolate_apps("django.contrib.contenttypes")
-def test_field_converters_follow_the_current_connection(request, fixture, direct, monkeypatch):
+def test_field_converters_follow_the_current_connection(request, fixture, direct, method, monkeypatch):
     unified, stock, *_ = request.getfixturevalue(fixture)
     alias = unified if direct else stock
 
@@ -676,8 +677,14 @@ def test_field_converters_follow_the_current_connection(request, fixture, direct
                 return []
             return [lambda value, expression, conn: value * factor]
 
+    class DecodedInteger(models.IntegerField):
+        def from_db_value(self, value, expression, connection):
+            return value
+
+    field_class = ScaledInteger if method == "get_db_converters" else DecodedInteger
+
     class Reading(models.Model):
-        amount = ScaledInteger(db_default=7)
+        amount = field_class(db_default=7)
 
         class Meta:
             app_label = "contenttypes"
@@ -692,6 +699,11 @@ def test_field_converters_follow_the_current_connection(request, fixture, direct
         results = []
         for factor in (1, 10, 2):
             monkeypatch.setattr(connections[db], "scale_factor", factor, raising=False)
+            if method == "from_db_value":
+                def scaled(self, value, expression, connection, scale=factor):
+                    return value * scale
+
+                monkeypatch.setattr(DecodedInteger, "from_db_value", scaled)
             readings = Reading.objects.using(db)
             reports = Report.objects.using(db)
             saved = readings.create()
@@ -755,6 +767,90 @@ def test_reads_follow_replaced_backend_converter_on_warm_connection(sqlite_setup
                 patch.setattr(DatabaseOperations, "get_db_converters", lambda self, expr: converters(expr))
             assert read() == (100, 100, 100)
         assert read() == (10, 10, 10)
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_setup", "pg_setup"])
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("scope", ["class", "instance", "subclass", "generated"])
+@isolate_apps("django.contrib.contenttypes")
+def test_json_decoder_changes_after_a_cached_read(request, fixture, direct, scope, monkeypatch):
+    unified, stock, *_ = request.getfixturevalue(fixture)
+    alias = unified if direct else stock
+
+    class CustomJSONField(models.JSONField):
+        def from_db_value(self, value, expression, connection):
+            return super().from_db_value(value, expression, connection)
+
+    field_class = CustomJSONField if scope == "subclass" else models.JSONField
+
+    class Payload(models.Model):
+        if scope == "generated":
+            source = models.JSONField(db_default={"name": "test"})
+            data = models.GeneratedField(
+                expression=models.F("source"), output_field=models.JSONField(), db_persist=True
+            )
+        else:
+            data = field_class(db_default={"name": "test"})
+
+        class Meta:
+            app_label = "contenttypes"
+
+    class Link(models.Model):
+        payload = models.ForeignKey(Payload, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "contenttypes"
+
+    original = field_class.from_db_value
+
+    def decode(self, value, expression, connection):
+        return {"custom": original(self, value, expression, connection)}
+
+    def read(db):
+        records = Payload.objects.using(db)
+        saved = records.create()
+        bulk = records.bulk_create([Payload()])[0]
+        rows = records.filter(pk=payload.pk)
+        links = Link.objects.using(db)
+        return (
+            rows.get().data,
+            rows.values_list("data", flat=True).get(),
+            rows.values("data").get()["data"],
+            rows.values_list("data__name", flat=True).get(),
+            links.select_related("payload").get().payload.data,
+            links.values_list("payload__data", flat=True).get(),
+            saved.data,
+            bulk.data,
+        )
+
+    def exercise(db):
+        before = read(db)
+        with monkeypatch.context() as changes:
+            if scope in ("instance", "generated"):
+                field = Payload._meta.get_field("data")
+                if scope == "generated":
+                    field = field.output_field
+                changes.setitem(vars(field), "from_db_value", decode.__get__(field))
+            else:
+                changes.setattr(field_class, "from_db_value", decode)
+            changed = read(db)
+        return before, changed, read(db)
+
+    with connections[stock].schema_editor() as editor:
+        editor.create_model(Payload)
+        editor.create_model(Link)
+    try:
+        payload = Payload.objects.using(stock).create()
+        Link.objects.using(stock).create(payload=payload)
+        expected = exercise(stock)
+        assert expected[1][0] == {"custom": {"name": "test"}}
+        assert expected[0] == expected[2]
+        with stochelo.patch_django(), stochelo.direct_driver() if direct else nullcontext():
+            assert exercise(alias) == expected
+    finally:
+        with connections[stock].schema_editor() as editor:
+            editor.delete_model(Link)
+            editor.delete_model(Payload)
 
 
 @isolate_apps("django.contrib.contenttypes")

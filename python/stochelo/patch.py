@@ -262,6 +262,7 @@ from stochelo.schema import (
     default_ordering_may_join,
     get_native_schema,
     get_rust_schema_meta,
+    has_custom_json_decoder,
     has_standard_manager,
     has_standard_save_internals,
     hydrate_models_from_db,
@@ -1679,6 +1680,14 @@ def _can_execute_plan(
     schema: ModelNativeSchema | None = qs._native_schema
     if schema is None:
         return False, "model_inheritance_or_proxy", None
+
+    if schema.json_fields and has_custom_json_decoder(schema):
+        return False, "custom_model_hydration", None
+    if qs._native_joins:
+        for edge in qs._native_joins.values():
+            target = edge.target_schema
+            if target.json_fields and has_custom_json_decoder(target):
+                return False, "custom_model_hydration", None
 
     if schema.has_unsupported_default_ordering and not qs._native_order_explicit:
         return False, "has_annotations_or_expressions", None

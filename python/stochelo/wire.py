@@ -91,6 +91,7 @@ from stochelo.schema import (
     pg_requires_cursor,
     ModelNativeSchema,
     can_hydrate_model_natively,
+    has_custom_json_decoder,
     has_nested_datetime,
     resolve_colref_converters,
     resolve_column_converters,
@@ -3350,7 +3351,7 @@ def _get_select_related_wire_meta(
     for entry in rel_offsets:
         edge = entry[1]
         target_schema = edge.target_schema
-        if target_schema.is_mti:
+        if target_schema.is_mti or (target_schema.json_fields and has_custom_json_decoder(target_schema)):
             return None
         if len(entry) >= 5 and entry[4] is not None and entry[4] is not target_schema.concrete_fields:
             return None
@@ -5383,7 +5384,7 @@ def _get_returning_wire_coercions(
     conn: Any,
     tz_key: tuple[Any, ...] | None = None,
 ) -> tuple[bytes, tuple[tuple[int, Any, list[Any]], ...]] | None:
-    if not uses_standard_db_converters(conn.ops):
+    if not uses_standard_db_converters(conn.ops) or (schema.json_fields and has_custom_json_decoder(schema)):
         return None
     ret_attnames = tuple(s.attname for s in ret_specs)
     eff_tz = (
