@@ -85,11 +85,35 @@ impl DirectRead<'_> {
 
 type ReadCache = LruCache<String, (ReadStatement, Box<[u8]>)>;
 
+#[derive(Default)]
+struct PendingCursors {
+    first: Option<(u64, Cursor)>,
+    others: HashMap<u64, Cursor>,
+}
+
+impl PendingCursors {
+    fn insert(&mut self, key: u64, cursor: Cursor) {
+        if self.first.is_none() {
+            self.first = Some((key, cursor));
+        } else {
+            self.others.insert(key, cursor);
+        }
+    }
+
+    fn remove(&mut self, key: u64) -> Option<Cursor> {
+        if self.first.as_ref().is_some_and(|(id, _)| *id == key) {
+            self.first.take().map(|(_, cursor)| cursor)
+        } else {
+            self.others.remove(&key)
+        }
+    }
+}
+
 pub(super) struct SessionDb {
     reads: RefCell<ReadCache>,
     db: Rc<Connection>,
     next_key: Cell<u64>,
-    cursors: RefCell<HashMap<u64, Cursor>>,
+    cursors: RefCell<PendingCursors>,
 }
 
 // SAFETY: The connection is Send. Every Rc and statement borrowing it stays
@@ -110,7 +134,7 @@ impl From<Connection> for SessionDb {
             reads: RefCell::new(LruCache::new(MAX_CACHED_STMTS)),
             db: Rc::new(db),
             next_key: Cell::new(0),
-            cursors: RefCell::new(HashMap::new()),
+            cursors: RefCell::default(),
         }
     }
 }
@@ -206,7 +230,7 @@ impl SessionDb {
         key: u64,
         read: impl FnOnce(&mut Rows<'_>) -> Result<(T, bool), E>,
     ) -> Option<Result<T, E>> {
-        let mut cursor = self.cursors.borrow_mut().remove(&key)?;
+        let mut cursor = self.cursors.borrow_mut().remove(key)?;
         let result =
             cursor.with_dependent_mut(|_, active| active.with_dependent_mut(|_, rows| read(rows)));
         Some(result.map(|(value, more)| {
@@ -218,7 +242,7 @@ impl SessionDb {
     }
 
     pub(super) fn discard(&self, key: u64) {
-        let cursor = self.cursors.borrow_mut().remove(&key);
+        let cursor = self.cursors.borrow_mut().remove(key);
         drop(cursor);
     }
 }

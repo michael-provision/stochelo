@@ -6575,6 +6575,33 @@ mod py_wire_v2 {
             )
         }
 
+        #[inline]
+        fn dbapi_row<'py>(
+            py: Python<'py>,
+            row: &rusqlite::Row<'_>,
+            width: usize,
+            invalid_text: Option<&Bound<'py, PyDict>>,
+            row_index: usize,
+        ) -> PyResult<(Bound<'py, PyAny>, bool)> {
+            let tuple = unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyTuple_New(width as isize))? };
+            let mut invalid = false;
+            for idx in 0..width {
+                let vref = row.get_ref(idx).map_err(|e| sqlite_err_to_py(py, e))?;
+                let py_val = sqlite_value_ref_to_py(py, vref, || {
+                    if let Some(cells) = invalid_text {
+                        let name = row.as_ref().column_name(idx).map_err(|e| sqlite_err_to_py(py, e))?;
+                        cells.set_item((row_index, idx), name)?;
+                        invalid = true;
+                    }
+                    Ok(())
+                })?;
+                unsafe {
+                    ffi::PyTuple_SET_ITEM(tuple.as_ptr(), idx as isize, py_val.into_ptr());
+                }
+            }
+            Ok((tuple, invalid))
+        }
+
         fn read_dbapi_rows<'py>(
             py: Python<'py>,
             rows: &mut rusqlite::Rows<'_>,
@@ -6599,36 +6626,10 @@ mod py_wire_v2 {
                         col_meta = Some(state.dbapi_columns(py, row.as_ref())?);
                     }
                 }
-                let tup_ptr = unsafe { ffi::PyTuple_New(width as isize) };
-                if tup_ptr.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                let tup = unsafe { OwnedPyPtr::from_new(py, tup_ptr)? };
-                for idx in 0..width {
-                    let vref = row.get_ref(idx).map_err(|e| sqlite_err_to_py(py, e))?;
-                    let py_val = sqlite_value_ref_to_py(py, vref, || {
-                        if let Some(cells) = invalid_text {
-                            let row_idx = if limit.is_some() {
-                                more = true;
-                                0
-                            } else {
-                                out_rows.len()
-                            };
-                            let name = row.as_ref().column_name(idx).map_err(|e| sqlite_err_to_py(py, e))?;
-                            cells.set_item((row_idx, idx), name)?;
-                        }
-                        Ok(())
-                    })?;
-                    unsafe {
-                        ffi::PyTuple_SET_ITEM(tup.as_ptr(), idx as isize, py_val.into_ptr());
-                    }
-                }
-                unsafe {
-                    if ffi::PyList_Append(out_rows.as_ptr(), tup.as_ptr()) != 0 {
-                        return Err(PyErr::fetch(py));
-                    }
-                }
-                if more || limit == Some(out_rows.len()) {
+                let index = if limit.is_some() { 0 } else { out_rows.len() };
+                let (tuple, invalid) = Self::dbapi_row(py, row, width, invalid_text, index)?;
+                out_rows.append(tuple)?;
+                if (invalid && limit.is_some()) || limit == Some(out_rows.len()) {
                     more = true;
                     break;
                 }
@@ -7207,6 +7208,28 @@ mod py_wire_v2 {
                 Err(Ok(e)) => Err(sqlite_err_to_py(py, e)),
                 Err(Err(msg)) => Err(PyRuntimeError::new_err(msg)),
             }
+        }
+
+        fn _advance_cursor(
+            &self,
+            py: Python<'_>,
+            key: u64,
+            invalid_text: &Bound<'_, PyDict>,
+            pending: &Bound<'_, PyList>,
+        ) -> PyResult<Option<i64>> {
+            let state = self.dbapi_guard(py)?;
+            let guard = state.read(py)?;
+            let conn = Self::dbapi_connection(py, &guard)?;
+            conn.advance(key, |rows| {
+                let Some(row) = rows.next().map_err(|e| sqlite_err_to_py(py, e))? else {
+                    return Ok((Some(conn.changes() as i64), false));
+                };
+                let width = row.as_ref().column_count();
+                let (tuple, _) = Self::dbapi_row(py, row, width, Some(invalid_text), 0)?;
+                pending.set_item(0, tuple)?;
+                Ok((None, true))
+            })
+            .ok_or_else(|| sqlite_programming_err_to_py(py, "Cursor has no active result.".to_owned()))?
         }
 
         fn dbapi_fetch_rows<'py>(
