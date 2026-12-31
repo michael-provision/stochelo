@@ -1285,9 +1285,14 @@ def test_sqlite_orm_honors_connection_row_factories(tmp_path, engine, reopen):
             configure(conn)
         with stochelo.patch_django(), stochelo.direct_driver():
             items = W20Item.objects.using(alias)
+            stochelo.reset_telemetry()
             created = items.bulk_create([W20Item(label="one"), W20Item(label="two")])
             assert [item.pk for item in created] == [1, 2]
+            reason = "connection_created_hook" if reopen else "sqlite_row_factory"
+            assert stochelo.get_telemetry().fallback_reasons == {reason: 1}
+            stochelo.reset_telemetry()
             assert [item.label for item in items] == ["one", "two"]
+            assert stochelo.get_telemetry().fallback_reasons == {"sqlite_row_factory": 1}
             conn.connection.row_factory = uppercase
             assert items.get(pk=1).label == "ONE"
             assert list(items.values_list("label", flat=True)) == ["ONE", "TWO"]
@@ -1296,6 +1301,47 @@ def test_sqlite_orm_honors_connection_row_factories(tmp_path, engine, reopen):
     finally:
         connection_created.disconnect(configure)
         stochelo.close_direct_connections()
+        _unregister_alias(alias)
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [({}, "connection_created_hook"), ({"factory": sqlite3.Connection}, "sqlite_connection_factory")],
+)
+@pytest.mark.parametrize("combined", [False, True])
+def test_sqlite_connection_hook_only_defers_the_first_read(tmp_path, options, reason, combined):
+    from django.db.backends.signals import connection_created
+
+    alias = "w20_hook"
+    _register_alias(
+        alias,
+        {"ENGINE": "django.db.backends.sqlite3", "NAME": tmp_path / "hook.db", "OPTIONS": options},
+    )
+    conn = connections[alias]
+    opened = []
+
+    def observe(connection, **kwargs):
+        opened.append(connection.alias)
+
+    try:
+        with conn.schema_editor() as editor:
+            editor.create_model(W20Item)
+        W20Item.objects.using(alias).create(label="one")
+        conn.close()
+        connection_created.connect(observe)
+        with stochelo.patch_django():
+            stochelo.reset_telemetry()
+            items = W20Item.objects.using(alias).order_by()
+            query = items.union(items) if combined else items
+            assert not opened
+            assert query.exists()
+            assert items.exists()
+            assert opened == [alias]
+            stats = stochelo.get_telemetry()
+            assert stats.fallback_reasons == {reason: 1}
+            assert stats.native_executions == 1
+    finally:
+        connection_created.disconnect(observe)
         _unregister_alias(alias)
 
 

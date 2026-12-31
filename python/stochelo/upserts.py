@@ -99,6 +99,7 @@ from stochelo.schema import (
     is_json_null,
     is_standard_base_manager,
     is_standard_insert_base_manager,
+    native_connection_fallback,
     resolve_colref_converters,
     resolve_const_db_default,
     resolve_field_converter,
@@ -112,7 +113,6 @@ from stochelo.wire import (
     _get_unified_session_fast,
     _is_unified_conn,
     is_direct_driver_enabled,
-    is_supported_native_vendor,
     record_copy_bulk_insert,
     record_external_wire_execution,
     try_execute_wire_get_pk,
@@ -2242,9 +2242,10 @@ def native_bulk_update(
         or getattr(qs, "_native_annotations", None)
         or getattr(qs, "_native_filtered_relations", None)
         or getattr(qs, "_native_has_outer_ref", False)
-        or not _has_standard_qs_methods(qs, _BULK_UPDATE_METHODS)
     ):
         return _fallback("direct_query_access")
+    if not _has_standard_qs_methods(qs, _BULK_UPDATE_METHODS):
+        return _fallback("custom_queryset_method")
 
     if any(
         not (spec.fast_type_tag or spec.is_rich or spec.is_custom_presave_ok)
@@ -2275,8 +2276,8 @@ def native_bulk_update(
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn, write_schema=schema):
-        return _fallback("unsupported_vendor")
+    if (connection_reason := native_connection_fallback(conn, write_schema=schema)) is not None:
+        return _fallback(connection_reason)
 
     prepare_related_fields_for_bulk(
         objs_list,
@@ -2436,8 +2437,8 @@ def native_bulk_create_with_conflicts(
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn, write_schema=schema):
-        return _fallback("unsupported_vendor")
+    if (connection_reason := native_connection_fallback(conn, write_schema=schema)) is not None:
+        return _fallback(connection_reason)
 
     if needs_django_integer_binding(conn, schema, objs_list):
         return _fallback("unsupported_filter_or_value")
@@ -3104,7 +3105,8 @@ def native_get_or_create(
     schema = get_write_schema(getattr(qs, "_native_schema", None))
 
     def _fallback(reason: str) -> tuple[Any, bool]:
-        record_fallback_execution(reason)
+        if not _is_nested_fallback():
+            record_fallback_execution(reason)
         with suppress_nested_fallback_telemetry():
             return orig_get_or_create(qs, defaults=defaults, **kwargs)
 
@@ -3136,9 +3138,10 @@ def native_get_or_create(
         or getattr(qs, "_prefetch_related_lookups", ())
         or qs._iterable_class is not ModelIterable
         or qs._fields is not None
-        or not _has_standard_qs_methods(qs, _GET_OR_CREATE_METHODS)
     ):
         return _fallback("direct_query_access")
+    if not _has_standard_qs_methods(qs, _GET_OR_CREATE_METHODS):
+        return _fallback("custom_queryset_method")
 
     ok_def, is_deferred_active, selected_specs = _resolve_upsert_deferred_specs(
         schema, getattr(qs, "_native_deferred", None)
@@ -3163,8 +3166,8 @@ def native_get_or_create(
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn, write_schema=schema):
-        return _fallback("unsupported_vendor")
+    if (connection_reason := native_connection_fallback(conn, write_schema=schema)) is not None:
+        return _fallback(connection_reason)
 
     select_cols = tuple(s.column for s in selected_specs) if is_deferred_active else schema.columns
     select_refs = (
@@ -3352,9 +3355,10 @@ def native_update_or_create(
         or getattr(qs, "_prefetch_related_lookups", ())
         or qs._iterable_class is not ModelIterable
         or qs._fields is not None
-        or not _has_standard_qs_methods(qs, _UPDATE_OR_CREATE_METHODS)
     ):
         return _fallback("direct_query_access")
+    if not _has_standard_qs_methods(qs, _UPDATE_OR_CREATE_METHODS):
+        return _fallback("custom_queryset_method")
 
     ok_def, is_deferred_active, selected_specs = _resolve_upsert_deferred_specs(
         schema, getattr(qs, "_native_deferred", None)
@@ -3396,8 +3400,8 @@ def native_update_or_create(
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn, write_schema=schema):
-        return _fallback("unsupported_vendor")
+    if (connection_reason := native_connection_fallback(conn, write_schema=schema)) is not None:
+        return _fallback(connection_reason)
 
     select_cols = tuple(s.column for s in selected_specs) if is_deferred_active else schema.columns
     select_refs = (
@@ -3744,11 +3748,11 @@ def native_model_save(
 
     conn = connections[db_alias]
     vendor = conn.vendor
-    if not is_supported_native_vendor(conn, write_schema=schema):
+    if (connection_reason := native_connection_fallback(conn, write_schema=schema)) is not None:
         update_fields_set_fb: frozenset[str] | None = (
             frozenset(update_fields) if update_fields is not None else None
         )
-        return _fallback("unsupported_vendor", resolved_update_fields=update_fields_set_fb)
+        return _fallback(connection_reason, resolved_update_fields=update_fields_set_fb)
 
     send_signals = not write_meta.auto_created
     has_pre_save = bool(pre_save.receivers) and send_signals and pre_save.has_listeners(origin)
@@ -4401,8 +4405,8 @@ def native_model_refresh_from_db(
 
     db_alias = using or router.db_for_read(cls, instance=instance)
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
-        return _fallback("unsupported_vendor")
+    if (connection_reason := native_connection_fallback(conn)) is not None:
+        return _fallback(connection_reason)
 
     inst_dict = instance.__dict__
     deferred_fields = [s.attname for s in schema.concrete_fields if s.attname not in inst_dict]
