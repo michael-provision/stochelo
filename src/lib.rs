@@ -3385,7 +3385,7 @@ pub(crate) mod py_bindings {
         join_history: JoinHistory,
         schema: Arc<TableSchema>,
         group_by_pk: bool,
-        joins: Vec<JoinSpec>,
+        joins: Arc<Vec<JoinSpec>>,
         select_items: Arc<Vec<SelectItem>>,
         filter: Arc<FilterNode>,
         group_by: Vec<GroupByTerm>,
@@ -3422,7 +3422,7 @@ pub(crate) mod py_bindings {
                 join_history: self.join_history.clone(),
                 schema: Arc::clone(&self.schema),
                 group_by_pk: self.group_by_pk,
-                joins: self.joins.clone(),
+                joins: Arc::clone(&self.joins),
                 select_items: Arc::clone(&self.select_items),
                 filter: Arc::clone(&self.filter),
                 group_by: self.group_by.clone(),
@@ -3614,7 +3614,7 @@ pub(crate) mod py_bindings {
             }
             let subq = SubqueryPlan {
                 schema: (*self.schema).clone(),
-                joins: self.joins.clone(),
+                joins: self.joins.as_ref().clone(),
                 select_items: self.select_items.as_ref().clone(),
                 filter: self.filter.as_ref().clone(),
                 group_by,
@@ -3725,7 +3725,7 @@ pub(crate) mod py_bindings {
                     join.fk_nullable = true;
                 }
             }
-            self.joins.push(join);
+            Arc::make_mut(&mut self.joins).push(join);
         }
 
         fn reuse_inner_joins(
@@ -4338,7 +4338,7 @@ pub(crate) mod py_bindings {
                 join_history: JoinHistory::default(),
                 schema: Arc::clone(&schema.inner),
                 group_by_pk: schema.group_by_pk,
-                joins: Vec::new(),
+                joins: Arc::default(),
                 select_items: Arc::new(select_items),
                 filter: Arc::clone(&unfiltered),
                 group_by: Vec::new(),
@@ -4424,7 +4424,7 @@ pub(crate) mod py_bindings {
             let mut next = self.clone_with_py(py);
             let offset = next.opaque_values.len();
 
-            let mut rhs_joins = other.joins.clone();
+            let mut rhs_joins = other.joins.as_ref().clone();
             let mut lhs_filter = Arc::unwrap_or_clone(next.filter);
             let mut rhs_filter = other.filter.as_ref().clone();
             let mut rhs_order_by = Arc::clone(&other.order_by);
@@ -4495,7 +4495,7 @@ pub(crate) mod py_bindings {
                     );
                 }
             }
-            next.joins = combined_joins.joins;
+            next.joins = Arc::new(combined_joins.joins);
             let mut combined = combine_filters(lhs_filter, rhs_filter, bitwise_op);
             for key in xor_inner {
                 combined = FilterNode::TrimmedJoin {
@@ -4589,7 +4589,7 @@ pub(crate) mod py_bindings {
                     key.clone_from(new_key);
                 }
             }
-            for join in &mut next.joins {
+            for join in Arc::make_mut(&mut next.joins) {
                 rename_join_keys_in_join_spec(join, &remap);
             }
             rename_join_keys_in_filter(Arc::make_mut(&mut next.filter), &remap, 0);
@@ -4716,7 +4716,7 @@ pub(crate) mod py_bindings {
             for (_, q_expr) in &self.qualify_exprs {
                 depth = depth.max(q_expr.subquery_depth());
             }
-            for join in &self.joins {
+            for join in self.joins.iter() {
                 if let Some(cond) = &join.extra_on {
                     depth = depth.max(cond.subquery_depth());
                 }
@@ -4810,7 +4810,7 @@ pub(crate) mod py_bindings {
             for (_, e) in &self.qualify_exprs {
                 flags |= crate::coverage_ext::function_flags_in_scalar(e);
             }
-            for j in &self.joins {
+            for j in self.joins.iter() {
                 if let Some(eo) = &j.extra_on {
                     flags |= crate::coverage_ext::function_flags_in_filter(eo);
                 }
@@ -4875,7 +4875,7 @@ pub(crate) mod py_bindings {
             for (_, e) in &mut next.qualify_exprs {
                 crate::coverage_ext::rewrite_uuid4_pg_legacy_in_scalar(e);
             }
-            for j in &mut next.joins {
+            for j in Arc::make_mut(&mut next.joins) {
                 if let Some(eo) = &mut j.extra_on {
                     crate::coverage_ext::rewrite_uuid4_pg_legacy_in_filter(eo);
                 }
@@ -5702,7 +5702,10 @@ pub(crate) mod py_bindings {
             items: Vec<(String, Bound<'_, PyAny>)>,
         ) -> PyResult<Self> {
             let mut next = self.with_select_items(py, items)?;
-            crate::compiler::use_table_qualifiers(&next.schema.table, &mut next.joins);
+            crate::compiler::use_table_qualifiers(
+                &next.schema.table,
+                Arc::make_mut(&mut next.joins).as_mut_slice(),
+            );
             Ok(next)
         }
 

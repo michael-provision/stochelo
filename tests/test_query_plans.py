@@ -1203,6 +1203,30 @@ def test_projected_get_clears_only_ordering_joins(request, db):
     assert ordered.count(title) == 2
 
 
+@pytest.mark.parametrize("db", ["sqlite_unified_db", "pg_unified_db"])
+def test_join_changes_stay_local_to_the_query_branch(request, db):
+    target = request.getfixturevalue(db)
+    alias, stock = target if isinstance(target, tuple) else (target, target)
+
+    def branches(using):
+        items = W9Item.objects.using(using).filter(group__tier__gte=1).order_by("id")
+        sibling = items.values_list("title", "group__name")
+        ancestor = items.filter(group__root__name="Alpha")
+        related = items.values_list("title", "group__root__name")
+        return (
+            list(ancestor.values_list("title", flat=True)),
+            list(related),
+            list(sibling),
+            list(items.values_list("title", flat=True)),
+        )
+
+    children, related, sibling, original = _assert_parity(
+        alias, branches, stock_alias=stock, use_direct_driver=True
+    )
+    assert children == ["Item Two", "Item Five"]
+    assert len(related) == len(sibling) == len(original) == 6
+
+
 def test_filtering_a_clone_preserves_the_original_predicates(sqlite_db, sqlite_unified_db):
     def branches(alias):
         items = W9Item.objects.using(alias).filter(group__tier__gte=1).order_by("id")
