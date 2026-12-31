@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{ColRef, ExprCmpOp, FilterNode, OrderTarget, OrderTerm, ScalarExpr};
+use crate::ir::{ArithOp, ColRef, ExprCmpOp, FilterNode, OrderTarget, OrderTerm, ScalarExpr, SqlParam};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -273,7 +273,17 @@ fn bind_outer_cols_at(
             if lhs_needs_outer_binding(lhs, scope) {
                 return false;
             }
-            match rhs {
+            let target = match rhs.as_mut() {
+                Some(ScalarExpr::BinOp {
+                    op: ArithOp::Add | ArithOp::Sub,
+                    left,
+                    right,
+                }) if scope == 1 && matches!(right.as_ref(), ScalarExpr::Lit(SqlParam::Int(_))) => {
+                    Some(left.as_mut())
+                }
+                expr => expr,
+            };
+            match target {
                 None => true,
                 Some(ScalarExpr::OuterCol { col_ref, depth }) => {
                     if *depth != scope || col_ref.join_key.is_some() {
@@ -389,7 +399,7 @@ pub mod py_fast_filter {
         MASK_OUTER_REF_DEFERRED, VAL_KIND_BOOL, VAL_KIND_DATE, VAL_KIND_DATETIME, VAL_KIND_DECIMAL,
         VAL_KIND_FLOAT, VAL_KIND_INT, VAL_KIND_OTHER, VAL_KIND_STR, VAL_KIND_TIME, VAL_KIND_UUID,
     };
-    use crate::ir::{ColRef, FilterNode, JoinSpec, Lookup, ScalarExpr, SelectItem, SqlParam};
+    use crate::ir::{ArithOp, ColRef, FilterNode, JoinSpec, Lookup, ScalarExpr, SelectItem, SqlParam};
 
     const MAX_Q_DEPTH: usize = 64;
     const MAX_SUBQUERY_DEPTH: usize = 40;
@@ -405,6 +415,8 @@ pub mod py_fast_filter {
         pub negated_expr_cls: Py<PyAny>,
         pub f_cls: Py<PyAny>,
         pub outer_ref_cls: Py<PyAny>,
+        combined_cls: Py<PyAny>,
+        value_cls: Py<PyAny>,
         pub uuid_cls: Py<PyAny>,
         pub datetime_cls: Py<PyAny>,
         pub date_cls: Py<PyAny>,
@@ -460,6 +472,7 @@ pub mod py_fast_filter {
             can_use_combined_in_ordering: Option<Bound<'_, PyAny>>,
             snapshot_nested_in: Option<Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
+            let expressions = py.import("django.db.models.expressions")?;
             let exists_default_template: String = exists_cls
                 .getattr(intern!(py, "template"))?
                 .extract()?;
@@ -499,6 +512,8 @@ pub mod py_fast_filter {
                 negated_expr_cls: negated_expr_cls.unbind(),
                 f_cls: f_cls.unbind(),
                 outer_ref_cls: outer_ref_cls.unbind(),
+                combined_cls: expressions.getattr("CombinedExpression")?.unbind(),
+                value_cls: expressions.getattr("Value")?.unbind(),
                 uuid_cls: uuid_cls.unbind(),
                 datetime_cls: datetime_cls.unbind(),
                 date_cls: date_cls.unbind(),
@@ -2559,53 +2574,127 @@ pub mod py_fast_filter {
                 ));
             }
 
-            if vt_addr == self.types.outer_ref_type_addr {
-                if !self.allow_outer_ref {
-                    return Ok(AtomCompileResult::Fallback);
-                }
-                let key = val.getattr(intern!(self.py, "name"))?;
-                let (name, nested) =
-                    if key.get_type_ptr() as usize == self.types.outer_ref_type_addr {
-                        (
-                            key.getattr(intern!(self.py, "name"))?,
-                            Some(Arc::new(key.unbind())),
-                        )
-                    } else {
-                        (key, None)
-                    };
-                let depth = if nested.is_some() { 2 } else { 1 };
-                if name.get_type_ptr() as usize != self.types.str_type_addr {
-                    return Ok(AtomCompileResult::Fallback);
-                }
-                let ref_name = name.cast::<PyString>()?.to_str()?;
-                if ref_name.is_empty() {
-                    return Ok(AtomCompileResult::Fallback);
-                }
-                self.unbound_outer_refs.push(UnboundOuterRef {
-                    name: ref_name.to_owned(),
-                    lhs_kind,
-                    nested,
-                });
-                self.commit_hops(hops);
-                return Ok(AtomCompileResult::Node(
-                    FilterNode::ExprCmp {
-                        lhs: ScalarExpr::Col(col_ref),
-                        op: cmp_op,
-                        rhs: Some(ScalarExpr::OuterCol {
-                            col_ref: ColRef {
-                                join_key: None,
-                                col: ref_name.to_owned(),
-                            },
-                            depth,
-                        }),
-                        guard_lhs_null: true,
-                        guard_rhs_null: false,
-                    },
-                    Some(val.call_method0(intern!(self.py, "copy"))?),
-                ));
+            if !self.allow_outer_ref {
+                return Ok(AtomCompileResult::Fallback);
             }
+            let (rhs, snapshot) = if vt_addr == self.types.outer_ref_type_addr {
+                let Some(rhs) = self.outer_column(val, lhs_kind, true)? else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                (rhs, val.call_method0(intern!(self.py, "copy"))?)
+            } else if vt_addr == self.types.combined_cls.as_ptr() as usize
+                && lhs_kind == VAL_KIND_INT
+                && !lhs_field.is_fk
+            {
+                let Some(offset) = self.outer_offset(val)? else {
+                    return Ok(AtomCompileResult::Fallback);
+                };
+                offset
+            } else {
+                return Ok(AtomCompileResult::Fallback);
+            };
+            self.commit_hops(hops);
+            Ok(AtomCompileResult::Node(
+                FilterNode::ExprCmp {
+                    lhs: ScalarExpr::Col(col_ref),
+                    op: cmp_op,
+                    rhs: Some(rhs),
+                    guard_lhs_null: true,
+                    guard_rhs_null: false,
+                },
+                Some(snapshot),
+            ))
+        }
 
-            Ok(AtomCompileResult::Fallback)
+        fn outer_column(
+            &mut self,
+            val: &Bound<'py, PyAny>,
+            lhs_kind: u8,
+            allow_nested: bool,
+        ) -> PyResult<Option<ScalarExpr>> {
+            let key = val.getattr(intern!(self.py, "name"))?;
+            let (name, nested) =
+                if allow_nested && key.get_type_ptr() as usize == self.types.outer_ref_type_addr {
+                    (
+                        key.getattr(intern!(self.py, "name"))?,
+                        Some(Arc::new(key.unbind())),
+                    )
+                } else {
+                    (key, None)
+                };
+            if name.get_type_ptr() as usize != self.types.str_type_addr {
+                return Ok(None);
+            }
+            let ref_name = name.cast::<PyString>()?.to_str()?;
+            if ref_name.is_empty() {
+                return Ok(None);
+            }
+            let depth = if nested.is_some() { 2 } else { 1 };
+            self.unbound_outer_refs.push(UnboundOuterRef {
+                name: ref_name.to_owned(),
+                lhs_kind,
+                nested,
+            });
+            Ok(Some(ScalarExpr::OuterCol {
+                col_ref: ColRef {
+                    join_key: None,
+                    col: ref_name.to_owned(),
+                },
+                depth,
+            }))
+        }
+
+        fn outer_offset(
+            &mut self,
+            val: &Bound<'py, PyAny>,
+        ) -> PyResult<Option<(ScalarExpr, Bound<'py, PyAny>)>> {
+            let outer = val.getattr(intern!(self.py, "lhs"))?;
+            let literal = val.getattr(intern!(self.py, "rhs"))?;
+            let connector = val.getattr(intern!(self.py, "connector"))?;
+            if outer.get_type_ptr() as usize != self.types.outer_ref_type_addr
+                || literal.get_type_ptr() != self.types.value_cls.as_ptr().cast()
+                || connector.get_type_ptr() as usize != self.types.str_type_addr
+                || val
+                    .getattr(intern!(self.py, "__dict__"))?
+                    .contains(intern!(self.py, "output_field"))?
+                || literal
+                    .getattr(intern!(self.py, "__dict__"))?
+                    .contains(intern!(self.py, "output_field"))?
+            {
+                return Ok(None);
+            }
+            let op = match connector.cast::<PyString>()?.to_str()? {
+                "+" => ArithOp::Add,
+                "-" => ArithOp::Sub,
+                _ => return Ok(None),
+            };
+            let value = literal.getattr(intern!(self.py, "value"))?;
+            if value.get_type_ptr() as usize != self.types.int_type_addr {
+                return Ok(None);
+            }
+            let Ok(amount) = value.extract::<i64>() else {
+                return Ok(None);
+            };
+            let Some(left) = self.outer_column(&outer, VAL_KIND_INT, false)? else {
+                return Ok(None);
+            };
+            let snapshot = val.call_method0(intern!(self.py, "copy"))?;
+            snapshot.setattr(
+                intern!(self.py, "lhs"),
+                outer.call_method0(intern!(self.py, "copy"))?,
+            )?;
+            snapshot.setattr(
+                intern!(self.py, "rhs"),
+                literal.call_method0(intern!(self.py, "copy"))?,
+            )?;
+            Ok(Some((
+                ScalarExpr::BinOp {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(ScalarExpr::Lit(SqlParam::Int(amount))),
+                },
+                snapshot,
+            )))
         }
 
         fn check_inner_ordering(
@@ -3637,7 +3726,9 @@ pub mod py_fast_filter {
             }
 
             let vt_addr = val.get_type_ptr() as usize;
-            if (vt_addr == self.types.f_type_addr || vt_addr == self.types.outer_ref_type_addr)
+            if (vt_addr == self.types.f_type_addr
+                || vt_addr == self.types.outer_ref_type_addr
+                || (self.allow_outer_ref && vt_addr == self.types.combined_cls.as_ptr() as usize))
                 && lookup.to_expr_cmp_op().is_some()
             {
                 return self.compile_f_or_outer_ref_rhs(field, lookup, col_ref, hops, val);

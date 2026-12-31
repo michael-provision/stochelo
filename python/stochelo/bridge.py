@@ -3089,6 +3089,31 @@ def _can_reuse_exists_plan(qs: QuerySet, payload: Any) -> bool:
     return first[0] is None and first[1] == "filter" and first[2] is payload
 
 
+def _can_bind_outer_filters(qs: QuerySet, outer: OuterRefContext, for_exists: bool) -> bool:
+    if (
+        qs._native_state_mask & (64 | 128)
+        or qs._native_has_agg_annotations
+        or qs._native_filtered_relations
+        or outer.filtered_relations
+        or qs._native_plan.is_distinct()
+    ):
+        return False
+    if for_exists:
+        return not qs._native_order_explicit and not (
+            qs._native_annotations and qs._native_multi_valued_joins
+        )
+    return (
+        qs._fields is not None
+        and len(qs._native_select_items) == 1
+        and qs._native_select_items[0][0] == "col"
+        and not qs._native_annotations
+        and not qs._native_multi_valued_joins
+        and not qs._native_order_joins
+        and not qs._native_has_expr_order
+        and not qs._native_plan.subquery_depth()
+    )
+
+
 def _replay_inner_ops_with_outer(
     inner_qs: QuerySet,
     inner_schema: ModelNativeSchema,
@@ -3106,16 +3131,7 @@ def _replay_inner_ops_with_outer(
     bool,
     str | None,
 ]:
-    if (
-        for_exists
-        and not (inner_qs._native_state_mask & (64 | 128))
-        and not inner_qs._native_has_agg_annotations
-        and not (inner_qs._native_annotations and inner_qs._native_multi_valued_joins)
-        and not inner_qs._native_filtered_relations
-        and not inner_qs._native_order_explicit
-        and not outer_ctx.filtered_relations
-        and not inner_qs._native_plan.is_distinct()
-    ):
+    if _can_bind_outer_filters(inner_qs, outer_ctx, for_exists):
         bound = inner_qs._native_plan.bind_exists_outer_refs(
             get_rust_schema_meta(outer_ctx.schema), _BRIDGE_FAST_FILTER_TYPES, outer_ctx.annotations
         )
@@ -3125,7 +3141,7 @@ def _replay_inner_ops_with_outer(
                 _record_edges(outer_ctx.required_joins, list(edges.values()))
             return (
                 plan, inner_qs._native_select_items, inner_qs._native_joins, {},
-                inner_qs._fields is not None, False, False, None,
+                inner_qs._fields is not None, inner_qs._native_order_explicit, False, None,
             )
     plan, joins = make_initial_plan(inner_schema)
     order_joins: dict[str, JoinEdge] = {}
