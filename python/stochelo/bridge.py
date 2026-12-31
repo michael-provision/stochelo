@@ -169,6 +169,7 @@ from stochelo.schema import (
     get_reverse_rels_by_accessor,
     get_reverse_rels_by_query_name,
     get_rust_schema_meta,
+    has_custom_save_preparation,
     has_nested_datetime,
     is_json_null,
     resolve_const_db_default,
@@ -11681,11 +11682,17 @@ def _prep_write_scalar(
         return True, DeferredDbPrep(target, value, "save", for_save=True), None
     if isinstance(value, (BaseExpression, Combinable, QuerySet, DatabaseDefault)):
         return False, None, None
+    if spec.is_custom_presave_ok:
+        if (
+            hasattr(value, "resolve_expression")
+            or hasattr(value, "as_sql")
+            or hasattr(value, "prepare_database_save")
+        ):
+            return False, None, None
+        return True, DeferredDbPrep(spec.field, value, "save", for_save=True), value
     if value is None:
         if spec.is_file and not for_queryset_update:
             return True, "", None
-        if spec.is_custom_presave_ok:
-            return True, DeferredDbPrep(spec.field, None, "save", for_save=True), None
         return True, None, None
     if spec.is_fast_int:
         if type(value) not in (int, str) and issubclass(type(value), (int, str)):
@@ -11863,14 +11870,6 @@ def _prep_write_scalar(
         if isinstance(value, str):
             return True, DeferredDbPrep(target, str(value), "save", for_save=True), value
         return False, None, None
-    if spec.is_custom_presave_ok:
-        if (
-            hasattr(value, "resolve_expression")
-            or hasattr(value, "as_sql")
-            or hasattr(value, "prepare_database_save")
-        ):
-            return False, None, None
-        return True, DeferredDbPrep(spec.field, value, "save", for_save=True), value
     return False, None, None
 
 
@@ -12586,6 +12585,8 @@ def prepare_update_assignments(
             return None, "has_annotations_or_expressions"
 
         if isinstance(val, (BaseExpression, Combinable)):
+            if has_custom_save_preparation(spec.field):
+                return None, "has_annotations_or_expressions"
             if _requires_update_join_check(schema, val):
                 return None, "has_joins_or_relations"
             if spec.is_json and is_json_null(val):
@@ -12701,6 +12702,8 @@ def prepare_internal_update_assignments(
             return None, "has_annotations_or_expressions"
 
         if isinstance(val, (BaseExpression, Combinable)):
+            if has_custom_save_preparation(spec.field):
+                return None, "has_annotations_or_expressions"
             if _requires_update_join_check(schema, val):
                 return None, "has_joins_or_relations"
             if spec.is_json and is_json_null(val):

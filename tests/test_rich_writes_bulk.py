@@ -672,6 +672,37 @@ def test_bulk_create_uses_underlying_string_enum_value():
     assert list(RwbParent.objects.order_by("pk").values_list("name", flat=True)) == ["open", "closed"]
 
 
+@pytest.mark.parametrize("on_instance", [True, False])
+def test_writes_follow_field_preparation_changes_on_cached_queries(monkeypatch, on_instance):
+    field = RwbParent._meta.get_field("name")
+    original = type(field).get_db_prep_save
+
+    def uppercase(self, value, connection):
+        if isinstance(value, str):
+            value = value.upper()
+        return original(self, value, connection)
+
+    with stochelo.patch_django():
+        rows = RwbParent.objects.all()
+        first = rows.create(name="first")
+        last = rows.create(name="last")
+        with monkeypatch.context() as patch:
+            if on_instance:
+                patch.setattr(field, "get_db_prep_save", uppercase.__get__(field))
+            else:
+                patch.setattr(type(field), "get_db_prep_save", uppercase)
+            first.name = "saved"
+            first.save(update_fields=["name"])
+            assert rows.filter(pk=last.pk).update(name="updated") == 1
+            RwbParent.objects.create(name="created")
+            rows.bulk_create([RwbParent(name="batch")])
+        rows.create(name="restored")
+
+    assert list(RwbParent.objects.order_by("pk").values_list("name", flat=True)) == [
+        "SAVED", "UPDATED", "CREATED", "BATCH", "restored"
+    ]
+
+
 def test_bulk_update_prepares_custom_integer_once_with_an_expression():
     calls = []
 

@@ -262,6 +262,7 @@ from stochelo.schema import (
     default_ordering_may_join,
     get_native_schema,
     get_rust_schema_meta,
+    get_write_schema,
     has_standard_manager,
     has_standard_save_internals,
     hydrate_models_from_db,
@@ -2974,7 +2975,11 @@ def _manager_query(original, get_queryset, name, method):
             if is_get:
                 return _manager_get(self, kwargs)
             if is_create:
-                if not args and (schema := get_native_schema(self.model)) is not None and not schema.is_mti:
+                if (
+                    not args
+                    and (schema := get_write_schema(get_native_schema(self.model))) is not None
+                    and not schema.is_mti
+                ):
                     return _create_from_schema(self, schema, kwargs)
                 return original(self, *args, **kwargs)
             qs = _OBJ_NEW(QuerySet)
@@ -9697,9 +9702,7 @@ def _patched_create(self: QuerySet, **kwargs) -> Any:
     if not _FAST_NATIVE_OK and _should_bypass_for_write():
         _ensure_stock_query(self, _bypass_reason())
         return _ORIG_METHODS["create"](self, **kwargs)
-    schema: ModelNativeSchema | None = self._native_schema
-    if schema is None:
-        schema = get_native_schema(self.model)
+    schema = get_write_schema(self._native_schema or get_native_schema(self.model))
     if schema is None:
         return _stock_create(self, kwargs, "model_inheritance_or_proxy")
 
@@ -9921,9 +9924,7 @@ def _patched_bulk_create(
             orig_bulk_create=_ORIG_METHODS["bulk_create"],
         )
 
-    schema: ModelNativeSchema | None = self._native_schema
-    if schema is None:
-        schema = get_native_schema(self.model)
+    schema = get_write_schema(self._native_schema or get_native_schema(self.model))
     if schema is None:
         record_fallback_execution("model_inheritance_or_proxy")
         return _ORIG_METHODS["bulk_create"](
@@ -10320,7 +10321,7 @@ def _collect_mti_save_hierarchy(
         cur = stack.pop()
         if cur in schemas_by_model:
             continue
-        cur_schema = schema if cur is schema.model else get_native_schema(cur)
+        cur_schema = schema if cur is schema.model else get_write_schema(get_native_schema(cur))
         if cur_schema is None or cur_schema.is_composite_pk:
             return None
         opts = cur._meta
@@ -10889,7 +10890,7 @@ def _try_native_mti_update(
     assign_subquery_dbs: set[str] = set()
     prepared_targets: list[tuple[type[models.Model], ModelNativeSchema, str | None, list[tuple[str, Any]]]] = []
     for owner_model, owner_kwargs in kwargs_by_model.items():
-        owner_schema = schema if owner_model is schema.model else get_native_schema(owner_model)
+        owner_schema = schema if owner_model is schema.model else get_write_schema(get_native_schema(owner_model))
         if owner_schema is None:
             return False, 0
         owner_assigns, owner_reason = prepare_update_assignments(
@@ -11026,7 +11027,8 @@ def _patched_model_save(
     origin = self.__class__
     schema = get_native_schema(origin)
     if schema is not None and schema.is_mti:
-        if _try_native_mti_model_save(
+        schema = get_write_schema(schema)
+        if schema is not None and _try_native_mti_model_save(
             self,
             schema,
             force_insert=force_insert,
@@ -11224,7 +11226,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
     if self._native_combinator_op is not None:
         check_not_supported_on_combinator(self, "update")
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
-    schema: ModelNativeSchema | None = self._native_schema
+    schema = get_write_schema(self._native_schema)
     if plan is None or schema is None:
         recovered = _try_recover_clean_clone(self)
         if recovered is not None:
@@ -11482,7 +11484,7 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
         _ensure_stock_query(self, _bypass_reason())
         return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
     plan: NativeQueryPlan | None = _ensure_native_plan(self)
-    schema: ModelNativeSchema | None = self._native_schema
+    schema = get_write_schema(self._native_schema)
     if plan is not None and plan.is_sliced():
         raise TypeError("Cannot update a query once a slice has been taken.")
 

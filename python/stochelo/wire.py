@@ -2686,7 +2686,7 @@ def _field_hybrid_wire_coercion(
     if spec.is_json and type(target) is models.JSONField and target.decoder is None:
         return COERCE_NONE if is_sqlite else COERCE_STR, (col_expr, ops_convs + col_convs)
 
-    if _is_standard_field(field) and _is_standard_field(target):
+    if not spec.is_custom_presave_ok and _is_standard_field(field) and _is_standard_field(target):
         if conn.vendor == "postgresql" and spec.is_datetime and not col_convs and not ops_convs:
             return COERCE_DATETIME_UTC, (col_expr, [_pg_datetime_converter(tz_key)])
         if is_sqlite and isinstance(target, models.DecimalField):

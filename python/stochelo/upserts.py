@@ -92,6 +92,8 @@ from stochelo.schema import (
     get_fast_create_meta,
     get_fast_save_meta,
     get_native_schema,
+    get_write_schema,
+    has_custom_save_preparation,
     has_standard_save_internals,
     hydrate_models_from_db,
     is_json_null,
@@ -2231,7 +2233,7 @@ def native_bulk_update(
     field_specs: list[FieldSpec] = []
     seen_attnames: set[str] = set()
     for f in field_objs:
-        if getattr(f, "generated", False):
+        if getattr(f, "generated", False) or has_custom_save_preparation(f):
             return _fallback("custom_field_presave_or_default")
         spec = schema.fields_by_lookup_name.get(f.attname)
         if spec is None or (
@@ -2399,9 +2401,7 @@ def native_bulk_create_with_conflicts(
                 unique_fields=unique_fields,
             )
 
-    schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
-    if schema is None:
-        schema = get_native_schema(qs.model)
+    schema = get_write_schema(getattr(qs, "_native_schema", None) or get_native_schema(qs.model))
     if schema is None or schema.is_mti:
         return _fallback("model_inheritance_or_proxy")
     if schema.is_composite_pk:
@@ -3079,7 +3079,7 @@ def native_get_or_create(
         qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
 
     plan = getattr(qs, "_native_plan", None)
-    schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
+    schema = get_write_schema(getattr(qs, "_native_schema", None))
 
     def _fallback(reason: str) -> tuple[Any, bool]:
         record_fallback_execution(reason)
@@ -3293,7 +3293,7 @@ def native_update_or_create(
         qs._filter_or_exclude_inplace(_neg, _f_args, _f_kwargs)
 
     plan = getattr(qs, "_native_plan", None)
-    schema: ModelNativeSchema | None = getattr(qs, "_native_schema", None)
+    schema = get_write_schema(getattr(qs, "_native_schema", None))
 
     def _fallback(reason: str) -> tuple[Any, bool]:
         record_fallback_execution(reason)
@@ -3681,7 +3681,7 @@ def native_model_save(
                 update_fields=resolved_update_fields,
             )
 
-    schema = get_native_schema(origin)
+    schema = get_write_schema(get_native_schema(origin))
     if schema is None or schema.is_mti:
         return _fallback("model_inheritance_or_proxy")
 
