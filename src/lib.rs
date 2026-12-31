@@ -52,7 +52,7 @@ pub(crate) mod py_bindings {
     use crate::compiler::{
         collect_distinct_extra_select, compile_aggregate, compile_aggregate_items,
         compile_count_with_distinct_targets,
-        compile_delete, compile_exists_with_distinct_targets, compile_insert_sql,
+        compile_delete, compile_exists_with_distinct_targets, compile_insert_with_casts,
         compile_pg_unnest_insert_sql, compile_qualify_count, compile_qualify_exists,
         compile_qualify_select_with_options, compile_select_with_distinct_targets, compile_update_with_joins,
         CompiledQuery,
@@ -6331,15 +6331,24 @@ pub(crate) mod py_bindings {
     }
 
     #[pyfunction]
-    #[pyo3(signature = (table, columns, row_count, returning_col=None, ignore_conflicts=false))]
+    #[pyo3(signature = (table, columns, row_count, returning_col=None, ignore_conflicts=false, pg_casts=None))]
     fn compile_insert(
         table: &str,
         columns: Vec<String>,
         row_count: usize,
         returning_col: Option<&str>,
         ignore_conflicts: bool,
-    ) -> String {
-        compile_insert_sql(table, &columns, row_count, returning_col, ignore_conflicts)
+        pg_casts: Option<crate::compiler::PgWriteCasts>,
+    ) -> PyResult<String> {
+        crate::writes_ext::validate_pg_write_casts(pg_casts.as_ref())?;
+        Ok(compile_insert_with_casts(
+            table,
+            &columns,
+            row_count,
+            returning_col,
+            ignore_conflicts,
+            pg_casts.as_ref(),
+        ))
     }
 
     #[pyfunction]

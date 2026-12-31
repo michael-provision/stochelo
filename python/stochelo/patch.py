@@ -9747,7 +9747,7 @@ def _create_from_schema(
         qs._for_write = True
     db_alias = _resolve_qs_db(self, for_write=True)
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
+    if not is_supported_native_vendor(conn, write_schema=schema):
         return _stock_create(self, kwargs, "unsupported_vendor")
 
     init_required = requires_model_init(schema, kwargs, db_alias, in_transaction=conn.in_atomic_block)
@@ -9949,7 +9949,7 @@ def _patched_bulk_create(
     db_alias = self.db
     conn = connections[db_alias]
     if (
-        not is_supported_native_vendor(conn)
+        not is_supported_native_vendor(conn, write_schema=schema)
         or not conn.features.can_return_rows_from_bulk_insert
         or (ignore_conflicts and not conn.features.supports_ignore_conflicts)
     ):
@@ -10047,7 +10047,7 @@ def _patched_bulk_create(
     returning_plan_with = None
     params_with_pk = None
     if objs_with_pk:
-        if needs_returning:
+        if schema.pg_write_casts or needs_returning:
             returning_plan_with = prepare_bulk_create_returning_group(
                 schema,
                 objs_with_pk,
@@ -10089,7 +10089,7 @@ def _patched_bulk_create(
     returning_plan_without = None
     params_without_pk = None
     if objs_without_pk:
-        if schema.allowed_db_returning_field_objs:
+        if schema.pg_write_casts or schema.allowed_db_returning_field_objs:
             returning_plan_without = prepare_bulk_create_returning_group(
                 schema,
                 objs_without_pk,
@@ -10390,7 +10390,7 @@ def _try_native_mti_model_save(
     else:
         db_alias = router.db_for_write(origin, instance=instance)
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
+    if not is_supported_native_vendor(conn, write_schema=schema):
         return False
 
     instance._prepare_related_fields_for_save(operation_name="save")
@@ -10691,7 +10691,7 @@ def _try_native_mti_create(
         return False, None
     qs._for_write = True
     db_alias = _resolve_qs_db(qs, for_write=True)
-    if not is_supported_native_vendor(connections[db_alias]):
+    if not is_supported_native_vendor(connections[db_alias], write_schema=schema):
         return False, None
     obj = cls(**kwargs)
     handled = _try_native_mti_model_save(
@@ -10917,7 +10917,7 @@ def _try_native_mti_update(
     if all_sub_dbs and any(sdb != db_alias for sdb in all_sub_dbs):
         return False, 0
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
+    if not is_supported_native_vendor(conn, write_schema=schema):
         return False, 0
 
     if len(prepared_targets) == 1:
@@ -11287,7 +11287,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
                 all_sub_cpk = self._native_subquery_dbs | assign_subquery_dbs_cpk
                 if not (all_sub_cpk and any(sdb != db_alias_cpk for sdb in all_sub_cpk)):
                     conn_cpk = connections[db_alias_cpk]
-                    if is_supported_native_vendor(conn_cpk):
+                    if is_supported_native_vendor(conn_cpk, write_schema=schema):
                         pk_refs_cpk = [(pks.parent_join_key, pks.column) for pks in schema.pk_specs]
                         sel_plan_cpk = _prepare_function_plan(
                             plan.clone_plan().with_order_by([]).with_select_columns(pk_refs_cpk),
@@ -11398,7 +11398,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
             and any(sdb != db_alias_f for sdb in self._native_subquery_dbs)
         ):
             conn_f = connections[db_alias_f]
-            if is_supported_native_vendor(conn_f):
+            if is_supported_native_vendor(conn_f, write_schema=schema):
                 wrapped_f = object.__getattribute__(_django_settings, "_wrapped")
                 use_tz_f = (
                     bool(wrapped_f.USE_TZ)
@@ -11452,7 +11452,7 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
             record_fallback_execution("cross_db_subquery")
         return _django_write(self, "update", **kwargs)
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
+    if not is_supported_native_vendor(conn, write_schema=schema):
         if not _is_nested_fallback():
             record_fallback_execution("unsupported_vendor")
         return _django_write(self, "update", **kwargs)
@@ -11515,7 +11515,7 @@ def _patched_update_internal(self: QuerySet, values, returning_fields=None) -> A
         return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
 
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
+    if not is_supported_native_vendor(conn, write_schema=schema):
         return _ORIG_METHODS["_update"](self, values, returning_fields=returning_fields)
 
     function_flags = plan.function_flags(False, False)

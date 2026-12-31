@@ -6002,6 +6002,80 @@ def test_aiterator_locks_only_fetched_batches(pg_aliases, sync_parent, buffered,
         assert available() == list("abcd")
 
 
+@pytest.mark.parametrize("kind", ["array", "range", "json"])
+@pytest.mark.parametrize("mode", ["sync", "async", "atomic"])
+@isolate_apps()
+def test_pg_prepared_writes_follow_column_type_change(pg_aliases, kind, mode):
+    from django.contrib.postgres.fields import ArrayField, IntegerRangeField
+    from psycopg.types.range import Range
+
+    alias = pg_aliases["uni"]
+
+    class Before(models.Model):
+        value = models.CharField(max_length=20)
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_changed_input"
+
+    class After(models.Model):
+        if kind == "range":
+            value = IntegerRangeField(null=True)
+        else:
+            value = ArrayField(
+                models.IntegerField() if kind == "array" else models.JSONField(), null=True
+            )
+
+        class Meta:
+            app_label = "contenttypes"
+            db_table = "stochelo_changed_input"
+
+    def insert(model, value):
+        rows = model.objects.using(alias)
+
+        async def write():
+            async with stochelo.aatomic(using=alias) if mode == "atomic" else nullcontext():
+                return await rows.acreate(value=value)
+
+        return rows.create(value=value) if mode == "sync" else asyncio.run(write())
+
+    close_async_wire_pools()
+    with _open_psycopg_conn() as conn:
+        conn.autocommit = True
+        conn.execute(
+            "CREATE TABLE stochelo_changed_input "
+            "(id bigserial PRIMARY KEY, value varchar(20), writer integer DEFAULT pg_backend_pid())"
+        )
+        try:
+            assert insert(Before, "one").pk == 1
+            if kind == "array":
+                conn.execute(
+                    "ALTER TABLE stochelo_changed_input ALTER COLUMN value TYPE integer[] "
+                    "USING ARRAY[length(value)]"
+                )
+                first, second = [3], [7, 8]
+            elif kind == "json":
+                conn.execute(
+                    "ALTER TABLE stochelo_changed_input ALTER COLUMN value TYPE jsonb[] "
+                    "USING ARRAY[to_jsonb(value)]"
+                )
+                first, second = ["one"], [{"k": 7}]
+            else:
+                conn.execute(
+                    "ALTER TABLE stochelo_changed_input ALTER COLUMN value TYPE int4range "
+                    "USING int4range(0, length(value))"
+                )
+                first, second = Range(0, 3), Range(7, 9)
+            assert insert(After, None).pk == 2
+            assert insert(After, second).pk == 3
+            rows = conn.execute("SELECT value, writer FROM stochelo_changed_input ORDER BY id").fetchall()
+            assert [value for value, _ in rows] == [first, None, second]
+            assert len({writer for _, writer in rows}) == 1
+        finally:
+            conn.execute("DROP TABLE stochelo_changed_input")
+            close_async_wire_pools()
+
+
 @pytest.mark.parametrize("nested", [False, True])
 @isolate_apps()
 def test_aatomic_evicts_stale_plan_after_rollback(pg_aliases, nested):

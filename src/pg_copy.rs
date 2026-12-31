@@ -1079,6 +1079,7 @@ pub mod py_pg_copy {
         py: Python<'_>,
         ptr: *mut ffi::PyObject,
         elem_kind: PgBulkColKind,
+        max_chars: Option<usize>,
         ctx: &BulkEncodeCtx<'_>,
         out: &mut BytesMut,
     ) -> bool {
@@ -1125,6 +1126,13 @@ pub mod py_pg_copy {
                         return false;
                     }
                     let el_len = out.len() - (slot + 4);
+                    if elem_kind == PgBulkColKind::Varchar
+                        && let Some(limit) = max_chars
+                        && el_len > limit
+                        && ffi::PyUnicode_GetLength(item_ptr) as usize > limit
+                    {
+                        return false;
+                    }
                     let Ok(el_len_i32) = i32::try_from(el_len) else {
                         return false;
                     };
@@ -1148,6 +1156,7 @@ pub mod py_pg_copy {
         col_specs: &[(u8, u8)],
         check_model_cls: Option<&Bound<'_, PyAny>>,
         require_non_null_col_idx: Option<usize>,
+        array_widths: Option<&[Option<usize>]>,
         use_tz: bool,
         session_tz_is_utc: bool,
     ) -> PyResult<Option<BytesMut>> {
@@ -1228,6 +1237,7 @@ pub mod py_pg_copy {
                             py,
                             val_ptr,
                             elem_kind.expect("validated"),
+                            array_widths.and_then(|w| w.get(col_idx)).copied().flatten(),
                             &ctx,
                             &mut buf,
                         )

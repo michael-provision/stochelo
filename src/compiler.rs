@@ -4688,12 +4688,40 @@ pub fn compile_exists_with_distinct_targets(
     }
 }
 
+pub(crate) type PgWriteCasts = std::collections::HashMap<String, String>;
+
+pub(crate) fn push_write_placeholder(out: &mut String, casts: Option<&PgWriteCasts>, col: &str) {
+    out.push_str("%s");
+    if let Some(ty) = casts.and_then(|types| types.get(col)) {
+        out.push_str("::");
+        out.push_str(ty);
+    }
+}
+
 pub fn compile_insert_sql(
     table: &str,
     columns: &[String],
     row_count: usize,
     returning_col: Option<&str>,
     ignore_conflicts: bool,
+) -> String {
+    compile_insert_with_casts(
+        table,
+        columns,
+        row_count,
+        returning_col,
+        ignore_conflicts,
+        None,
+    )
+}
+
+pub(crate) fn compile_insert_with_casts(
+    table: &str,
+    columns: &[String],
+    row_count: usize,
+    returning_col: Option<&str>,
+    ignore_conflicts: bool,
+    casts: Option<&PgWriteCasts>,
 ) -> String {
     if row_count == 0 {
         return String::new();
@@ -4714,11 +4742,11 @@ pub fn compile_insert_sql(
         sql.push_str(") VALUES ");
         let mut row_pattern = String::with_capacity(2 + columns.len() * 4);
         row_pattern.push('(');
-        for idx in 0..columns.len() {
+        for (idx, col) in columns.iter().enumerate() {
             if idx > 0 {
                 row_pattern.push_str(", ");
             }
-            row_pattern.push_str("%s");
+            push_write_placeholder(&mut row_pattern, casts, col);
         }
         row_pattern.push(')');
         for row_idx in 0..row_count {

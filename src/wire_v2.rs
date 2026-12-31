@@ -16619,7 +16619,7 @@ mod py_wire_v2 {
         }
 
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (copy_sql, attnames, col_specs, objs, start, end, db_alias, use_tz, check_model_cls=None, require_non_null_col_idx=None))]
+        #[pyo3(signature = (copy_sql, attnames, col_specs, objs, start, end, db_alias, use_tz, check_model_cls=None, require_non_null_col_idx=None, array_widths=None))]
         fn exec_fast_bulk_copy<'py>(
             &self,
             py: Python<'py>,
@@ -16633,6 +16633,7 @@ mod py_wire_v2 {
             use_tz: bool,
             check_model_cls: Option<&Bound<'py, PyAny>>,
             require_non_null_col_idx: Option<usize>,
+            array_widths: Option<Vec<Option<usize>>>,
         ) -> PyResult<bool> {
             self.ensure_owner_pid()
                 .map_err(|e| pg_exec_err_to_py(py, e))?;
@@ -16659,6 +16660,7 @@ mod py_wire_v2 {
                 &col_specs,
                 check_model_cls,
                 require_non_null_col_idx,
+                array_widths.as_deref(),
                 use_tz,
                 session_tz_is_utc,
             )?
