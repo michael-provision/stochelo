@@ -523,6 +523,37 @@ def _build_fast_path_cases(data: dict):
     ]
 
 
+def test_historical_filter_metadata_is_collectible():
+    import gc
+    import weakref
+
+    from django.db.migrations.state import ModelState, StateApps
+
+    def filter_models():
+        node = ModelState("history", "Node", [
+            ("id", models.AutoField(primary_key=True)),
+            ("name", models.CharField(max_length=40)),
+            ("parent", models.ForeignKey("self", models.CASCADE, null=True, related_name="children")),
+            ("links", models.ManyToManyField("self", symmetrical=False)),
+        ])
+        apps = StateApps(set(), {("history", "node"): node})
+        model = apps.get_model("history", "Node")
+        through = model.links.through
+        filters = {"parent__name": "a", "children__name": "b", "links__name": "c"}
+        qs = model.objects.filter(**filters)
+        assert qs._native_plan is not None
+        meta = get_rust_schema_meta(get_native_schema(model))
+        gc.collect()
+        assert get_rust_schema_meta(get_native_schema(model)) is meta
+        assert model.objects.filter(**filters).query.sql_with_params() == qs.query.sql_with_params()
+        return weakref.ref(model), weakref.ref(through), weakref.ref(apps)
+
+    with stochelo.patch_django():
+        references = filter_models()
+        gc.collect()
+        assert all(ref() is None for ref in references)
+
+
 def test_fast_filter_direct_contract_and_staleness():
     data = _seed_dataset("default")
     o1 = data["orgs"][0]

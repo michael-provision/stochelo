@@ -371,6 +371,8 @@ pub mod py_fast_filter {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use pyo3::PyTraverseError;
+    use pyo3::gc::PyVisit;
     use pyo3::intern;
     use pyo3::prelude::*;
     use pyo3::types::{
@@ -950,6 +952,66 @@ pub mod py_fast_filter {
             })
         }
 
+        fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+            visit.call(&self.model)?;
+            visit.call(&self.model_meta_dict)?;
+            visit.call(&self.expected_rel_objs)?;
+            visit.call(&self.expected_m2m_fields)?;
+            visit.call(&self.pk_attname)?;
+            visit.call(&self.join_edge_cls)?;
+            visit.call(&self.get_target_schema_fn)?;
+            visit.call(&self.django_settings)?;
+            visit.call(&self.join_edge_cache)?;
+            for field in &self.field_metas {
+                visit.call(&field.fk_rel_model)?;
+                visit.call(&field.fk_target_att)?;
+                visit.call(&field.target_field)?;
+                visit.call(&field.field_dict)?;
+                visit.call(&field.class_lookups_fn)?;
+                visit.call(&field.expected_class_lookups)?;
+            }
+            for edge in &self.parent_joins {
+                visit.call(&edge.target_model)?;
+                visit.call(&edge.target_model_dict)?;
+                visit.call(&edge.target_model_meta)?;
+            }
+            for fk in self.forward_fks.values() {
+                visit.call(&fk.target_model)?;
+                visit.call(&fk.target_model_dict)?;
+                visit.call(&fk.target_model_meta)?;
+            }
+            for fk in self.reverse_fks.values() {
+                visit.call(&fk.target_model)?;
+                visit.call(&fk.target_model_dict)?;
+                visit.call(&fk.target_model_meta)?;
+            }
+            for rel in self.m2m_rels.values() {
+                visit.call(&rel.through_model)?;
+                visit.call(&rel.through_model_dict)?;
+                visit.call(&rel.through_model_meta)?;
+                visit.call(&rel.target_model)?;
+                visit.call(&rel.target_model_dict)?;
+                visit.call(&rel.target_model_meta)?;
+            }
+            for slot in self.target_caches() {
+                if let Ok(guard) = slot.try_lock()
+                    && let Some(target) = guard.as_ref()
+                {
+                    visit.call(&target.schema_entry)?;
+                    visit.call(&target.target_schema)?;
+                    visit.call(&target.target_rust_meta)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn __clear__(&self) {
+            for slot in self.target_caches() {
+                let target = slot.try_lock().ok().and_then(|mut guard| guard.take());
+                drop(target);
+            }
+        }
+
         pub fn is_stale(&self, py: Python<'_>) -> bool {
             !self.check_relations_fresh(py)
         }
@@ -1064,6 +1126,19 @@ pub mod py_fast_filter {
     }
 
     impl RustSchemaMeta {
+        fn target_caches(&self) -> impl Iterator<Item = &Mutex<Option<CachedTargetMeta>>> {
+            self.parent_joins
+                .iter()
+                .map(|edge| &edge.cached_target)
+                .chain(self.forward_fks.values().map(|fk| &fk.cached_target))
+                .chain(self.reverse_fks.values().map(|fk| &fk.cached_target))
+                .chain(
+                    self.m2m_rels
+                        .values()
+                        .flat_map(|rel| [&rel.cached_target, &rel.cached_through]),
+                )
+        }
+
         #[inline]
         pub fn get_field(&self, lookup_name: &str) -> Option<&FastFieldMeta> {
             self.field_indices
