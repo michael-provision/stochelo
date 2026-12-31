@@ -73,7 +73,6 @@ from django.db.models.fields.json import (
     JSONExact,
     KeyTextTransform,
     KeyTransform,
-    KeyTransformFactory,
 )
 from django.db.models.functions import (
     Cast,
@@ -139,10 +138,13 @@ from stochelo.coverage_ext import (
     build_tuple_lookup_filter,
     has_supported_transform,
     is_ext_scalar_expr,
+    is_json_key_path,
+    is_standard_json_key_lookup,
     make_initial_plan,
     prep_pg_array_value,
     prep_pg_hstore_value,
     prep_pg_range_value,
+    supports_json_has_key,
 )
 from stochelo.related_defer import resolve_deferred_projection
 from stochelo.schema import (
@@ -663,6 +665,7 @@ _BRIDGE_FAST_FILTER_TYPES = FastFilterTypes(
     _bridge_flush_deferred_filter,
     _DJANGO_61,
     _can_use_combined_in_ordering,
+    supports_json_has_key=supports_json_has_key,
 )
 
 
@@ -3881,10 +3884,6 @@ def _is_standard_json_field(spec: FieldSpec) -> bool:
     return spec.field.get_lookup("exact") is JSONExact
 
 
-def _is_json_key_segment(spec: FieldSpec, seg: str) -> bool:
-    return isinstance(spec.field.get_transform(seg), KeyTransformFactory)
-
-
 def _make_json_extract_meta(
     spec: FieldSpec,
     col_ref: tuple[str | None, str],
@@ -3961,7 +3960,7 @@ def _resolve_json_col_and_prefix(
             and ann.scalar.json_key is not None
         ):
             j_spec, j_col_ref, j_path, j_as_text = ann.scalar.json_key
-            if not j_as_text and _is_json_key_segment(j_spec, parts[1]):
+            if not j_as_text and is_json_key_path(j_spec.field, parts[1:], nested=bool(j_path)):
                 return j_spec, j_col_ref, list(j_path) + parts[1:], None
 
     eff_allow_mv = allow_multi_valued or bool(active_fr and parts[0] in active_fr)
@@ -3990,7 +3989,7 @@ def _resolve_json_col_and_prefix(
         base_spec is not None
         and not base_spec.is_foreign_key
         and _is_standard_json_field(base_spec)
-        and _is_json_key_segment(base_spec, parts[1])
+        and is_json_key_path(base_spec.field, parts[1:])
     ):
         return base_spec, (base_spec.parent_join_key, base_spec.column), parts[1:], None
 
@@ -4009,7 +4008,7 @@ def _resolve_json_col_and_prefix(
             j_spec is None
             or j_spec.is_foreign_key
             or not _is_standard_json_field(j_spec)
-            or not _is_json_key_segment(j_spec, parts[split_idx + 1])
+            or not is_json_key_path(j_spec.field, parts[split_idx + 1 :])
         ):
             continue
         _record_edges(required_joins, j_edges)
@@ -4102,6 +4101,8 @@ def _build_json_key_annotation_filter(
     while isinstance(target, models.ForeignKey):
         target = target.target_field
     path_list = list(base_path)
+    if path_list and not is_standard_json_key_lookup(lookup_name):
+        return None, "has_unsupported_lookup"
 
     if lookup_name == "isnull":
         if type(value) is not bool:
@@ -4124,8 +4125,6 @@ def _build_json_key_annotation_filter(
         )
 
     if lookup_name == "has_key":
-        if path_list and KeyTransform.get_class_lookups().get("has_key") is not None:
-            return None, "has_unsupported_lookup"
         if spec.field.get_lookup("has_key") is not HasKey or not isinstance(value, str):
             return None, "has_unsupported_lookup"
         key_str = value if type(value) is str else str.__str__(value)
@@ -4135,8 +4134,6 @@ def _build_json_key_annotation_filter(
         )
 
     if lookup_name in ("has_keys", "has_any_keys"):
-        if path_list and KeyTransform.get_class_lookups().get(lookup_name) is not None:
-            return None, "has_unsupported_lookup"
         expected_cls = HasKeys if lookup_name == "has_keys" else HasAnyKeys
         if spec.field.get_lookup(lookup_name) is not expected_cls:
             return None, "has_unsupported_lookup"
@@ -8820,7 +8817,9 @@ def _build_atom_filter(
                     else:
                         extra_path = parts[1:]
                         j_lookup = "exact"
-                    if extra_path and all(_is_json_key_segment(j_spec, seg) for seg in extra_path):
+                    if extra_path and is_json_key_path(
+                        j_spec.field, extra_path, nested=bool(j_path)
+                    ):
                         wf_j, r_j = _build_json_key_annotation_filter(
                             j_spec,
                             j_col_ref,

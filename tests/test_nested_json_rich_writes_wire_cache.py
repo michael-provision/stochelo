@@ -22,15 +22,17 @@ if not settings.configured:
 
 from django.core.exceptions import ValidationError
 from django.core.serializers.json import DjangoJSONEncoder
-from django.db import DatabaseError, connections, models
-from django.db.models import Lookup, Q, Transform
+from django.db import DatabaseError, connections, models, transaction
+from django.db.models import Exists, Lookup, OuterRef, Q, Transform
 from django.db.models.fields.json import KeyTransform
 from django.db.models.functions import Lower
 from django.test import override_settings
+from django.test.utils import register_lookup
 from django.utils import timezone
 import pytest
 
 import stochelo
+from stochelo import bridge, patch
 from stochelo.schema import get_native_schema
 
 
@@ -532,6 +534,139 @@ def _run_nested_json_suite(alias: str, *, use_direct_wire: bool = False) -> None
         assert nat_custom == stock_custom
     finally:
         KeyTransform._unregister_lookup(_AlwaysFalseHasAnyKeys)
+
+
+def _parents_with_keys(alias):
+    items = NjwJsonItem.objects.using(alias).filter(
+        Q(data__nested__has_key="b") | Q(data__nested__sub__has_key="y"),
+        parent_id=OuterRef("pk"),
+    )
+    return NjwParent.objects.using(alias).filter(Exists(items))
+
+
+@pytest.mark.parametrize(
+    "fixture,direct",
+    [("sqlite_db", False), ("sqlite_unified_db", True), ("pg_db", False), ("pg_unified_db", True)],
+)
+def test_correlated_json_keys_bind_without_replay(request, fixture, direct, monkeypatch):
+    alias = request.getfixturevalue(fixture)
+
+    def names():
+        return list(_parents_with_keys(alias).values_list("name", flat=True))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected query replay")
+
+    monkeypatch.setattr(patch, "_validated_outer_ops", unexpected)
+    monkeypatch.setattr(bridge, "_replay_inner_ops_with_outer", unexpected)
+    result, _, _ = _assert_parity(names, use_direct_wire=direct)
+    assert result == ["p1"]
+
+
+def test_correlated_json_keys_respect_registered_lookup(sqlite_db):
+    class NeverHasKey(Lookup):
+        lookup_name = "has_key"
+
+        def as_sql(self, compiler, connection):
+            return "1 = 0", []
+
+    def names():
+        return list(_parents_with_keys(sqlite_db).values_list("name", flat=True))
+
+    with stochelo.patch_django():
+        assert names() == ["p1"]
+        with register_lookup(KeyTransform, NeverHasKey):
+            assert names() == []
+        assert names() == ["p1"]
+
+
+@pytest.mark.parametrize("suffix,value", [("exact", 1), ("gt", 0), ("isnull", False)])
+def test_json_key_lookup_override(sqlite_db, suffix, value):
+    class NeverMatches(Lookup):
+        lookup_name = suffix
+        prepare_rhs = False
+
+        def as_sql(self, compiler, connection):
+            return "1 = 0", []
+
+    def found():
+        return NjwJsonItem.objects.using(sqlite_db).filter(
+            **{f"data__nested__a__{suffix}": value}
+        ).exists()
+
+    original = KeyTransform.get_class_lookups()[suffix]
+    with stochelo.patch_django():
+        assert found()
+        KeyTransform.register_lookup(NeverMatches)
+        try:
+            assert not found()
+        finally:
+            KeyTransform.register_lookup(original)
+        assert found()
+
+
+def test_registered_json_lookup_is_not_a_key(sqlite_db):
+    class AlwaysMatches(Lookup):
+        lookup_name = "always_matches"
+
+        def as_sql(self, compiler, connection):
+            return "1 = 1", []
+
+    field = NjwJsonItem._meta.get_field("data")
+    with register_lookup(field, AlwaysMatches), stochelo.patch_django():
+        items = NjwJsonItem.objects.using(sqlite_db)
+        assert items.filter(data__nested__always_matches=True).count() == items.count()
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_db", "pg_db"])
+def test_json_path_transform_controls_writes(request, fixture):
+    alias = request.getfixturevalue(fixture)
+    field = NjwJsonItem._meta.get_field("data")
+
+    class OtherKey(KeyTransform):
+        lookup_name = "nested"
+
+        def __init__(self, lhs):
+            super().__init__("absent", lhs)
+
+    def selected():
+        return NjwJsonItem.objects.using(alias).filter(data__nested__has_key="b")
+
+    def writes():
+        with transaction.atomic(using=alias):
+            changed = selected().update(code="changed")
+            removed, _ = selected().delete()
+            transaction.set_rollback(True, using=alias)
+        return changed, removed
+
+    with stochelo.patch_django():
+        assert selected().count() == 2
+    with register_lookup(field, OtherKey):
+        expected = writes()
+        assert expected == (0, 0)
+        with stochelo.patch_django():
+            assert writes() == expected
+            assert list(_parents_with_keys(alias)) == []
+
+
+@pytest.mark.parametrize("on_transform", [False, True])
+def test_nested_json_transform_controls_projection(sqlite_db, on_transform):
+    class OtherKey(KeyTransform):
+        lookup_name = "sub"
+
+        def __init__(self, lhs):
+            super().__init__("absent", lhs)
+
+    def project():
+        items = NjwJsonItem.objects.using(sqlite_db).filter(code="i1")
+        return list(items.values_list("data__nested__sub", flat=True))
+
+    target = KeyTransform if on_transform else NjwJsonItem._meta.get_field("data")
+    with register_lookup(target, OtherKey):
+        expected = project()
+        assert expected == [None]
+        with stochelo.patch_django():
+            assert project() == expected
 
 
 def test_njw_nested_json_sqlite(sqlite_db):
