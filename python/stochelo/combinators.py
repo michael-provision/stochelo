@@ -47,6 +47,7 @@ from stochelo.schema import (
     get_native_schema,
     hydrate_models_from_db,
     is_supported_native_vendor,
+    native_connection_fallback,
     resolve_colref_converters,
 )
 from stochelo.telemetry import record_fallback_execution, record_native_execution
@@ -1671,10 +1672,13 @@ def _needs_django_combined_functions(flags: int, conn: Any) -> bool:
         return True
 
 
-def _supports_combinator(plan: NativeCombinatorPlan, conn: Any) -> bool:
-    return is_supported_native_vendor(conn) and not _needs_django_combined_functions(
-        plan.function_flags(), conn
-    )
+def _combinator_fallback(plan: NativeCombinatorPlan, conn: Any) -> str | None:
+    reason = native_connection_fallback(conn)
+    if reason is not None:
+        return reason
+    if _needs_django_combined_functions(plan.function_flags(), conn):
+        return "unsupported_vendor"
+    return None
 
 
 def _needs_django_combined_projection(qs: QuerySet) -> bool:
@@ -1728,8 +1732,9 @@ def execute_combinator_fetch(
     conn = connections[db_alias]
     iterable_cls = qs._iterable_class
 
-    if schema is None or not _supports_combinator(comb_plan, conn):
-        record_fallback_execution("unsupported_vendor" if schema is not None else "model_inheritance_or_proxy")
+    reason = "model_inheritance_or_proxy" if schema is None else _combinator_fallback(comb_plan, conn)
+    if reason is not None:
+        record_fallback_execution(reason)
         orig_fetch_all(qs)
         return
 
@@ -1963,8 +1968,8 @@ def execute_combinator_count(qs: QuerySet, orig_count: Any) -> int:
         record_fallback_execution("cross_db_subquery")
         return orig_count(qs)
     conn = connections[db_alias]
-    if not _supports_combinator(comb_plan, conn):
-        record_fallback_execution("unsupported_vendor")
+    if (reason := _combinator_fallback(comb_plan, conn)) is not None:
+        record_fallback_execution(reason)
         return orig_count(qs)
 
     if _needs_django_combined_count(qs, comb_plan):
@@ -2182,8 +2187,8 @@ def execute_combinator_exists(qs: QuerySet, orig_exists: Any) -> bool:
         record_fallback_execution("cross_db_subquery")
         return orig_exists(qs)
     conn = connections[db_alias]
-    if not _supports_combinator(comb_plan, conn):
-        record_fallback_execution("unsupported_vendor")
+    if (reason := _combinator_fallback(comb_plan, conn)) is not None:
+        record_fallback_execution(reason)
         if not is_supported_native_vendor(conn):
             return orig_exists(qs)
         query = get_exists_query(build_combinator_django_query(qs))
@@ -2248,10 +2253,9 @@ def execute_combinator_explain(
         return orig_explain(qs, format=explain_format, **options)
     conn = connections[db_alias]
     iterable_cls = qs._iterable_class
-    if schema is None or not _supports_combinator(comb_plan, conn):
-        record_fallback_execution(
-            "unsupported_vendor" if schema is not None else "model_inheritance_or_proxy"
-        )
+    reason = "model_inheritance_or_proxy" if schema is None else _combinator_fallback(comb_plan, conn)
+    if reason is not None:
+        record_fallback_execution(reason)
         return orig_explain(qs, format=explain_format, **options)
     if iterable_cls not in (
         ModelIterable,

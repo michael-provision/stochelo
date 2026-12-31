@@ -268,6 +268,7 @@ from stochelo.schema import (
     hydrate_models_from_db,
     is_standard_base_manager,
     logical_parent_join_key,
+    native_connection_fallback,
     query_uses_custom_json_decoder,
     resolve_colref_converters,
     resolve_const_db_default,
@@ -1701,8 +1702,8 @@ def _can_execute_plan(
 
     if conn is None:
         conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
-        return False, "unsupported_vendor", None
+    if (connection_reason := native_connection_fallback(conn)) is not None:
+        return False, connection_reason, None
 
     if (
         qs._fields
@@ -9747,8 +9748,8 @@ def _create_from_schema(
         qs._for_write = True
     db_alias = _resolve_qs_db(self, for_write=True)
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn, write_schema=schema):
-        return _stock_create(self, kwargs, "unsupported_vendor")
+    if (connection_reason := native_connection_fallback(conn, write_schema=schema)) is not None:
+        return _stock_create(self, kwargs, connection_reason)
 
     init_required = requires_model_init(schema, kwargs, db_alias, in_transaction=conn.in_atomic_block)
     if init_required or not can_fast_direct_create(schema) or (
@@ -9948,12 +9949,13 @@ def _patched_bulk_create(
     self._for_write = True
     db_alias = self.db
     conn = connections[db_alias]
+    connection_reason = native_connection_fallback(conn, write_schema=schema)
     if (
-        not is_supported_native_vendor(conn, write_schema=schema)
+        connection_reason is not None
         or not conn.features.can_return_rows_from_bulk_insert
         or (ignore_conflicts and not conn.features.supports_ignore_conflicts)
     ):
-        record_fallback_execution("unsupported_vendor")
+        record_fallback_execution(connection_reason or "unsupported_vendor")
         return _ORIG_METHODS["bulk_create"](
             self, objs_list, batch_size=batch_size, ignore_conflicts=ignore_conflicts
         )
@@ -11452,9 +11454,9 @@ def _patched_update(self: QuerySet, **kwargs) -> int:
             record_fallback_execution("cross_db_subquery")
         return _django_write(self, "update", **kwargs)
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn, write_schema=schema):
+    if (connection_reason := native_connection_fallback(conn, write_schema=schema)) is not None:
         if not _is_nested_fallback():
-            record_fallback_execution("unsupported_vendor")
+            record_fallback_execution(connection_reason)
         return _django_write(self, "update", **kwargs)
 
     function_flags = plan.function_flags(False, False)
@@ -11624,9 +11626,9 @@ def _patched_delete(self: QuerySet) -> tuple[int, dict[str, int]]:
             return _django_write(self, "delete")
 
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
+    if (connection_reason := native_connection_fallback(conn)) is not None:
         if not _is_nested_fallback():
-            record_fallback_execution("unsupported_vendor")
+            record_fallback_execution(connection_reason)
         with suppress_nested_fallback_telemetry():
             return _django_write(self, "delete")
 

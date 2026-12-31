@@ -55,6 +55,10 @@ You should see `True`, a list of app and model names, then `1 0`. The first numb
 
 Try a query from your own app next. If it falls back to Django, check `stochelo.get_telemetry().fallback_reasons` to see why.
 
+On SQLite, `connection_created_hook` means Django needs to open the connection and run its callbacks first. A configured connection factory can have the same effect (`sqlite_connection_factory`). Later queries can run in Rust if the connection returns plain tuples. An active row factory shows up as `sqlite_row_factory`.
+
+For `bulk_update()`, `custom_queryset_method` means Django needs to call a method your queryset overrides, such as `update()`.
+
 ## How much faster?
 
 These are median times for a local benchmark that filtered, sorted and loaded 100 model instances. Both runs used Django's standard database backends.

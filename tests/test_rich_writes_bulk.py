@@ -703,6 +703,25 @@ def test_writes_follow_field_preparation_changes_on_cached_queries(monkeypatch, 
     ]
 
 
+def test_bulk_update_reports_the_queryset_override_it_preserves():
+    calls = []
+
+    class AuditedQuerySet(models.QuerySet):
+        def update(self, **kwargs):
+            calls.append(tuple(kwargs))
+            return super().update(**kwargs)
+
+    row = RwbStandardFields.objects.create(code="before")
+    row.code = "after"
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        assert AuditedQuerySet(RwbStandardFields).bulk_update([row], ["code"]) == 1
+        assert calls == [("code",)]
+        assert stochelo.get_telemetry().fallback_reasons == {"custom_queryset_method": 1}
+    row.refresh_from_db()
+    assert row.code == "after"
+
+
 def test_bulk_update_prepares_custom_integer_once_with_an_expression():
     calls = []
 

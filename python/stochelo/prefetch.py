@@ -72,6 +72,7 @@ from stochelo.schema import (
     get_reverse_rels_by_accessor,
     hydrate_models_from_db,
     logical_parent_join_key,
+    native_connection_fallback,
     resolve_colref_converters,
     resolve_column_converters,
     resolve_field_converter,
@@ -4235,8 +4236,8 @@ def run_native_prefetch_related(
         return
 
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
-        record_fallback_execution("unsupported_vendor")
+    if (connection_reason := native_connection_fallback(conn)) is not None:
+        record_fallback_execution(connection_reason)
         _ORIG_PREFETCH_RELATED_OBJECTS(instances, *lookups)
         return
 

@@ -101,14 +101,14 @@ from stochelo.oplog import _OPS_EMPTY
 SUPPORTED_NATIVE_VENDORS = frozenset({"sqlite", "postgresql"})
 
 
-def _sqlite_may_use_row_factory(conn: Any) -> bool:
+def _sqlite_row_factory_fallback(conn: Any) -> str | None:
     raw = getattr(conn, "connection", None)
     if raw is not None:
-        return getattr(raw, "row_factory", None) is not None
+        return "sqlite_row_factory" if getattr(raw, "row_factory", None) is not None else None
     options = getattr(conn, "settings_dict", {}).get("OPTIONS")
     if options and options.get("factory") is not None:
-        return True
-    return _has_connection_hooks(conn)
+        return "sqlite_connection_factory"
+    return "connection_created_hook" if _has_connection_hooks(conn) else None
 
 
 def _has_connection_hooks(conn: Any) -> bool:
@@ -277,31 +277,42 @@ def _has_custom_pg_adapters(conn: Any, raw: Any, pg: Any) -> bool:
     return custom
 
 
-def is_supported_native_vendor(
+def native_connection_fallback(
     conn: Any, *, require_tuple_rows: bool = True, write_schema: "ModelNativeSchema | None" = None
-) -> bool:
+) -> str | None:
     if type(conn) is _ConnectionProxy:
         conn = conn._connections[conn._alias]
     vendor = conn.vendor
     if vendor not in SUPPORTED_NATIVE_VENDORS:
-        return False
+        return "unsupported_vendor"
     if vendor != "postgresql" and write_schema is not None and write_schema.pg_write_casts:
-        return False
+        return "unsupported_vendor"
     if vendor == "postgresql" and require_tuple_rows and pg_requires_cursor(conn):
-        return False
-    if vendor == "sqlite" and require_tuple_rows and _sqlite_may_use_row_factory(conn):
-        return False
+        return "unsupported_vendor"
+    if vendor == "sqlite" and require_tuple_rows:
+        reason = _sqlite_row_factory_fallback(conn)
+        if reason is not None:
+            return reason
     cls_vendor = getattr(type(conn), "vendor", None)
     if cls_vendor is not None and cls_vendor != vendor:
-        return False
+        return "unsupported_vendor"
     ops = getattr(conn, "ops", None)
     if ops is not None:
         ops_mod = type(ops).__module__
         if vendor == "postgresql" and ".sqlite3." in ops_mod:
-            return False
+            return "unsupported_vendor"
         if vendor == "sqlite" and ".postgresql." in ops_mod:
-            return False
-    return True
+            return "unsupported_vendor"
+    return None
+
+
+def is_supported_native_vendor(
+    conn: Any, *, require_tuple_rows: bool = True, write_schema: "ModelNativeSchema | None" = None
+) -> bool:
+    return native_connection_fallback(
+        conn, require_tuple_rows=require_tuple_rows, write_schema=write_schema
+    ) is None
+
 
 try:
     from django.contrib.postgres.fields.array import ArrayField as _ImportedPgArrayField
