@@ -91,11 +91,15 @@ from stochelo.schema import (
     pg_requires_cursor,
     ModelNativeSchema,
     can_hydrate_model_natively,
+    has_custom_json_decoder,
     has_nested_datetime,
+    query_uses_custom_json_decoder,
     resolve_colref_converters,
     resolve_column_converters,
     resolve_field_converter,
     resolve_model_from_db,
+    uses_standard_db_converters,
+    uses_standard_json_decoder,
 )
 
 COERCE_NONE = 0
@@ -2564,7 +2568,7 @@ def _field_wire_coercion(
     if spec.is_json:
         if type(target) is not models.JSONField or getattr(target, "decoder", None) is not None:
             return None
-        if len(col_convs) != 1 or col_convs[0] != target.from_db_value:
+        if not uses_standard_json_decoder(target) or len(col_convs) != 1 or col_convs[0] != target.from_db_value:
             return None
         if conn.ops.get_db_converters(col_expr):
             return None
@@ -2679,6 +2683,9 @@ def _field_hybrid_wire_coercion(
         combined = ops_convs + col_convs
         return _PG_CURSOR_COLUMN, ((col_expr, combined) if combined else None)
 
+    if spec.is_json and type(target) is models.JSONField and target.decoder is None:
+        return COERCE_NONE if is_sqlite else COERCE_STR, (col_expr, ops_convs + col_convs)
+
     if _is_standard_field(field) and _is_standard_field(target):
         if conn.vendor == "postgresql" and spec.is_datetime and not col_convs and not ops_convs:
             return COERCE_DATETIME_UTC, (col_expr, [_pg_datetime_converter(tz_key)])
@@ -2764,7 +2771,7 @@ def _field_hybrid_wire_coercion(
         if not is_sqlite:
             if (
                 not spec.is_foreign_key
-                and type(target).from_db_value is models.JSONField.from_db_value
+                and uses_standard_json_decoder(target)
                 and not ops_convs
                 and len(col_convs) == 1
                 and col_convs[0] == target.from_db_value
@@ -2828,22 +2835,34 @@ def _get_model_wire_meta_hybrid(
     allow_cursor: bool = False,
 ) -> tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]]:
     entry = _get_model_column_plan(schema, conn, tz_key)
+    if (
+        not entry[0] and allow_cursor and conn.vendor == "postgresql" and not schema.is_mti
+        and schema.json_fields and has_custom_json_decoder(schema)
+    ):
+        _, converters = resolve_colref_converters(schema, schema.select_refs, {}, conn)
+        return True, bytes([_PG_CURSOR_COLUMN]) * len(schema.select_refs), False, tuple(converters)
     if not allow_cursor and _PG_CURSOR_COLUMN in entry[1] and not _can_describe_pg_columns(conn):
         return False, b"", False, ()
     return entry
 
 
+def _can_cache_converters(schema: ModelNativeSchema) -> bool:
+    return not schema.has_dynamic_converters and not (schema.json_fields and has_custom_json_decoder(schema))
+
+
 def _get_model_column_plan(
     schema: ModelNativeSchema, conn: Any, tz_key: tuple[Any, ...] | None
 ) -> tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]]:
-    cache = schema._wire_meta_hybrid_cache
+    if not uses_standard_db_converters(conn.ops):
+        return False, b"", False, ()
+    cache = schema._wire_meta_hybrid_cache if _can_cache_converters(schema) else None
     if _schema_has_tz_sensitive_hybrid(schema):
         eff_tz = _wire_tz_cache_key(conn) if tz_key is None else tz_key
         cache_key: Any = (conn.alias, type(conn.ops), eff_tz)
     else:
         eff_tz = tz_key
         cache_key = (conn.alias, conn.vendor, type(conn.ops))
-    cached = cache.get(cache_key)
+    cached = cache.get(cache_key) if cache is not None else None
     if cached is not None:
         return cached
 
@@ -2866,7 +2885,8 @@ def _get_model_column_plan(
         hasattr(getattr(schema.model, att, None), "__set__") for att in schema.attnames
     )
     entry = (eligible, bytes(coercions), use_inline, tuple(converters))
-    cache[cache_key] = entry
+    if cache is not None:
+        cache[cache_key] = entry
     return entry
 
 
@@ -2875,6 +2895,8 @@ def _get_model_wire_meta(
     conn: Any,
     tz_key: tuple[Any, ...] | None = None,
 ) -> tuple[bool, bytes, bool]:
+    if not uses_standard_db_converters(conn.ops) or (schema.json_fields and has_custom_json_decoder(schema)):
+        return False, b"", False
     cache = schema._wire_meta_cache
     if schema.has_tz_sensitive_field:
         eff_tz = _wire_tz_cache_key(conn) if tz_key is None else tz_key
@@ -2900,7 +2922,8 @@ def _get_model_wire_meta(
         hasattr(getattr(schema.model, att, None), "__set__") for att in schema.attnames
     )
     entry = (eligible, bytes(coercions), use_inline)
-    cache[cache_key] = entry
+    if not schema.has_dynamic_converters:
+        cache[cache_key] = entry
     return entry
 
 
@@ -3335,7 +3358,10 @@ def _get_select_related_wire_meta(
     tuple[tuple[str, tuple[str, ...], bytes, int, int, str | None, int | None, bool], ...],
     tuple[tuple[int, Any, list[Any]], ...],
 ] | None:
+    if not uses_standard_db_converters(conn.ops):
+        return None
     any_tz = _schema_has_tz_sensitive_hybrid(schema)
+    cacheable = _can_cache_converters(schema)
     rel_key_parts: list[Any] = []
     for entry in rel_offsets:
         edge = entry[1]
@@ -3346,6 +3372,8 @@ def _get_select_related_wire_meta(
             return None
         if _schema_has_tz_sensitive_hybrid(target_schema):
             any_tz = True
+        if not _can_cache_converters(target_schema):
+            cacheable = False
         rel_key_parts.append(
             (entry[0], id(target_schema), entry[2], entry[3], edge.cache_name, edge.reverse_cache_name)
         )
@@ -3358,7 +3386,7 @@ def _get_select_related_wire_meta(
         conn_cache_key = (conn.alias, conn.vendor, type(conn.ops))
 
     sdict = schema.__dict__
-    sr_cache = sdict.get("_wire_sr_cache")
+    sr_cache = sdict.get("_wire_sr_cache") if cacheable else {}
     if sr_cache is None:
         sr_cache = {}
         sdict["_wire_sr_cache"] = sr_cache
@@ -3457,10 +3485,13 @@ def _get_items_wire_coercions_hybrid(
     allow_cursor: bool = False,
 ) -> tuple[bool, bytes, tuple[tuple[int, Any, list[Any]], ...]]:
     entry = _get_items_column_plan(schema, exec_items, joins_by_key, conn, tz_key)
-    if not entry[0] and allow_cursor and conn.vendor == "postgresql" and any(
-        (kind == "expr" and payload[1].native_expr.function_flags() & FUNCTION_RAW_SQL)
-        or (kind == "agg" and payload.native_agg.function_flags() & FUNCTION_RAW_SQL)
-        for kind, payload in exec_items
+    if not entry[0] and allow_cursor and conn.vendor == "postgresql" and (
+        query_uses_custom_json_decoder(schema, joins_by_key)
+        or any(
+            (kind == "expr" and payload[1].native_expr.function_flags() & FUNCTION_RAW_SQL)
+            or (kind == "agg" and payload.native_agg.function_flags() & FUNCTION_RAW_SQL)
+            for kind, payload in exec_items
+        )
     ):
         from stochelo.patch import _resolve_items_converters
 
@@ -3500,7 +3531,7 @@ def _get_items_column_plan(
     conn: Any,
     tz_key: tuple[Any, ...] | None,
 ) -> tuple[bool, bytes, tuple[tuple[int, Any, list[Any]], ...]]:
-    if not exec_items:
+    if not exec_items or not uses_standard_db_converters(conn.ops):
         return False, b"", ()
 
     columns_to_check = () if exec_items is schema.default_select_items and not schema.is_mti else exec_items
@@ -3513,7 +3544,7 @@ def _get_items_column_plan(
             return False, b"", ()
 
     sdict = schema.__dict__
-    items_cache = sdict.get("_wire_items_cache")
+    items_cache = sdict.get("_wire_items_cache") if _can_cache_converters(schema) else {}
     if items_cache is None:
         items_cache = {}
         sdict["_wire_items_cache"] = items_cache
@@ -3623,6 +3654,8 @@ def _get_items_column_plan(
         conn_key = (conn.alias, conn.vendor, type(conn.ops))
 
     full_key = (items_key, joins_sig, conn_key)
+    if used_targets and any(not _can_cache_converters(ts) for _, ts in used_targets):
+        items_cache = {}
     cached = items_cache.get(full_key)
     if cached is not None:
         if not used_targets:
@@ -5369,6 +5402,9 @@ def _get_returning_wire_coercions(
     conn: Any,
     tz_key: tuple[Any, ...] | None = None,
 ) -> tuple[bytes, tuple[tuple[int, Any, list[Any]], ...]] | None:
+    if not uses_standard_db_converters(conn.ops):
+        return None
+    cacheable = _can_cache_converters(schema)
     ret_attnames = tuple(s.attname for s in ret_specs)
     eff_tz = (
         (_wire_tz_cache_key(conn) if tz_key is None else tz_key)
@@ -5376,7 +5412,7 @@ def _get_returning_wire_coercions(
         else None
     )
     cache_key = (conn.alias, conn.vendor, type(conn.ops), eff_tz, ret_attnames)
-    cache = schema.__dict__.get("_wire_returning_cache")
+    cache = schema.__dict__.get("_wire_returning_cache") if cacheable else None
     if cache is not None:
         cached = cache.get(cache_key, _WIRE_RETURNING_MISS)
         if cached is not _WIRE_RETURNING_MISS:
@@ -5395,6 +5431,8 @@ def _get_returning_wire_coercions(
             custom_converters.append((idx, col_expr, combined))
     else:
         entry = (bytes(coercions), tuple(custom_converters))
+    if not cacheable:
+        return entry
     if cache is None:
         cache = {}
         schema.__dict__["_wire_returning_cache"] = cache

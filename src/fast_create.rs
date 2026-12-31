@@ -138,6 +138,18 @@ pub mod py_fast_create {
         get_wire_common_keys,
     };
 
+    pub(crate) fn sqlite_timezone_matches(
+        conn: Option<&Bound<'_, PyAny>>,
+        tzinfo: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let Some(conn) = conn else {
+            return Ok(false);
+        };
+        Ok(conn
+            .getattr(pyo3::intern!(conn.py(), "timezone"))?
+            .is(tzinfo))
+    }
+
     struct FastFieldEntry {
         attname: Py<PyString>,
         field_name: Py<PyString>,
@@ -572,7 +584,7 @@ pub mod py_fast_create {
                 if !extract_params || !is_sqlite {
                     return Ok(Some((py_val, val.clone().unbind())));
                 }
-                if is_naive || is_utc {
+                if is_naive || (is_utc && sqlite_timezone_matches(conn, &tzinfo)?) {
                     let dt = val.cast::<PyDateTime>()?;
                     let iso = format_sqlite_datetime(
                         dt.get_year(),

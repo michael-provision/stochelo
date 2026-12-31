@@ -8,12 +8,19 @@ import math
 import sys
 import threading
 import time
+from types import MethodType
 from typing import Any
 import uuid
 import weakref
 
 from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.db import models
+from django.db.backends.base.operations import BaseDatabaseOperations
+try:
+    from django.db.backends.sqlite3.base import DatabaseOperations as SQLiteOperations
+except (ImportError, ImproperlyConfigured):
+    SQLiteOperations = None
 from django.db.backends.utils import format_number as _format_decimal_number
 from django.db.models import lookups as django_lookups, sql
 from django.db.models.base import ModelBase, ModelState
@@ -457,6 +464,7 @@ class FieldSpec:
     field_class_lookups_fn: Any = None
     field_dict: dict[str, Any] | None = None
     has_custom_converter: bool = False
+    has_dynamic_converter: bool = False
 
     @property
     def has_standard_exact_lookup(self) -> bool:
@@ -649,6 +657,14 @@ def build_mti_target_parent_edges(
     return out
 
 
+@dataclass(slots=True)
+class _ConverterCache:
+    ops: weakref.ReferenceType
+    use_tz: bool
+    columns: dict[str, tuple[bool, tuple[Any, list[Any]] | None]] = field(default_factory=dict)
+    full: tuple[tuple[bool, ...], list[tuple[int, Any, list[Any]]]] | None = None
+
+
 @dataclass
 class ModelNativeSchema:
     model: type[models.Model]
@@ -706,6 +722,8 @@ class ModelNativeSchema:
     has_custom_descriptor: bool = False
     has_sqlite_column_tags: bool = False
     custom_converter_columns: frozenset[str] = frozenset()
+    has_dynamic_converters: bool = False
+    json_fields: tuple[models.JSONField, ...] = ()
     all_fields_with_pk_fast: bool = False
     all_fields_without_pk_fast: bool = False
     all_fields_with_pk_rich_ok: bool = False
@@ -753,12 +771,7 @@ class ModelNativeSchema:
     forward_foreign_objects_by_name: dict[str, ForwardForeignObjectSpec] = field(
         default_factory=dict
     )
-    _col_conv_cache: dict[tuple[str, str, type, bool], tuple[bool, tuple[Any, list[Any]] | None]] = field(
-        default_factory=dict
-    )
-    _full_conv_cache: dict[
-        tuple[str, type, bool], tuple[tuple[bool, ...], list[tuple[int, Any, list[Any]]]]
-    ] = field(default_factory=dict)
+    _converter_cache: _ConverterCache | None = None
     _wire_meta_cache: dict[Any, tuple[bool, bytes, bool]] = field(default_factory=dict)
     _wire_meta_hybrid_cache: dict[
         Any, tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]]
@@ -1636,7 +1649,9 @@ def resolve_const_db_default(spec: FieldSpec) -> Any:
     return spec.const_db_default
 
 
-def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -> FieldSpec:
+def _build_field_spec(
+    field: models.Field, *, json_fields: list[models.JSONField], parent_join_key: str | None = None
+) -> FieldSpec:
     is_fk = isinstance(field, models.ForeignKey)
     target = field
     fk_chain_std = True
@@ -1660,6 +1675,8 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
     is_time = isinstance(target, models.TimeField) and std
     is_uuid = isinstance(target, models.UUIDField) and std
     is_json = isinstance(target, models.JSONField) and std
+    if type(target) is models.JSONField:
+        json_fields.append(target)
     is_binary = isinstance(target, models.BinaryField) and std
     is_ip = isinstance(target, models.GenericIPAddressField) and std
     is_duration = isinstance(target, models.DurationField) and std
@@ -1667,7 +1684,7 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         not is_fk or _is_standard_field_class(field)
     )
     is_pg_array = (not is_fk) and _is_standard_pg_array_field(target)
-    array_base_spec = _build_field_spec(target.base_field) if is_pg_array else None
+    array_base_spec = _build_field_spec(target.base_field, json_fields=json_fields) if is_pg_array else None
     array_ndim = (1 + array_base_spec.array_ndim) if (is_pg_array and array_base_spec is not None) else (1 if is_pg_array else 0)
     is_pg_range = (not is_fk) and _is_standard_pg_range_field(target)
     is_pg_hstore = (not is_fk) and _is_standard_pg_hstore_field(target)
@@ -1729,6 +1746,14 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         if field_cls.get_lookup is RegisterLookupMixin.get_lookup
         else None
     )
+    has_dynamic_converter = (
+        (hasattr(target, "from_db_value") and not is_pg_array and type(target) is not models.JSONField)
+        or type(target).get_db_converters not in (
+            models.Field.get_db_converters,
+            models.DurationField.get_db_converters,
+        )
+        or (is_fk and type(field).get_db_converters is not models.ForeignKey.get_db_converters)
+    )
     return FieldSpec(
         name=field.name,
         attname=field.attname,
@@ -1760,16 +1785,10 @@ def _build_field_spec(field: models.Field, parent_join_key: str | None = None) -
         is_generated=is_generated,
         is_rich=is_rich,
         is_custom_presave_ok=is_custom_presave_ok,
+        has_dynamic_converter=has_dynamic_converter,
         has_custom_converter=(
-            type(target).get_db_converters not in (
-                models.Field.get_db_converters,
-                models.DurationField.get_db_converters,
-            )
-            or (
-                hasattr(target, "from_db_value")
-                and not is_pg_array
-                and not (type(target) is models.JSONField and target.decoder is None)
-            )
+            has_dynamic_converter
+            or (type(target) is models.JSONField and target.decoder is not None)
         ),
         int_min=int_min,
         int_max=int_max,
@@ -2240,6 +2259,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         return None
 
     specs: list[FieldSpec] = []
+    json_fields: list[models.JSONField] = []
     local_specs: list[FieldSpec] = []
     by_lookup: dict[str, FieldSpec] = {}
     by_column: dict[str, FieldSpec] = {}
@@ -2257,7 +2277,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
             p_jk = parent_join_key_by_model[field.model]
         else:
             p_jk = None
-        spec = _build_field_spec(field, parent_join_key=p_jk)
+        spec = _build_field_spec(field, json_fields=json_fields, parent_join_key=p_jk)
         specs.append(spec)
         by_lookup[field.name] = spec
         by_lookup[field.attname] = spec
@@ -2511,6 +2531,8 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         has_custom_descriptor=has_custom_descriptor,
         has_sqlite_column_tags=any("[" in col and "]" in col for col in by_column),
         custom_converter_columns=frozenset(spec.column for spec in specs if spec.has_custom_converter),
+        has_dynamic_converters=any(spec.has_dynamic_converter for spec in specs),
+        json_fields=tuple(json_fields),
         all_fields_with_pk_fast=all_fields_with_pk_fast,
         all_fields_without_pk_fast=all_fields_without_pk_fast,
         all_fields_with_pk_rich_ok=all_fields_with_pk_rich_ok,
@@ -3274,27 +3296,84 @@ def can_native_delete(schema: ModelNativeSchema) -> tuple[bool, str | None]:
     return True, None
 
 
+_STANDARD_JSON_DECODER = models.JSONField.from_db_value
+_STANDARD_CONVERTERS = (BaseDatabaseOperations.get_db_converters,)
+if SQLiteOperations is not None:
+    _STANDARD_CONVERTERS += (SQLiteOperations.get_db_converters,)
+
+
+def uses_standard_json_decoder(field: models.JSONField) -> bool:
+    return type(field).from_db_value is _STANDARD_JSON_DECODER and "from_db_value" not in field.__dict__
+
+
+def has_custom_json_decoder(schema: ModelNativeSchema) -> bool:
+    if models.JSONField.from_db_value is not _STANDARD_JSON_DECODER:
+        return True
+    for field in schema.json_fields:
+        if field.decoder is not None or "from_db_value" in field.__dict__:
+            return True
+    return False
+
+
+def query_uses_custom_json_decoder(
+    schema: ModelNativeSchema, joins: dict[str, JoinEdge]
+) -> bool:
+    if schema.json_fields and has_custom_json_decoder(schema):
+        return True
+    for edge in joins.values():
+        target = edge.target_schema
+        if target.json_fields and has_custom_json_decoder(target):
+            return True
+    return False
+
+
+def uses_standard_db_converters(ops: Any) -> bool:
+    return getattr(ops.get_db_converters, "__func__", None) in _STANDARD_CONVERTERS
+
+
+def get_converter_cache(schema: ModelNativeSchema, connection: Any) -> _ConverterCache | None:
+    ops = connection.ops
+    if not uses_standard_db_converters(ops) or (schema.json_fields and has_custom_json_decoder(schema)):
+        return None
+    use_tz = bool(settings.USE_TZ)
+    cache = schema._converter_cache
+    if cache is not None and cache.ops() is ops and cache.use_tz == use_tz:
+        return cache
+    cache = _ConverterCache(weakref.ref(ops), use_tz)
+    schema._converter_cache = cache
+    return cache
+
+
 def resolve_field_converter(
     target_schema: ModelNativeSchema,
     column: str,
     connection: Any,
+    cache: _ConverterCache | None = None,
 ) -> tuple[bool, tuple[Any, list[Any]] | None]:
-    vendor = connection.vendor
-    ops_cls = type(connection.ops)
-    use_tz = bool(settings.USE_TZ)
-    cache_key = (column, vendor, ops_cls, use_tz)
-    cached = target_schema._col_conv_cache.get(cache_key)
-    if cached is not None:
-        return cached
+    if cache is None:
+        cache = get_converter_cache(target_schema, connection)
+    if cache is not None:
+        cached = cache.columns.get(column)
+        if cached is not None:
+            return cached
 
     spec = target_schema.local_fields_by_column[column]
-    if vendor == "sqlite" and spec.fast_type_tag == 3:
+    if cache is not None and connection.vendor == "sqlite" and spec.fast_type_tag == 3:
         res: tuple[bool, tuple[Any, list[Any]] | None] = (True, None)
     else:
         col_expr = spec.field.get_col(target_schema.table)
-        combined = connection.ops.get_db_converters(col_expr) + col_expr.get_db_converters(connection)
+        ops = connection.ops
+        combined = ops.get_db_converters(col_expr) + col_expr.get_db_converters(connection)
+        if combined and cache is not None and not spec.has_dynamic_converter:
+            combined = [
+                MethodType(fn.__func__, weakref.proxy(ops))
+                if isinstance(fn, MethodType) and fn.__self__ is ops
+                else fn
+                for fn in combined
+            ]
         res = (False, (col_expr, combined) if combined else None)
-    target_schema._col_conv_cache[cache_key] = res
+    if cache is not None and not spec.has_dynamic_converter:
+        cache.columns[column] = res
     return res
 
 
@@ -3304,28 +3383,30 @@ def resolve_colref_converters(
     joins_by_key: dict[str, JoinEdge],
     connection: Any,
 ) -> tuple[tuple[bool, ...], list[tuple[int, Any, list[Any]]]]:
-    if col_refs is base_schema.select_refs:
-        full_key = (connection.vendor, type(connection.ops), bool(settings.USE_TZ))
-        cached_full = base_schema._full_conv_cache.get(full_key)
-        if cached_full is not None:
-            return cached_full
+    cache = get_converter_cache(base_schema, connection)
+    if cache is not None and col_refs is base_schema.select_refs and cache.full is not None:
+        return cache.full
 
     bool_mask: list[bool] = []
     converters: list[tuple[int, Any, list[Any]]] = []
 
     for idx, (join_key, column) in enumerate(col_refs):
         target_schema = base_schema if join_key is None else joins_by_key[join_key].target_schema
-        is_bool, conv_entry = resolve_field_converter(target_schema, column, connection)
+        is_bool, conv_entry = resolve_field_converter(
+            target_schema, column, connection, cache if join_key is None else None
+        )
         bool_mask.append(is_bool)
         if conv_entry is not None:
             col_expr, combined = conv_entry
             converters.append((idx, col_expr, combined))
 
     result = (tuple(bool_mask), converters)
-    if col_refs is base_schema.select_refs:
-        base_schema._full_conv_cache[
-            (connection.vendor, type(connection.ops), bool(settings.USE_TZ))
-        ] = result
+    if (
+        cache is not None
+        and col_refs is base_schema.select_refs
+        and not base_schema.has_dynamic_converters
+    ):
+        cache.full = result
     return result
 
 

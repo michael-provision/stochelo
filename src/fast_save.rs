@@ -114,6 +114,7 @@ pub mod py_fast_save {
         build_insert_sql_for_indices, build_update_sql_for_indices, UPDATE_FIELDS_CACHE_CAP,
     };
     use crate::coverage_ext::find_sqlite_compile_error_in_filter;
+    use crate::fast_create::py_fast_create::sqlite_timezone_matches;
     use crate::fast_create::{
         compute_sqlite_duration_us, format_sqlite_date, format_sqlite_datetime,
         format_sqlite_time, format_sqlite_uuid_u128, FastFieldKind,
@@ -1204,7 +1205,7 @@ pub mod py_fast_save {
                 if !is_sqlite {
                     return Ok(Some(val.clone().unbind()));
                 }
-                if is_naive || is_utc {
+                if is_naive || (is_utc && sqlite_timezone_matches(conn, &tzinfo)?) {
                     let dt = val.cast::<PyDateTime>()?;
                     let iso = format_sqlite_datetime(
                         dt.get_year(),

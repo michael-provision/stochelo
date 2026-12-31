@@ -257,6 +257,7 @@ from stochelo.schema import (
     can_native_create,
     can_native_delete,
     compute_auto_now_value,
+    get_converter_cache,
     get_fast_save_meta,
     default_ordering_may_join,
     get_native_schema,
@@ -266,6 +267,7 @@ from stochelo.schema import (
     hydrate_models_from_db,
     is_standard_base_manager,
     logical_parent_join_key,
+    query_uses_custom_json_decoder,
     resolve_colref_converters,
     resolve_const_db_default,
     resolve_field_converter,
@@ -1678,6 +1680,14 @@ def _can_execute_plan(
     schema: ModelNativeSchema | None = qs._native_schema
     if schema is None:
         return False, "model_inheritance_or_proxy", None
+
+    if (
+        (qs._fields is not None or qs._native_annotations)
+        and (schema.json_fields or qs._native_joins)
+        and query_uses_custom_json_decoder(schema, qs._native_joins)
+        and (qs._native_annotations or any(kind != "col" for kind, _ in qs._native_select_items))
+    ):
+        return False, "custom_model_hydration", None
 
     if schema.has_unsupported_default_ordering and not qs._native_order_explicit:
         return False, "has_annotations_or_expressions", None
@@ -6261,31 +6271,30 @@ def _resolve_items_converters(
     joins_by_key: dict[str, JoinEdge],
     conn: Any,
 ) -> tuple[list[bool], list[tuple[int, Any, list[Any]]], list[tuple[int, str]]]:
+    cached_schema = None
+    cache = None
     is_sqlite = conn.vendor == "sqlite"
     bool_mask: list[bool] = []
     converters: list[tuple[int, Any, list[Any]]] = []
     coercions: list[tuple[int, str]] = []
 
     for idx, (kind, payload) in enumerate(items):
-        if kind == "col":
-            join_key, col = payload
+        if kind == "col" or (
+            kind == "expr" and payload[1].coerce_kind is None and payload[1].col_ref is not None
+        ):
+            join_key, col = payload if kind == "col" else payload[1].col_ref
             target_schema = schema if join_key is None else joins_by_key[join_key].target_schema
-            is_bool, conv_entry = resolve_field_converter(target_schema, col, conn)
+            if cached_schema is not target_schema:
+                cache = get_converter_cache(target_schema, conn)
+                cached_schema = target_schema
+            is_bool, conv_entry = resolve_field_converter(target_schema, col, conn, cache)
             bool_mask.append(is_bool)
             if conv_entry is not None:
                 col_expr, combined = conv_entry
                 converters.append((idx, col_expr, combined))
         elif kind == "expr":
             _, scalar_meta = payload
-            if scalar_meta.coerce_kind is None and scalar_meta.col_ref is not None:
-                join_key, col = scalar_meta.col_ref
-                target_schema = schema if join_key is None else joins_by_key[join_key].target_schema
-                is_bool, conv_entry = resolve_field_converter(target_schema, col, conn)
-                bool_mask.append(is_bool)
-                if conv_entry is not None:
-                    col_expr, combined = conv_entry
-                    converters.append((idx, col_expr, combined))
-            elif (
+            if (
                 isinstance(scalar_meta.coerce_kind, tuple)
                 and scalar_meta.coerce_kind[0] == "raw_sql"
             ):

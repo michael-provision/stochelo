@@ -1,12 +1,15 @@
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass
 import datetime
 from decimal import Decimal
+import gc
 import json
 import os
 import tempfile
 import time
 from typing import Any
+import weakref
 
 from asgiref.sync import async_to_sync
 from postgres_test_database import POSTGRES_TEST_DATABASE
@@ -657,6 +660,344 @@ def _run_sync_converter_matrix(alias: str) -> dict:
         "ci": [(c.slug, c.secret, c.init_seen_secret, c.envelope) for c in ci_docs],
         "refreshed": _doc_snapshot(ref_doc),
     }
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_setup", "pg_setup"])
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("method", ["get_db_converters", "from_db_value"])
+@isolate_apps("django.contrib.contenttypes")
+def test_field_converters_follow_the_current_connection(request, fixture, direct, method, monkeypatch):
+    unified, stock, *_ = request.getfixturevalue(fixture)
+    alias = unified if direct else stock
+
+    class ScaledInteger(models.IntegerField):
+        def get_db_converters(self, connection):
+            factor = connection.scale_factor
+            if factor == 1:
+                return []
+            return [lambda value, expression, conn: value * factor]
+
+    class DecodedInteger(models.IntegerField):
+        def from_db_value(self, value, expression, connection):
+            return value
+
+    field_class = ScaledInteger if method == "get_db_converters" else DecodedInteger
+
+    class Reading(models.Model):
+        amount = field_class(db_default=7)
+
+        class Meta:
+            app_label = "contenttypes"
+
+    class Report(models.Model):
+        reading = models.ForeignKey(Reading, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "contenttypes"
+
+    def values(db):
+        results = []
+        for factor in (1, 10, 2):
+            monkeypatch.setattr(connections[db], "scale_factor", factor, raising=False)
+            if method == "from_db_value":
+                def scaled(self, value, expression, connection, scale=factor):
+                    return value * scale
+
+                monkeypatch.setattr(DecodedInteger, "from_db_value", scaled)
+            readings = Reading.objects.using(db)
+            reports = Report.objects.using(db)
+            saved = readings.create()
+            report = reports.create(reading=saved)
+            results.append(
+                (
+                    saved.amount,
+                    readings.get(pk=saved.pk).amount,
+                    readings.values_list("amount", flat=True).get(pk=saved.pk),
+                    reports.select_related("reading").get(pk=report.pk).reading.amount,
+                    reports.values("reading__amount").get(pk=report.pk)["reading__amount"],
+                )
+            )
+        return results
+
+    with connections[stock].schema_editor() as editor:
+        editor.create_model(Reading)
+        editor.create_model(Report)
+    try:
+        expected = values(stock)
+        assert expected == [(7,) * 5, (70,) * 5, (14,) * 5]
+        with stochelo.patch_django(), stochelo.direct_driver() if direct else nullcontext():
+            assert values(alias) == expected
+    finally:
+        with connections[stock].schema_editor() as editor:
+            editor.delete_model(Report)
+            editor.delete_model(Reading)
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("scope", ["instance", "class"])
+def test_reads_follow_replaced_backend_converter_on_warm_connection(sqlite_setup, direct, scope, monkeypatch):
+    from django.db.backends.sqlite3.operations import DatabaseOperations
+
+    unified, stock, *_ = sqlite_setup
+    alias = unified if direct else stock
+    ops = connections[alias].ops
+    original = ops.get_db_converters
+    rank = W23LockItem._meta.get_field("rank")
+
+    def converters(expression):
+        result = original(expression)
+        if getattr(expression, "target", None) is rank:
+            return [*result, lambda value, expr, conn: value * 10]
+        return result
+
+    def read():
+        rows = W23LockItem.objects.using(alias).filter(code="L1")
+        return (
+            rows.get().rank,
+            rows.values_list("rank", flat=True).get(),
+            rows.values("rank").get()["rank"],
+        )
+
+    with stochelo.patch_django(), stochelo.direct_driver() if direct else nullcontext():
+        assert read() == (10, 10, 10)
+        with monkeypatch.context() as patch:
+            if scope == "instance":
+                patch.setattr(ops, "get_db_converters", converters)
+            else:
+                patch.setattr(DatabaseOperations, "get_db_converters", lambda self, expr: converters(expr))
+            assert read() == (100, 100, 100)
+        assert read() == (10, 10, 10)
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_setup", "pg_setup"])
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("scope", ["class", "instance", "subclass", "generated"])
+@isolate_apps("django.contrib.contenttypes")
+def test_json_decoder_changes_after_a_cached_read(request, fixture, direct, scope, monkeypatch):
+    unified, stock, *_ = request.getfixturevalue(fixture)
+    alias = unified if direct else stock
+
+    class CustomJSONField(models.JSONField):
+        def from_db_value(self, value, expression, connection):
+            return super().from_db_value(value, expression, connection)
+
+    field_class = CustomJSONField if scope == "subclass" else models.JSONField
+
+    class Payload(models.Model):
+        if scope == "generated":
+            source = models.JSONField(db_default={"name": "test"})
+            data = models.GeneratedField(
+                expression=models.F("source"), output_field=models.JSONField(), db_persist=True
+            )
+        else:
+            data = field_class(db_default={"name": "test"})
+
+        class Meta:
+            app_label = "contenttypes"
+
+    class Link(models.Model):
+        payload = models.ForeignKey(Payload, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "contenttypes"
+
+    original = field_class.from_db_value
+
+    def decode(self, value, expression, connection):
+        return {"custom": original(self, value, expression, connection)}
+
+    def read(db):
+        records = Payload.objects.using(db)
+        saved = records.create()
+        bulk = records.bulk_create([Payload()])[0]
+        rows = records.filter(pk=payload.pk)
+        links = Link.objects.using(db)
+        return (
+            rows.get().data,
+            rows.values_list("data", flat=True).get(),
+            rows.values("data").get()["data"],
+            rows.values_list("data__name", flat=True).get(),
+            links.select_related("payload").get().payload.data,
+            links.values_list("payload__data", flat=True).get(),
+            saved.data,
+            bulk.data,
+        )
+
+    def exercise(db):
+        before = read(db)
+        with monkeypatch.context() as changes:
+            if scope in ("instance", "generated"):
+                field = Payload._meta.get_field("data")
+                if scope == "generated":
+                    field = field.output_field
+                changes.setitem(vars(field), "from_db_value", decode.__get__(field))
+            else:
+                changes.setattr(field_class, "from_db_value", decode)
+            changed = read(db)
+        return before, changed, read(db)
+
+    with connections[stock].schema_editor() as editor:
+        editor.create_model(Payload)
+        editor.create_model(Link)
+    try:
+        payload = Payload.objects.using(stock).create()
+        Link.objects.using(stock).create(payload=payload)
+        expected = exercise(stock)
+        assert expected[1][0] == {"custom": {"name": "test"}}
+        assert expected[0] == expected[2]
+        with stochelo.patch_django(), stochelo.direct_driver() if direct else nullcontext():
+            assert exercise(alias) == expected
+    finally:
+        with connections[stock].schema_editor() as editor:
+            editor.delete_model(Link)
+            editor.delete_model(Payload)
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+@pytest.mark.parametrize("configured", [False, True])
+@isolate_apps("django.contrib.contenttypes")
+def test_async_json_decoder_reads_on_the_current_connection(pg_setup, atomic, configured, monkeypatch):
+    unified, stock, *_ = pg_setup
+
+    class Decoder(json.JSONDecoder):
+        def decode(self, value):
+            return {"decoded": super().decode(value)}
+
+    raw = {"name": "test"}
+
+    class Payload(models.Model):
+        if configured:
+            data = models.JSONField(decoder=Decoder)
+        else:
+            data = models.JSONField(db_default=raw)
+
+        class Meta:
+            app_label = "contenttypes"
+
+    original = models.JSONField.from_db_value
+
+    def decode(self, value, expression, connection):
+        return {"custom": original(self, value, expression, connection)}
+
+    async def read():
+        records = Payload.objects.using(unified)
+        values = {"data": raw} if configured else {}
+        saved = await records.acreate(**values)
+        bulk = (await records.abulk_create([Payload(**values)]))[0]
+        rows = records.filter(pk=saved.pk)
+        item = await rows.aget()
+        selected = await rows.values_list("data", flat=True).aget()
+        key = await rows.values_list("data__name", flat=True).aget()
+        loaded = item.data
+        item.data = None
+        await item.arefresh_from_db(using=unified)
+        return saved.data, bulk.data, loaded, selected, item.data, key
+
+    async def exercise():
+        async with stochelo.aatomic(using=unified) if atomic else nullcontext():
+            before = await read()
+            with monkeypatch.context() as changes:
+                changes.setattr(models.JSONField, "from_db_value", decode)
+                changed = await read()
+            return before, changed, await read()
+
+    with connections[stock].schema_editor() as editor:
+        editor.create_model(Payload)
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            before, changed, after = asyncio.run(exercise())
+        assert before == after
+        if configured:
+            assert before[:2] == changed[:2] == (raw, raw)
+            assert before[2:] == ({"decoded": raw},) * 3 + ({"decoded": "test"},)
+            assert changed[2:] == tuple({"custom": value} for value in before[2:])
+        else:
+            assert before == (raw,) * 5 + ("test",)
+            assert changed == tuple({"custom": value} for value in before)
+    finally:
+        with connections[stock].schema_editor() as editor:
+            editor.delete_model(Payload)
+
+
+@isolate_apps("django.contrib.contenttypes")
+def test_sqlite_datetime_converters_release_closed_connections(tmp_path):
+    class Event(models.Model):
+        at = models.DateTimeField()
+        span = models.DurationField(default=datetime.timedelta(seconds=3))
+
+        class Meta:
+            app_label = "contenttypes"
+
+    alias = "w23_transient"
+    instant = datetime.datetime(2026, 1, 13, 12, tzinfo=datetime.UTC)
+
+    def read():
+        conn = connections[alias]
+        with conn.schema_editor() as editor:
+            editor.create_model(Event)
+        events = Event.objects.using(alias)
+        events.create(at=instant)
+        assert events.get().at == instant
+        assert events.get().span == datetime.timedelta(seconds=3)
+        assert events.values_list("at", flat=True).get() == instant
+        return weakref.ref(conn)
+
+    _register_alias(alias, _sqlite_cfg("django.db.backends.sqlite3", str(tmp_path / "event.sqlite3")))
+    try:
+        with stochelo.patch_django():
+            ref = read()
+            connections[alias].close()
+            del connections[alias]
+            gc.collect()
+            assert ref() is None
+    finally:
+        _unregister_alias(alias)
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@isolate_apps("django.contrib.contenttypes")
+def test_sqlite_datetimes_use_the_database_timezone(tmp_path, direct):
+    class Event(models.Model):
+        at = models.DateTimeField()
+
+        class Meta:
+            app_label = "contenttypes"
+
+    engine = "stochelo.backends.sqlite3" if direct else "django.db.backends.sqlite3"
+    zones = {"w23_utc": None, "w23_local": "America/Toronto"}
+    winter = datetime.datetime(2026, 1, 13, 12, tzinfo=datetime.UTC)
+    summer = datetime.datetime(2026, 7, 13, 12, tzinfo=datetime.UTC)
+
+    def stored(alias, pk):
+        with connections[alias].cursor() as cursor:
+            cursor.execute("SELECT CAST(at AS TEXT) FROM contenttypes_event WHERE id = %s", [pk])
+            return cursor.fetchone()[0]
+
+    try:
+        for alias, zone in zones.items():
+            cfg = _sqlite_cfg(engine, str(tmp_path / f"{alias}.sqlite3"))
+            cfg["TIME_ZONE"] = zone
+            _register_alias(alias, cfg)
+            with connections[alias].schema_editor() as editor:
+                editor.create_model(Event)
+            Event.objects.using(alias).create(at=winter)
+        with stochelo.patch_django(), stochelo.direct_driver() if direct else nullcontext():
+            for alias in ("w23_utc", "w23_local", "w23_utc"):
+                events = Event.objects.using(alias)
+                assert events.get(pk=1).at == winter
+                assert events.values_list("at", flat=True).get(pk=1) == winter
+            events = Event.objects.using("w23_local")
+            event = events.create(at=winter)
+            assert stored("w23_local", event.pk) == "2026-01-13 07:00:00"
+            assert events.filter(at=winter).count() == 2
+            event.at = summer
+            event.save(using="w23_local")
+            assert stored("w23_local", event.pk) == "2026-07-13 08:00:00"
+            assert events.filter(pk=event.pk).update(at=winter) == 1
+            assert stored("w23_local", event.pk) == "2026-01-13 07:00:00"
+    finally:
+        for alias in zones:
+            _unregister_alias(alias)
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_setup", "pg_setup"])

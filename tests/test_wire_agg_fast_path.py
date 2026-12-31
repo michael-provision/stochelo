@@ -1032,21 +1032,25 @@ def test_projection_preserves_related_ordering_alias(request, env):
     assert 'JOIN "stochelo_w12_category" AS ' in logged[0]["sql"]
 
 
-def test_projection_keeps_custom_converters_scoped_to_timezone(sqlite_unified_alias, monkeypatch):
+@pytest.mark.parametrize("field", ["qty", "active"])
+def test_projection_keeps_custom_converters_scoped_to_timezone(sqlite_unified_alias, monkeypatch, field):
     alias = sqlite_unified_alias
     _reset_and_seed(alias)
     conn = connections[alias]
-    qty = W12LedgerEntry._meta.get_field("qty")
+    target = W12LedgerEntry._meta.get_field(field)
 
     class Operations(type(conn.ops)):
+        offset = 100
+
         def get_db_converters(self, expression):
             converters = super().get_db_converters(expression)
-            if getattr(expression, "target", None) is qty and timezone.get_current_timezone_name() == "Asia/Tokyo":
-                return [*converters, lambda value, expr, db: value + 100]
+            if getattr(expression, "target", None) is target and timezone.get_current_timezone_name() == "Asia/Tokyo":
+                offset = self.offset
+                return [*converters, lambda value, expr, db: value + offset]
             return converters
 
     def read():
-        return list(W12LedgerEntry.objects.using(alias).order_by("code").values_list("qty", flat=True))
+        return list(W12LedgerEntry.objects.using(alias).order_by("code").values_list(field, flat=True))
 
     monkeypatch.setattr(conn, "ops", Operations(conn))
     expected = read()
@@ -1054,6 +1058,8 @@ def test_projection_keeps_custom_converters_scoped_to_timezone(sqlite_unified_al
         assert read() == expected
         with timezone.override("Asia/Tokyo"):
             assert read() == [value + 100 for value in expected]
+            conn.ops.offset = 5
+            assert read() == [value + 5 for value in expected]
         assert read() == expected
 
 
