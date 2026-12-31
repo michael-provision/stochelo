@@ -236,6 +236,8 @@ from stochelo.schema import (
     get_m2m_rels_by_accessor,
     get_native_schema,
     get_reverse_rels_by_accessor,
+    get_write_schema,
+    has_custom_save_preparation,
     has_standard_save_internals,
     hydrate_models_from_db,
     is_standard_base_manager,
@@ -9593,9 +9595,7 @@ async def patched_acreate_impl(
         _ASYNC_WIRE_TELEMETRY.record_fallback("custom_queryset_method")
         return await orig_acreate(self, **kwargs)
 
-    schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
-    if schema is None:
-        schema = get_native_schema(self.model)
+    schema = get_write_schema(getattr(self, "_native_schema", None) or get_native_schema(self.model))
     if schema is None or schema.is_mti:
         _ASYNC_WIRE_TELEMETRY.record_fallback("model_inheritance_or_proxy")
         return await orig_acreate(self, **kwargs)
@@ -9711,7 +9711,7 @@ async def patched_aupdate_impl(
     source = self
     self = _prepare_async_queryset(self, "update", for_write=True)
     plan = getattr(self, "_native_plan", None)
-    schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
+    schema = get_write_schema(getattr(self, "_native_schema", None))
     retained_query = None
     if plan is None or schema is None or has_non_shadow_query(self):
         retained_query = _materialized_write_query(self)
@@ -10352,9 +10352,7 @@ async def patched_abulk_create_impl(
             unique_fields=unique_fields,
         )
 
-    schema: ModelNativeSchema | None = getattr(self, "_native_schema", None)
-    if schema is None:
-        schema = get_native_schema(self.model)
+    schema = get_write_schema(getattr(self, "_native_schema", None) or get_native_schema(self.model))
     if schema is None or schema.is_mti:
         return await _fb("model_inheritance_or_proxy")
 
@@ -10991,6 +10989,8 @@ async def patched_abulk_update_impl(
     for f in field_objs:
         if getattr(f, "generated", False):
             return await _fb("custom_field_presave_or_default")
+        if has_custom_save_preparation(f):
+            use_compiler = True
         spec = schema.fields_by_lookup_name.get(f.attname)
         if spec is None or (
             spec.fast_type_tag == 0 and not spec.is_rich and not spec.is_custom_presave_ok
@@ -11478,7 +11478,7 @@ async def patched_aget_or_create_impl(
 
     self = _prepare_async_queryset(self, "get_or_create", for_write=True)
     plan = getattr(self, "_native_plan", None)
-    schema = _upsert_lookup_schema(self, plan)
+    schema = get_write_schema(_upsert_lookup_schema(self, plan))
     if schema is None:
         return await _fb("unsupported_upsert_plan")
 
@@ -11781,7 +11781,7 @@ async def patched_aupdate_or_create_impl(
 
     self = _prepare_async_queryset(self, "update_or_create", for_write=True)
     plan = getattr(self, "_native_plan", None)
-    schema = _upsert_lookup_schema(self, plan)
+    schema = get_write_schema(_upsert_lookup_schema(self, plan))
     if schema is None:
         return await _fb("unsupported_upsert_plan")
 
@@ -12218,7 +12218,7 @@ async def patched_model_asave_impl(
     if origin.save is not models.Model.save:
         return await _fb("custom_save_or_init")
 
-    schema = get_native_schema(origin)
+    schema = get_write_schema(get_native_schema(origin))
     if schema is None or schema.is_mti:
         return await _fb("model_inheritance_or_proxy")
 

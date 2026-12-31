@@ -6445,6 +6445,28 @@ pub(crate) mod py_bindings {
         crate::wire_v2::pg_needs_client_binding_for_params(sql, has_untyped)
     }
 
+    #[pyfunction]
+    fn save_preparers_match(
+        states: &Bound<'_, PyTuple>,
+        methods: &Bound<'_, PyTuple>,
+    ) -> PyResult<bool> {
+        let name = pyo3::intern!(states.py(), "get_db_prep_save");
+        for state in states.iter_borrowed() {
+            if state.cast::<PyDict>()?.contains(name)? {
+                return Ok(false);
+            }
+        }
+        for entry in methods.iter_borrowed() {
+            let pair = entry.cast::<PyTuple>()?;
+            let class = pair.get_borrowed_item(0)?;
+            let method = pair.get_borrowed_item(1)?;
+            if !class.getattr(name)?.is(&method) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     #[pymodule]
     fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         #[cfg(feature = "sqlite-extension")]
@@ -6470,6 +6492,7 @@ pub(crate) mod py_bindings {
         m.add_class::<NativeQueryPlan>()?;
         m.add_class::<NativeCombinatorPlan>()?;
         m.add_function(wrap_pyfunction!(compile_insert, m)?)?;
+        m.add_function(wrap_pyfunction!(save_preparers_match, m)?)?;
         m.add_function(wrap_pyfunction!(compile_pg_unnest_insert, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_models, m)?)?;
         m.add_function(wrap_pyfunction!(hydrate_models_with_relations, m)?)?;

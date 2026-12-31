@@ -1185,6 +1185,122 @@ def test_sync_custom_converters_sqlite_and_pg18_parity(sqlite_setup, pg_setup):
 # =====================================================================
 
 
+@pytest.mark.parametrize(
+    ("fixture", "mode"),
+    [
+        ("sqlite_setup", "app"),
+        ("sqlite_setup", "direct"),
+        ("pg_setup", "app"),
+        ("pg_setup", "direct"),
+        ("pg_setup", "async"),
+        ("pg_setup", "atomic"),
+    ],
+)
+@pytest.mark.parametrize("on_instance", [False, True])
+@pytest.mark.parametrize("reject_second", [False, True])
+@isolate_apps("django.contrib.contenttypes")
+def test_bulk_update_prepares_field_expressions(request, fixture, mode, reject_second, on_instance):
+    unified, stock, *_ = request.getfixturevalue(fixture)
+    calls = []
+
+    class LabelField(models.TextField):
+        def get_db_prep_save(self, value, connection):
+            if hasattr(value, "as_sql"):
+                calls.append(type(value).__name__)
+                if reject_second and len(calls) == 2:
+                    raise ValueError("batch rejected")
+                return models.functions.Upper(value)
+            return models.TextField.get_db_prep_save(self, value, connection)
+
+    class Entry(models.Model):
+        label = models.TextField() if on_instance else LabelField()
+
+        class Meta:
+            app_label = "contenttypes"
+
+    if on_instance:
+        field = Entry._meta.get_field("label")
+        field.get_db_prep_save = LabelField.get_db_prep_save.__get__(field)
+
+    async def write(qs, items):
+        async with stochelo.aatomic(using=unified) if mode == "atomic" else nullcontext():
+            return await qs.abulk_update(items, ["label"], batch_size=1)
+
+    def scenario(alias, asynchronous=False):
+        rows = Entry.objects.using(stock).order_by("pk")
+        entries = [rows.create(label="before") for _ in range(2)]
+        entries[0].label = "first"
+        entries[1].label = "second"
+        calls.clear()
+        qs = Entry.objects.using(alias)
+        try:
+            if asynchronous:
+                count = asyncio.run(write(qs, entries))
+            else:
+                count = qs.bulk_update(entries, ["label"], batch_size=1)
+        except ValueError as exc:
+            count = str(exc)
+        return count, calls.copy(), list(rows.values_list("label", flat=True))
+
+    with connections[stock].schema_editor() as editor:
+        editor.create_model(Entry)
+    try:
+        expected = scenario(stock)
+        assert expected[0] == ("batch rejected" if reject_second else 2)
+        assert expected[2] == (["before", "before"] if reject_second else ["FIRST", "SECOND"])
+        Entry.objects.using(stock).all().delete()
+        driver = stochelo.direct_driver() if mode != "app" else nullcontext()
+        with stochelo.patch_django(), driver:
+            actual = scenario(stock if mode == "app" else unified, mode in ("async", "atomic"))
+        assert actual == expected
+    finally:
+        with connections[stock].schema_editor() as editor:
+            editor.delete_model(Entry)
+
+
+@isolate_apps("django.contrib.contenttypes")
+def test_cached_field_preparation_inside_async_transaction(pg_setup, monkeypatch):
+    alias, stock, *_ = pg_setup
+
+    class Message(models.Model):
+        text = models.TextField()
+
+        class Meta:
+            app_label = "contenttypes"
+
+    field = Message._meta.get_field("text")
+    original = field.get_db_prep_save
+
+    def prepare(value, connection):
+        if hasattr(value, "as_sql"):
+            return models.functions.Upper(value)
+        return original(value + "!", connection)
+
+    async def scenario():
+        rows = Message.objects.using(alias)
+        msg = await rows.acreate(text="first")
+        with monkeypatch.context() as patch:
+            patch.setattr(field, "get_db_prep_save", prepare)
+            async with stochelo.aatomic(using=alias):
+                msg.text = models.F("text")
+                await msg.asave(using=alias, update_fields=["text"])
+                assert await rows.values_list("text", flat=True).aget(pk=msg.pk) == "FIRST"
+                _, created = await rows.aupdate_or_create(pk=msg.pk, defaults={"text": "second"})
+                assert not created
+        await rows.acreate(text="restored")
+
+    with connections[stock].schema_editor() as editor:
+        editor.create_model(Message)
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            asyncio.run(scenario())
+        texts = Message.objects.using(stock).order_by("pk").values_list("text", flat=True)
+        assert list(texts) == ["second!", "restored"]
+    finally:
+        with connections[stock].schema_editor() as editor:
+            editor.delete_model(Message)
+
+
 @isolate_apps("django.contrib.contenttypes")
 def test_async_prefetch_matches_prepared_many_to_many_keys(pg_setup):
     native, stock, _, _ = pg_setup

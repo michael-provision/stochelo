@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from types import MethodType
-from typing import Any
+from typing import Any, Iterator
 import uuid
 import weakref
 
@@ -94,6 +94,7 @@ from stochelo._native import (
     RustSchemaMeta,
     compile_insert,
     is_valid_const_json as _is_valid_const_json,
+    save_preparers_match,
 )
 from stochelo.oplog import _OPS_EMPTY
 
@@ -734,6 +735,8 @@ class ModelNativeSchema:
     order_by_expressions: dict[int, bool | None] = field(default_factory=dict)
     fixed_ordering: set[int] = field(default_factory=set)
     _ordering_deps: tuple[tuple[Any, Any], ...] = ()
+    _save_states: tuple[dict[str, Any], ...] = field(default=(), repr=False)
+    _save_types: tuple[tuple[type, Any], ...] = field(default=(), repr=False)
     _base_native_plan: Any = None
     _base_qs_dict: dict[str, Any] | None = None
     _join_target_cols: list[tuple[str, bool]] = field(default_factory=list)
@@ -1290,6 +1293,72 @@ def _is_standard_pg_search_vector_field(field: models.Field) -> bool:
     return type(field).pre_save is models.Field.pre_save
 
 
+_SAVE_PREPARERS = {
+    models.Field: models.Field.get_db_prep_save,
+    models.AutoField: models.AutoField.get_db_prep_save,
+    models.JSONField: models.JSONField.get_db_prep_save,
+    models.ForeignKey: models.ForeignKey.get_db_prep_save,
+}
+if _PgArrayField is not None:
+    _SAVE_PREPARERS[_PgArrayField] = _PgArrayField.get_db_prep_save
+
+
+def _default_save_preparer(field: models.Field) -> Any:
+    if isinstance(field, models.ForeignKey):
+        return _SAVE_PREPARERS[models.ForeignKey]
+    if isinstance(field, models.AutoField):
+        return _SAVE_PREPARERS[models.AutoField]
+    if isinstance(field, models.JSONField):
+        return _SAVE_PREPARERS[models.JSONField]
+    if _PgArrayField is not None and isinstance(field, _PgArrayField):
+        return _SAVE_PREPARERS[_PgArrayField]
+    return _SAVE_PREPARERS[models.Field]
+
+
+def _save_fields(field: models.Field) -> Iterator[models.Field]:
+    while True:
+        yield field
+        if isinstance(field, models.ForeignKey):
+            field = field.target_field
+        elif (
+            _PgArrayField is not None
+            and isinstance(field, _PgArrayField)
+            and _SAVE_PREPARERS[_PgArrayField] is not _SAVE_PREPARERS[models.Field]
+        ):
+            field = field.base_field
+        else:
+            return
+
+
+def has_custom_save_preparation(field: models.Field) -> bool:
+    """Django passes the entire update expression through get_db_prep_save()."""
+    return any(
+        getattr(f.get_db_prep_save, "__func__", None) is not _default_save_preparer(f)
+        for f in _save_fields(field)
+    )
+
+
+def _cache_save_preparers(schema: ModelNativeSchema) -> None:
+    states = []
+    methods = {}
+    for spec in schema.concrete_fields:
+        if spec.is_custom_presave_ok or spec.is_generated:
+            continue
+        for field in _save_fields(spec.field):
+            if _is_standard_field_class(field) or spec.is_rich:
+                states.append(field.__dict__)
+                methods[type(field)] = _default_save_preparer(field)
+    schema._save_states = tuple(states)
+    schema._save_types = tuple(methods.items())
+
+
+def get_write_schema(schema: ModelNativeSchema | None) -> ModelNativeSchema | None:
+    """Keep temporary save hooks out of cached queries and read converters."""
+    if schema is not None and not save_preparers_match(schema._save_states, schema._save_types):
+        return _build_model_schema(schema.model, for_write=True)
+    return schema
+
+
 def _has_custom_placeholder(field: models.Field) -> bool:
     cls = type(field)
     for attr in ("get_placeholder_sql", "get_placeholder"):
@@ -1650,7 +1719,11 @@ def resolve_const_db_default(spec: FieldSpec) -> Any:
 
 
 def _build_field_spec(
-    field: models.Field, *, json_fields: list[models.JSONField], parent_join_key: str | None = None
+    field: models.Field,
+    *,
+    json_fields: list[models.JSONField],
+    parent_join_key: str | None = None,
+    for_write: bool = False,
 ) -> FieldSpec:
     is_fk = isinstance(field, models.ForeignKey)
     target = field
@@ -1705,7 +1778,8 @@ def _build_field_spec(
         or is_pg_hstore
         or is_pg_search_vector
     )
-    is_custom_presave_ok = (
+    custom_save = for_write and (std or is_rich) and not is_generated and has_custom_save_preparation(field)
+    is_custom_presave_ok = custom_save or (
         not std
         and not is_file
         and not is_pg_array
@@ -1730,7 +1804,9 @@ def _build_field_spec(
         None if (auto_now or auto_now_add) else _expr_db_default_kind(field)
     )
     has_now_db_default = expr_db_default_kind is not None
-    if is_fast_int:
+    if is_custom_presave_ok:
+        fast_type_tag = 0
+    elif is_fast_int:
         fast_type_tag = 1
     elif is_fast_str:
         fast_type_tag = 2
@@ -2219,7 +2295,9 @@ def _build_mti_parent_tree(
     return tuple(parent_joins), join_key_by_model
 
 
-def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
+def _build_model_schema(
+    model: type[models.Model], *, for_write: bool = False
+) -> ModelNativeSchema | None:
     meta = model._meta
     if meta.abstract:
         return None
@@ -2277,7 +2355,9 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
             p_jk = parent_join_key_by_model[field.model]
         else:
             p_jk = None
-        spec = _build_field_spec(field, json_fields=json_fields, parent_join_key=p_jk)
+        spec = _build_field_spec(
+            field, json_fields=json_fields, parent_join_key=p_jk, for_write=for_write
+        )
         specs.append(spec)
         by_lookup[field.name] = spec
         by_lookup[field.attname] = spec
@@ -2443,6 +2523,7 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
         )
         or any(
             spec.is_custom_presave_ok
+            and not spec.is_file
             and (desc := getattr(model, spec.attname, None)) is not None
             and type(desc) not in (DeferredAttribute, ForeignKeyDeferredAttribute)
             for spec in specs
@@ -2661,6 +2742,8 @@ def _build_model_schema(model: type[models.Model]) -> ModelNativeSchema | None:
                 (("col", first_ref),),
                 [first_ref],
             )
+    if not for_write:
+        _cache_save_preparers(schema)
     return schema
 
 
@@ -3705,6 +3788,8 @@ _I64_MAX = (1 << 63) - 1
 
 
 def _fast_create_kind_tag(spec: FieldSpec) -> int:
+    if spec.is_custom_presave_ok:
+        return 0
     if spec.is_fast_int:
         return 1
     if spec.is_fast_str:
