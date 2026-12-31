@@ -188,6 +188,7 @@ from stochelo.coverage_ext import (
     make_initial_plan,
     native_mti_create,
     native_queryset_iterator,
+    supports_json_has_key,
 )
 from stochelo.combinators import (
     COMBINATOR_ATTRS,
@@ -439,6 +440,7 @@ _FAST_FILTER_TYPES = FastFilterTypes(
     django.VERSION >= (6, 1),
     _can_use_combined_in_ordering,
     snapshot_nested_in,
+    supports_json_has_key=supports_json_has_key,
 )
 _FAST_AGG_TYPES = FastAggTypes(
     Count,

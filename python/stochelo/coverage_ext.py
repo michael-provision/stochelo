@@ -39,7 +39,14 @@ from django.db.models.fields.json import (
     JSONExact,
     KeyTransform,
     KeyTransformEndsWith,
+    KeyTransformExact,
+    KeyTransformFactory,
+    KeyTransformGt,
+    KeyTransformGte,
     KeyTransformIn,
+    KeyTransformIsNull,
+    KeyTransformLt,
+    KeyTransformLte,
     KeyTransformIContains,
     KeyTransformIEndsWith,
     KeyTransformIExact,
@@ -394,6 +401,16 @@ _JSON_KEY_TEXT_LOOKUP_CLASSES: dict[str, type] = {
     "iendswith": KeyTransformIEndsWith,
     "regex": KeyTransformRegex,
     "iregex": KeyTransformIRegex,
+}
+_JSON_KEY_LOOKUPS = {
+    **_JSON_KEY_TEXT_LOOKUP_CLASSES,
+    "exact": KeyTransformExact,
+    "gt": KeyTransformGt,
+    "gte": KeyTransformGte,
+    "in": KeyTransformIn,
+    "isnull": KeyTransformIsNull,
+    "lt": KeyTransformLt,
+    "lte": KeyTransformLte,
 }
 _VALID_SQL_FUNC_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _VALID_COLLATION_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -3937,6 +3954,30 @@ def build_datetime_transform_filter(
     )
 
 
+def is_json_key_path(field: Any, path: Iterable[str], *, nested: bool = False) -> bool:
+    for segment in path:
+        if nested and segment in KeyTransform.get_class_lookups():
+            return False
+        transform = field.get_transform(segment)
+        if type(transform) is not KeyTransformFactory or transform.key_name != segment:
+            return False
+        nested = True
+    return True
+
+
+def is_standard_json_key_lookup(name: str) -> bool:
+    return KeyTransform.get_class_lookups().get(name) is _JSON_KEY_LOOKUPS.get(name)
+
+
+def supports_json_has_key(field: Any, path: list[str]) -> bool:
+    return (
+        field.get_lookup("exact") is JSONExact
+        and field.get_lookup("has_key") is HasKey
+        and (not path or is_standard_json_key_lookup("has_key"))
+        and is_json_key_path(field, path)
+    )
+
+
 def build_json_path_filter(
     bridge: Any,
     spec: Any,
@@ -3955,18 +3996,23 @@ def build_json_path_filter(
         return None, "has_unsupported_lookup"
     if isinstance(value, QuerySet):
         return None, "has_annotations_or_expressions"
-    if spec.field.get_lookup("exact") is not JSONExact:
+    last = segments[-1]
+    is_nested = len(segments) >= 2
+    if last == "has_key":
+        if not supports_json_has_key(spec.field, segments[:-1]):
+            return None, "has_unsupported_lookup"
+    elif (
+        spec.field.get_lookup("exact") is not JSONExact
+        or (is_nested and not is_standard_json_key_lookup(last))
+        or not is_json_key_path(spec.field, segments[:-1])
+    ):
         return None, "has_unsupported_lookup"
 
     target = spec.field
     while isinstance(target, models.ForeignKey):
         target = target.target_field
-    last = segments[-1]
-    is_nested = len(segments) >= 2
 
     if last in ("contains", "contained_by"):
-        if is_nested and KeyTransform.get_class_lookups().get(last) is not None:
-            return None, "has_unsupported_lookup"
         expected_cls = DataContains if last == "contains" else ContainedBy
         if spec.field.get_lookup(last) is not expected_cls:
             return None, "has_unsupported_lookup"
@@ -4072,18 +4118,12 @@ def build_json_path_filter(
             return None, "has_annotations_or_expressions"
 
     if last == "has_key":
-        if is_nested and KeyTransform.get_class_lookups().get("has_key") is not None:
-            return None, "has_unsupported_lookup"
-        if spec.field.get_lookup("has_key") is not HasKey:
-            return None, "has_unsupported_lookup"
         if not isinstance(value, str):
             return None, "has_unsupported_lookup"
         key_str = value if type(value) is str else str.__str__(value)
         return NativeFilter.json_has_key(spec.column, segments[:-1], key_str, join_key), None
 
     if last in ("has_keys", "has_any_keys"):
-        if is_nested and KeyTransform.get_class_lookups().get(last) is not None:
-            return None, "has_unsupported_lookup"
         expected_cls = HasKeys if last == "has_keys" else HasAnyKeys
         if spec.field.get_lookup(last) is not expected_cls:
             return None, "has_unsupported_lookup"
@@ -4107,8 +4147,6 @@ def build_json_path_filter(
         return NativeFilter.json_isnull(spec.column, segments[:-1], value, join_key), None
 
     if is_nested and last in _JSON_KEY_TEXT_LOOKUP_CLASSES:
-        if KeyTransform.get_class_lookups().get(last) is not _JSON_KEY_TEXT_LOOKUP_CLASSES[last]:
-            return None, "has_unsupported_lookup"
         if type(value) is str:
             val_str = value
         elif isinstance(value, str):
@@ -4158,10 +4196,7 @@ def build_json_path_filter(
         return NativeFilter.json_cmp(spec.column, segments[:-1], last, sqlite_val, pg_val, join_key), None
 
     if last == "in":
-        if is_nested:
-            if KeyTransform.get_class_lookups().get("in") is not KeyTransformIn:
-                return None, "has_unsupported_lookup"
-        elif spec.field.get_lookup("in") is not _JSONIn:
+        if not is_nested and spec.field.get_lookup("in") is not _JSONIn:
             return None, "has_unsupported_lookup"
         if not isinstance(value, (list, tuple, set, frozenset)):
             return None, "has_unsupported_lookup"
@@ -4187,6 +4222,12 @@ def build_json_path_filter(
     if last == "exact" and len(segments) >= 2:
         path = segments[:-1]
     else:
+        if (
+            spec.field.get_lookup(last) is not None
+            or not is_standard_json_key_lookup("exact")
+            or not is_json_key_path(spec.field, [last], nested=is_nested)
+        ):
+            return None, "has_unsupported_lookup"
         path = segments
 
     if not bridge._is_valid_json_value(value):

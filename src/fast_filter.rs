@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::coverage_ext::{CoverageExtFilter, JsonLookupOp};
 use crate::ir::{ArithOp, ColRef, ExprCmpOp, FilterNode, OrderTarget, OrderTerm, ScalarExpr, SqlParam};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,8 +316,14 @@ fn bind_outer_cols_at(
         | FilterNode::Exists(_)
         | FilterNode::InSubquery { .. }
         | FilterNode::CombinatorSubquery { .. }
-        | FilterNode::ExprInSubquery { .. }
-        | FilterNode::CoverageExt(_) => false,
+        | FilterNode::ExprInSubquery { .. } => false,
+        FilterNode::CoverageExt(ext) => matches!(
+            ext.as_ref(),
+            CoverageExtFilter::JsonLookup {
+                op: JsonLookupOp::HasKey { .. },
+                ..
+            }
+        ),
     }
 }
 
@@ -399,6 +406,7 @@ pub mod py_fast_filter {
         MASK_OUTER_REF_DEFERRED, VAL_KIND_BOOL, VAL_KIND_DATE, VAL_KIND_DATETIME, VAL_KIND_DECIMAL,
         VAL_KIND_FLOAT, VAL_KIND_INT, VAL_KIND_OTHER, VAL_KIND_STR, VAL_KIND_TIME, VAL_KIND_UUID,
     };
+    use crate::coverage_ext::{CoverageExtFilter, JsonLookupOp};
     use crate::ir::{ArithOp, ColRef, FilterNode, JoinSpec, Lookup, ScalarExpr, SelectItem, SqlParam};
 
     const MAX_Q_DEPTH: usize = 64;
@@ -424,6 +432,7 @@ pub mod py_fast_filter {
         pub flush_deferred_filter_fn: Option<Py<PyAny>>,
         pub can_use_combined_in_ordering: Option<Py<PyAny>>,
         pub snapshot_nested_in: Option<Py<PyAny>>,
+        pub supports_json_has_key: Option<Py<PyAny>>,
         pub exists_default_template: String,
         pub in_none_excludes_null: bool,
         pub int_type_addr: usize,
@@ -452,7 +461,7 @@ pub mod py_fast_filter {
     impl FastFilterTypes {
         #[new]
         #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (deferred_db_prep_cls, q_cls, model_cls, queryset_cls, exists_cls, negated_expr_cls, f_cls, outer_ref_cls, uuid_cls, datetime_cls, date_cls, decimal_cls, flush_deferred_filter_fn=None, in_none_excludes_null=false, can_use_combined_in_ordering=None, snapshot_nested_in=None))]
+        #[pyo3(signature = (deferred_db_prep_cls, q_cls, model_cls, queryset_cls, exists_cls, negated_expr_cls, f_cls, outer_ref_cls, uuid_cls, datetime_cls, date_cls, decimal_cls, flush_deferred_filter_fn=None, in_none_excludes_null=false, can_use_combined_in_ordering=None, snapshot_nested_in=None, supports_json_has_key=None))]
         fn new(
             py: Python<'_>,
             deferred_db_prep_cls: Bound<'_, PyAny>,
@@ -471,6 +480,7 @@ pub mod py_fast_filter {
             in_none_excludes_null: bool,
             can_use_combined_in_ordering: Option<Bound<'_, PyAny>>,
             snapshot_nested_in: Option<Bound<'_, PyAny>>,
+            supports_json_has_key: Option<Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
             let expressions = py.import("django.db.models.expressions")?;
             let exists_default_template: String = exists_cls
@@ -521,6 +531,7 @@ pub mod py_fast_filter {
                 flush_deferred_filter_fn: flush_deferred_filter_fn.map(Bound::unbind),
                 can_use_combined_in_ordering: can_use_combined_in_ordering.map(Bound::unbind),
                 snapshot_nested_in: snapshot_nested_in.map(Bound::unbind),
+                supports_json_has_key: supports_json_has_key.map(Bound::unbind),
                 exists_default_template,
                 in_none_excludes_null,
             })
@@ -4002,6 +4013,38 @@ pub mod py_fast_filter {
             }
 
             let n = parts.len();
+            if parts[n - 1] == "has_key"
+                && let Some(field) = self.base_schema.get_field(parts[0])
+                && field.is_json
+                && !field.is_fk
+                && field.parent_join_key.is_none()
+                && val.get_type_ptr() as usize == self.types.str_type_addr
+                && let Some(supports) = &self.types.supports_json_has_key
+            {
+                let path = &parts[1..n - 1];
+                if !supports
+                    .bind(self.py)
+                    .call1((field.target_field.bind(self.py), path.to_vec()))?
+                    .is_truthy()?
+                {
+                    return Ok(AtomCompileResult::Fallback);
+                }
+                let node = CoverageExtFilter::JsonLookup {
+                    col_ref: ColRef {
+                        join_key: None,
+                        col: field.column.clone(),
+                    },
+                    path: path.iter().map(|part| (*part).to_owned()).collect(),
+                    op: JsonLookupOp::HasKey {
+                        key: val.extract()?,
+                    },
+                    guard_col_null: true,
+                };
+                return Ok(AtomCompileResult::Node(
+                    FilterNode::CoverageExt(Box::new(node)),
+                    None,
+                ));
+            }
             if n == 2 {
                 let part0 = parts[0];
                 let part1 = parts[1];
@@ -4698,6 +4741,30 @@ mod tests {
         ] {
             assert!(lhs_needs_outer_binding(&expr, 1));
         }
+    }
+
+    #[test]
+    fn bind_json_key_preserves_literal_but_rejects_an_expression() {
+        let filter = |op| {
+            FilterNode::CoverageExt(Box::new(CoverageExtFilter::JsonLookup {
+                col_ref: ColRef::base("data"),
+                path: vec!["nested".into()],
+                op,
+                guard_col_null: true,
+            }))
+        };
+        let mut literal = filter(JsonLookupOp::HasKey { key: "pk".into() });
+        let mut expression = filter(JsonLookupOp::ContainsExpr {
+            rhs: Box::new(ScalarExpr::OuterCol {
+                col_ref: ColRef::base("pk"),
+                depth: 1,
+            }),
+        });
+        let mapping = HashMap::from([("pk".into(), ColRef::base("id"))]);
+        let original = literal.clone();
+        assert!(bind_outer_cols_in_filter(&mut literal, &mapping));
+        assert_eq!(literal, original);
+        assert!(!bind_outer_cols_in_filter(&mut expression, &mapping));
     }
 
     #[test]
