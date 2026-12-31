@@ -952,6 +952,111 @@ def test_pg18_session_timezone_tracking_set_config_and_local_tx(pg_unified_alias
         assert session.parameter_status("TimeZone") == "UTC"
 
 
+@pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
+@pytest.mark.parametrize("projection", ["values", "values_list"])
+def test_local_projection_reuses_converters_across_timezones(request, monkeypatch, env, projection):
+    alias = request.getfixturevalue(env)
+    data = _reset_and_seed(alias)
+    schema = get_native_schema(W12LedgerEntry)
+    monkeypatch.setitem(schema.__dict__, "_wire_items_cache", {})
+    keys = []
+    get_key = stochelo_wire._wire_tz_cache_key
+
+    def tracked_key(conn):
+        key = get_key(conn)
+        keys.append(key)
+        return key
+
+    def read(*fields):
+        rows = W12LedgerEntry.objects.using(alias).filter(recorded_at__gte=data["t0"])
+        return list(getattr(rows.order_by("code"), projection)(*fields))
+
+    plain = ("pk", "code", "qty", "active", "score")
+    timed = ("qty", "recorded_at")
+    expected = read(*plain)
+    expected_timed = read(*timed)
+    assert expected and expected_timed
+    monkeypatch.setattr(stochelo_wire, "_wire_tz_cache_key", tracked_key)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert read(*plain) == expected
+        keys.clear()
+        with timezone.override("Asia/Tokyo"):
+            assert read(*plain) == expected
+            assert not keys
+            assert read(*timed) == expected_timed
+            assert keys[-1][3] == "Asia/Tokyo"
+        assert read(*timed) == expected_timed
+        assert keys[-1][3] == "UTC"
+
+
+@pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
+def test_direct_projection_defers_debug_aliases_until_logging(request, env, monkeypatch):
+    alias = request.getfixturevalue(env)
+    _reset_and_seed(alias)
+    conn = connections[alias]
+    checks = []
+    original = stochelo_patch.is_debug_or_logged
+
+    def tracked_check(connection):
+        checks.append(connection)
+        return original(connection)
+
+    def read():
+        return list(W12LedgerEntry.objects.using(alias).order_by("code").values_list("pk", flat=True))
+
+    expected = read()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        monkeypatch.setattr(stochelo_patch, "is_debug_or_logged", tracked_check)
+        assert read() == expected
+        assert not checks
+        with CaptureQueriesContext(conn) as captured:
+            assert read() == expected
+        assert len(captured) == 1
+        assert 'AS "pk"' in captured[0]["sql"]
+        assert checks == [conn]
+        checks.clear()
+        assert read() == expected
+        assert not checks
+
+
+@pytest.mark.parametrize("env", ["sqlite_unified_alias", "pg_unified_alias"])
+def test_projection_preserves_related_ordering_alias(request, env):
+    alias = request.getfixturevalue(env)
+    _reset_and_seed(alias)
+    rows = W12LedgerEntry.objects.using(alias).order_by("category__slug", "code")
+    expected = list(rows.values_list("pk", flat=True))
+    with stochelo.patch_django(), stochelo.direct_driver(), CaptureQueriesContext(connections[alias]) as logged:
+        values = W12LedgerEntry.objects.using(alias).order_by("category__slug", "code").values_list("pk", flat=True)
+        assert list(values) == expected
+    assert len(logged) == 1
+    assert 'JOIN "stochelo_w12_category" AS ' in logged[0]["sql"]
+
+
+def test_projection_keeps_custom_converters_scoped_to_timezone(sqlite_unified_alias, monkeypatch):
+    alias = sqlite_unified_alias
+    _reset_and_seed(alias)
+    conn = connections[alias]
+    qty = W12LedgerEntry._meta.get_field("qty")
+
+    class Operations(type(conn.ops)):
+        def get_db_converters(self, expression):
+            converters = super().get_db_converters(expression)
+            if getattr(expression, "target", None) is qty and timezone.get_current_timezone_name() == "Asia/Tokyo":
+                return [*converters, lambda value, expr, db: value + 100]
+            return converters
+
+    def read():
+        return list(W12LedgerEntry.objects.using(alias).order_by("code").values_list("qty", flat=True))
+
+    monkeypatch.setattr(conn, "ops", Operations(conn))
+    expected = read()
+    with stochelo.patch_django(), stochelo.direct_driver():
+        assert read() == expected
+        with timezone.override("Asia/Tokyo"):
+            assert read() == [value + 100 for value in expected]
+        assert read() == expected
+
+
 def test_cached_default_projection_skips_column_scans(sqlite_unified_alias, monkeypatch):
     alias = sqlite_unified_alias
     _reset_and_seed(alias)
