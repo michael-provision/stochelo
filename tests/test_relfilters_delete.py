@@ -1118,6 +1118,39 @@ def test_cascade_delete_validates_loading_options_before_writes(option):
     assert RfdSigNullableChild.objects.get(pk=child.pk).parent_id == parent.pk
 
 
+def test_related_delete_preserves_cached_parent_in_signals():
+    _clear_models(RfdSigNullableChild, RfdSigNullableParent)
+    first = RfdSigNullableParent.objects.create(name="first")
+    second = RfdSigNullableParent.objects.create(name="second")
+    child_a = RfdSigNullableChild.objects.create(parent=first, name="a")
+    child_b = RfdSigNullableChild.objects.create(parent=second, name="b")
+    parents = {first.pk: first, second.pk: second}
+    events = []
+
+    def observe(instance, origin, signal, **kwargs):
+        assert origin is children
+        assert instance.parent is parents[instance.parent_id]
+        events.append((signal, instance.pk))
+
+    pre_delete.connect(observe, sender=RfdSigNullableChild)
+    post_delete.connect(observe, sender=RfdSigNullableChild)
+    try:
+        with stochelo.patch_django():
+            children = first.children.all() | second.children.all()
+            stochelo.reset_telemetry()
+            assert children.delete()[0] == 2
+            assert stochelo.get_telemetry().fallback_executions == 0
+    finally:
+        pre_delete.disconnect(observe, sender=RfdSigNullableChild)
+        post_delete.disconnect(observe, sender=RfdSigNullableChild)
+    assert events == [
+        (pre_delete, child_a.pk),
+        (pre_delete, child_b.pk),
+        (post_delete, child_b.pk),
+        (post_delete, child_a.pk),
+    ]
+
+
 def test_cascade_delete_signals_preserve_deferred_fields_and_prefetch():
     _clear_models(RfdSigNullableChild, RfdSigNullableParent)
     parent = RfdSigNullableParent.objects.create(name="before")
