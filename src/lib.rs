@@ -6460,7 +6460,7 @@ pub(crate) mod py_bindings {
             let pair = entry.cast::<PyTuple>()?;
             let class = pair.get_borrowed_item(0)?;
             let method = pair.get_borrowed_item(1)?;
-            if !class.getattr(name)?.is(&method) {
+            if !class.getattr(name)?.is(method) {
                 return Ok(false);
             }
         }
