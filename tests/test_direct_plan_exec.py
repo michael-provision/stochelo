@@ -1,4 +1,5 @@
 import copy
+from contextlib import nullcontext
 import datetime
 from decimal import Decimal
 import os
@@ -20,9 +21,10 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import connections, models
+from django.db import connections, models, transaction
 from django.db.models import Count, F, Q
 from django.db.models.base import ModelState
+from django.db.transaction import TransactionManagementError
 from django.test.utils import CaptureQueriesContext, override_settings
 import psycopg
 import pytest
@@ -524,6 +526,75 @@ def test_direct_plan_empty_short_circuit_telemetry(dual_backend):
     assert snap.native_empty_short_circuits == 7
     assert wsnap.direct_wire_executions == 0
     assert wsnap.direct_wire_fallbacks == 0
+
+
+@pytest.mark.parametrize("shape", ["none", "empty_in"])
+def test_empty_plan_reads_leave_connections_untouched(dual_backend, shape):
+    _backend, stock_alias, uni_alias, _data = dual_backend
+
+    def read(alias):
+        books = W11Book.objects.using(alias)
+        empty = books.none() if shape == "none" else books.filter(pk__in=[])
+        assert empty.count() == 0
+        assert not empty.exists()
+        assert empty.first() is None
+        assert empty.last() is None
+        with pytest.raises(W11Book.DoesNotExist):
+            empty.get()
+        assert empty.in_bulk() == {}
+        assert list(empty.values("title")) == []
+        assert list(empty.values_list("pk", flat=True)) == []
+        assert list(empty) == []
+
+    def exercise(alias):
+        conn = connections[alias]
+        conn.close()
+        assert conn.connection is None
+        read(alias)
+        assert conn.connection is None
+        with transaction.atomic(using=alias):
+            transaction.set_rollback(True, using=alias)
+            read(alias)
+            assert transaction.get_rollback(using=alias)
+            with pytest.raises(TransactionManagementError):
+                W11Book.objects.using(alias).count()
+        assert W11Book.objects.using(alias).exists()
+
+    exercise(stock_alias)
+    with stochelo.patch_django(), stochelo.direct_driver():
+        stochelo.reset_wire_telemetry()
+        exercise(uni_alias)
+        assert stochelo.get_wire_telemetry().direct_wire_executions == 1
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_empty_projected_aggregate_uses_declared_defaults(dual_backend, direct):
+    _backend, stock_alias, uni_alias, _data = dual_backend
+
+    class DatabaseCount(Count):
+        empty_result_set_value = NotImplemented
+
+    def exercise(alias):
+        conn = connections[alias]
+        books = W11Book.objects.using(alias)
+
+        def read():
+            for empty in (books[:0], books[1:1], books.none().distinct()):
+                result = empty.aggregate(total=Count("pk"), pages=models.Sum("pages", default=7))
+                assert result == {"total": 0, "pages": 7}
+
+        conn.close()
+        read()
+        assert conn.connection is None
+        with transaction.atomic(using=alias):
+            transaction.set_rollback(True, using=alias)
+            read()
+            with pytest.raises(TransactionManagementError):
+                books.none().distinct().aggregate(total=DatabaseCount("pk"))
+
+    exercise(stock_alias)
+    with stochelo.patch_django(), stochelo.direct_driver() if direct else nullcontext():
+        exercise(uni_alias if direct else stock_alias)
 
 
 @pytest.mark.parametrize("scope", ["class", "instance"])

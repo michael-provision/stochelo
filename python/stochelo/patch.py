@@ -3985,10 +3985,14 @@ def _aggregate_projected_rows(
     if qs.query.combinator:
         _bind_combined_columns(query, using)
     columns = query.annotation_select
-    compiler = query.get_compiler(using, elide_empty=False)
+    defaults = {name: expr.empty_result_set_value for name, expr in columns.items()}
+    elide_empty = not qs.query.combinator and all(
+        value is not NotImplemented for value in defaults.values()
+    )
+    compiler = query.get_compiler(using, elide_empty=elide_empty)
     result = compiler.execute_sql(SINGLE)
     if result is None:
-        return {name: expr.empty_result_set_value for name, expr in columns.items()}
+        return defaults
     converters = compiler.get_converters(columns.values())
     rows = compiler.apply_converters((result,), converters)
     if compiler.has_composite_fields(columns.values()):
@@ -6879,9 +6883,7 @@ def _execute_native_fetch_results(
         if wire_ok:
             if iterable_cls is ModelIterable and self._known_related_objects and wire_result:
                 _apply_known_related_objects(self, wire_result)
-            record_native_execution(
-                empty_short_circuit=(not wire_result and exec_plan.is_known_empty())
-            )
+            record_native_execution()
             return wire_result
         wire_fallback = wire_result
         if defer_debug_aliases and is_debug_or_logged(conn):
@@ -7644,9 +7646,7 @@ def _needs_sqlite_annotation_fallback(
 def _execute_native_count(plan: NativeQueryPlan, conn: Any) -> int:
     wire_ok, wire_count = try_execute_wire_plan_count(conn, plan)
     if wire_ok:
-        record_native_execution(
-            empty_short_circuit=(wire_count == 0 and plan.is_known_empty())
-        )
+        record_native_execution()
         return wire_count
 
     is_empty, sql_str, params = plan.compile_count(conn.vendor)
@@ -7864,9 +7864,7 @@ def _execute_native_exists(exec_plan: NativeQueryPlan, conn: Any) -> bool:
         exec_plan = exec_plan.with_pg_legacy_uuid4()
     wire_ok, wire_exists = try_execute_wire_plan_exists(conn, exec_plan)
     if wire_ok:
-        record_native_execution(
-            empty_short_circuit=(not wire_exists and exec_plan.is_known_empty())
-        )
+        record_native_execution()
         return wire_exists
 
     is_empty, sql_str, params = exec_plan.compile_exists(conn.vendor)
@@ -8383,13 +8381,6 @@ def _patched_get_impl(
                         )
                         if wire_ok:
                             results = wire_result
-                            if not results and exec_plan.is_known_empty():
-                                record_native_execution(empty_short_circuit=True)
-                                if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
-                                    _on_native_read_success()
-                                raise self.model.DoesNotExist(
-                                    f"{self.model._meta.object_name} matching query does not exist."
-                                )
                         else:
                             return _get_compiled_model(
                                 schema, conn, db_alias, exec_plan, use_rust_hydrate, get_fetch_mode,
@@ -9614,11 +9605,6 @@ def _patched_in_bulk_impl(
                 conn, schema, db_alias, exec_plan, fetch_mode=ib_fetch_mode
             )
             if wire_ok and wire_objs is not None:
-                if not wire_objs and exec_plan.is_known_empty():
-                    record_native_execution(empty_short_circuit=True)
-                    if _CIRCUIT_ERROR_COUNT or _CIRCUIT_OPEN:
-                        _on_native_read_success()
-                    return {}
                 if self._known_related_objects and wire_objs:
                     _apply_known_related_objects(self, wire_objs)
                 key_att = field_spec.attname
