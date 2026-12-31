@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass
 import datetime
 from decimal import Decimal
@@ -657,6 +658,111 @@ def _run_sync_converter_matrix(alias: str) -> dict:
         "ci": [(c.slug, c.secret, c.init_seen_secret, c.envelope) for c in ci_docs],
         "refreshed": _doc_snapshot(ref_doc),
     }
+
+
+@pytest.mark.parametrize("fixture", ["sqlite_setup", "pg_setup"])
+@pytest.mark.parametrize("direct", [False, True])
+@isolate_apps("django.contrib.contenttypes")
+def test_field_converters_follow_the_current_connection(request, fixture, direct, monkeypatch):
+    unified, stock, *_ = request.getfixturevalue(fixture)
+    alias = unified if direct else stock
+
+    class ScaledInteger(models.IntegerField):
+        def get_db_converters(self, connection):
+            factor = connection.scale_factor
+            if factor == 1:
+                return []
+            return [lambda value, expression, conn: value * factor]
+
+    class Reading(models.Model):
+        amount = ScaledInteger(db_default=7)
+
+        class Meta:
+            app_label = "contenttypes"
+
+    class Report(models.Model):
+        reading = models.ForeignKey(Reading, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "contenttypes"
+
+    def values(db):
+        results = []
+        for factor in (1, 10, 2):
+            monkeypatch.setattr(connections[db], "scale_factor", factor, raising=False)
+            readings = Reading.objects.using(db)
+            reports = Report.objects.using(db)
+            saved = readings.create()
+            report = reports.create(reading=saved)
+            results.append(
+                (
+                    saved.amount,
+                    readings.get(pk=saved.pk).amount,
+                    readings.values_list("amount", flat=True).get(pk=saved.pk),
+                    reports.select_related("reading").get(pk=report.pk).reading.amount,
+                    reports.values("reading__amount").get(pk=report.pk)["reading__amount"],
+                )
+            )
+        return results
+
+    with connections[stock].schema_editor() as editor:
+        editor.create_model(Reading)
+        editor.create_model(Report)
+    try:
+        expected = values(stock)
+        assert expected == [(7,) * 5, (70,) * 5, (14,) * 5]
+        with stochelo.patch_django(), stochelo.direct_driver() if direct else nullcontext():
+            assert values(alias) == expected
+    finally:
+        with connections[stock].schema_editor() as editor:
+            editor.delete_model(Report)
+            editor.delete_model(Reading)
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@isolate_apps("django.contrib.contenttypes")
+def test_sqlite_datetimes_use_the_database_timezone(tmp_path, direct):
+    class Event(models.Model):
+        at = models.DateTimeField()
+
+        class Meta:
+            app_label = "contenttypes"
+
+    engine = "stochelo.backends.sqlite3" if direct else "django.db.backends.sqlite3"
+    zones = {"w23_utc": None, "w23_local": "America/Toronto"}
+    winter = datetime.datetime(2026, 1, 13, 12, tzinfo=datetime.UTC)
+    summer = datetime.datetime(2026, 7, 13, 12, tzinfo=datetime.UTC)
+
+    def stored(alias, pk):
+        with connections[alias].cursor() as cursor:
+            cursor.execute("SELECT CAST(at AS TEXT) FROM contenttypes_event WHERE id = %s", [pk])
+            return cursor.fetchone()[0]
+
+    try:
+        for alias, zone in zones.items():
+            cfg = _sqlite_cfg(engine, str(tmp_path / f"{alias}.sqlite3"))
+            cfg["TIME_ZONE"] = zone
+            _register_alias(alias, cfg)
+            with connections[alias].schema_editor() as editor:
+                editor.create_model(Event)
+            Event.objects.using(alias).create(at=winter)
+        with stochelo.patch_django(), stochelo.direct_driver() if direct else nullcontext():
+            for alias in ("w23_utc", "w23_local", "w23_utc"):
+                events = Event.objects.using(alias)
+                assert events.get(pk=1).at == winter
+                assert events.values_list("at", flat=True).get(pk=1) == winter
+            events = Event.objects.using("w23_local")
+            event = events.create(at=winter)
+            assert stored("w23_local", event.pk) == "2026-01-13 07:00:00"
+            assert events.filter(at=winter).count() == 2
+            event.at = summer
+            event.save(using="w23_local")
+            assert stored("w23_local", event.pk) == "2026-07-13 08:00:00"
+            assert events.filter(pk=event.pk).update(at=winter) == 1
+            assert stored("w23_local", event.pk) == "2026-01-13 07:00:00"
+    finally:
+        for alias in zones:
+            _unregister_alias(alias)
 
 
 @pytest.mark.parametrize("fixture", ["sqlite_setup", "pg_setup"])

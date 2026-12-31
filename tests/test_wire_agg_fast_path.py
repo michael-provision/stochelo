@@ -1039,10 +1039,13 @@ def test_projection_keeps_custom_converters_scoped_to_timezone(sqlite_unified_al
     qty = W12LedgerEntry._meta.get_field("qty")
 
     class Operations(type(conn.ops)):
+        offset = 100
+
         def get_db_converters(self, expression):
             converters = super().get_db_converters(expression)
             if getattr(expression, "target", None) is qty and timezone.get_current_timezone_name() == "Asia/Tokyo":
-                return [*converters, lambda value, expr, db: value + 100]
+                offset = self.offset
+                return [*converters, lambda value, expr, db: value + offset]
             return converters
 
     def read():
@@ -1054,6 +1057,8 @@ def test_projection_keeps_custom_converters_scoped_to_timezone(sqlite_unified_al
         assert read() == expected
         with timezone.override("Asia/Tokyo"):
             assert read() == [value + 100 for value in expected]
+            conn.ops.offset = 5
+            assert read() == [value + 5 for value in expected]
         assert read() == expected
 
 

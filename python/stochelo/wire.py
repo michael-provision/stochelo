@@ -96,6 +96,7 @@ from stochelo.schema import (
     resolve_column_converters,
     resolve_field_converter,
     resolve_model_from_db,
+    uses_standard_db_converters,
 )
 
 COERCE_NONE = 0
@@ -2866,7 +2867,8 @@ def _get_model_column_plan(
         hasattr(getattr(schema.model, att, None), "__set__") for att in schema.attnames
     )
     entry = (eligible, bytes(coercions), use_inline, tuple(converters))
-    cache[cache_key] = entry
+    if not schema.has_dynamic_converters and uses_standard_db_converters(conn.ops):
+        cache[cache_key] = entry
     return entry
 
 
@@ -2900,7 +2902,8 @@ def _get_model_wire_meta(
         hasattr(getattr(schema.model, att, None), "__set__") for att in schema.attnames
     )
     entry = (eligible, bytes(coercions), use_inline)
-    cache[cache_key] = entry
+    if not schema.has_dynamic_converters and uses_standard_db_converters(conn.ops):
+        cache[cache_key] = entry
     return entry
 
 
@@ -3336,6 +3339,7 @@ def _get_select_related_wire_meta(
     tuple[tuple[int, Any, list[Any]], ...],
 ] | None:
     any_tz = _schema_has_tz_sensitive_hybrid(schema)
+    cacheable = not schema.has_dynamic_converters and uses_standard_db_converters(conn.ops)
     rel_key_parts: list[Any] = []
     for entry in rel_offsets:
         edge = entry[1]
@@ -3346,6 +3350,8 @@ def _get_select_related_wire_meta(
             return None
         if _schema_has_tz_sensitive_hybrid(target_schema):
             any_tz = True
+        if target_schema.has_dynamic_converters:
+            cacheable = False
         rel_key_parts.append(
             (entry[0], id(target_schema), entry[2], entry[3], edge.cache_name, edge.reverse_cache_name)
         )
@@ -3358,7 +3364,7 @@ def _get_select_related_wire_meta(
         conn_cache_key = (conn.alias, conn.vendor, type(conn.ops))
 
     sdict = schema.__dict__
-    sr_cache = sdict.get("_wire_sr_cache")
+    sr_cache = sdict.get("_wire_sr_cache") if cacheable else {}
     if sr_cache is None:
         sr_cache = {}
         sdict["_wire_sr_cache"] = sr_cache
@@ -3650,6 +3656,12 @@ def _get_items_column_plan(
         ):
             full_key = local_key
 
+    if (
+        schema.has_dynamic_converters
+        or not uses_standard_db_converters(conn.ops)
+        or any(ts.has_dynamic_converters for _, ts in used_targets)
+    ):
+        return entry
     target_wrefs = tuple(weakref.ref(ts) for _, ts in used_targets) if used_targets else ()
     if len(items_cache) >= _WIRE_ITEMS_CACHE_MAX:
         items_cache.clear()
@@ -5395,6 +5407,10 @@ def _get_returning_wire_coercions(
             custom_converters.append((idx, col_expr, combined))
     else:
         entry = (bytes(coercions), tuple(custom_converters))
+    if not uses_standard_db_converters(conn.ops) or (
+        schema.has_dynamic_converters and any(spec.has_dynamic_converter for spec in ret_specs)
+    ):
+        return entry
     if cache is None:
         cache = {}
         schema.__dict__["_wire_returning_cache"] = cache
