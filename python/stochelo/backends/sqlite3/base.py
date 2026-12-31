@@ -23,6 +23,8 @@ from django.db.backends.sqlite3.base import (
 from django.db.backends.sqlite3.operations import (
     DatabaseOperations as DjangoSQLiteDatabaseOperations,
 )
+from django.db.backends.utils import CursorWrapper
+from django.db.utils import DatabaseErrorWrapper
 from django.utils.asyncio import async_unsafe
 from django.utils.functional import empty as _EMPTY_SETTING
 
@@ -130,6 +132,52 @@ def _sqlite_fetch_size(size: Any, *, arraysize: bool = False) -> int:
     return n
 
 
+def _django_method(method, qualname):
+    code = getattr(method, "__code__", None)
+    return method if getattr(code, "co_qualname", None) == qualname else None
+
+
+_BASE_MAKE_CURSOR = _django_method(BaseDatabaseWrapper.make_cursor, "BaseDatabaseWrapper.make_cursor")
+_CURSOR_GETATTR = _django_method(CursorWrapper.__getattr__, "CursorWrapper.__getattr__")
+_WRAP_ERRORS = _django_method(DatabaseErrorWrapper.__call__, "DatabaseErrorWrapper.__call__")
+
+
+def _uses_standard_fetch(errors):
+    return (
+        type(errors) is DatabaseErrorWrapper
+        and DatabaseErrorWrapper.__call__ is _WRAP_ERRORS
+        and CursorWrapper.__getattr__ is _CURSOR_GETATTR
+    )
+
+
+class _RustCursorWrapper(CursorWrapper):
+    def fetchone(self):
+        errors = self.db.wrap_database_errors
+        if not _uses_standard_fetch(errors):
+            return super().__getattr__("fetchone")()
+        with errors:
+            return self.cursor.fetchone()
+
+    def fetchmany(self, *args, **kwargs):
+        errors = self.db.wrap_database_errors
+        if not _uses_standard_fetch(errors):
+            return super().__getattr__("fetchmany")(*args, **kwargs)
+        with errors:
+            return self.cursor.fetchmany(*args, **kwargs)
+
+    def fetchall(self):
+        errors = self.db.wrap_database_errors
+        if not _uses_standard_fetch(errors):
+            return super().__getattr__("fetchall")()
+        with errors:
+            return self.cursor.fetchall()
+
+    def close(self):
+        if CursorWrapper.__getattr__ is not _CURSOR_GETATTR:
+            return super().__getattr__("close")()
+        return self.cursor.close()
+
+
 class _RustSqliteDbapiCursor:
     _arraysize = 1
     row_factory: Any = None
@@ -168,7 +216,8 @@ class _RustSqliteDbapiCursor:
     def _check_open(self, *, closing: bool = False) -> None:
         if self._closed and not closing:
             raise Database.ProgrammingError("Cannot operate on a closed cursor.")
-        self.connection._check_open()
+        if self.connection._closed:
+            self.connection._check_open()
         if self._executing:
             raise Database.ProgrammingError("Recursive use of cursors not allowed.")
 
@@ -327,13 +376,26 @@ class _RustSqliteDbapiCursor:
         if not self._rows:
             raise StopIteration
         row = self._rows[0]
-        if self._converters or self._invalid_text or self.connection.text_factory is not str:
-            self._executing = True
-            try:
+        self._executing = True
+        try:
+            if self._converters or self._invalid_text or self.connection.text_factory is not str:
                 row = self._convert_row(row)
-            finally:
-                self._executing = False
-        self._fetch_rows(1)
+                self._invalid_text.clear()
+            try:
+                changes = self._session._advance_cursor(
+                    self._result_key, self._invalid_text, self._rows
+                )
+            except BaseException:
+                self._rows = []
+                self._finish_rows()
+                raise
+            if changes is not None:
+                self._rows = []
+                self._result_key = None
+                if self._rowcount >= 0:
+                    self._rowcount = changes
+        finally:
+            self._executing = False
         factory = self.row_factory
         if factory is None:
             return row
@@ -414,11 +476,13 @@ class _RustSqliteDbapiCursor:
     def close(self) -> None:
         self._check_open(closing=True)
         self._closed = True
-        self._finish_rows()
+        if self._result_key is not None:
+            self._finish_rows()
         self._metadata = None
         self._converters.clear()
         self._invalid_text.clear()
-        self._rows = []
+        if self._rows:
+            self._rows = []
 
     def __iter__(self):
         return self
@@ -768,6 +832,15 @@ class DatabaseWrapper(DjangoSQLiteDatabaseWrapper):
         if self._stochelo_rust_session is None:
             return super().create_cursor(name=name)
         return self.connection.cursor()
+
+    def make_cursor(self, cursor):
+        if (
+            type(cursor) is _RustSqliteDbapiCursor
+            and DjangoSQLiteDatabaseWrapper.make_cursor is _BASE_MAKE_CURSOR
+            and CursorWrapper.__getattr__ is _CURSOR_GETATTR
+        ):
+            return _RustCursorWrapper(cursor, self)
+        return super().make_cursor(cursor)
 
     def _fast_control_session(self) -> RustSqliteSession | None:
         if (

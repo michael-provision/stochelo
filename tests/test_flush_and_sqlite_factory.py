@@ -1134,6 +1134,69 @@ with closing(RustSqliteSession(":memory:")) as session:
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
+def test_sqlite_mixed_fetches_preserve_interleaved_results():
+    with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
+        sql = "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4"
+        a, b, c = (conn.execute(sql) for _ in range(3))
+        assert a.fetchone() == (1,)
+        block = b.fetchmany(1)
+        assert next(c) == (1,)
+        assert b.fetchone() == (2,)
+        assert block == [(1,)]
+        assert a.fetchmany(2) == [(2,), (3,)]
+        c.close()
+        assert next(b) == (3,)
+        assert a.fetchall() == [(4,)]
+        assert b.fetchall() == [(4,)]
+        assert a.fetchone() is None
+        assert b.fetchone() is None
+
+
+@pytest.mark.parametrize("method", ["fetchone", "fetchmany", "fetchall"])
+def test_sqlite_fetch_wraps_delayed_errors(tmp_path, method):
+    from django.db import OperationalError
+
+    alias = "w20_fetch_error"
+    _register_alias(alias, {"ENGINE": "stochelo.backends.sqlite3", "NAME": str(tmp_path / "step.db")})
+    try:
+        conn = connections[alias]
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT 1 UNION ALL SELECT abs(-9223372036854775808)")
+            with pytest.raises(OperationalError, match="integer overflow") as exc:
+                getattr(cursor, method)()
+            assert isinstance(exc.value.__cause__, sqlite3.OperationalError)
+            assert cursor.fetchall() == []
+            cursor.execute("SELECT 7")
+            assert cursor.fetchone() == (7,)
+    finally:
+        _unregister_alias(alias)
+
+
+def test_sqlite_fetch_honors_custom_error_wrappers(tmp_path, monkeypatch):
+    from django.db.utils import DatabaseErrorWrapper
+
+    calls = []
+
+    class RecordingErrors(DatabaseErrorWrapper):
+        def __call__(self, func):
+            calls.append(func.__name__)
+            return super().__call__(func)
+
+    alias = "w20_fetch_decorator"
+    _register_alias(alias, {"ENGINE": "stochelo.backends.sqlite3", "NAME": str(tmp_path / "hooks.db")})
+    try:
+        conn = connections[alias]
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3")
+            monkeypatch.setattr(conn, "wrap_database_errors", RecordingErrors(conn))
+            assert cursor.fetchone() == (1,)
+            assert cursor.fetchmany(size=1) == [(2,)]
+            assert cursor.fetchall() == [(3,)]
+            assert calls == ["fetchone", "fetchmany", "fetchall"]
+    finally:
+        _unregister_alias(alias)
+
+
 def test_sqlite_cursor_inherits_the_row_factory_when_created():
     with closing(_RustSqliteDbapiConnection(RustSqliteSession(":memory:"))) as conn:
         old = conn.cursor()
