@@ -8158,11 +8158,12 @@ def _build_col_in_subquery_filter(
         return _build_combinator_in_subquery_filter(
             spec.column, lhs_kind, value, join_key, subquery_dbs
         )
+    outer_joins: dict[str, JoinEdge] = {}
     sub_plan, column, reason = build_native_subquery_plan(
         value,
         schema,
         annotations,
-        required_joins,
+        outer_joins,
         for_exists=False,
         for_in=True,
         outer_ctx=outer_ctx,
@@ -8173,7 +8174,9 @@ def _build_col_in_subquery_filter(
         return None, reason or "has_annotations_or_expressions"
     if not _kinds_comparable(lhs_kind, column.value_kind):
         return None, "has_annotations_or_expressions"
-    return NativeFilter.in_subquery(spec.column, sub_plan, join_key), None
+    if outer_joins:
+        _record_edges(required_joins, list(outer_joins.values()))
+    return NativeFilter.in_subquery(spec.column, sub_plan, join_key, list(outer_joins)), None
 
 
 def _build_reverse_rel_in_subquery(
@@ -8214,11 +8217,12 @@ def _build_reverse_rel_in_subquery(
         return _build_combinator_in_subquery_filter(
             pk_spec.column, lhs_kind, value, join_key, subquery_dbs
         )
+    outer_joins: dict[str, JoinEdge] = {}
     sub_plan, column, reason = build_native_subquery_plan(
         value,
         schema,
         annotations,
-        required_joins,
+        outer_joins,
         for_exists=False,
         for_in=True,
         outer_ctx=outer_ctx,
@@ -8228,7 +8232,9 @@ def _build_reverse_rel_in_subquery(
         return None, reason or "has_annotations_or_expressions"
     if not _kinds_comparable(lhs_kind, column.value_kind):
         return None, "has_annotations_or_expressions"
-    return NativeFilter.in_subquery(pk_spec.column, sub_plan, join_key), None
+    if outer_joins:
+        _record_edges(required_joins, list(outer_joins.values()))
+    return NativeFilter.in_subquery(pk_spec.column, sub_plan, join_key, list(outer_joins)), None
 
 
 def _prep_annotation_value(

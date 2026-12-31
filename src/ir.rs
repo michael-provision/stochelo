@@ -443,6 +443,7 @@ pub enum FilterNode {
     Exists(Box<SubqueryPlan>),
     InSubquery {
         col_ref: ColRef,
+        outer_joins: Vec<String>,
         subq: Box<SubqueryPlan>,
     },
     CombinatorSubquery {
@@ -1100,11 +1101,11 @@ impl FilterNode {
                     Self::Exists(subq)
                 }
             }
-            Self::InSubquery { col_ref, subq } => {
+            Self::InSubquery { col_ref, outer_joins, subq } => {
                 if subq.is_statically_empty() {
                     Self::AlwaysFalse
                 } else {
-                    Self::InSubquery { col_ref, subq }
+                    Self::InSubquery { col_ref, outer_joins, subq }
                 }
             }
             Self::CombinatorSubquery { col_ref, subplan } => {
@@ -1278,9 +1279,10 @@ impl FilterNode {
                         || matches!(rhs, Some(ScalarExpr::Col(col)) if uses_col(col)))
             }
             _ if negated => false,
-            Self::InSubquery { col_ref, .. } | Self::CombinatorSubquery { col_ref, .. } => {
-                uses_col(col_ref)
+            Self::InSubquery { col_ref, outer_joins, .. } => {
+                uses_col(col_ref) || outer_joins.iter().any(|key| uses(key))
             }
+            Self::CombinatorSubquery { col_ref, .. } => uses_col(col_ref),
             Self::ExprInSubquery {
                 lhs: ScalarExpr::Col(col_ref),
                 ..
@@ -1646,9 +1648,14 @@ pub fn rename_join_keys_in_filter(
         FilterNode::Exists(subq) => {
             rename_join_keys_in_subquery(subq, remap, subq_depth + 1);
         }
-        FilterNode::InSubquery { col_ref, subq } => {
+        FilterNode::InSubquery { col_ref, outer_joins, subq } => {
             if subq_depth == 0 {
                 rename_col_ref(col_ref, remap);
+                for key in outer_joins {
+                    if let Some(new_key) = remap.get(key) {
+                        *key = new_key.clone();
+                    }
+                }
             }
             rename_join_keys_in_subquery(subq, remap, subq_depth + 1);
         }

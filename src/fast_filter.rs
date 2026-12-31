@@ -3076,6 +3076,7 @@ pub mod py_fast_filter {
             self.new_opaque_values.extend(sub_opaque);
             Ok(AtomCompileResult::Node(
                 FilterNode::InSubquery {
+                    outer_joins: Vec::new(),
                     col_ref,
                     subq: Box::new(subq),
                 },
