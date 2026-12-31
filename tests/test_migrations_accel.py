@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import gc
 import time
 from typing import Any
+import weakref
 
 import django
 from django.conf import settings
@@ -374,6 +375,111 @@ def test_swappable_lookup_case_insensitive_and_respects_override_settings():
             sa_clone.unregister_model("w19auth", "baseaccount")
             assert sa_clone.get_swappable_settings_name("w19auth.BaseAccount") is None
             assert sa_clone.get_swappable_settings_name("w19custom.CustomAccount") is None
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_state_apps_releases_completed_model_callbacks_without_collection(deferred):
+    with _accel_active():
+        apps = StateApps(set(), {})
+        state = ModelState("relations", "Author", [])
+        if not deferred:
+            author = state.render(apps)
+        calls = []
+
+        def callback(*models):
+            calls.append(models)
+
+        reference = weakref.ref(callback)
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            key = ("relations", "author")
+            apps.lazy_model_operation(callback, key, key)
+            del callback
+            if deferred:
+                assert reference() is not None
+                author = state.render(apps)
+            assert calls == [(author, author)]
+            assert not apps._pending_operations
+            assert reference() is None
+        finally:
+            if was_enabled:
+                gc.enable()
+
+
+def test_state_apps_lazy_model_operation_preserves_pending_order_and_errors():
+    with _accel_active():
+        apps = StateApps(set(), {})
+        first = ("relations", "author")
+        second = ("relations", "book")
+        calls = []
+        apps.lazy_model_operation(lambda: calls.append(()))
+        apps.lazy_model_operation(lambda *args: calls.append(args), first, second, first)
+        apps.lazy_model_operation(lambda *args: calls.append(args), second)
+        author = ModelState("relations", "Author", []).render(apps)
+        assert calls == [()]
+        book = ModelState("relations", "Book", []).render(apps)
+        assert calls == [(), (book,), (author, book, author)]
+
+        def reject(model):
+            raise LookupError(model.__name__)
+
+        with pytest.raises(LookupError, match="Author"):
+            apps.lazy_model_operation(reject, first)
+        assert not apps._pending_operations
+
+
+def test_state_apps_lazy_model_operation_preserves_unresolved_relation_diagnostic():
+    def diagnostic():
+        state = ModelState(
+            "relations",
+            "Book",
+            [("author", models.ForeignKey("relations.Author", models.CASCADE))],
+        )
+        with pytest.raises(ValueError) as error:
+            StateApps(set(), {("relations", "book"): state})
+        return str(error.value)
+
+    with _accel_inactive():
+        expected = diagnostic()
+    with _accel_active():
+        assert diagnostic() == expected
+
+
+def test_state_apps_lazy_model_operation_respects_registry_overrides(monkeypatch):
+    with _accel_inactive():
+        original = Apps.lazy_model_operation
+        assert StateApps.lazy_model_operation is original
+        with _accel_active():
+            assert Apps.lazy_model_operation is original
+            with monkeypatch.context() as patch:
+                calls = []
+                patch.setattr(Apps, "lazy_model_operation", lambda self, fn: calls.append(fn))
+                StateApps(set(), {}).lazy_model_operation(int)
+                assert calls == [int]
+        assert StateApps.lazy_model_operation is original
+
+        def custom(self, fn):
+            fn()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(StateApps, "lazy_model_operation", custom)
+            with _accel_active():
+                assert StateApps.lazy_model_operation is custom
+            assert StateApps.lazy_model_operation is custom
+
+
+def test_state_apps_pending_callbacks_survive_uninstall():
+    with _accel_inactive():
+        calls = []
+        with _accel_active():
+            apps = StateApps(set(), {})
+            key = ("relations", "author")
+            apps.lazy_model_operation(calls.append, key)
+            apps._pending_operations[key][0].func = lambda model: calls.append(model.__name__)
+        ModelState("relations", "Author", []).render(apps)
+        assert calls == ["Author"]
+        assert not apps._pending_operations
 
 
 # ---------------------------------------------------------------------------
