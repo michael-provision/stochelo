@@ -31,6 +31,7 @@ hundreds of migrations) while preserving exact Django 6.0 semantics:
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
+from collections.abc import Iterable, Iterator
 import datetime
 from decimal import Decimal
 from functools import _CacheInfo, partial
@@ -620,6 +621,8 @@ def _fast_project_state_clone(self: ProjectState) -> ProjectState:
     dirty = sd.get("_stochelo_dirty_models")
     if dirty is not None:
         nd["_stochelo_dirty_models"] = set(dirty) if dirty else set()
+        if dirty and sd.get("_stochelo_django_reloads_only"):
+            nd["_stochelo_django_reloads_only"] = True
     deferred = sd.get("_stochelo_deferred_models")
     if deferred:
         nd["_stochelo_deferred_models"] = set(deferred)
@@ -1479,6 +1482,11 @@ class _CachedProjectStateApps:
                 return sd["apps"]
             return existing
 
+        if "_stochelo_cleared_apps" in sd:
+            sd["apps"] = sd.pop("_stochelo_cleared_apps")
+            _flush_surgical_state(instance, render_now=True)
+            return sd["apps"]
+
         cp_entry: _CheckpointEntry | None = sd.get("_stochelo_checkpoint_ref")
         if cp_entry is not None:
             env_res = _build_env_key(instance.real_apps)
@@ -1518,6 +1526,7 @@ class _CachedProjectStateApps:
     def __set__(self, instance: ProjectState, value: Any) -> None:
         sd = instance.__dict__
         sd["apps"] = value
+        sd.pop("_stochelo_cleared_apps", None)
         sd.pop("_stochelo_flush_on_apps_access", None)
         sd.pop("_stochelo_dirty_models", None)
         sd.pop("_stochelo_deferred_models", None)
@@ -1580,6 +1589,7 @@ def _patched_create_project_state(
 
 def _invalidate_state_checkpoint(state: ProjectState) -> None:
     state.__dict__.pop("_stochelo_checkpoint_ref", None)
+    state.__dict__.pop("_stochelo_cleared_apps", None)
 
 
 def _patched_ps_add_model(self: ProjectState, model_state: ModelState) -> None:
@@ -1601,12 +1611,17 @@ def _patched_ps_add_model(self: ProjectState, model_state: ModelState) -> None:
         self.__dict__["_stochelo_rev_refs_nmodels"] = len(self.models)
 
 
-def _mark_dirty_model(state: ProjectState, model_key: tuple[str, str]) -> None:
+def _mark_dirty_model(
+    state: ProjectState, model_key: tuple[str, str], *, django_reload: bool = False
+) -> None:
+    """Only Django's own delayed reloads can safely span further field operations."""
     sd = state.__dict__
     dirty = sd.get("_stochelo_dirty_models")
     if dirty is None:
         dirty = set()
         sd["_stochelo_dirty_models"] = dirty
+    if not dirty or not django_reload:
+        sd["_stochelo_django_reloads_only"] = django_reload
     dirty.add(model_key)
 
 
@@ -1753,32 +1768,52 @@ def _patched_ps_rename_field(
 def _patched_ps_reload_model(
     self: ProjectState, app_label: str, model_name: str, delay: bool = False
 ) -> None:
+    self.__dict__.pop("_stochelo_cleared_apps", None)
     if "apps" in self.__dict__:
         if delay:
-            _mark_dirty_model(self, (app_label, model_name))
+            _mark_dirty_model(self, (app_label, model_name), django_reload=True)
         _ORIG["ProjectState.reload_model"](self, app_label, model_name, delay=delay)
 
 
+def _track_delayed_reloads(
+    state: ProjectState, models: Iterable[tuple[str, str]]
+) -> Iterator[tuple[str, str]]:
+    for app_label, model_name in models:
+        key = (app_label, model_name)
+        _mark_dirty_model(state, key, django_reload=True)
+        yield key
+
+
 def _patched_ps_reload_models(
-    self: ProjectState, models_list: Any, delay: bool = True
+    self: ProjectState, models: Iterable[tuple[str, str]], delay: bool = True
 ) -> None:
+    self.__dict__.pop("_stochelo_cleared_apps", None)
     if "apps" in self.__dict__:
         if delay:
-            for app_label, model_name in models_list:
-                _mark_dirty_model(self, (app_label, model_name))
-        _ORIG["ProjectState.reload_models"](self, models_list, delay=delay)
+            models = _track_delayed_reloads(self, models)
+        _ORIG["ProjectState.reload_models"](self, models, delay=delay)
 
 
 def _patched_ps_clear_delayed_apps_cache(self: ProjectState) -> None:
+    """Keep the cleared registry available only for an immediate read.
+
+    SQLite orders rebuilt columns by field creation time. A state mutation or
+    clone before the next read must see an unrendered registry, as in Django.
+    """
     sd = self.__dict__
+    if self.is_delayed and "apps" in sd:
+        sd["_stochelo_cleared_apps"] = sd.pop("apps")
+        sd.pop("_stochelo_flush_on_apps_access", None)
+        return
+    if "_stochelo_cleared_apps" in sd:
+        return
     if "apps" not in sd:
         sd.pop("_stochelo_dirty_models", None)
         sd.pop("_stochelo_deferred_models", None)
         sd.pop("_stochelo_needs_full_flush", None)
         return
     if (
-        self.is_delayed
-        or sd.get("_stochelo_dirty_models")
+        sd.get("_stochelo_dirty_models")
         or sd.get("_stochelo_deferred_models")
         or sd.get("_stochelo_needs_full_flush")
     ):
@@ -2497,13 +2532,15 @@ def _patched_migration_apply(
                 backwards=False,
             )
         else:
-            # Incrementally reconcile any dirty/delayed models before non-surgical
-            # operations so RunPython, SeparateDatabaseAndState, and structural DDL
-            # see a consistent StateApps and keep project_state clean afterward.
             sd = project_state.__dict__
+            dirty = sd.get("_stochelo_dirty_models")
+            keep_delayed = (
+                bool(dirty)
+                and sd.get("_stochelo_django_reloads_only")
+                and type(operation) in (AddField, AlterField)
+            )
             if "apps" in sd and (
-                project_state.is_delayed
-                or sd.get("_stochelo_dirty_models")
+                ((project_state.is_delayed or dirty) and not keep_delayed)
                 or sd.get("_stochelo_deferred_models")
                 or sd.get("_stochelo_needs_full_flush")
             ):
