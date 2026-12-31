@@ -361,7 +361,7 @@ pub fn compile_filter(
             rhs: rhs.clone(),
         },
         FilterNode::Exists(subq) => SqlExpr::Exists(subq.clone()),
-        FilterNode::InSubquery { col_ref, subq } => {
+        FilterNode::InSubquery { col_ref, subq, .. } => {
             let base = SqlExpr::InSubquery {
                 col_ref: col_ref.clone(),
                 subq: subq.clone(),
@@ -5914,6 +5914,7 @@ mod tests {
         };
         let exists = |q| FilterNode::Exists(Box::new(q));
         let member = |q| FilterNode::InSubquery {
+            outer_joins: Vec::new(),
             col_ref: ColRef::base("id"),
             subq: Box::new(q),
         };
@@ -6240,6 +6241,7 @@ mod tests {
             joins: vec![],
             select_items: vec![SelectItem::Col(ColRef::base("id"))],
             filter: FilterNode::InSubquery {
+                outer_joins: Vec::new(),
                 col_ref: ColRef::base("author_id"),
                 subq: Box::new(SubqueryPlan {
                     schema: schema.clone(),
@@ -6267,6 +6269,7 @@ mod tests {
         let combined = FilterNode::Or(
             Box::new(FilterNode::Exists(Box::new(level2))),
             Box::new(FilterNode::InSubquery {
+                outer_joins: Vec::new(),
                 col_ref: ColRef::base("id"),
                 subq: Box::new(sibling_in),
             }),
@@ -7740,10 +7743,12 @@ mod tests {
             force_empty: false,
         };
         let neg_pk_in = FilterNode::Not(Box::new(FilterNode::InSubquery {
+            outer_joins: Vec::new(),
             col_ref: ColRef::base("id"),
             subq: Box::new(nullable_subq.clone()),
         }));
         let neg_code_in = FilterNode::Not(Box::new(FilterNode::InSubquery {
+            outer_joins: Vec::new(),
             col_ref: ColRef::base("code"),
             subq: Box::new(nullable_subq),
         }));
@@ -7882,6 +7887,7 @@ mod tests {
             Dialect::Postgres,
             &[SelectItem::Col(ColRef::base("id"))],
             &FilterNode::InSubquery {
+                outer_joins: Vec::new(),
                 col_ref: ColRef::base("id"),
                 subq: Box::new(grouped_subq),
             },

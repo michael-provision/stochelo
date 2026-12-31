@@ -13,7 +13,7 @@ if not settings.configured:
     )
     django.setup()
 
-from django.db import connection, models
+from django.db import connection, models, transaction
 from django.db.models import Exists, OuterRef, Q
 from django.db.models.signals import post_init
 from django.test.utils import CaptureQueriesContext
@@ -155,6 +155,78 @@ def setup_join_tables():
     hall = Venue.objects.create(name="Hall")
     stage = Venue.objects.create(name="Stage")
     Concert.objects.create(venue=stage, backup=hall)
+
+
+@pytest.mark.parametrize("combine", ["filter", "exclude", "or", "both"])
+def test_in_subquery_counts_outer_joins_per_condition(combine):
+    def names():
+        inner = Musician.objects.exclude(country=OuterRef("studio__city")).values("name")
+        test = Q(name__in=inner)
+        if combine == "exclude":
+            test = ~test
+        elif combine == "or":
+            test |= Q(name="Django")
+        elif combine == "both":
+            test |= Q(name__in=inner.filter(rating__isnull=True))
+        return list(Musician.objects.filter(test).order_by("name").values_list("name", flat=True))
+
+    expected = names()
+    assert expected == {
+        "filter": ["Django", "Stochelo"],
+        "exclude": [],
+        "or": ["Django", "Mystery", "Stochelo"],
+        "both": ["Django", "Stochelo"],
+    }[combine]
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        assert names() == expected
+        assert stochelo.get_telemetry().native_executions == 1
+
+
+def test_in_subquery_requires_the_full_outer_join_path():
+    def titles():
+        inner = Album.objects.exclude(lead__country=OuterRef("lead__studio__city")).values("title")
+        return list(Album.objects.filter(title__in=inner).order_by("title").values_list("title", flat=True))
+
+    expected = titles()
+    assert expected == ["Nuages", "Seresta"]
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        assert titles() == expected
+        assert stochelo.get_telemetry().native_executions == 1
+
+
+@pytest.mark.parametrize("operation", ["update", "delete"])
+def test_correlated_in_write_leaves_rows_without_a_related_object_untouched(operation):
+    def change():
+        with transaction.atomic():
+            inner = Album.objects.exclude(lead__country=OuterRef("lead__studio__city")).values("title")
+            matches = Album.objects.filter(title__in=inner)
+            if operation == "update":
+                count = matches.update(title="changed")
+            else:
+                count, _ = matches.delete()
+            titles = list(Album.objects.order_by("id").values_list("title", flat=True))
+            transaction.set_rollback(True)
+            return count, titles
+
+    expected = change()
+    untouched = ["Solo", "Orphan"]
+    assert expected == (2, ["changed", "changed", *untouched] if operation == "update" else untouched)
+    with stochelo.patch_django():
+        assert change() == expected
+
+
+def test_subquery_ordering_does_not_shadow_the_outer_studio():
+    with stochelo.patch_django():
+        ordered = Musician.objects.filter(rating=10, name__gte=OuterRef("studio__city"))
+        first = ordered.order_by("-studio__city", "pk").values("name")[:1]
+        rows = Musician.objects.annotate(match=models.Subquery(first)).order_by("name")
+        assert list(rows.values_list("name", "match")) == [
+            ("Django", "Stochelo"),
+            ("Mystery", None),
+            ("Stochelo", "Django"),
+        ]
 
 
 def test_join_alias_avoids_the_base_table():

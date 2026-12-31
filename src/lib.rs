@@ -2459,17 +2459,19 @@ pub(crate) mod py_bindings {
         }
 
         #[staticmethod]
-        #[pyo3(signature = (col, plan, join_key=None))]
+        #[pyo3(signature = (col, plan, join_key=None, outer_joins=None))]
         fn in_subquery(
             py: Python<'_>,
             col: String,
             plan: &NativeQueryPlan,
             join_key: Option<String>,
+            outer_joins: Option<Vec<String>>,
         ) -> Self {
             let (subq, opaque_values) = plan.to_subquery_plan(py);
             Self {
                 node: FilterNode::InSubquery {
                     col_ref: ColRef { join_key, col },
+                    outer_joins: outer_joins.unwrap_or_default(),
                     subq: Box::new(subq),
                 },
                 opaque_values,

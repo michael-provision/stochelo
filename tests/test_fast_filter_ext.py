@@ -731,6 +731,43 @@ def test_exists_binds_joined_outer_reference_once(field, ref, as_filter, monkeyp
     assert list(retained) == expected
 
 
+@pytest.mark.parametrize(
+    "direction, expected",
+    [
+        ("+", [(10, True, 25), (25, False, None), (None, False, None)]),
+        ("-", [(10, False, None), (25, True, 10), (None, False, None)]),
+    ],
+)
+def test_outer_ref_integer_offset_keeps_correlated_filters_native(direction, expected, monkeypatch):
+    _seed_dataset()
+
+    def query():
+        score = OuterRef("score")
+        offset = score + 15 if direction == "+" else score - 15
+        matches = W12Org.objects.filter(active=True).filter(
+            Q(score=OuterRef("score"), pk__gt=OuterRef("pk")) | Q(score=offset)
+        )
+        offset.lhs.name = "pk"
+        offset.rhs.value = 1
+        offset.connector = "-" if direction == "+" else "+"
+        return (
+            W12Org.objects.order_by("pk")
+            .annotate(found=Exists(matches), other=models.Subquery(matches.order_by("pk").values("score")[:1]))
+            .values_list("score", "found", "other")
+        )
+
+    assert list(query()) == expected
+    with stochelo.patch_django():
+        with monkeypatch.context() as guard:
+            guard.setattr(sp, "_validated_outer_ops", lambda *args: pytest.fail("unexpected Django replay"))
+            guard.setattr(sb, "build_native_filter", lambda *a, **kw: pytest.fail("unexpected filter replay"))
+            result = query()
+        assert result._native_plan is not None
+        assert list(result) == expected
+        retained = result.all()
+    assert list(retained) == expected
+
+
 def test_exists_honors_alias_shadowing_joined_outer_reference():
     _seed_dataset()
 
