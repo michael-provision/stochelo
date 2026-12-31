@@ -168,6 +168,7 @@ def _fp_mask(mask: Any) -> Any:
 
 def _query_fingerprint(q: sql.Query) -> Any:
     q_dict = q.__dict__
+    model = q.model
     deferred = q.deferred_loading
     deferred_fp = (
         (frozenset(deferred[0]), deferred[1])
@@ -205,7 +206,7 @@ def _query_fingerprint(q: sql.Query) -> Any:
     )
     return (
         frozenset(q_dict.keys()) - _IGNORED_CACHE_DICT_KEYS,
-        q.model,
+        _weakref_ref(model) if isinstance(model, type) else model,
         _fp_where(q.where),
         tuple((k, id(v)) for k, v in q.annotations.items()),
         _fp_mask(q.annotation_select_mask),

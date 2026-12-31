@@ -529,6 +529,8 @@ def test_historical_filter_metadata_is_collectible():
 
     from django.db.migrations.state import ModelState, StateApps
 
+    from stochelo.query_proxy import is_tracked_query
+
     def filter_models():
         node = ModelState("history", "Node", [
             ("id", models.AutoField(primary_key=True)),
@@ -546,7 +548,9 @@ def test_historical_filter_metadata_is_collectible():
         gc.collect()
         assert get_rust_schema_meta(get_native_schema(model)) is meta
         assert model.objects.filter(**filters).query.sql_with_params() == qs.query.sql_with_params()
-        return weakref.ref(model), weakref.ref(through), weakref.ref(apps)
+        assert is_tracked_query(qs.query)
+        model.cached_queryset = qs
+        return weakref.ref(model), weakref.ref(through), weakref.ref(apps), weakref.ref(qs)
 
     with stochelo.patch_django():
         references = filter_models()
