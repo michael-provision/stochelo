@@ -722,6 +722,24 @@ def test_bulk_update_reports_the_queryset_override_it_preserves():
     assert row.code == "after"
 
 
+@pytest.mark.parametrize("method", ["get_or_create", "update_or_create"])
+def test_upsert_reports_the_queryset_override_it_preserves(method):
+    calls = []
+
+    class AuditedQuerySet(models.QuerySet):
+        def get(self, **kwargs):
+            calls.append(kwargs)
+            return super().get(**kwargs)
+
+    row = RwbStandardFields.objects.create(code="existing")
+    with stochelo.patch_django():
+        stochelo.reset_telemetry()
+        items = AuditedQuerySet(RwbStandardFields)
+        assert getattr(items, method)(pk=row.pk) == (row, False)
+        assert calls == [{"pk": row.pk}]
+        assert stochelo.get_telemetry().fallback_reasons == {"custom_queryset_method": 1}
+
+
 def test_bulk_update_prepares_custom_integer_once_with_an_expression():
     calls = []
 

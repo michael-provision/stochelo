@@ -3105,7 +3105,8 @@ def native_get_or_create(
     schema = get_write_schema(getattr(qs, "_native_schema", None))
 
     def _fallback(reason: str) -> tuple[Any, bool]:
-        record_fallback_execution(reason)
+        if not _is_nested_fallback():
+            record_fallback_execution(reason)
         with suppress_nested_fallback_telemetry():
             return orig_get_or_create(qs, defaults=defaults, **kwargs)
 
@@ -3137,9 +3138,10 @@ def native_get_or_create(
         or getattr(qs, "_prefetch_related_lookups", ())
         or qs._iterable_class is not ModelIterable
         or qs._fields is not None
-        or not _has_standard_qs_methods(qs, _GET_OR_CREATE_METHODS)
     ):
         return _fallback("direct_query_access")
+    if not _has_standard_qs_methods(qs, _GET_OR_CREATE_METHODS):
+        return _fallback("custom_queryset_method")
 
     ok_def, is_deferred_active, selected_specs = _resolve_upsert_deferred_specs(
         schema, getattr(qs, "_native_deferred", None)
@@ -3353,9 +3355,10 @@ def native_update_or_create(
         or getattr(qs, "_prefetch_related_lookups", ())
         or qs._iterable_class is not ModelIterable
         or qs._fields is not None
-        or not _has_standard_qs_methods(qs, _UPDATE_OR_CREATE_METHODS)
     ):
         return _fallback("direct_query_access")
+    if not _has_standard_qs_methods(qs, _UPDATE_OR_CREATE_METHODS):
+        return _fallback("custom_queryset_method")
 
     ok_def, is_deferred_active, selected_specs = _resolve_upsert_deferred_specs(
         schema, getattr(qs, "_native_deferred", None)
