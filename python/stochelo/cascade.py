@@ -1622,7 +1622,6 @@ def try_native_cascade_delete(
         root_needs_instances
         and (
             qs._native_deferred[0]
-            or qs._known_related_objects
             or getattr(qs, "_fetch_mode", DEFAULT_FETCH_MODE) is not DEFAULT_FETCH_MODE
         )
     ):
@@ -1674,6 +1673,10 @@ def try_native_cascade_delete(
             qs._result_cache = None
             record_native_execution(empty_short_circuit=False)
             return True, (0, {}), None
+        if del_qs._known_related_objects:
+            from stochelo.upserts import _apply_known_related_objects
+
+            _apply_known_related_objects(del_qs, hydrated_roots)
         root_instances_by_pk = {}
         root_pks: list[Any] = []
         pk_att = schema.pk_spec.attname
