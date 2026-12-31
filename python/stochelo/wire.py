@@ -3435,6 +3435,23 @@ def _get_items_wire_coercions_hybrid(
     return entry
 
 
+def _local_columns_ignore_timezone(
+    schema: ModelNativeSchema,
+    columns: tuple[tuple[str, Any], ...],
+    conn: Any,
+) -> bool:
+    ops = _DjangoSqliteDatabaseOperations if conn.vendor == "sqlite" else _DjangoPgDatabaseOperations
+    if ops is None or getattr(conn.ops.get_db_converters, "__func__", None) is not ops.get_db_converters:
+        return False
+    for _, (_, col) in columns:
+        spec = schema.local_fields_by_column.get(col)
+        if spec is None or spec.is_generated or spec.has_custom_converter:
+            return False
+        if spec.fast_type_tag not in _FAST_PRIMITIVE_TAGS and not spec.is_uuid:
+            return False
+    return True
+
+
 def _get_items_column_plan(
     schema: ModelNativeSchema,
     exec_items: tuple[tuple[str, Any], ...],
@@ -3453,6 +3470,19 @@ def _get_items_column_plan(
             break
         if not joins_by_key and payload[0] is not None:
             return False, b"", ()
+
+    sdict = schema.__dict__
+    items_cache = sdict.get("_wire_items_cache")
+    if items_cache is None:
+        items_cache = {}
+        sdict["_wire_items_cache"] = items_cache
+
+    local_key = None
+    if all_col and columns_to_check and not joins_by_key:
+        local_key = (exec_items, (), (conn.alias, conn.vendor, type(conn.ops)))
+        cached = items_cache.get(local_key)
+        if cached is not None:
+            return cached[1]
 
     any_tz = _schema_has_tz_sensitive_hybrid(schema)
     used_targets: list[tuple[str, ModelNativeSchema]] = []
@@ -3551,12 +3581,6 @@ def _get_items_column_plan(
         eff_tz = tz_key
         conn_key = (conn.alias, conn.vendor, type(conn.ops))
 
-    sdict = schema.__dict__
-    items_cache = sdict.get("_wire_items_cache")
-    if items_cache is None:
-        items_cache = {}
-        sdict["_wire_items_cache"] = items_cache
-
     full_key = (items_key, joins_sig, conn_key)
     cached = items_cache.get(full_key)
     if cached is not None:
@@ -3579,6 +3603,11 @@ def _get_items_column_plan(
     else:
         coercions, custom_converters = res
         entry = (True, bytes(coercions), tuple(custom_converters))
+        if (
+            any_tz and local_key is not None and not custom_converters
+            and _local_columns_ignore_timezone(schema, columns_to_check, conn)
+        ):
+            full_key = local_key
 
     target_wrefs = tuple(weakref.ref(ts) for _, ts in used_targets) if used_targets else ()
     if len(items_cache) >= _WIRE_ITEMS_CACHE_MAX:
@@ -5778,7 +5807,11 @@ def try_execute_wire_plan_select(
         db_alias = conn.alias if hasattr(conn, "alias") else qs.db
 
     is_sqlite = conn.vendor == "sqlite"
-    tz_key = _wire_tz_cache_key(conn) if _schema_has_tz_sensitive_hybrid(schema) else None
+    tz_key = (
+        _wire_tz_cache_key(conn)
+        if iterable_cls is ModelIterable and _schema_has_tz_sensitive_hybrid(schema)
+        else None
+    )
 
     if (
         iterable_cls is ModelIterable
@@ -6638,14 +6671,13 @@ def try_execute_wire_plan_values_list(
             return False, None
 
     is_sqlite = conn.vendor == "sqlite"
-    tz_key = _wire_tz_cache_key(conn) if _schema_has_tz_sensitive_hybrid(schema) else None
     v_eligible, coercions_b, custom_converters = _get_items_wire_coercions_hybrid(
-        schema, exec_items, joins_by_key, conn, tz_key
+        schema, exec_items, joins_by_key, conn
     )
     if not v_eligible:
         return _column_decline(is_sqlite, exec_plan)
 
-    sqlite_tz = is_sqlite and exec_plan.has_opaque_params() and _sqlite_tz_is_utc(conn, tz_key)
+    sqlite_tz = is_sqlite and exec_plan.has_opaque_params() and _sqlite_tz_is_utc(conn)
     try:
         if is_sqlite:
             out = unified_session.exec_plan_values_list(

@@ -6661,6 +6661,7 @@ def _execute_native_fetch_results(
     rel_offsets: list[tuple[str, JoinEdge, int, int | None, tuple[Any, ...]]] = []
     ann_aliases: tuple[str, ...] = ()
     is_deferred_active = bool(deferred[0])
+    defer_debug_aliases = False
     sr_col_refs: list[tuple[str | None, str]] | None = None
 
     if iterable_cls is ModelIterable:
@@ -6812,8 +6813,13 @@ def _execute_native_fetch_results(
     else:
         exec_items = self._native_select_items
         exec_plan = plan
-        if self._native_tuple_packs is None and is_debug_or_logged(conn):
-            exec_plan = _apply_debug_values_aliases(self, exec_plan, exec_items, joins_by_key)
+        if self._native_tuple_packs is None:
+            defer_debug_aliases = not (
+                schema.default_ordering_edges or self._native_order_joins
+                or self._native_annotations or for_update_args is not None
+            )
+            if not defer_debug_aliases and is_debug_or_logged(conn):
+                exec_plan = _apply_debug_values_aliases(self, exec_plan, exec_items, joins_by_key)
 
     if (
         schema.default_ordering_edges
@@ -6878,6 +6884,8 @@ def _execute_native_fetch_results(
             )
             return wire_result
         wire_fallback = wire_result
+        if defer_debug_aliases and is_debug_or_logged(conn):
+            exec_plan = _apply_debug_values_aliases(self, exec_plan, exec_items, joins_by_key)
 
     if limit_one_spec is not None:
         is_empty, sql_str, params = exec_plan.compile_select_limit_one(
