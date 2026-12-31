@@ -71,6 +71,7 @@ from stochelo._native import (
     FUNCTION_ANY_VALUE,
     FUNCTION_RAW_SQL,
     FUNCTION_VOLATILE,
+    NativeCombinatorPlan,
     NativeExpr,
     NativeFilter,
     NativeQueryPlan,
@@ -9378,18 +9379,22 @@ async def _async_create_on_target(
     return True, instance, None
 
 
-async def _execute_compiled_aggregate(target: _AsyncExecTarget, query: sql.Query) -> dict[str, Any]:
+async def _execute_compiled_aggregate(
+    target: _AsyncExecTarget,
+    query: sql.Query,
+    combined_plan: NativeCombinatorPlan | None = None,
+) -> dict[str, Any]:
+    from stochelo.patch import _bind_combined_columns, _can_elide_aggregate
+
     columns = query.annotation_select
     defaults = tuple(expr.empty_result_set_value for expr in columns.values())
     inner = getattr(query, "inner_query", None)
-    elide_empty = not (inner and inner.combinator) and all(
+    elide_empty = _can_elide_aggregate(query, combined_plan) and all(
         value is not NotImplemented for value in defaults
     )
     compiler = query.get_compiler(using=target.conn.alias, elide_empty=elide_empty)
     await _ensure_async_pg_version(target, compiler_connection=compiler.connection)
     if inner and inner.combinator:
-        from stochelo.patch import _bind_combined_columns
-
         _bind_combined_columns(query, target.conn.alias)
     try:
         statement, params = compiler.as_sql()
@@ -9440,7 +9445,7 @@ async def patched_aaggregate_impl(
                 return {}
             query = _compiled_async_aggregate(self, expressions)
             if query is not None:
-                return await _execute_compiled_aggregate(target, query)
+                return await _execute_compiled_aggregate(target, query, self._native_combinator_plan)
             _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_aggregate")
             return await orig_aaggregate(self, *args, **kwargs)
     target, reason = await _resolve_async_pg_target(self)
@@ -9453,7 +9458,7 @@ async def patched_aaggregate_impl(
 
     spec = prepare_aggregate_for_async(self, args, kwargs, self.db)
     if isinstance(spec, sql.Query):
-        return await _execute_compiled_aggregate(target, spec)
+        return await _execute_compiled_aggregate(target, spec, self._native_combinator_plan)
     if spec is None:
         _ASYNC_WIRE_TELEMETRY.record_fallback("unsupported_aggregate")
         return await orig_aaggregate(self, *args, **kwargs)

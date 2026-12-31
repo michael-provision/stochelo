@@ -86,6 +86,7 @@ from stochelo._native import (
     FastAggTypes,
     FastFilterTypes,
     NativeAgg,
+    NativeCombinatorPlan,
     NativeExpr,
     NativeFilter,
     NativeQueryPlan,
@@ -3955,7 +3956,9 @@ def _aggregate_overlaps_selection(
 
 
 def _django_aggregate(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+    combined_plan = None
     if _aggregate_needs_join_guards(qs):
+        combined_plan = qs._native_combinator_plan
         qs = _build_stock_queryset_for_read(qs, "has_joins_or_relations")
         qs._query = with_native_join_guards(qs._query)
     if not _shadow.use_stock_for_single_read():
@@ -3966,12 +3969,25 @@ def _django_aggregate(qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any
             or _aggregate_overlaps_selection(query, args, kwargs)
             or _needs_model_membership(query)
         ):
-            return _aggregate_projected_rows(qs, args, kwargs)
+            return _aggregate_projected_rows(qs, args, kwargs, combined_plan)
     return _ORIG_METHODS["aggregate"](qs, *args, **kwargs)
 
 
+def _can_elide_aggregate(
+    query: sql.Query, combined_plan: NativeCombinatorPlan | None
+) -> bool:
+    """Keep all arms of a nonempty set operation to preserve names and multiplicity."""
+    inner = getattr(query, "inner_query", None)
+    if inner is None or not inner.combinator:
+        return True
+    return combined_plan is not None and combined_plan.is_known_empty()
+
+
 def _aggregate_projected_rows(
-    qs: QuerySet, args: tuple[Any, ...], kwargs: dict[str, Any]
+    qs: QuerySet,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    combined_plan: NativeCombinatorPlan | None = None,
 ) -> dict[str, Any]:
     from django.db.models.sql.constants import SINGLE
 
@@ -3986,7 +4002,7 @@ def _aggregate_projected_rows(
         _bind_combined_columns(query, using)
     columns = query.annotation_select
     defaults = {name: expr.empty_result_set_value for name, expr in columns.items()}
-    elide_empty = not qs.query.combinator and all(
+    elide_empty = _can_elide_aggregate(query, combined_plan) and all(
         value is not NotImplemented for value in defaults.values()
     )
     compiler = query.get_compiler(using, elide_empty=elide_empty)

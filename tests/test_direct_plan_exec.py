@@ -579,7 +579,13 @@ def test_empty_projected_aggregate_uses_declared_defaults(dual_backend, direct):
         books = W11Book.objects.using(alias)
 
         def read():
-            for empty in (books[:0], books[1:1], books.none().distinct()):
+            missing = books.order_by().filter(pk__in=[])
+            other = books.order_by().filter(title__in=[])
+            for empty in (
+                books[:0], books[1:1], books.none().distinct(),
+                missing.union(other), missing.union(other, all=True),
+                books.order_by().intersection(missing), missing.difference(books.order_by()),
+            ):
                 result = empty.aggregate(total=Count("pk"), pages=models.Sum("pages", default=7))
                 assert result == {"total": 0, "pages": 7}
 
