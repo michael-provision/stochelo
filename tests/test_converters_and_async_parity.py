@@ -3,11 +3,13 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import datetime
 from decimal import Decimal
+import gc
 import json
 import os
 import tempfile
 import time
 from typing import Any
+import weakref
 
 from asgiref.sync import async_to_sync
 from postgres_test_database import POSTGRES_TEST_DATABASE
@@ -717,6 +719,77 @@ def test_field_converters_follow_the_current_connection(request, fixture, direct
         with connections[stock].schema_editor() as editor:
             editor.delete_model(Report)
             editor.delete_model(Reading)
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("scope", ["instance", "class"])
+def test_reads_follow_replaced_backend_converter_on_warm_connection(sqlite_setup, direct, scope, monkeypatch):
+    from django.db.backends.sqlite3.operations import DatabaseOperations
+
+    unified, stock, *_ = sqlite_setup
+    alias = unified if direct else stock
+    ops = connections[alias].ops
+    original = ops.get_db_converters
+    rank = W23LockItem._meta.get_field("rank")
+
+    def converters(expression):
+        result = original(expression)
+        if getattr(expression, "target", None) is rank:
+            return [*result, lambda value, expr, conn: value * 10]
+        return result
+
+    def read():
+        rows = W23LockItem.objects.using(alias).filter(code="L1")
+        return (
+            rows.get().rank,
+            rows.values_list("rank", flat=True).get(),
+            rows.values("rank").get()["rank"],
+        )
+
+    with stochelo.patch_django(), stochelo.direct_driver() if direct else nullcontext():
+        assert read() == (10, 10, 10)
+        with monkeypatch.context() as patch:
+            if scope == "instance":
+                patch.setattr(ops, "get_db_converters", converters)
+            else:
+                patch.setattr(DatabaseOperations, "get_db_converters", lambda self, expr: converters(expr))
+            assert read() == (100, 100, 100)
+        assert read() == (10, 10, 10)
+
+
+@isolate_apps("django.contrib.contenttypes")
+def test_sqlite_datetime_converters_release_closed_connections(tmp_path):
+    class Event(models.Model):
+        at = models.DateTimeField()
+        span = models.DurationField(default=datetime.timedelta(seconds=3))
+
+        class Meta:
+            app_label = "contenttypes"
+
+    alias = "w23_transient"
+    instant = datetime.datetime(2026, 1, 13, 12, tzinfo=datetime.UTC)
+
+    def read():
+        conn = connections[alias]
+        with conn.schema_editor() as editor:
+            editor.create_model(Event)
+        events = Event.objects.using(alias)
+        events.create(at=instant)
+        assert events.get().at == instant
+        assert events.get().span == datetime.timedelta(seconds=3)
+        assert events.values_list("at", flat=True).get() == instant
+        return weakref.ref(conn)
+
+    _register_alias(alias, _sqlite_cfg("django.db.backends.sqlite3", str(tmp_path / "event.sqlite3")))
+    try:
+        with stochelo.patch_django():
+            ref = read()
+            connections[alias].close()
+            del connections[alias]
+            gc.collect()
+            assert ref() is None
+    finally:
+        _unregister_alias(alias)
 
 
 @pytest.mark.parametrize("direct", [False, True])

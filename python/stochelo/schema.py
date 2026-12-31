@@ -8,6 +8,7 @@ import math
 import sys
 import threading
 import time
+from types import MethodType
 from typing import Any
 import uuid
 import weakref
@@ -3291,21 +3292,23 @@ def can_native_delete(schema: ModelNativeSchema) -> tuple[bool, str | None]:
     return True, None
 
 
+_STANDARD_CONVERTERS = (BaseDatabaseOperations.get_db_converters,)
+if SQLiteOperations is not None:
+    _STANDARD_CONVERTERS += (SQLiteOperations.get_db_converters,)
+
+
 def uses_standard_db_converters(ops: Any) -> bool:
-    method = getattr(ops.get_db_converters, "__func__", None)
-    return method is BaseDatabaseOperations.get_db_converters or (
-        SQLiteOperations is not None and method is SQLiteOperations.get_db_converters
-    )
+    return getattr(ops.get_db_converters, "__func__", None) in _STANDARD_CONVERTERS
 
 
 def get_converter_cache(schema: ModelNativeSchema, connection: Any) -> _ConverterCache | None:
     ops = connection.ops
+    if not uses_standard_db_converters(ops):
+        return None
     use_tz = bool(settings.USE_TZ)
     cache = schema._converter_cache
     if cache is not None and cache.ops() is ops and cache.use_tz == use_tz:
         return cache
-    if not uses_standard_db_converters(ops):
-        return None
     cache = _ConverterCache(weakref.ref(ops), use_tz)
     schema._converter_cache = cache
     return cache
@@ -3329,7 +3332,15 @@ def resolve_field_converter(
         res: tuple[bool, tuple[Any, list[Any]] | None] = (True, None)
     else:
         col_expr = spec.field.get_col(target_schema.table)
-        combined = connection.ops.get_db_converters(col_expr) + col_expr.get_db_converters(connection)
+        ops = connection.ops
+        combined = ops.get_db_converters(col_expr) + col_expr.get_db_converters(connection)
+        if combined and cache is not None and not spec.has_dynamic_converter:
+            combined = [
+                MethodType(fn.__func__, weakref.proxy(ops))
+                if isinstance(fn, MethodType) and fn.__self__ is ops
+                else fn
+                for fn in combined
+            ]
         res = (False, (col_expr, combined) if combined else None)
     if cache is not None and not spec.has_dynamic_converter:
         cache.columns[column] = res

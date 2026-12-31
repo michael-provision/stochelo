@@ -2837,6 +2837,8 @@ def _get_model_wire_meta_hybrid(
 def _get_model_column_plan(
     schema: ModelNativeSchema, conn: Any, tz_key: tuple[Any, ...] | None
 ) -> tuple[bool, bytes, bool, tuple[tuple[int, Any, list[Any]], ...]]:
+    if not uses_standard_db_converters(conn.ops):
+        return False, b"", False, ()
     cache = schema._wire_meta_hybrid_cache
     if _schema_has_tz_sensitive_hybrid(schema):
         eff_tz = _wire_tz_cache_key(conn) if tz_key is None else tz_key
@@ -2867,7 +2869,7 @@ def _get_model_column_plan(
         hasattr(getattr(schema.model, att, None), "__set__") for att in schema.attnames
     )
     entry = (eligible, bytes(coercions), use_inline, tuple(converters))
-    if not schema.has_dynamic_converters and uses_standard_db_converters(conn.ops):
+    if not schema.has_dynamic_converters:
         cache[cache_key] = entry
     return entry
 
@@ -2877,6 +2879,8 @@ def _get_model_wire_meta(
     conn: Any,
     tz_key: tuple[Any, ...] | None = None,
 ) -> tuple[bool, bytes, bool]:
+    if not uses_standard_db_converters(conn.ops):
+        return False, b"", False
     cache = schema._wire_meta_cache
     if schema.has_tz_sensitive_field:
         eff_tz = _wire_tz_cache_key(conn) if tz_key is None else tz_key
@@ -2902,7 +2906,7 @@ def _get_model_wire_meta(
         hasattr(getattr(schema.model, att, None), "__set__") for att in schema.attnames
     )
     entry = (eligible, bytes(coercions), use_inline)
-    if not schema.has_dynamic_converters and uses_standard_db_converters(conn.ops):
+    if not schema.has_dynamic_converters:
         cache[cache_key] = entry
     return entry
 
@@ -3338,8 +3342,10 @@ def _get_select_related_wire_meta(
     tuple[tuple[str, tuple[str, ...], bytes, int, int, str | None, int | None, bool], ...],
     tuple[tuple[int, Any, list[Any]], ...],
 ] | None:
+    if not uses_standard_db_converters(conn.ops):
+        return None
     any_tz = _schema_has_tz_sensitive_hybrid(schema)
-    cacheable = not schema.has_dynamic_converters and uses_standard_db_converters(conn.ops)
+    cacheable = not schema.has_dynamic_converters
     rel_key_parts: list[Any] = []
     for entry in rel_offsets:
         edge = entry[1]
@@ -3506,7 +3512,7 @@ def _get_items_column_plan(
     conn: Any,
     tz_key: tuple[Any, ...] | None,
 ) -> tuple[bool, bytes, tuple[tuple[int, Any, list[Any]], ...]]:
-    if not exec_items:
+    if not exec_items or not uses_standard_db_converters(conn.ops):
         return False, b"", ()
 
     columns_to_check = () if exec_items is schema.default_select_items and not schema.is_mti else exec_items
@@ -3656,11 +3662,7 @@ def _get_items_column_plan(
         ):
             full_key = local_key
 
-    if (
-        schema.has_dynamic_converters
-        or not uses_standard_db_converters(conn.ops)
-        or any(ts.has_dynamic_converters for _, ts in used_targets)
-    ):
+    if schema.has_dynamic_converters or any(ts.has_dynamic_converters for _, ts in used_targets):
         return entry
     target_wrefs = tuple(weakref.ref(ts) for _, ts in used_targets) if used_targets else ()
     if len(items_cache) >= _WIRE_ITEMS_CACHE_MAX:
@@ -5381,6 +5383,8 @@ def _get_returning_wire_coercions(
     conn: Any,
     tz_key: tuple[Any, ...] | None = None,
 ) -> tuple[bytes, tuple[tuple[int, Any, list[Any]], ...]] | None:
+    if not uses_standard_db_converters(conn.ops):
+        return None
     ret_attnames = tuple(s.attname for s in ret_specs)
     eff_tz = (
         (_wire_tz_cache_key(conn) if tz_key is None else tz_key)
@@ -5407,9 +5411,7 @@ def _get_returning_wire_coercions(
             custom_converters.append((idx, col_expr, combined))
     else:
         entry = (bytes(coercions), tuple(custom_converters))
-    if not uses_standard_db_converters(conn.ops) or (
-        schema.has_dynamic_converters and any(spec.has_dynamic_converter for spec in ret_specs)
-    ):
+    if schema.has_dynamic_converters and any(spec.has_dynamic_converter for spec in ret_specs):
         return entry
     if cache is None:
         cache = {}
