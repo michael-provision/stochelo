@@ -3302,11 +3302,27 @@ if SQLiteOperations is not None:
     _STANDARD_CONVERTERS += (SQLiteOperations.get_db_converters,)
 
 
+def uses_standard_json_decoder(field: models.JSONField) -> bool:
+    return type(field).from_db_value is _STANDARD_JSON_DECODER and "from_db_value" not in field.__dict__
+
+
 def has_custom_json_decoder(schema: ModelNativeSchema) -> bool:
     if models.JSONField.from_db_value is not _STANDARD_JSON_DECODER:
         return True
     for field in schema.json_fields:
-        if "from_db_value" in field.__dict__:
+        if field.decoder is not None or "from_db_value" in field.__dict__:
+            return True
+    return False
+
+
+def query_uses_custom_json_decoder(
+    schema: ModelNativeSchema, joins: dict[str, JoinEdge]
+) -> bool:
+    if schema.json_fields and has_custom_json_decoder(schema):
+        return True
+    for edge in joins.values():
+        target = edge.target_schema
+        if target.json_fields and has_custom_json_decoder(target):
             return True
     return False
 

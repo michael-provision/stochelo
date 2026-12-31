@@ -241,6 +241,7 @@ from stochelo.schema import (
     is_standard_base_manager,
     is_standard_insert_base_manager,
     logical_parent_join_key,
+    query_uses_custom_json_decoder,
     resolve_const_db_default,
     resolve_mti_join_key,
 )
@@ -8083,6 +8084,20 @@ async def try_async_wire_select(
     if not ok_fu:
         _ASYNC_WIRE_TELEMETRY.record_fallback(fu_reason or "select_for_update")
         return False, None
+
+    if (qs._fields is not None or selected_annotations) and query_uses_custom_json_decoder(schema, joins_by_key):
+        from stochelo.patch import _build_django_query_from_native
+
+        ok, rows = await _execute_compiled_projection(
+            qs, target, _build_django_query_from_native(qs), iterator_cursor
+        )
+        if ok and rows and prefetch_lookups:
+            if not await _prefetch_first_async_batch(
+                qs, rows, target, prefetch_chunk_size, iterator_peers,
+                cursor_open=iterator_cursor is not None and iterator_cursor.target is not None,
+            ):
+                return False, None
+        return ok, rows
 
     if plan.has_distinct_on():
         validate_distinct_projection(qs)

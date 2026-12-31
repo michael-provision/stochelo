@@ -262,12 +262,12 @@ from stochelo.schema import (
     default_ordering_may_join,
     get_native_schema,
     get_rust_schema_meta,
-    has_custom_json_decoder,
     has_standard_manager,
     has_standard_save_internals,
     hydrate_models_from_db,
     is_standard_base_manager,
     logical_parent_join_key,
+    query_uses_custom_json_decoder,
     resolve_colref_converters,
     resolve_const_db_default,
     resolve_field_converter,
@@ -1681,13 +1681,13 @@ def _can_execute_plan(
     if schema is None:
         return False, "model_inheritance_or_proxy", None
 
-    if schema.json_fields and has_custom_json_decoder(schema):
+    if (
+        (qs._fields is not None or qs._native_annotations)
+        and (schema.json_fields or qs._native_joins)
+        and query_uses_custom_json_decoder(schema, qs._native_joins)
+        and (qs._native_annotations or any(kind != "col" for kind, _ in qs._native_select_items))
+    ):
         return False, "custom_model_hydration", None
-    if qs._native_joins:
-        for edge in qs._native_joins.values():
-            target = edge.target_schema
-            if target.json_fields and has_custom_json_decoder(target):
-                return False, "custom_model_hydration", None
 
     if schema.has_unsupported_default_ordering and not qs._native_order_explicit:
         return False, "has_annotations_or_expressions", None

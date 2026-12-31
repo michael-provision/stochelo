@@ -853,6 +853,72 @@ def test_json_decoder_changes_after_a_cached_read(request, fixture, direct, scop
             editor.delete_model(Payload)
 
 
+@pytest.mark.parametrize("atomic", [False, True])
+@pytest.mark.parametrize("configured", [False, True])
+@isolate_apps("django.contrib.contenttypes")
+def test_async_json_decoder_reads_on_the_current_connection(pg_setup, atomic, configured, monkeypatch):
+    unified, stock, *_ = pg_setup
+
+    class Decoder(json.JSONDecoder):
+        def decode(self, value):
+            return {"decoded": super().decode(value)}
+
+    raw = {"name": "test"}
+
+    class Payload(models.Model):
+        if configured:
+            data = models.JSONField(decoder=Decoder)
+        else:
+            data = models.JSONField(db_default=raw)
+
+        class Meta:
+            app_label = "contenttypes"
+
+    original = models.JSONField.from_db_value
+
+    def decode(self, value, expression, connection):
+        return {"custom": original(self, value, expression, connection)}
+
+    async def read():
+        records = Payload.objects.using(unified)
+        values = {"data": raw} if configured else {}
+        saved = await records.acreate(**values)
+        bulk = (await records.abulk_create([Payload(**values)]))[0]
+        rows = records.filter(pk=saved.pk)
+        item = await rows.aget()
+        selected = await rows.values_list("data", flat=True).aget()
+        key = await rows.values_list("data__name", flat=True).aget()
+        loaded = item.data
+        item.data = None
+        await item.arefresh_from_db(using=unified)
+        return saved.data, bulk.data, loaded, selected, item.data, key
+
+    async def exercise():
+        async with stochelo.aatomic(using=unified) if atomic else nullcontext():
+            before = await read()
+            with monkeypatch.context() as changes:
+                changes.setattr(models.JSONField, "from_db_value", decode)
+                changed = await read()
+            return before, changed, await read()
+
+    with connections[stock].schema_editor() as editor:
+        editor.create_model(Payload)
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            before, changed, after = asyncio.run(exercise())
+        assert before == after
+        if configured:
+            assert before[:2] == changed[:2] == (raw, raw)
+            assert before[2:] == ({"decoded": raw},) * 3 + ({"decoded": "test"},)
+            assert changed[2:] == tuple({"custom": value} for value in before[2:])
+        else:
+            assert before == (raw,) * 5 + ("test",)
+            assert changed == tuple({"custom": value} for value in before)
+    finally:
+        with connections[stock].schema_editor() as editor:
+            editor.delete_model(Payload)
+
+
 @isolate_apps("django.contrib.contenttypes")
 def test_sqlite_datetime_converters_release_closed_connections(tmp_path):
     class Event(models.Model):
