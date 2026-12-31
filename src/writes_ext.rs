@@ -5,7 +5,7 @@ use pyo3::prelude::*;
 #[cfg(feature = "python")]
 use pyo3::types::{PyList, PyString, PyTuple};
 
-use crate::compiler::quote_identifier;
+use crate::compiler::{PgWriteCasts, push_write_placeholder, quote_identifier};
 #[cfg(feature = "python")]
 use crate::hydrate::maybe_convert_bool_ptr;
 
@@ -256,7 +256,7 @@ pub fn compile_multi_pk_update_sql(
     update_cols: &[String],
     returning_cols: &[String],
 ) -> String {
-    compile_pk_update_with_preserved(table, pk_cols, update_cols, returning_cols, &[])
+    compile_pk_update_with_preserved(table, pk_cols, update_cols, returning_cols, &[], None)
 }
 
 fn compile_pk_update_with_preserved(
@@ -265,6 +265,7 @@ fn compile_pk_update_with_preserved(
     update_cols: &[String],
     returning_cols: &[String],
     preserved_cols: &[String],
+    casts: Option<&PgWriteCasts>,
 ) -> String {
     if (update_cols.is_empty() && preserved_cols.is_empty()) || pk_cols.is_empty() {
         return String::new();
@@ -280,7 +281,8 @@ fn compile_pk_update_with_preserved(
             sql.push_str(", ");
         }
         quote_identifier(&mut sql, col);
-        sql.push_str(" = %s");
+        sql.push_str(" = ");
+        push_write_placeholder(&mut sql, casts, col);
     }
     for (idx, col) in preserved_cols.iter().enumerate() {
         if idx > 0 || !update_cols.is_empty() {
@@ -663,22 +665,39 @@ pub fn apply_refresh_row<'py>(
 }
 
 #[cfg(feature = "python")]
+pub(crate) fn validate_pg_write_casts(casts: Option<&PgWriteCasts>) -> PyResult<()> {
+    if let Some(types) = casts {
+        for ty in types.values() {
+            if !crate::coverage_ext::is_valid_pg_cast_type(ty) {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "unsupported pg cast type: {ty}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "python")]
 #[pyfunction]
-#[pyo3(signature = (table, pk_cols, update_cols, returning_cols=vec![], preserved_cols=vec![]))]
+#[pyo3(signature = (table, pk_cols, update_cols, returning_cols=vec![], preserved_cols=vec![], pg_casts=None))]
 fn compile_multi_pk_update(
     table: &str,
     pk_cols: Vec<String>,
     update_cols: Vec<String>,
     returning_cols: Vec<String>,
     preserved_cols: Vec<String>,
-) -> String {
-    compile_pk_update_with_preserved(
+    pg_casts: Option<PgWriteCasts>,
+) -> PyResult<String> {
+    validate_pg_write_casts(pg_casts.as_ref())?;
+    Ok(compile_pk_update_with_preserved(
         table,
         &pk_cols,
         &update_cols,
         &returning_cols,
         &preserved_cols,
-    )
+        pg_casts.as_ref(),
+    ))
 }
 
 #[cfg(feature = "python")]
@@ -800,15 +819,54 @@ mod tests {
     }
 
     #[test]
+    fn write_casts_follow_columns_across_rows_and_leave_keys_untyped() {
+        let cols = ["name".to_owned(), "tags".to_owned(), "period".to_owned()];
+        let casts = PgWriteCasts::from([
+            ("tags".to_owned(), "varchar(6)[][]".to_owned()),
+            ("period".to_owned(), "int4range".to_owned()),
+        ]);
+        assert_eq!(
+            crate::compiler::compile_insert_with_casts(
+                "items",
+                &cols,
+                2,
+                Some("id"),
+                false,
+                Some(&casts)
+            ),
+            r#"INSERT INTO "items" ("name", "tags", "period") VALUES (%s, %s::varchar(6)[][], %s::int4range), (%s, %s::varchar(6)[][], %s::int4range) RETURNING "items"."id""#
+        );
+        let keys = ["id".to_owned()];
+        assert_eq!(
+            compile_pk_update_with_preserved(
+                "items",
+                &keys,
+                &cols[1..],
+                &keys,
+                &cols[..1],
+                Some(&casts)
+            ),
+            r#"UPDATE "items" SET "tags" = %s::varchar(6)[][], "period" = %s::int4range, "name" = "name" WHERE "items"."id" = %s RETURNING "items"."id""#
+        );
+    }
+
+    #[test]
     fn pk_update_preserves_columns_without_parameters() {
         let keys = ["id".to_string()];
         let kept = ["start\"day".to_string(), "time".to_string()];
         assert_eq!(
-            compile_pk_update_with_preserved("items", &keys, &[], &[], &kept),
+            compile_pk_update_with_preserved("items", &keys, &[], &[], &kept, None),
             "UPDATE \"items\" SET \"start\"\"day\" = \"start\"\"day\", \"time\" = \"time\" WHERE \"items\".\"id\" = %s"
         );
         assert_eq!(
-            compile_pk_update_with_preserved("items", &keys, &["score".to_string()], &keys, &kept[1..]),
+            compile_pk_update_with_preserved(
+                "items",
+                &keys,
+                &["score".to_string()],
+                &keys,
+                &kept[1..],
+                None
+            ),
             "UPDATE \"items\" SET \"score\" = %s, \"time\" = \"time\" WHERE \"items\".\"id\" = %s RETURNING \"items\".\"id\""
         );
     }

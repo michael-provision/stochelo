@@ -277,11 +277,15 @@ def _has_custom_pg_adapters(conn: Any, raw: Any, pg: Any) -> bool:
     return custom
 
 
-def is_supported_native_vendor(conn: Any, *, require_tuple_rows: bool = True) -> bool:
+def is_supported_native_vendor(
+    conn: Any, *, require_tuple_rows: bool = True, write_schema: "ModelNativeSchema | None" = None
+) -> bool:
     if type(conn) is _ConnectionProxy:
         conn = conn._connections[conn._alias]
     vendor = conn.vendor
     if vendor not in SUPPORTED_NATIVE_VENDORS:
+        return False
+    if vendor != "postgresql" and write_schema is not None and write_schema.pg_write_casts:
         return False
     if vendor == "postgresql" and require_tuple_rows and pg_requires_cursor(conn):
         return False
@@ -697,6 +701,7 @@ class ModelNativeSchema:
     insert_type_tags_with_pk: tuple[int, ...]
     insert_sql_without_pk: str
     insert_sql_with_pk: str
+    pg_write_casts: dict[str, str] | None
     native_schema: NativeSchema
     is_mti: bool = False
     parent_joins: tuple[JoinEdge, ...] = ()
@@ -2295,6 +2300,33 @@ def _build_mti_parent_tree(
     return tuple(parent_joins), join_key_by_model
 
 
+def _pg_write_casts(specs: tuple[FieldSpec, ...]) -> dict[str, str] | None:
+    """Keep the PostgreSQL placeholder type with the column, even for NULL values."""
+    casts = {}
+    for spec in specs:
+        if spec.is_pg_array:
+            from stochelo.coverage_ext import _pg_array_cast_type
+
+            cast = _pg_array_cast_type(spec.field.base_field)
+            if cast is None:
+                leaf = spec
+                while leaf.array_base_spec is not None:
+                    leaf = leaf.array_base_spec
+                if leaf.is_json:
+                    cast = "jsonb" + "[]" * spec.array_ndim
+        elif spec.is_pg_range:
+            from stochelo.coverage_ext import _pg_range_db_type
+
+            cast = _pg_range_db_type(spec.field)
+        elif spec.is_pg_hstore:
+            cast = "hstore"
+        else:
+            continue
+        if cast is not None:
+            casts[spec.column] = cast
+    return casts or None
+
+
 def _build_model_schema(
     model: type[models.Model], *, for_write: bool = False
 ) -> ModelNativeSchema | None:
@@ -2474,6 +2506,7 @@ def _build_model_schema(
     insert_columns_with_pk = tuple(spec.column for spec in insert_fields_with_pk)
     insert_columns_without_pk = tuple(spec.column for spec in insert_fields_without_pk)
 
+    pg_write_casts = _pg_write_casts(insert_fields_with_pk)
     if is_mti:
         insert_sql_without_pk = ""
         insert_sql_with_pk = ""
@@ -2483,12 +2516,14 @@ def _build_model_schema(
             list(insert_columns_without_pk),
             1,
             pk_spec.column if pk_is_auto else None,
+            pg_casts=pg_write_casts,
         )
         insert_sql_with_pk = compile_insert(
             meta.db_table,
             list(insert_columns_with_pk),
             1,
             None,
+            pg_casts=pg_write_casts,
         )
 
     select_refs = tuple((spec.parent_join_key, spec.column) for spec in specs)
@@ -2587,6 +2622,7 @@ def _build_model_schema(
         insert_type_tags_with_pk=tuple(spec.fast_type_tag for spec in insert_fields_with_pk),
         insert_sql_without_pk=insert_sql_without_pk,
         insert_sql_with_pk=insert_sql_with_pk,
+        pg_write_casts=pg_write_casts,
         native_schema=None,  # type: ignore[arg-type]
         is_mti=is_mti,
         parent_joins=parent_joins,

@@ -268,6 +268,7 @@ class _PgBulkPlanMeta:
     copy_attnames: tuple[str, ...]
     copy_col_specs: list[tuple[int, int]]
     copy_pk_col_idx: int
+    copy_array_widths: tuple[int | None, ...] | None
     unnest_sql: str
     unnest_attnames: tuple[str, ...]
     unnest_col_specs: list[tuple[int, int]]
@@ -315,6 +316,13 @@ def _get_pg_bulk_plan_meta(schema: ModelNativeSchema, conn: Any) -> _PgBulkPlanM
         eligible_copy = False
 
     copy_sql = ""
+    copy_array_widths = None
+    if eligible_copy and (_PG_COL_ARRAY_1D, _PG_COL_VARCHAR) in copy_specs:
+        copy_array_widths = tuple(
+            spec.field.base_field.max_length
+            if spec.is_pg_array and tags == (_PG_COL_ARRAY_1D, _PG_COL_VARCHAR) else None
+            for spec, tags in zip(schema.insert_fields_with_pk, copy_specs)
+        )
     if eligible_copy:
         cols_sql = ", ".join(_quote_pg_ident(c) for c in schema.insert_columns_with_pk)
         copy_sql = f"COPY {_quote_pg_ident(schema.table)} ({cols_sql}) FROM STDIN (FORMAT BINARY)"
@@ -365,6 +373,7 @@ def _get_pg_bulk_plan_meta(schema: ModelNativeSchema, conn: Any) -> _PgBulkPlanM
         copy_attnames=schema.insert_attnames_with_pk,
         copy_col_specs=copy_specs,
         copy_pk_col_idx=copy_pk_col_idx,
+        copy_array_widths=copy_array_widths,
         unnest_sql=unnest_sql,
         unnest_attnames=schema.insert_attnames_without_pk,
         unnest_col_specs=unnest_specs,
@@ -441,6 +450,7 @@ def try_pg_direct_bulk_create_all(
                 use_tz,
                 model_cls,
                 meta.copy_pk_col_idx,
+                meta.copy_array_widths,
             )
         if not ok:
             return False
@@ -506,6 +516,7 @@ def try_pg_copy_bulk_group(
             use_tz,
             None,
             None,
+            meta.copy_array_widths,
         )
     if not ok:
         return False
@@ -723,9 +734,12 @@ def _get_write_meta(schema: ModelNativeSchema) -> _ModelWriteMeta:
     full_update_attnames = non_pk_attnames + tuple(s.attname for s in pk_specs)
     full_update_type_tags = non_pk_type_tags + tuple(s.fast_type_tag for s in pk_specs)
     if non_pk_columns:
-        if schema.is_composite_pk:
+        if schema.is_composite_pk or schema.pg_write_casts:
             full_update_sql = compile_multi_pk_update(
-                schema.table, [s.column for s in pk_specs], list(non_pk_columns), []
+                schema.table,
+                [s.column for s in pk_specs],
+                list(non_pk_columns),
+                pg_casts=schema.pg_write_casts,
             )
         else:
             full_update_sql = compile_pk_update(schema.table, schema.pk_column, list(non_pk_columns))
@@ -1045,6 +1059,13 @@ def _convert_returning_row(
 _InsertReturning = tuple[str, tuple[FieldSpec, ...]]
 
 
+def _write_placeholders(schema: ModelNativeSchema, specs: tuple[FieldSpec, ...]) -> list[str]:
+    casts = schema.pg_write_casts
+    if not casts:
+        return ["%s"] * len(specs)
+    return [f"%s::{casts[spec.column]}" if spec.column in casts else "%s" for spec in specs]
+
+
 def build_insert_returning_sql(
     schema: ModelNativeSchema,
     conn: Any,
@@ -1059,7 +1080,7 @@ def build_insert_returning_sql(
     ret_specs = tuple(spec for spec in schema.concrete_fields if spec.field.db_returning)
     if active_specs:
         cols_sql = ", ".join(qn(s.column) for s in active_specs)
-        ph_sql = ", ".join(["%s"] * len(active_specs))
+        ph_sql = ", ".join(_write_placeholders(schema, active_specs))
         sql = f"INSERT INTO {table_q} ({cols_sql}) VALUES ({ph_sql})"
     else:
         sql = f"INSERT INTO {table_q} DEFAULT VALUES"
@@ -1335,6 +1356,7 @@ def iter_bulk_create_statements(
             yield sql + ret_sql, [list(col) for col in zip(*block)]
         return
 
+    placeholders = _write_placeholders(schema, active_specs)
     sqlite_mixed_sql_by_col: dict[int, str] = {}
     if mixed_col_indices and conn.vendor == "sqlite":
         for ci in mixed_col_indices:
@@ -1360,7 +1382,7 @@ def iter_bulk_create_statements(
             cols_sql = ", ".join(qn(s.column) for s in active_specs)
             chunk_params = []
             if not mixed_col_indices:
-                single_row_ph = f"({', '.join(['%s'] * len(active_specs))})"
+                single_row_ph = f"({', '.join(placeholders)})"
                 values_sql = ", ".join([single_row_ph] * len(chunk_rows))
                 for rvals in chunk_rows:
                     chunk_params.extend(rvals)
@@ -1376,7 +1398,7 @@ def iter_bulk_create_statements(
                                 else sqlite_mixed_sql_by_col[col_i]
                             )
                         else:
-                            phs.append("%s")
+                            phs.append(placeholders[col_i])
                             chunk_params.append(val)
                     row_ph_strs.append(f"({', '.join(phs)})")
                 values_sql = ", ".join(row_ph_strs)
@@ -2253,7 +2275,7 @@ def native_bulk_update(
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
+    if not is_supported_native_vendor(conn, write_schema=schema):
         return _fallback("unsupported_vendor")
 
     prepare_related_fields_for_bulk(
@@ -2414,7 +2436,7 @@ def native_bulk_create_with_conflicts(
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
+    if not is_supported_native_vendor(conn, write_schema=schema):
         return _fallback("unsupported_vendor")
 
     if needs_django_integer_binding(conn, schema, objs_list):
@@ -2465,7 +2487,7 @@ def native_bulk_create_with_conflicts(
     returning_plan_with = None
     params_with_pk = None
     if objs_with_pk:
-        if schema.allowed_db_returning_field_objs:
+        if schema.pg_write_casts or schema.allowed_db_returning_field_objs:
             returning_plan_with = prepare_bulk_create_returning_group(
                 schema,
                 objs_with_pk,
@@ -2508,7 +2530,7 @@ def native_bulk_create_with_conflicts(
     returning_plan_without = None
     params_without_pk = None
     if objs_without_pk:
-        if schema.allowed_db_returning_field_objs:
+        if schema.pg_write_casts or schema.allowed_db_returning_field_objs:
             returning_plan_without = prepare_bulk_create_returning_group(
                 schema,
                 objs_without_pk,
@@ -3141,7 +3163,7 @@ def native_get_or_create(
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
+    if not is_supported_native_vendor(conn, write_schema=schema):
         return _fallback("unsupported_vendor")
 
     select_cols = tuple(s.column for s in selected_specs) if is_deferred_active else schema.columns
@@ -3374,7 +3396,7 @@ def native_update_or_create(
     qs._for_write = True
     db_alias = qs.db
     conn = connections[db_alias]
-    if not is_supported_native_vendor(conn):
+    if not is_supported_native_vendor(conn, write_schema=schema):
         return _fallback("unsupported_vendor")
 
     select_cols = tuple(s.column for s in selected_specs) if is_deferred_active else schema.columns
@@ -3586,12 +3608,13 @@ def native_update_or_create(
                 if s.field.referenced_fields.intersection(upd_field_objs)
             )
         upd_cols = tuple(s.column for s in update_specs)
-        if schema.is_composite_pk or gen_ret_specs:
+        if schema.is_composite_pk or gen_ret_specs or schema.pg_write_casts:
             sql_upd = compile_multi_pk_update(
                 schema.table,
                 [s.column for s in schema.pk_specs],
                 list(upd_cols),
                 [s.column for s in gen_ret_specs],
+                pg_casts=schema.pg_write_casts,
             )
         else:
             sql_upd = _get_pk_update_sql(schema.table, schema.pk_column, upd_cols)
@@ -3721,7 +3744,7 @@ def native_model_save(
 
     conn = connections[db_alias]
     vendor = conn.vendor
-    if not is_supported_native_vendor(conn):
+    if not is_supported_native_vendor(conn, write_schema=schema):
         update_fields_set_fb: frozenset[str] | None = (
             frozenset(update_fields) if update_fields is not None else None
         )
@@ -3982,12 +4005,13 @@ def native_model_save(
                         for s in schema.generated_fields
                         if s.field.referenced_fields.intersection(upd_field_objs)
                     )
-                if schema.is_composite_pk or gen_ret_specs:
+                if schema.is_composite_pk or gen_ret_specs or schema.pg_write_casts:
                     sql_upd = compile_multi_pk_update(
                         schema.table,
                         [s.column for s in schema.pk_specs],
                         [s.column for s in target_specs_t],
                         [s.column for s in gen_ret_specs],
+                        pg_casts=schema.pg_write_casts,
                     )
                 else:
                     sql_upd = _get_pk_update_sql(
@@ -4029,6 +4053,7 @@ def native_model_save(
                     [s.column for s in schema.pk_specs],
                     [s.column for s in target_specs_t],
                     [s.column for s in gen_ret_specs],
+                    pg_casts=schema.pg_write_casts,
                 )
             else:
                 sql_upd = write_meta.full_update_sql

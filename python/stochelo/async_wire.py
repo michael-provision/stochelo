@@ -10552,7 +10552,7 @@ async def patched_abulk_create_impl(
         _record_target_wire_execution(target)
         return objs_list
 
-    if needs_bulk_returning_plan(schema, objs_with_pk) or (
+    if schema.pg_write_casts or needs_bulk_returning_plan(schema, objs_with_pk) or (
         can_roll_back
         and batch_size
         and batch_size < len(objs_list)
@@ -11720,12 +11720,13 @@ def _prepare_async_uoc_update(
     resolved_prefix = _resolve_wire_params(tuple(upd_params), conn)
     if resolved_prefix is None:
         return False, None, None, [], []
-    if schema.is_composite_pk or preserved:
+    if schema.is_composite_pk or preserved or schema.pg_write_casts:
         sql_upd = compile_multi_pk_update(
             schema.table,
             [s.column for s in schema.pk_specs],
             [s.column for s in update_specs],
             preserved_cols=[s.column for s in preserved],
+            pg_casts=schema.pg_write_casts,
         )
     else:
         upd_cols = tuple(s.column for s in update_specs)
@@ -12359,12 +12360,12 @@ async def patched_model_asave_impl(
                 upd_attnames = tuple(s.attname for s in upd_specs)
                 upd_tags = [s.fast_type_tag for s in upd_specs]
                 upd_all_fast = all(t != 0 for t in upd_tags)
-                if schema.is_composite_pk:
+                if schema.is_composite_pk or schema.pg_write_casts:
                     sql_upd = compile_multi_pk_update(
                         schema.table,
                         [s.column for s in schema.pk_specs],
                         [s.column for s in target_specs],
-                        [],
+                        pg_casts=schema.pg_write_casts,
                     )
                 else:
                     sql_upd = _get_pk_update_sql(

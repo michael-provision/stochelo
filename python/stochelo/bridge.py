@@ -12657,6 +12657,8 @@ def prepare_update_assignments(
             ok, prepped = prepare_value(spec, val)
         if not ok:
             return None, "unsupported_filter_or_value"
+        if schema.pg_write_casts and (cast := schema.pg_write_casts.get(spec.column)):
+            prepped = NativeExpr.pg_cast_expr(NativeExpr.lit(prepped), cast)
         assignments.append((spec.column, prepped))
 
     return assignments, None
@@ -12753,6 +12755,8 @@ def prepare_internal_update_assignments(
         ok, prepped, _ = _prep_write_scalar(spec, val, for_queryset_update=True)
         if not ok:
             return None, "unsupported_filter_or_value"
+        if schema.pg_write_casts and (cast := schema.pg_write_casts.get(spec.column)):
+            prepped = NativeExpr.pg_cast_expr(NativeExpr.lit(prepped), cast)
         assignments.append((spec.column, prepped))
 
     if not assignments:

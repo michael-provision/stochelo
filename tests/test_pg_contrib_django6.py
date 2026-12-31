@@ -1638,6 +1638,114 @@ def test_pg_nested_array_lookup_keeps_inner_types(pg_env, lookup, value):
     assert rows.get().label == "keep"
 
 
+@pytest.mark.parametrize("mode", ["patch", "direct_driver", "unified_wire", "atomic"])
+@pytest.mark.parametrize("write", ["create", "save", "bulk", "update", "upsert"])
+def test_pg_array_writes_preserve_element_width(pg_env, mode, write):
+    stock = pg_env["stock"]
+    alias = pg_env["uni"] if mode in ("unified_wire", "atomic") else stock
+    rows = W16Array2DRow.objects.using(stock)
+    value = [["x" * 33, "ok"]]
+
+    def store(db):
+        queryset = W16Array2DRow.objects.using(db)
+        obj = queryset.create(label="test", str_grid=value if write == "create" else None)
+        obj.str_grid = value
+        if write == "save":
+            obj.save(using=db, update_fields=["str_grid"])
+        elif write == "bulk":
+            queryset.bulk_create([W16Array2DRow(label="bulk", str_grid=value)])
+        elif write == "update":
+            assert queryset.filter(pk=obj.pk).update(str_grid=value) == 1
+        elif write == "upsert":
+            queryset.bulk_create(
+                [obj], update_conflicts=True, update_fields=["str_grid"], unique_fields=["pk"]
+            )
+
+    async def store_in_transaction():
+        queryset = W16Array2DRow.objects.using(alias)
+        async with stochelo.aatomic(using=alias):
+            obj = await queryset.acreate(label="test", str_grid=value if write == "create" else None)
+            obj.str_grid = value
+            if write == "save":
+                await obj.asave(using=alias, update_fields=["str_grid"])
+            elif write == "bulk":
+                await queryset.abulk_create([W16Array2DRow(label="bulk", str_grid=value)])
+            elif write == "update":
+                assert await queryset.filter(pk=obj.pk).aupdate(str_grid=value) == 1
+            elif write == "upsert":
+                await queryset.abulk_create(
+                    [obj], update_conflicts=True, update_fields=["str_grid"], unique_fields=["pk"]
+                )
+
+    rows.all().delete()
+    store(stock)
+    expected = list(rows.values_list("label", "str_grid"))
+    assert expected[-1][1] == [["x" * 32, "ok"]]
+    rows.all().delete()
+    with stochelo.patch_django(), stochelo.direct_driver() if mode != "patch" else nullcontext():
+        if mode == "atomic":
+            asyncio.run(store_in_transaction())
+        else:
+            store(alias)
+    assert list(rows.values_list("label", "str_grid")) == expected
+
+
+def test_postgres_write_casts_stay_off_sqlite(pg_env, sqlite_aliases):
+    if not pg_env["has_hstore"]:
+        pytest.skip("hstore is unavailable")
+    stock, sqlite = sqlite_aliases
+    with connections[stock].schema_editor() as editor:
+        editor.create_model(W16HStoreRow)
+    try:
+        with stochelo.patch_django(), stochelo.direct_driver():
+            pg_rows = W16HStoreRow.objects.using(pg_env["uni"])
+            row = pg_rows.create(label="before", data={"a": "b"})
+            rows = W16HStoreRow.objects.using(sqlite)
+            obj = rows.create(label="sqlite", data=None)
+            assert rows.filter(pk=obj.pk).update(data=None) == 1
+            rows.bulk_create([W16HStoreRow(label="second", data=None)])
+            assert pg_rows.filter(pk=row.pk).update(data={"a": "c"}) == 1
+        assert list(W16HStoreRow.objects.using(stock).values_list("data", flat=True)) == [None, None]
+        assert W16HStoreRow.objects.using(pg_env["stock"]).get(pk=row.pk).data == {"a": "c"}
+    finally:
+        with connections[stock].schema_editor() as editor:
+            editor.delete_model(W16HStoreRow)
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_copy_keeps_valid_string_arrays_and_casts_long_elements(pg_env, automatic):
+    from django.test.utils import isolate_apps
+
+    alias = pg_env["uni"]
+    stock = connections[pg_env["stock"]]
+    with isolate_apps():
+        class Tags(models.Model):
+            if not automatic:
+                id = models.IntegerField(primary_key=True)
+            tags = ArrayField(models.CharField(max_length=3))
+
+            class Meta:
+                app_label = "contenttypes"
+                db_table = "stochelo_copy_string_array"
+
+        with stock.schema_editor() as editor:
+            editor.create_model(Tags)
+        try:
+            for start, last, copies in [(1, "éxy", 1), (11, "éxyz", 0)]:
+                batch = [Tags(pk=i, tags=["éxy", None]) for i in range(start, start + 10)]
+                batch[-1].tags[0] = last
+                stochelo.reset_wire_telemetry()
+                with stochelo.patch_django(), stochelo.direct_driver():
+                    Tags.objects.using(alias).bulk_create(batch)
+                    assert stochelo.get_wire_telemetry().copy_bulk_inserts == copies
+                assert all(not obj._state.adding and obj._state.db == alias for obj in batch)
+            values = Tags.objects.using(stock.alias).order_by("id").values_list("tags", flat=True)
+            assert list(values) == [["éxy", None]] * 20
+        finally:
+            with stock.schema_editor() as editor:
+                editor.delete_model(Tags)
+
+
 @pytest.mark.parametrize("mode", ["patch", "direct_driver", "unified_wire"])
 def test_pg_2d_array_field(pg_env, mode):
     stock_alias = pg_env["stock"]
