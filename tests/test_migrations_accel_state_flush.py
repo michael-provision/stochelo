@@ -427,6 +427,133 @@ def test_direct_field_clone_faster_than_stock_on_one_shot_and_repeated():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("by_keyword", [False, True])
+def test_reload_models_consumes_iterators_once(by_keyword):
+    def reload_fields(context):
+        with context():
+            key = ("reloads", "item")
+            state = ProjectState()
+            fields = [("id", models.AutoField(primary_key=True))]
+            state.add_model(ModelState("reloads", "Item", fields))
+            old_model = state.apps.get_model(*key)
+            state.models[key].fields["value"] = models.IntegerField()
+
+            def keys():
+                yield key
+                assert state.is_delayed
+
+            if by_keyword:
+                state.reload_models(models=keys())
+            else:
+                state.reload_models(keys())
+            item = state.apps.get_model(*key)
+            return item is old_model, [f.name for f in item._meta.local_fields], state.is_delayed
+
+    expected = reload_fields(_accel_inactive)
+    assert expected == (False, ["id", "value"], True)
+    assert reload_fields(_accel_active) == expected
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_delayed_field_reload_keeps_schema_and_flushes_before_data(monkeypatch, mixed):
+    from stochelo import migrations_accel
+
+    flushes = []
+    flush = migrations_accel._flush_surgical_state
+
+    def record_flush(state, *, render_now=True):
+        if state.is_delayed:
+            flushes.append(tuple(state.models["delay", "item"].fields))
+        return flush(state, render_now=render_now)
+
+    monkeypatch.setattr(migrations_accel, "_flush_surgical_state", record_flush)
+
+    def apply_fields(context):
+        with context(), _isolated_sqlite_connection("delay_fields") as conn:
+            initial = Migration("initial", "delay")
+            initial.operations = [
+                migrations.CreateModel("Tag", [("id", models.AutoField(primary_key=True))]),
+                migrations.CreateModel(
+                    "Item",
+                    [
+                        ("id", models.AutoField(primary_key=True)),
+                        ("tags", models.ManyToManyField("delay.Tag", related_name="items")),
+                    ],
+                ),
+            ]
+            rows = []
+
+            def save_item(apps, schema_editor):
+                Item = apps.get_model("delay", "Item")
+                Tag = apps.get_model("delay", "Tag")
+                assert Item.tags.through._meta.get_field("item").remote_field.model is Item
+                assert Item.tags.through._meta.get_field("tag").remote_field.model is Tag
+                alias = schema_editor.connection.alias
+                item = Item.objects.using(alias).create(value=17, title="saved")
+                tag = Tag.objects.using(alias).create()
+                Item.tags.through.objects.using(alias).create(item=item, tag=tag)
+                rows.extend(Tag.objects.using(alias).values_list("items__value", "items__title"))
+
+            fields = Migration("fields", "delay")
+            fields.operations = [
+                migrations.AddField("Item", "value", models.IntegerField(null=True)),
+                migrations.AddField("Item", "title", models.CharField(max_length=20, null=True)),
+                migrations.AlterField("Item", "value", models.BigIntegerField(null=True)),
+                migrations.RunPython(save_item, migrations.RunPython.noop),
+            ]
+            if mixed:
+                rank = migrations.AddField("Tag", "rank", models.IntegerField(null=True))
+                fields.operations.insert(1, rank)
+            with conn.schema_editor() as editor:
+                before = initial.apply(ProjectState(), editor)
+            with conn.schema_editor() as editor:
+                after = fields.apply(before.clone(), editor)
+            result = _state_signature(after), _sqlite_schema_snapshot(conn, "delay_"), rows
+            if context is _accel_active:
+                expected_flushes = [("id", "tags", "value")] if mixed else []
+                assert flushes == [*expected_flushes, ("id", "tags", "value", "title")]
+            with conn.schema_editor() as editor:
+                fields.unapply(before, editor)
+            return result, _sqlite_schema_snapshot(conn, "delay_")
+
+    expected = apply_fields(_accel_inactive)
+    assert expected[0][2] == [(17, "saved")]
+    assert apply_fields(_accel_active) == expected
+
+
+@pytest.mark.parametrize("clone", [False, True])
+def test_add_field_after_cache_clear_preserves_sqlite_column_order(clone):
+    def add_field(context):
+        with context(), _isolated_sqlite_connection("cleared_state") as conn:
+            initial = Migration("initial", "cached")
+            initial.operations = [
+                migrations.CreateModel("Item", [("id", models.AutoField(primary_key=True))]),
+                migrations.AddField("Item", "score", models.IntegerField(null=True)),
+            ]
+            with conn.schema_editor() as editor:
+                state = initial.apply(ProjectState(), editor)
+            with conn.cursor() as cursor:
+                cursor.execute("INSERT INTO cached_item (score) VALUES (17)")
+            state.clear_delayed_apps_cache()
+            if clone:
+                state = state.clone()
+
+            addition = Migration("level", "cached")
+            addition.operations = [
+                migrations.AddField("Item", "level", models.IntegerField(default=8))
+            ]
+            with conn.schema_editor() as editor:
+                state = addition.apply(state, editor)
+            item = state.apps.get_model("cached", "Item").objects.using(conn.alias).get()
+            assert (item.score, item.level) == (17, 8)
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT * FROM cached_item")
+                return [col[0] for col in cursor.description], cursor.fetchone()
+
+    expected = add_field(_accel_inactive)
+    assert add_field(_accel_active) == expected
+
+
 def test_incremental_flush_eliminates_state_apps_rebuilds_on_runpython_and_clear_delayed():
     app_label = "w20inc"
 
