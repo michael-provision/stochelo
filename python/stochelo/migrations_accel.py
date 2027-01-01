@@ -1871,7 +1871,14 @@ def _patched_m2m_contribute_to_related_class(
     _ORIG["ManyToManyField.contribute_to_related_class"](self, cls, related)
 
 
-def _old_model_eligible_for_surgical_render(old_model: type) -> bool:
+def _is_builtin_scalar(field: Field | None) -> bool:
+    return field is not None and type(field) in _DIRECT_CLONE_HANDLERS and not field.is_relation
+
+
+def _old_model_eligible_for_surgical_render(
+    old_model: type, *, allow_auto_through: bool = False
+) -> bool:
+    """PostgreSQL can edit scalar columns without rebuilding the table or its join tables."""
     opts = old_model._meta
     if opts.proxy or opts.abstract or opts.swappable or opts.swapped:
         return False
@@ -1880,7 +1887,10 @@ def _old_model_eligible_for_surgical_render(old_model: type) -> bool:
     for m2m in opts.local_many_to_many:
         through = getattr(m2m.remote_field, "through", None)
         if through is not None and not isinstance(through, str) and through._meta.auto_created:
-            return False
+            if not allow_auto_through or type(m2m) is not ManyToManyField:
+                return False
+            if through._meta.auto_created is not old_model:
+                return False
     return True
 
 
@@ -2268,7 +2278,7 @@ def _relation_target_key_if_ready(
 
 
 def _classify_surgical_op(
-    op: Any, app_label: str, state: ProjectState
+    op: Any, app_label: str, state: ProjectState, *, postgres: bool = False
 ) -> tuple[str, tuple[str, str] | None]:
     """Classify an operation for surgical execution when ``state.apps`` is present.
 
@@ -2317,7 +2327,16 @@ def _classify_surgical_op(
         if ms is None:
             return "full", None
         old_model = state_apps.all_models[app_label].get(model_key[1])
-        if old_model is None or not _old_model_eligible_for_surgical_render(old_model):
+        allow_auto_through = (
+            postgres
+            and "state_forwards" not in vars(op)
+            and "database_forwards" not in vars(op)
+            and (op_type is RemoveField or _is_builtin_scalar(op.field))
+            and (op_type is AddField or _is_builtin_scalar(ms.fields.get(op.name)))
+        )
+        if old_model is None or not _old_model_eligible_for_surgical_render(
+            old_model, allow_auto_through=allow_auto_through
+        ):
             return "full", None
         if isinstance(old_model._meta.pk, CompositePrimaryKey):
             return "full", None
@@ -2478,6 +2497,7 @@ def _patched_migration_apply(
     collect_sql: bool = False,
 ) -> ProjectState:
     project_state.__dict__.pop("_stochelo_flush_on_apps_access", None)
+    postgres = getattr(getattr(schema_editor, "connection", None), "vendor", None) == "postgresql"
     for operation in self.operations:
         if collect_sql:
             schema_editor.collected_sql.append("--")
@@ -2490,7 +2510,9 @@ def _patched_migration_apply(
                 continue
             collected_sql_before = len(schema_editor.collected_sql)
 
-        kind, model_key = _classify_surgical_op(operation, self.app_label, project_state)
+        kind, model_key = _classify_surgical_op(
+            operation, self.app_label, project_state, postgres=postgres
+        )
 
         if kind == "runsql_noop":
             _run_db_op(
