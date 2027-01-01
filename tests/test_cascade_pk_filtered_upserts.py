@@ -115,10 +115,20 @@ class CfuSelfNode(models.Model):
         "self", null=True, on_delete=models.CASCADE, related_name="children"
     )
     name = models.CharField(max_length=64)
+    is_root = models.BooleanField(default=False)
+    reference = models.ForeignKey(
+        "self", null=True, on_delete=models.SET_NULL, related_name="referrers"
+    )
 
     class Meta:
         app_label = "contenttypes"
         db_table = "stochelo_cfu_self_node"
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(is_root=True) | models.Q(parent__isnull=False),
+                name="cfu_child_requires_parent",
+            )
+        ]
 
 
 class CfuProtectRoot(models.Model):
@@ -603,7 +613,7 @@ def _run_cascade_pk_coercion_suite(alias: str) -> None:
             # cleanly inside `collected_pks` and `sorted(..., reverse=True)`.
             # (Stock Django's Collector.delete sorts raw `instance.pk` values and raises
             # TypeError comparing str vs UUID unless refreshed first.)
-            n_root = CfuSelfNode.objects.using(alias).create(name="n0")
+            n_root = CfuSelfNode.objects.using(alias).create(name="n0", is_root=True)
             assert isinstance(n_root.pk, uuid.UUID)
             n_c1 = CfuSelfNode.objects.using(alias).create(parent=n_root, name="n1")
             CfuSelfNode.objects.using(alias).create(parent=n_c1, name="n2")
@@ -1159,6 +1169,25 @@ def test_invalid_postgres_text_preserves_prior_writes(pg_unified_db, mode, opera
                 assert rows.get().label == "pending"
 
     assert list(rows.values_list("pk", flat=True)) == ["saved"]
+
+
+@pytest.mark.parametrize("database", ["sqlite_db", "pg_db"])
+def test_cascade_delete_only_nulls_explicit_set_null_links(request, database):
+    alias = request.getfixturevalue(database)
+    nodes = CfuSelfNode.objects.using(alias)
+    with transaction.atomic(using=alias):
+        root = nodes.create(name="root", is_root=True)
+        child = nodes.create(name="child", parent=root)
+        first = nodes.create(name="first", is_root=True, reference=root)
+        second = nodes.create(name="second", is_root=True, reference=child)
+        with stochelo.patch_django(), CaptureQueriesContext(connections[alias]) as queries:
+            result = nodes.filter(pk=root.pk).delete()
+        assert result == (2, {CfuSelfNode._meta.label: 2})
+        assert sum(q["sql"].startswith("UPDATE") for q in queries) == 1
+        first.refresh_from_db(using=alias)
+        second.refresh_from_db(using=alias)
+        assert first.reference_id is None and second.reference_id is None
+        transaction.set_rollback(True, using=alias)
 
 
 def test_cfu_cascade_pk_coercion_sqlite(sqlite_db):

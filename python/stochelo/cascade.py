@@ -1074,10 +1074,21 @@ def _execute_cascade_delete_core(
         | _CollectedFieldUpdate
     ] = []
     collected_updates: dict[tuple[models.Field, Any], _CollectedFieldUpdate] = {}
+    null_update_keys: dict[models.Field, list[Any]] = {}
     # Restricted tracking: {child_model: {field: set_of_child_pks}}
     restricted_pks: dict[type[models.Model], dict[models.Field, set[Any]]] = defaultdict(
         lambda: defaultdict(set)
     )
+
+    def _queue_null_update(edge: CascadeEdge, values: list[Any]) -> None:
+        keys = null_update_keys.get(edge.field)
+        if keys is None:
+            keys = []
+            null_update_keys[edge.field] = keys
+            field_updates.append(
+                (edge.child_schema, edge.field, edge.fk_col, None, edge.parent_target_spec, keys)
+            )
+        keys.extend(values)
 
     def _batch_size_for(field_list: list[models.Field], count: int) -> int:
         bs = conn.ops.bulk_batch_size(field_list, range(max(count, 1)))
@@ -1202,25 +1213,11 @@ def _execute_cascade_delete_core(
                     if not edge.fk_nullable:
                         dependencies[model].add(edge.child_model)
                     elif not can_defer:
-                        field_updates.append(
-                            (edge.child_schema, edge.field, edge.fk_col, None, target_spec, join_vals)
-                        )
-                    elif not signal_models:
-                        if edge.child_model is model or (
-                            model in graph.cycle_models and edge.child_model in graph.cycle_models
-                        ):
-                            field_updates.append(
-                                (
-                                    edge.child_schema,
-                                    edge.field,
-                                    edge.fk_col,
-                                    None,
-                                    target_spec,
-                                    join_vals,
-                                )
-                            )
-                        else:
-                            dependencies[model].add(edge.child_model)
+                        _queue_null_update(edge, join_vals)
+                    elif not signal_models and not (
+                        model in graph.cycle_models and edge.child_model in graph.cycle_models
+                    ):
+                        dependencies[model].add(edge.child_model)
                     try:
                         _collect(cur, edge.child_model, child_pks, child_inst_map)
                     except ProtectedError as err:
@@ -1258,9 +1255,7 @@ def _execute_cascade_delete_core(
                     restricted_pks[edge.child_model][edge.field].update(rest_pks)
                     dependencies[model].add(edge.child_model)
             elif edge.action == "set_null":
-                field_updates.append(
-                    (edge.child_schema, edge.field, edge.fk_col, None, target_spec, join_vals)
-                )
+                _queue_null_update(edge, join_vals)
             elif edge.action == "set_value":
                 resolved_val = _resolve_runtime_set_value(
                     edge.field, edge.child_model, edge.default_val
