@@ -1113,8 +1113,9 @@ def test_post_migrate_benchmark_and_sql_parity_postgres():
 
 
 @pytest.mark.skipif(not _pg_is_available(), reason="PostgreSQL is unavailable")
-def test_postgres_scalar_changes_refresh_auto_through_before_runpython(monkeypatch):
-    from django.db import migrations, transaction
+@pytest.mark.parametrize("observer", [None, "router", "editor", "hook"])
+def test_postgres_scalar_changes_refresh_auto_through(monkeypatch, observer):
+    from django.db import migrations, router, transaction
     from django.db.migrations.state import ModelState, ProjectState
 
     from stochelo import migrations_accel
@@ -1139,6 +1140,18 @@ def test_postgres_scalar_changes_refresh_auto_through_before_runpython(monkeypat
     def record(self, apps):
         rendered.append(self.name)
         return render(self, apps)
+
+    observed = []
+
+    def observe(item):
+        tag = item._meta.get_field("tags").remote_field.model
+        assert tag.items.through is item.tags.through
+        observed.append(item)
+
+    class MigrationRouter:
+        def allow_migrate(self, db, app_label, model_name=None, **hints):
+            if app_label == label and model_name == "item":
+                observe(hints["model"])
 
     def save_row(apps, schema_editor):
         Item = apps.get_model(label, "Item")
@@ -1168,9 +1181,31 @@ def test_postgres_scalar_changes_refresh_auto_through_before_runpython(monkeypat
             migrations_accel.install_migrations_accel()
             try:
                 monkeypatch.setattr(ModelState, "render", record)
-                with conn.schema_editor() as editor:
-                    update.apply(before.clone(), editor)
-                assert rendered.count("Tag") == 1
+
+                class SchemaEditor(conn.SchemaEditorClass):
+                    def add_field(self, model, field):
+                        observe(field.model)
+                        return super().add_field(model, field)
+
+                with monkeypatch.context() as patch:
+                    if observer == "router":
+                        patch.setattr(router, "routers", [MigrationRouter()])
+                    if observer == "editor":
+                        patch.setattr(conn, "SchemaEditorClass", SchemaEditor)
+                    with conn.schema_editor() as editor:
+                        if observer == "hook":
+                            add_field = editor.add_field
+
+                            def observed_add(model, field):
+                                observe(field.model)
+                                return add_field(model, field)
+
+                            patch.setattr(editor, "add_field", observed_add)
+                        update.apply(before.clone(), editor)
+                if observer:
+                    assert observed
+                else:
+                    assert rendered.count("Tag") == 1
                 with conn.schema_editor() as editor:
                     update.unapply(before, editor)
                 with conn.cursor() as cursor:

@@ -44,7 +44,7 @@ import weakref
 from django.apps.registry import Apps, apps as global_apps
 from django.conf import settings
 from django.core.files.storage import default_storage
-from django.db import models
+from django.db import models, router
 from django.db.migrations import (
     state as django_state,
     utils as django_utils,
@@ -1871,6 +1871,17 @@ def _patched_m2m_contribute_to_related_class(
     _ORIG["ManyToManyField.contribute_to_related_class"](self, cls, related)
 
 
+def _is_standard_postgres_editor(schema_editor: Any) -> bool:
+    if getattr(getattr(schema_editor, "connection", None), "vendor", None) != "postgresql":
+        return False
+
+    from django.db.backends.postgresql.schema import DatabaseSchemaEditor
+
+    return type(schema_editor) is DatabaseSchemaEditor and vars(schema_editor).keys().isdisjoint(
+        ("add_field", "alter_field", "remove_field")
+    )
+
+
 def _is_builtin_scalar(field: Field | None) -> bool:
     return field is not None and type(field) in _DIRECT_CLONE_HANDLERS and not field.is_relation
 
@@ -1887,7 +1898,7 @@ def _old_model_eligible_for_surgical_render(
     for m2m in opts.local_many_to_many:
         through = getattr(m2m.remote_field, "through", None)
         if through is not None and not isinstance(through, str) and through._meta.auto_created:
-            if not allow_auto_through or type(m2m) is not ManyToManyField:
+            if not allow_auto_through or type(m2m) is not ManyToManyField or router.routers:
                 return False
             if through._meta.auto_created is not old_model:
                 return False
@@ -2278,7 +2289,7 @@ def _relation_target_key_if_ready(
 
 
 def _classify_surgical_op(
-    op: Any, app_label: str, state: ProjectState, *, postgres: bool = False
+    op: Any, app_label: str, state: ProjectState, *, schema_editor: Any = None
 ) -> tuple[str, tuple[str, str] | None]:
     """Classify an operation for surgical execution when ``state.apps`` is present.
 
@@ -2328,7 +2339,8 @@ def _classify_surgical_op(
             return "full", None
         old_model = state_apps.all_models[app_label].get(model_key[1])
         allow_auto_through = (
-            postgres
+            _is_standard_postgres_editor(schema_editor)
+            and "allow_migrate_model" not in vars(op)
             and "state_forwards" not in vars(op)
             and "database_forwards" not in vars(op)
             and (op_type is RemoveField or _is_builtin_scalar(op.field))
@@ -2497,7 +2509,6 @@ def _patched_migration_apply(
     collect_sql: bool = False,
 ) -> ProjectState:
     project_state.__dict__.pop("_stochelo_flush_on_apps_access", None)
-    postgres = getattr(getattr(schema_editor, "connection", None), "vendor", None) == "postgresql"
     for operation in self.operations:
         if collect_sql:
             schema_editor.collected_sql.append("--")
@@ -2511,7 +2522,7 @@ def _patched_migration_apply(
             collected_sql_before = len(schema_editor.collected_sql)
 
         kind, model_key = _classify_surgical_op(
-            operation, self.app_label, project_state, postgres=postgres
+            operation, self.app_label, project_state, schema_editor=schema_editor
         )
 
         if kind == "runsql_noop":
