@@ -2950,7 +2950,7 @@ def _get_relation_maps(
             spec = M2MRelSpec(
                 query_name=eff_qname,
                 accessor_name=accessor or "",
-                cache_name=rel.cache_name if not is_hidden and rel.cache_name else eff_qname,
+                cache_name=eff_qname,
                 reverse_query_name=m2m_field.name,
                 source_col=from_target.column,
                 source_attname=from_target.attname,

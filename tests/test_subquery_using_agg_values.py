@@ -68,6 +68,7 @@ from django.db.models import (
     When,
 )
 from django.db.models.functions import Cast, Coalesce, Concat, Replace
+from django.test.utils import CaptureQueriesContext
 import pytest
 
 import stochelo
@@ -355,6 +356,21 @@ def assert_equiv(fn, *, expect_fallbacks: int = 0, expect_native_min: int = 1):
     if expect_fallbacks == 0:
         assert snap.native_executions >= expect_native_min, f"Expected native execs, got {snap}"
     return native, snap
+
+
+@pytest.mark.parametrize("alias", ["default", "pg"])
+def test_reverse_m2m_prefetch_with_related_query_name(seeded, alias):
+    if alias not in seeded:
+        pytest.skip("PostgreSQL not reachable")
+
+    def read():
+        groups = list(SavGroup.objects.using(alias).prefetch_related("user_set"))
+        with CaptureQueriesContext(connections[alias]) as reads:
+            users = [[user.username for user in group.user_set.all()] for group in groups]
+        return users, len(reads)
+
+    result, _ = assert_equiv(read)
+    assert result == ([["alice"], ["bob"]], 0)
 
 
 class TestSubqueryUsingDb:
