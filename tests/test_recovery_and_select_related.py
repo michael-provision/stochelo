@@ -421,6 +421,23 @@ def sqlite_data():
     }
 
 
+@pytest.mark.parametrize("filtered", [False, True])
+def test_reverse_m2m_prefetch_without_related_name(sqlite_data, filtered):
+    def read():
+        lookup = "w9article_set"
+        if filtered:
+            lookup = Prefetch(lookup, queryset=W9Article.objects.filter(title="First"))
+        tags = list(W9Tag.objects.prefetch_related(lookup))
+        with CaptureQueriesContext(connection) as reads:
+            titles = [[article.title for article in tag.w9article_set.all()] for tag in tags]
+        return titles, len(reads)
+
+    expected = read()
+    assert expected[1] == 0
+    with stochelo.patch_django():
+        assert read() == expected
+
+
 @pytest.mark.parametrize("operation", ["union", "intersection", "difference"])
 def test_prebuilt_combinator_construction_is_lazy(sqlite_data, operation):
     left = W9Org.objects.filter(name="Org-Alpha")
