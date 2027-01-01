@@ -1110,3 +1110,109 @@ def test_post_migrate_benchmark_and_sql_parity_postgres():
             pass
         _unregister_alias(uni_alias)
         _unregister_alias(stock_alias)
+
+
+@pytest.mark.skipif(not _pg_is_available(), reason="PostgreSQL is unavailable")
+@pytest.mark.parametrize("observer", [None, "router", "editor", "hook"])
+def test_postgres_scalar_changes_refresh_auto_through(monkeypatch, observer):
+    from django.db import migrations, router, transaction
+    from django.db.migrations.state import ModelState, ProjectState
+
+    from stochelo import migrations_accel
+
+    alias = "pg_scalar_fields"
+    label = "scalar_fields"
+    initial = migrations.Migration("initial", label)
+    initial.operations = [
+        migrations.CreateModel("Tag", [("id", models.AutoField(primary_key=True))]),
+        migrations.CreateModel(
+            "Item",
+            [
+                ("id", models.AutoField(primary_key=True)),
+                ("tags", models.ManyToManyField("scalar_fields.Tag", related_name="items")),
+                ("old", models.IntegerField(null=True)),
+            ],
+        ),
+    ]
+    rendered = []
+    render = ModelState.render
+
+    def record(self, apps):
+        rendered.append(self.name)
+        return render(self, apps)
+
+    observed = []
+
+    def observe(item):
+        tag = item._meta.get_field("tags").remote_field.model
+        assert tag.items.through is item.tags.through
+        observed.append(item)
+
+    class MigrationRouter:
+        def allow_migrate(self, db, app_label, model_name=None, **hints):
+            if app_label == label and model_name == "item":
+                observe(hints["model"])
+
+    def save_row(apps, schema_editor):
+        Item = apps.get_model(label, "Item")
+        Tag = apps.get_model(label, "Tag")
+        link = Item.tags.through
+        assert link is apps.get_model(label, "Item_tags")
+        assert link._meta.get_field("item").remote_field.model is Item
+        assert link._meta.get_field("tag").remote_field.model is Tag
+        item = Item.objects.using(alias).create(value=42)
+        tag = Tag.objects.using(alias).create()
+        link.objects.using(alias).create(item=item, tag=tag)
+        assert Tag.objects.using(alias).values_list("items__value", flat=True).get() == 42
+
+    update = migrations.Migration("fields", label)
+    update.operations = [
+        migrations.AddField("Item", "value", models.IntegerField(null=True)),
+        migrations.AlterField("Item", "value", models.BigIntegerField(null=True)),
+        migrations.RemoveField("Item", "old"),
+        migrations.RunPython(save_row, migrations.RunPython.noop),
+    ]
+    _register_alias(alias, _pg_settings("django.db.backends.postgresql"))
+    try:
+        conn = connections[alias]
+        with transaction.atomic(using=alias):
+            with conn.schema_editor() as editor:
+                before = initial.apply(ProjectState(), editor)
+            migrations_accel.install_migrations_accel()
+            try:
+                monkeypatch.setattr(ModelState, "render", record)
+
+                class SchemaEditor(conn.SchemaEditorClass):
+                    def add_field(self, model, field):
+                        observe(field.model)
+                        return super().add_field(model, field)
+
+                with monkeypatch.context() as patch:
+                    if observer == "router":
+                        patch.setattr(router, "routers", [MigrationRouter()])
+                    if observer == "editor":
+                        patch.setattr(conn, "SchemaEditorClass", SchemaEditor)
+                    with conn.schema_editor() as editor:
+                        if observer == "hook":
+                            add_field = editor.add_field
+
+                            def observed_add(model, field):
+                                observe(field.model)
+                                return add_field(model, field)
+
+                            patch.setattr(editor, "add_field", observed_add)
+                        update.apply(before.clone(), editor)
+                if observer:
+                    assert observed
+                else:
+                    assert rendered.count("Tag") == 1
+                with conn.schema_editor() as editor:
+                    update.unapply(before, editor)
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT old FROM scalar_fields_item")
+                    assert cursor.fetchall() == [(None,)]
+            finally:
+                migrations_accel.uninstall_migrations_accel()
+            transaction.set_rollback(True, using=alias)
+    finally:
+        _unregister_alias(alias)
