@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "stochelo"
-version = "1.0.10"
+version = "1.0.11"
 description = "Speed up Django ORM queries on PostgreSQL and SQLite with Rust."
 readme = "README.md"
 license = "MIT"
